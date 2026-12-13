@@ -205,6 +205,18 @@ impl BridgeContext {
                         let reason = failed.err().unwrap_or_else(|| "连接已断开".to_owned());
                         session.close();
                         self.remote_sessions.remove(&host_id);
+                        // A first pairing can be saved just before the peer
+                        // disappears. Leave the operator a Retry/Remove target.
+                        if let Ok(profiles) = &self.profiles
+                            && let Some(host) = profiles.summary_for(&host_id)
+                        {
+                            self.emitter.send(BridgeEvent::OfflineSnapshotLoaded(
+                                OfflineSnapshot {
+                                    hosts: vec![host],
+                                    ..Default::default()
+                                },
+                            ));
+                        }
                         self.emitter.send(BridgeEvent::HostDisconnected {
                             host_id,
                             reason: reason.clone(),

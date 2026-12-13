@@ -179,6 +179,33 @@ fn seal_token(record: &mut Value, key: &MasterKey, token: &str) -> Result<(), St
 }
 
 impl RemoteProfiles {
+    /// Pairing is durable even if the first snapshot failed, was never
+    /// written, or the cache was cleared. No credentials enter the UI store.
+    pub(super) fn summary_for(&self, id: &HostId) -> Option<pigcode_protocol::HostSummary> {
+        let host = self.hosts.get(id)?;
+        Some(pigcode_protocol::HostSummary {
+            id: id.clone(),
+            name: host.host_name.clone(),
+            is_local: false,
+            protocol_version: pigcode_protocol::PROTOCOL_VERSION,
+        })
+    }
+
+    pub(super) fn restore_snapshot(
+        &self,
+        mut cache: pigcode_client::OfflineSnapshot,
+    ) -> pigcode_client::OfflineSnapshot {
+        self.filter_snapshot(&mut cache);
+        let present: std::collections::HashSet<_> =
+            cache.hosts.iter().map(|host| host.id.clone()).collect();
+        for id in self.hosts.keys().filter(|id| !present.contains(id)) {
+            if let Some(host) = self.summary_for(id) {
+                cache.hosts.push(host);
+            }
+        }
+        cache
+    }
+
     /// An old cache (including one queued just before removal) cannot restore
     /// devices that no longer have an entry in the authorized host list.
     pub(super) fn filter_snapshot(&self, snapshot: &mut pigcode_client::OfflineSnapshot) {
@@ -291,6 +318,30 @@ mod tests {
         assert_eq!(profiles.hosts.len(), 1);
         assert!(profiles.hosts.contains_key(&host.host_id));
         assert!(backup.is_file());
+    }
+
+    #[test]
+    fn missing_cache_does_not_hide_a_saved_host_or_expose_its_token() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SettingsStore::in_profile_dir(temp.path());
+        let key = MasterKey::from_bytes([4; 32]);
+        let mut profiles = RemoteProfiles::load(&store, key.clone()).unwrap();
+        let entry = credential("cold");
+        profiles.save(&store, entry.clone()).unwrap();
+        let profiles = RemoteProfiles::load(&store, key).unwrap();
+        let restored = profiles.restore_snapshot(OfflineSnapshot::default());
+        let restored = profiles.restore_snapshot(restored);
+        assert_eq!(restored.hosts.len(), 1);
+        assert!(
+            !serde_json::to_string(&restored)
+                .unwrap()
+                .contains("fixture-secret")
+        );
+        let mut ui = pigcode_client::ClientStore::new();
+        ui.load_offline_snapshot(restored);
+        let slot = ui.host_slot(&entry.host_id).unwrap();
+        assert!(!slot.online && !slot.summary.is_local);
+        assert_eq!(slot.summary.name, "cold");
     }
 
     #[test]

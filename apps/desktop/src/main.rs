@@ -13059,6 +13059,24 @@ new file mode 100644
                 .expect("restart remote host on same port")
         });
 
+        // A phone or another desktop can advance an already-open thread
+        // during the outage. Merely refreshing the sidebar is insufficient.
+        let missed = remote_rt.block_on(async {
+            restarted_remote
+                .storage()
+                .unwrap()
+                .append_event(pigcode_host::storage::NewThreadEvent::new(
+                    remote_tid.clone(),
+                    None,
+                    pigcode_protocol::ThreadEventPayload::MessageAssistant {
+                        text: "断开期间来自另一台设备的回复".into(),
+                        parent_tool_use_id: None,
+                    },
+                ))
+                .await
+                .unwrap()
+        });
+
         let (rx, ry) = rt
             .find("thread-offline-retry-btn")
             .expect("offline retry button");
@@ -13074,6 +13092,16 @@ new file mode 100644
         rt.frame(0.5);
         assert!(rt.find("thread-offline-banner").is_none());
         assert!(rt.find("composer_input").is_some());
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(5), |s| {
+                s.active_timeline().is_some_and(|tl| {
+                    tl.events
+                        .iter()
+                        .any(|ev| ev.seq == missed.seq && ev.payload == missed.payload)
+                })
+            }),
+            "reconnect must restore missed events in the open thread without another click"
+        );
 
         if let Some(mut b) = rt.state.host_bridge.take() {
             b.shutdown();

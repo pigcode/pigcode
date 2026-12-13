@@ -15,6 +15,22 @@ impl DesktopState {
         Some((thread.host_id.clone(), thread.id.clone()))
     }
 
+    pub(crate) fn resume_visible_host_threads(&self, host_id: &HostId) {
+        let home = self.selected_home_thread();
+        let bot = self
+            .active_bot_thread_id()
+            .filter(|pair| Some(pair) != home.as_ref());
+        for (owner, thread_id) in home.into_iter().chain(bot) {
+            if owner == *host_id {
+                self.send_bridge(BridgeCommand::ThreadOpen {
+                    host_id: owner,
+                    thread_id,
+                    after_seq: None,
+                });
+            }
+        }
+    }
+
     pub(crate) fn queue_read_receipt(&mut self, host: HostId, thread: ThreadId, seq: u64) {
         if seq == 0 || !self.live_mode {
             return;

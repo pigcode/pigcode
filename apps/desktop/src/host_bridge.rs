@@ -1720,8 +1720,9 @@ async fn run_bridge_actor(
         .and_then(|key| remote_profiles::RemoteProfiles::load(&settings_store, key));
     match &profiles {
         Ok(profiles) => {
-            if let Some(mut snapshot) = read_offline_snapshot(&profile_dir) {
-                profiles.filter_snapshot(&mut snapshot);
+            let snapshot =
+                profiles.restore_snapshot(read_offline_snapshot(&profile_dir).unwrap_or_default());
+            if !snapshot.hosts.is_empty() {
                 emitter.send(BridgeEvent::OfflineSnapshotLoaded(snapshot));
             }
         }

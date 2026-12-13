@@ -533,6 +533,13 @@ impl DesktopState {
                     }
                 }
 
+                if is_remote {
+                    // A sidebar snapshot does not establish a live subscription.
+                    // Catch up the existing conversation without changing focus,
+                    // the composer, or the user's scroll position.
+                    self.resume_visible_host_threads(&host_id);
+                }
+
                 // Restore last active thread once after local host hydrates if enabled.
                 if !self.restored_initial_thread
                     && self.settings.restore_last_thread
@@ -3767,11 +3774,17 @@ impl DesktopState {
         self.ensure_thread_attachments_loaded(&th.id);
         self.refresh_composer_skills();
         self.refresh_composer_mcps();
-        self.send_bridge(BridgeCommand::ThreadOpen {
-            host_id: th.host_id,
-            thread_id: th.id,
-            after_seq: None,
-        });
+        if self
+            .store
+            .host_slot(&th.host_id)
+            .is_none_or(|host| host.online)
+        {
+            self.send_bridge(BridgeCommand::ThreadOpen {
+                host_id: th.host_id,
+                thread_id: th.id,
+                after_seq: None,
+            });
+        }
         self.persist_ui_prefs();
     }
 
