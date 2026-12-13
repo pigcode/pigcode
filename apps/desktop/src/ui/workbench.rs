@@ -4577,6 +4577,61 @@ mod tests {
         DelegatedTaskStatus, DelegatedTaskView, DelegatedTaskWorkState, HostId, ThreadId,
     };
 
+    fn escape(state: &mut DesktopState) {
+        let key = rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        };
+        assert!(crate::ui::handle_global_shortcut(
+            state,
+            &key,
+            &mut rune::Tx::default()
+        ));
+    }
+
+    #[test]
+    fn escape_in_settings_leaves_the_hidden_editor_confirmation_intact() {
+        let mut s = DesktopState::new_live();
+        s.workbench.open = true;
+        s.workbench.files.pending_close_dirty_tab = Some("tab:file:note.txt".into());
+        s.nav = crate::state::PrimaryNav::Settings;
+        s.settings.agent_version_picker_open = true;
+        escape(&mut s);
+        assert!(!s.settings.agent_version_picker_open);
+        assert_eq!(
+            s.workbench.files.pending_close_dirty_tab.as_deref(),
+            Some("tab:file:note.txt")
+        );
+    }
+
+    #[test]
+    fn escape_closes_the_topmost_visible_workbench_control_before_the_panel() {
+        let mut s = DesktopState::new_live();
+        s.nav = crate::state::PrimaryNav::Bots;
+        s.bots.selected_channel = Some((
+            HostId("test".into()),
+            pigcode_protocol::BotChannelId("room".into()),
+        ));
+        s.workbench.open = true;
+        s.workbench.files.find_open = true;
+        s.channel_workbench.open = true;
+        s.channel_workbench.browser_more_menu_open = true;
+        s.bots.side_task_draft.open = true;
+        escape(&mut s);
+        assert!(!s.bots.side_task_draft.open);
+        assert!(s.channel_workbench.browser_more_menu_open);
+        escape(&mut s);
+        assert!(!s.channel_workbench.browser_more_menu_open);
+        assert!(s.channel_workbench.open);
+        s.channel_workbench.files.find_open = true;
+        escape(&mut s);
+        assert!(!s.channel_workbench.files.find_open);
+        assert!(s.channel_workbench.open);
+        escape(&mut s);
+        assert!(!s.channel_workbench.open);
+        assert!(s.workbench.open && s.workbench.files.find_open);
+    }
+
     fn check_compact_toolbar(mut state: DesktopState, keys: &[&str]) {
         use rune::{Env, Runtime};
         state.workbench.width = 350.0;

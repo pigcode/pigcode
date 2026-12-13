@@ -892,6 +892,55 @@ fn build_vertical_splitter_anchor(
     anchor
 }
 
+/// Home, individual assistants and channels keep independent panels. Only
+/// the visible panel may consume Escape, after any modal above it is closed.
+fn dismiss_workbench_overlay(state: &mut DesktopState) -> bool {
+    if !state.show_workbench() {
+        return false;
+    }
+    let home = state.nav == PrimaryNav::Home;
+    let panel = state.current_workbench_mut();
+    if panel.files.pending_close_dirty_tab.take().is_some() {
+        return true;
+    }
+    if panel.diff_base_picker_open {
+        panel.diff_base_picker_open = false;
+        return true;
+    }
+    if panel.browser_more_menu_open {
+        panel.browser_more_menu_open = false;
+        return true;
+    }
+    if panel.browser_pane.responsive_preset_menu_open
+        || panel.browser_pane.responsive_zoom_menu_open
+    {
+        panel.browser_pane.responsive_preset_menu_open = false;
+        panel.browser_pane.responsive_zoom_menu_open = false;
+        return true;
+    }
+    if home && panel.full_view_chat.menu_open {
+        panel.full_view_chat.menu_open = false;
+        return true;
+    }
+    if home
+        && panel.maximized
+        && panel.full_view_chat.surface == FullViewSurface::SidePane
+        && panel.full_view_chat.floating_mode == FloatingChatMode::Expanded
+    {
+        state.set_full_view_floating_mode(FloatingChatMode::Collapsed, None);
+        return true;
+    }
+    if panel.files.find_open {
+        panel.files.close_find();
+        return true;
+    }
+    if panel.add_menu_open {
+        panel.add_menu_open = false;
+        return true;
+    }
+    false
+}
+
 pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     state.record_user_interaction(std::time::Instant::now());
     if model_picker::handle_model_picker_key(state, ev, tx) {
@@ -947,43 +996,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.bot_topic_rename = None;
             return true;
         }
-        if state.workbench.files.pending_close_dirty_tab.is_some() {
-            state.workbench.files.pending_close_dirty_tab = None;
-            return true;
-        }
-        if state.current_workbench().diff_base_picker_open {
-            state.current_workbench_mut().diff_base_picker_open = false;
-            return true;
-        }
-        if state.workbench.browser_more_menu_open {
-            state.workbench.browser_more_menu_open = false;
-            return true;
-        }
-        if state.workbench.browser_pane.responsive_preset_menu_open
-            || state.workbench.browser_pane.responsive_zoom_menu_open
-        {
-            state.workbench.browser_pane.responsive_preset_menu_open = false;
-            state.workbench.browser_pane.responsive_zoom_menu_open = false;
-            return true;
-        }
-        if state.workbench.full_view_chat.menu_open {
-            state.workbench.full_view_chat.menu_open = false;
-            return true;
-        }
-        if state.workbench.open
-            && state.workbench.maximized
-            && state.workbench.full_view_chat.surface == FullViewSurface::SidePane
-            && state.workbench.full_view_chat.floating_mode == FloatingChatMode::Expanded
-        {
-            state.set_full_view_floating_mode(FloatingChatMode::Collapsed, None);
-            return true;
-        }
-        if state.workbench.open && state.workbench.files.find_open {
-            state.workbench.files.close_find();
-            return true;
-        }
-        if state.workbench.add_menu_open {
-            state.workbench.add_menu_open = false;
+        if state.nav == PrimaryNav::Home && dismiss_workbench_overlay(state) {
             return true;
         }
         if state.sidebar_menu_open {

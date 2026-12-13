@@ -337,6 +337,9 @@ pub(crate) fn handle_bots_escape(state: &mut DesktopState) -> bool {
         state.bots.channel_delete_confirm_open = false;
         return true;
     }
+    if super::dismiss_workbench_overlay(state) {
+        return true;
+    }
     if state.bots.selected_channel.is_some() && state.show_workbench() {
         state.toggle_workbench();
         state.bots.channel_delete_confirm_open = false;
