@@ -817,3 +817,90 @@ fn new_and_legacy_model_favorites_can_be_changed_on_one_host_without_touching_an
     assert!(!restored.is_favorite_model("pi", "provider/model"));
     assert!(restored.is_favorite_model("claude", "legacy"));
 }
+
+#[test]
+fn manual_registry_id_previews_metadata_and_reuses_installed_or_builtin_actions() {
+    use crate::state::AddAgentMoreSourceTab;
+    use rune::{Env, Runtime};
+    let mut state = DesktopState::default();
+    state.open_settings(crate::state::SettingsSection::Agents);
+    state.open_add_agent_wizard();
+    state.wizard_toggle_more_sources();
+    state.wizard_select_more_sources_tab(AddAgentMoreSourceTab::ManualId);
+    let mut ui = Runtime::new(state, crate::view, (1100., 980.), Env::new(false, 1.));
+    ui.update(|s, _| {
+        s.settings
+            .agent_setup
+            .manual_id
+            .replace_text("invalid local command")
+    });
+    ui.frame(0.);
+    ui.settle_all();
+    assert!(ui.find("wizard-prepare-manual").is_none());
+    ui.update(|s, _| s.settings.agent_setup.manual_id.replace_text("goose-acp"));
+    ui.frame(0.1);
+    ui.settle_all();
+    assert!(ui.find("wizard-manual-preview").is_some());
+    assert!(ui.find("wizard-prepare-manual").is_some());
+    assert!(ui.state.settings.agent_setup.prepared.is_none());
+    ui.update(|s, _| s.settings.agent_setup.manual_id.replace_text("codex-acp"));
+    ui.frame(0.2);
+    ui.settle_all();
+    assert!(ui.find("wizard-open-manual-installed").is_some());
+    ui.update(|s, _| s.settings.agent_setup.manual_id.replace_text("opencode-v2"));
+    ui.frame(0.3);
+    ui.settle_all();
+    assert!(ui.find("wizard-use-manual-builtin").is_some());
+    ui.click("wizard-use-manual-builtin");
+    ui.settle_all();
+    assert_eq!(
+        ui.state.settings.new_instance_draft.provider,
+        MultiInstanceProvider::OpenCode
+    );
+    assert!(ui.state.settings.agent_setup.prepared.is_none());
+}
+
+#[test]
+fn manual_id_change_ignores_previous_preparation_and_search_waits_for_last_edit() {
+    use crate::state::AddAgentMoreSourceTab;
+    use pigcode_protocol::{AcpDistributionKind, methods::AcpRegistryPrepareResult};
+    use std::time::{Duration, Instant};
+    let mut s = DesktopState::default();
+    s.open_add_agent_wizard();
+    s.wizard_toggle_more_sources();
+    let now = Instant::now();
+    s.settings.acp_registry_search_edit.replace_text("goo");
+    s.schedule_registry_search(now);
+    assert!(!s.poll_registry_search(now + Duration::from_millis(249)));
+    s.settings.acp_registry_search_edit.replace_text("Goose");
+    s.schedule_registry_search(now + Duration::from_millis(250));
+    assert!(!s.poll_registry_search(now + Duration::from_millis(549)));
+    assert!(s.settings.agent_setup.registry_query.is_empty());
+    assert!(s.poll_registry_search(now + Duration::from_millis(550)));
+    assert_eq!(s.settings.agent_setup.registry_query, "goose");
+    s.wizard_select_more_sources_tab(AddAgentMoreSourceTab::ManualId);
+    s.settings.agent_setup.manual_id.replace_text("goose-acp");
+    let request = uuid::Uuid::new_v4();
+    s.settings.agent_setup.preparing = Some((request, "goose-acp".into()));
+    s.settings
+        .agent_setup
+        .manual_id
+        .replace_text("different-entry");
+    s.receive_registry_prepared(
+        s.settings_target_host_id(),
+        request,
+        Ok(AcpRegistryPrepareResult {
+            registry_id: "goose-acp".into(),
+            prepared_id: "prepared".into(),
+            name: "Goose".into(),
+            version: "1.0.0".into(),
+            distribution_kind: AcpDistributionKind::Uvx,
+        }),
+    );
+    assert!(s.settings.agent_setup.preparing.is_none());
+    assert!(s.settings.agent_setup.prepared.is_none());
+    assert_eq!(
+        s.settings.add_agent_wizard.step,
+        AddAgentWizardStep::SelectType
+    );
+}

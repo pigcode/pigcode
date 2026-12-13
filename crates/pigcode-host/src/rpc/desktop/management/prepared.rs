@@ -82,17 +82,21 @@ pub(crate) async fn prepare(inner: &DesktopRpcInner, params: Option<Value>) -> R
     }
     {
         let entries = prepared.live();
-        if let Some((key, (_, item))) = entries
-            .iter()
-            .find(|(_, (_, a))| a.agent.registry_id == id && a.ready())
-        {
+        if let Some((key, (_, item))) = entries.iter().find(|(_, (_, a))| {
+            a.agent.registry_id == id
+                && a.ready()
+                && parsed
+                    .expected_revision
+                    .as_ref()
+                    .is_none_or(|revision| revision == &a.revision)
+        }) {
             return response(key, &item.agent);
         }
     }
     let installed = inner
         .deps
         .acp_registry
-        .prepare(id)
+        .prepare_checked(id, parsed.expected_revision.as_deref())
         .await
         .map_err(map_acp_registry_error)?;
     let token = Uuid::new_v4().to_string();

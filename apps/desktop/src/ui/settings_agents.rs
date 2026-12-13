@@ -3576,7 +3576,9 @@ fn build_wizard_breadcrumb(state: &DesktopState, t: &PigcodeTheme) -> El {
             },
         ),
     ];
-    if !managed && provider != MultiInstanceProvider::Acp && !state.agent_setup_is_local() {
+    let acp_source = wizard.more_sources_open
+        && wizard.more_sources_tab != AddAgentMoreSourceTab::OfficialRegistry;
+    if !managed && provider != MultiInstanceProvider::Acp && !acp_source {
         steps.push((AddAgentWizardStep::AuthConfig, "配置"));
     }
     let back: Option<fn(&mut DesktopState, AddAgentWizardStep)> = if authenticating {
@@ -5275,11 +5277,16 @@ fn build_acp_registry_group(state: &DesktopState, t: &PigcodeTheme) -> El {
                     .height(24.0)
                     .width(None)
                     .on_edit(|s: &mut DesktopState| &mut s.settings.acp_registry_search_edit)
+                    .on_change(|s: &mut DesktopState, tx: &mut Tx| {
+                        if !s.settings.agent_setup.legacy && s.settings.add_agent_wizard.open {
+                            tx.wake_after(s.schedule_registry_search(std::time::Instant::now()));
+                        }
+                    })
                     .build(&t.kit),
             ),
     );
     if state.settings.acp_registry_from_cache {
-        top_bar = top_bar.child(quiet_badge("离线缓存", t.warning, t));
+        top_bar = top_bar.child(quiet_badge("已缓存", t.text_secondary, t));
     }
     top_bar = top_bar.child(pill_secondary_btn(
         "settings-acp-registry-refresh",
@@ -5316,12 +5323,16 @@ fn build_acp_registry_group(state: &DesktopState, t: &PigcodeTheme) -> El {
         );
     }
 
-    let query = state
-        .settings
-        .acp_registry_search_edit
-        .text
-        .trim()
-        .to_ascii_lowercase();
+    let query = if state.settings.agent_setup.legacy || !state.settings.add_agent_wizard.open {
+        state
+            .settings
+            .acp_registry_search_edit
+            .text
+            .trim()
+            .to_ascii_lowercase()
+    } else {
+        state.settings.agent_setup.registry_query.clone()
+    };
     let entries: Vec<&AcpRegistryEntry> = state
         .settings
         .acp_registry_entries

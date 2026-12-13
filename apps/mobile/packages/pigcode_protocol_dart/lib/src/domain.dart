@@ -1644,6 +1644,7 @@ final class AcpRegistryEntry {
   const AcpRegistryEntry({
     required this.description,
     required this.distributionKind,
+    this.entryRevision,
     this.homepage,
     required this.id,
     this.installedInstanceId,
@@ -1660,6 +1661,7 @@ final class AcpRegistryEntry {
     return AcpRegistryEntry(
       description: readJsonString(json, 'description'),
       distributionKind: AcpDistributionKind.fromJson(readJsonString(json, 'distributionKind')),
+      entryRevision: readOptionalJsonString(json, 'entryRevision'),
       homepage: readOptionalJsonString(json, 'homepage'),
       id: readJsonString(json, 'id'),
       installedInstanceId: readOptionalJsonString(json, 'installedInstanceId'),
@@ -1675,6 +1677,7 @@ final class AcpRegistryEntry {
 
   final String description;
   final AcpDistributionKind distributionKind;
+  final String? entryRevision;
   final String? homepage;
   final String id;
   final String? installedInstanceId;
@@ -1689,6 +1692,7 @@ final class AcpRegistryEntry {
   Map<String, Object?> toJson() => <String, Object?>{
         'description': description,
         'distributionKind': distributionKind.toJson(),
+        if (entryRevision != null) 'entryRevision': entryRevision,
         if (homepage != null) 'homepage': homepage,
         'id': id,
         if (installedInstanceId != null) 'installedInstanceId': installedInstanceId,
@@ -1707,6 +1711,7 @@ final class AcpRegistryEntry {
       (other is AcpRegistryEntry &&
           description == other.description &&
           distributionKind == other.distributionKind &&
+          entryRevision == other.entryRevision &&
           homepage == other.homepage &&
           id == other.id &&
           installedInstanceId == other.installedInstanceId &&
@@ -1722,6 +1727,7 @@ final class AcpRegistryEntry {
   int get hashCode => Object.hash(
         description.hashCode,
         distributionKind.hashCode,
+        entryRevision.hashCode,
         homepage.hashCode,
         id.hashCode,
         installedInstanceId.hashCode,
@@ -1735,7 +1741,7 @@ final class AcpRegistryEntry {
       );
 
   @override
-  String toString() => 'AcpRegistryEntry(description: $description, distributionKind: $distributionKind, homepage: $homepage, id: $id, installedInstanceId: $installedInstanceId, installedVersion: $installedVersion, license: $license, localCliDetected: $localCliDetected, name: $name, repository: $repository, updateAvailable: $updateAvailable, version: $version)';
+  String toString() => 'AcpRegistryEntry(description: $description, distributionKind: $distributionKind, entryRevision: $entryRevision, homepage: $homepage, id: $id, installedInstanceId: $installedInstanceId, installedVersion: $installedVersion, license: $license, localCliDetected: $localCliDetected, name: $name, repository: $repository, updateAvailable: $updateAvailable, version: $version)';
 }
 
 /// Progress and completion payload for `agent.authStart`, `agent.authStatus`, and `agent.authRespond`.

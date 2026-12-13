@@ -136,6 +136,13 @@
         "distributionKind": {
           "$ref": "#/$defs/AcpDistributionKind"
         },
+        "entryRevision": {
+          "description": "Opaque digest of the catalog source, target platform and full install\ndescription. Older hosts omit it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "homepage": {
           "type": [
             "string",
@@ -275,6 +282,12 @@
     },
     "AcpRegistryPrepareParams": {
       "properties": {
+        "expectedRevision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "registryId": {
           "type": "string"
         }

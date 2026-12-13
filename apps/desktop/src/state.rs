@@ -3468,6 +3468,7 @@ impl SettingsState {
         );
         let sample_registry = vec![
             AcpRegistryEntry {
+                entry_revision: None,
                 license: None,
                 id: "codex-acp".into(),
                 name: "Codex".into(),
@@ -3482,6 +3483,7 @@ impl SettingsState {
                 local_cli_detected: true,
             },
             AcpRegistryEntry {
+                entry_revision: None,
                 license: None,
                 id: "claude-agent-acp".into(),
                 name: "Claude Code".into(),
@@ -3497,6 +3499,7 @@ impl SettingsState {
                 local_cli_detected: false,
             },
             AcpRegistryEntry {
+                entry_revision: None,
                 license: None,
                 id: "kiro-cli".into(),
                 name: "Kiro".into(),
@@ -3511,6 +3514,7 @@ impl SettingsState {
                 local_cli_detected: false,
             },
             AcpRegistryEntry {
+                entry_revision: None,
                 license: None,
                 id: "goose-acp".into(),
                 name: "Goose".into(),

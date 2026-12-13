@@ -287,6 +287,9 @@ impl DesktopState {
         self.workbench
             .computer_use_pane
             .poll_permissions_if_needed(on_cu_settings);
+        if self.settings.add_agent_wizard.open {
+            changed |= self.poll_registry_search(Instant::now());
+        }
         if self.poll_usage_dashboard() {
             changed = true;
         }
@@ -12527,6 +12530,7 @@ impl DesktopState {
         self.settings.pending_confirm_delete_agent_id = None;
         self.settings.agent_version_picker_open = false;
         self.settings.agent_setup.clear_drafts();
+        self.settings.acp_registry_search_edit = Default::default();
         self.settings.new_instance_draft =
             NewInstanceDraft::for_provider(MultiInstanceProvider::Codex);
         self.request_agent_catalog();
@@ -12697,7 +12701,7 @@ impl DesktopState {
         self.settings.new_instance_draft.error = None;
         self.settings.add_agent_wizard.more_sources_tab = tab;
         self.settings.custom_acp.open = tab == AddAgentMoreSourceTab::CustomCommand;
-        if tab == AddAgentMoreSourceTab::OfficialRegistry
+        if tab != AddAgentMoreSourceTab::CustomCommand
             && self.live_mode
             && self.settings.acp_registry_entries.is_empty()
             && !self.settings.acp_registry_loading

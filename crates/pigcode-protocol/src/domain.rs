@@ -2534,6 +2534,10 @@ pub struct AcpProbeResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpRegistryEntry {
+    /// Opaque digest of the catalog source, target platform and full install
+    /// description. Older hosts omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_revision: Option<String>,
     pub id: String,
     pub name: String,
     pub version: String,

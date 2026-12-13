@@ -178,18 +178,22 @@ final class AcpRegistryListResult {
 
 final class AcpRegistryPrepareParams {
   const AcpRegistryPrepareParams({
+    this.expectedRevision,
     required this.registryId,
   });
 
   factory AcpRegistryPrepareParams.fromJson(Map<String, Object?> json) {
     return AcpRegistryPrepareParams(
+      expectedRevision: readOptionalJsonString(json, 'expectedRevision'),
       registryId: readJsonString(json, 'registryId'),
     );
   }
 
+  final String? expectedRevision;
   final String registryId;
 
   Map<String, Object?> toJson() => <String, Object?>{
+        if (expectedRevision != null) 'expectedRevision': expectedRevision,
         'registryId': registryId,
       };
 
@@ -197,13 +201,17 @@ final class AcpRegistryPrepareParams {
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is AcpRegistryPrepareParams &&
+          expectedRevision == other.expectedRevision &&
           registryId == other.registryId);
 
   @override
-  int get hashCode => registryId.hashCode;
+  int get hashCode => Object.hash(
+        expectedRevision.hashCode,
+        registryId.hashCode,
+      );
 
   @override
-  String toString() => 'AcpRegistryPrepareParams(registryId: $registryId)';
+  String toString() => 'AcpRegistryPrepareParams(expectedRevision: $expectedRevision, registryId: $registryId)';
 }
 
 final class AcpRegistryPrepareResult {

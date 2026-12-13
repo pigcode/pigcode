@@ -2272,6 +2272,7 @@ fn scene_per_instance_auth_antigravity_light(s: &mut DesktopState) {
         .new_instance_draft
         .instance_id_edit
         .replace_text("antigravity-work");
+    s.settings.new_instance_draft.custom_id_edited = true;
     s.settings.new_instance_draft.accent_color = Some("#2563EB".into());
     s.save_new_agent_instance_with_auth(true);
     s.toast_message = None;
@@ -2835,6 +2836,21 @@ fn scene_agent_references_dark(s: &mut DesktopState) {
 fn scene_agent_projects_light(s: &mut DesktopState) {
     scene_m3_settings_agents_light(s);
     s.request_agent_catalog();
+    // The older ACP fixture remains useful for compatibility tests. The
+    // project preferences scene shows today's built-in, CLI-backed Codex.
+    s.settings.agent_probes.remove("codex");
+    if let Some(codex) = s.settings.agents.iter_mut().find(|a| a.id == "codex") {
+        codex.driver_kind = Some("codex".into());
+        codex.version = Some("0.166.0".into());
+        codex.status_message = Some("主机 CLI 已就绪".into());
+        if let Some(version) = codex.version_info.as_mut() {
+            version.current_version = codex.version.clone();
+            version.latest_version = codex.version.clone();
+            version.install_method = pigcode_protocol::AgentInstallMethod::HomebrewCask;
+            version.install_method_label = Some("Homebrew".into());
+            version.package_name = Some("codex".into());
+        }
+    }
     s.select_agent_instance("codex");
     s.settings.agent_setup.projects_expanded_for = Some("codex".into());
     if let Some(project) = s.settings_host_projects().first() {
@@ -2864,6 +2880,25 @@ fn scene_enterprise_setup_dark(s: &mut DesktopState) {
 fn scene_agent_full_width_light(s: &mut DesktopState) {
     scene_m3_settings_agents_light(s);
     s.appearance.full_width_page = true;
+}
+
+fn scene_manual_registry_light(s: &mut DesktopState) {
+    scene_wizard_step1_select_light(s);
+    s.wizard_toggle_more_sources();
+    s.wizard_select_more_sources_tab(crate::state::AddAgentMoreSourceTab::ManualId);
+    if let Some(entry) = s
+        .settings
+        .acp_registry_entries
+        .iter_mut()
+        .find(|e| e.id == "goose-acp")
+    {
+        entry.id = "goose".into();
+        entry.version = "1.63.0".into();
+        entry.license = Some("Apache-2.0".into());
+        entry.repository = Some("https://github.com/block/goose".into());
+        entry.distribution_kind = pigcode_protocol::AcpDistributionKind::Binary;
+    }
+    s.settings.agent_setup.manual_id.replace_text("goose");
 }
 
 fn scene_local_command_dark(s: &mut DesktopState) {
@@ -3917,6 +3952,7 @@ fn main() {
         ("agent-managed-codex-dark", scene_managed_codex_dark),
         ("agent-enterprise-dark", scene_enterprise_setup_dark),
         ("agent-local-command-dark", scene_local_command_dark),
+        ("agent-manual-registry-light", scene_manual_registry_light),
         ("t3mi-add-instance-dark", scene_t3mi_add_instance_dark),
         (
             "t3mi-model-picker-opencode-light",
@@ -15836,6 +15872,7 @@ new file mode 100644
         });
         live.settings.acp_registry_entries = vec![
             AcpRegistryEntry {
+                entry_revision: None,
                 license: None,
                 id: "unsupported-agent".into(),
                 name: "Unsupported Agent".into(),
@@ -15850,6 +15887,7 @@ new file mode 100644
                 local_cli_detected: false,
             },
             AcpRegistryEntry {
+                entry_revision: None,
                 license: None,
                 id: "goose".into(),
                 name: "Goose".into(),

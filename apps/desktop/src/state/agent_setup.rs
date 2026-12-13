@@ -30,7 +30,9 @@ pub struct AgentSetup {
     pub legacy: bool,
     pub loading: Option<Uuid>,
     pub error: Option<String>,
-    pub preparing: Option<Uuid>,
+    pub preparing: Option<(Uuid, String)>,
+    pub registry_query: String,
+    search_after: Option<std::time::Instant>,
     pub prepared: Option<AcpRegistryPrepareResult>,
     pub manual_id: TextEdit,
     pub local_args: Vec<TextEdit>,
@@ -79,6 +81,8 @@ impl AgentSetup {
         self.retry = None;
         self.prepared = None;
         self.preparing = None;
+        self.registry_query.clear();
+        self.search_after = None;
         self.manual_id = TextEdit::default();
         self.local_args.clear();
         self.source = None;
@@ -404,6 +408,38 @@ impl DesktopState {
         }
     }
 
+    pub fn schedule_registry_search(&mut self, now: std::time::Instant) -> std::time::Duration {
+        let delay = std::time::Duration::from_millis(300);
+        let setup = &mut self.settings.agent_setup;
+        setup.search_after = Some(now + delay);
+        self.settings.new_instance_draft.error = None;
+        delay
+    }
+
+    pub fn poll_registry_search(&mut self, now: std::time::Instant) -> bool {
+        let setup = &mut self.settings.agent_setup;
+        if !setup.search_after.is_some_and(|deadline| now >= deadline) {
+            return false;
+        }
+        setup.search_after = None;
+        if !self.settings.add_agent_wizard.open
+            || self.settings.acp_registry_search_edit.is_composing()
+        {
+            return false;
+        }
+        let query = self
+            .settings
+            .acp_registry_search_edit
+            .text
+            .trim()
+            .to_ascii_lowercase();
+        if query == setup.registry_query {
+            return false;
+        }
+        setup.registry_query = query;
+        true
+    }
+
     pub fn prepare_registry_agent(&mut self, registry_id: &str) {
         let id = registry_id.trim();
         if id.is_empty() {
@@ -414,14 +450,22 @@ impl DesktopState {
             return;
         }
         let request_id = Uuid::new_v4();
-        self.settings.agent_setup.preparing = Some(request_id);
+        self.settings.agent_setup.preparing = Some((request_id, id.to_owned()));
         self.settings.new_instance_draft.error = None;
         let host_id = self.settings_target_host_id();
         if self.live_mode {
             self.send_bridge(BridgeCommand::AcpRegistryPrepare {
                 host_id,
                 request_id,
-                registry_id: id.to_owned(),
+                params: pigcode_protocol::methods::AcpRegistryPrepareParams {
+                    registry_id: id.to_owned(),
+                    expected_revision: self
+                        .settings
+                        .acp_registry_entries
+                        .iter()
+                        .find(|e| e.id == id)
+                        .and_then(|e| e.entry_revision.clone()),
+                },
             });
         } else if let Some(entry) = self
             .settings
@@ -454,11 +498,28 @@ impl DesktopState {
     ) {
         if host_id != self.settings_target_host_id()
             || !self.settings.add_agent_wizard.open
-            || self.settings.agent_setup.preparing != Some(request_id)
+            || self
+                .settings
+                .agent_setup
+                .preparing
+                .as_ref()
+                .is_none_or(|(request, _)| *request != request_id)
         {
             return;
         }
-        self.settings.agent_setup.preparing = None;
+        let Some((_, id)) = self.settings.agent_setup.preparing.take() else {
+            return;
+        };
+        if self.settings.add_agent_wizard.more_sources_tab == AddAgentMoreSourceTab::ManualId
+            && self.settings.agent_setup.manual_id.text.trim() != id
+        {
+            return;
+        }
+        if result.as_ref().is_ok_and(|ready| ready.registry_id != id) {
+            self.settings.new_instance_draft.error =
+                Some("返回的目录 ID 不匹配，请重新准备".into());
+            return;
+        }
         match result {
             Ok(prepared) => {
                 self.select_new_instance_provider(Provider::Acp);

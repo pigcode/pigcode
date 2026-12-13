@@ -379,7 +379,7 @@ pub enum BridgeCommand {
     AcpRegistryPrepare {
         host_id: HostId,
         request_id: Uuid,
-        registry_id: String,
+        params: pigcode_protocol::methods::AcpRegistryPrepareParams,
     },
     AgentRefresh {
         host_id: HostId,
@@ -2704,8 +2704,8 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
         BridgeCommand::AcpRegistryPrepare {
             host_id,
             request_id,
-            registry_id,
-        } => agent_setup::prepare(ctx, host_id, request_id, registry_id),
+            params,
+        } => agent_setup::prepare(ctx, host_id, request_id, params),
         BridgeCommand::AgentCreate { host_id, params } => {
             let result =
                 dispatch_typed(ctx, &host_id, desktop_only::AGENT_CREATE, Some(&*params)).await;

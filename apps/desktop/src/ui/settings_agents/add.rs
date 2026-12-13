@@ -160,7 +160,8 @@ pub(super) fn select(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
         && selected != Provider::Acp;
     let open = wizard.more_sources_open;
     let local = state.agent_setup_is_local();
-    let manual = open && wizard.more_sources_tab == SourceTab::ManualId;
+    let manual = registry && open && wizard.more_sources_tab == SourceTab::ManualId;
+    let mut manual_action = None;
     if catalog.drivers.iter().any(|d| d.featured) {
         body = body
             .child(
@@ -248,23 +249,11 @@ pub(super) fn select(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
                 );
                 body = body.child(match wizard.more_sources_tab {
                     SourceTab::OfficialRegistry => build_acp_registry_group(state, t),
-                    SourceTab::ManualId => settings_group_card(
-                        settings_flat_row(
-                            "目录 ID",
-                            "在所选主机上准备运行时",
-                            settings_field_input(
-                                Some(230.),
-                                10.,
-                                &setup.manual_id,
-                                "目录 ID",
-                                "例如 goose",
-                                t,
-                                |s| &mut s.settings.agent_setup.manual_id,
-                            ),
-                            t,
-                        ),
-                        t,
-                    ),
+                    SourceTab::ManualId => {
+                        let (form, action) = manual_entry(state, t);
+                        manual_action = action;
+                        form
+                    }
                     SourceTab::CustomCommand => local_form(state, t),
                 });
             }
@@ -283,15 +272,9 @@ pub(super) fn select(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
         };
         footer = footer.child(text(status).font(t.ty_caption).color(t.text_secondary));
     } else if manual {
-        footer = footer.child(pill_primary_btn(
-            "wizard-prepare-manual",
-            "准备安装",
-            t,
-            |s| {
-                let id = s.settings.agent_setup.manual_id.text.clone();
-                s.prepare_registry_agent(&id)
-            },
-        ));
+        if let Some(action) = manual_action {
+            footer = footer.child(action);
+        }
     } else if local {
         footer = footer.child(pill_primary_btn(
             "custom-acp-save",
@@ -457,6 +440,139 @@ pub(super) fn managed_account(state: &DesktopState, t: &PigcodeTheme) -> (El, El
         )
     });
     (body, footer)
+}
+
+fn manual_entry(state: &DesktopState, t: &PigcodeTheme) -> (El, Option<El>) {
+    let setup = &state.settings.agent_setup;
+    let id = setup.manual_id.text.trim();
+    let mut rows = col().w_full().child(settings_flat_row(
+        "目录 ID",
+        "输入完整 ID，核对来源后再准备",
+        settings_field_input(
+            Some(230.),
+            10.,
+            &setup.manual_id,
+            "目录 ID",
+            "例如 goose",
+            t,
+            |s| &mut s.settings.agent_setup.manual_id,
+        ),
+        t,
+    ));
+    if id.is_empty() || setup.manual_id.is_composing() {
+        return (settings_group_card(rows, t), None);
+    }
+    let entry = state
+        .settings
+        .acp_registry_entries
+        .iter()
+        .find(|entry| entry.id == id);
+    let builtin = setup.catalog.as_ref().and_then(|catalog| {
+        catalog
+            .drivers
+            .iter()
+            .find(|d| d.registry_aliases.iter().any(|a| a == id))
+    });
+    let quiet = |label: &str| {
+        text(label.to_owned())
+            .font(t.ty_caption)
+            .color(t.text_secondary)
+            .wrap()
+    };
+    let refresh = || {
+        pill_secondary_btn(
+            "wizard-refresh-manual",
+            "刷新目录",
+            Some(&icons::REFRESH),
+            false,
+            t,
+            |s| s.refresh_acp_registry(true),
+        )
+    };
+    let (status, action) = if state.settings.acp_registry_loading {
+        (quiet("正在读取所选主机的目录…"), None)
+    } else if let Some(instance) = entry.and_then(|e| e.installed_instance_id.as_ref()) {
+        let instance = instance.clone();
+        (
+            quiet(&format!("已添加到此主机 · {instance}")),
+            Some(pill_primary_btn(
+                "wizard-open-manual-installed",
+                "查看实例",
+                t,
+                move |s| {
+                    s.close_add_agent_wizard();
+                    s.select_agent_instance(&instance)
+                },
+            )),
+        )
+    } else if let Some(driver) = builtin
+        && let Some(p) = Provider::from_driver(&driver.driver_kind)
+    {
+        (
+            quiet(&format!(
+                "该条目对应内置的 {}，可以直接添加。",
+                driver.label
+            )),
+            Some(pill_primary_btn(
+                "wizard-use-manual-builtin",
+                format!("选择 {}", driver.label),
+                t,
+                move |s| {
+                    s.select_new_instance_provider(p);
+                    s.settings.add_agent_wizard.more_sources_tab = SourceTab::OfficialRegistry;
+                    s.settings.add_agent_wizard.more_sources_open = !p.definition().info().featured;
+                },
+            )),
+        )
+    } else if let Some(entry) = entry {
+        let install = match entry.distribution_kind {
+            AcpDistributionKind::Binary => "下载并校验程序",
+            AcpDistributionKind::Npx => "检查 npx，启动时获取软件包",
+            AcpDistributionKind::Uvx => "检查 uvx，启动时获取软件包",
+            AcpDistributionKind::Unsupported => "当前主机不支持",
+        };
+        let source = entry
+            .repository
+            .as_ref()
+            .or(entry.homepage.as_ref())
+            .map_or("未标注来源", String::as_str);
+        let license = entry.license.as_deref().unwrap_or("未标注许可证");
+        let preview = col()
+            .w_full()
+            .gap(4.)
+            .child(
+                text(format!("{} · {} · {install}", entry.name, entry.version))
+                    .font(t.ty_ui)
+                    .color(t.text_primary)
+                    .wrap(),
+            )
+            .child(quiet(&format!("{license} · {source}")));
+        let button = if entry.distribution_kind == AcpDistributionKind::Unsupported {
+            refresh()
+        } else {
+            let id = entry.id.clone();
+            pill_primary_btn("wizard-prepare-manual", "准备安装", t, move |s| {
+                s.wizard_pick_registry_entry(&id)
+            })
+        };
+        (preview, Some(button))
+    } else {
+        let label = state
+            .settings
+            .acp_registry_warning
+            .as_deref()
+            .unwrap_or("没有找到该 ID，请核对拼写或刷新目录。");
+        (quiet(label), Some(refresh()))
+    };
+    rows = rows.child(hairline(t.hairline).w_full()).child(
+        col()
+            .key("wizard-manual-preview")
+            .w_full()
+            .px(16.)
+            .py(10.)
+            .child(status),
+    );
+    (settings_group_card(rows, t), action)
 }
 
 fn local_form(state: &DesktopState, t: &PigcodeTheme) -> El {

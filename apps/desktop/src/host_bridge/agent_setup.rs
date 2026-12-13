@@ -59,13 +59,17 @@ pub(super) fn fetch(ctx: &BridgeContext, host_id: HostId, request_id: Uuid) {
     }));
 }
 
-pub(super) fn prepare(ctx: &BridgeContext, host_id: HostId, request_id: Uuid, registry_id: String) {
+pub(super) fn prepare(
+    ctx: &BridgeContext,
+    host_id: HostId,
+    request_id: Uuid,
+    params: pigcode_protocol::methods::AcpRegistryPrepareParams,
+) {
     let target = resolve_rpc_target(ctx, &host_id);
     let emitter = ctx.emitter.clone();
     drop(tokio::spawn(async move {
         let result = async {
             let target = target?;
-            let params = pigcode_protocol::methods::AcpRegistryPrepareParams { registry_id };
             match target {
                 RpcTarget::Remote(remote) => {
                     let value = serde_json::to_value(params).map_err(|e| e.to_string())?;

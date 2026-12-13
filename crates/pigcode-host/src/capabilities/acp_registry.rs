@@ -295,6 +295,15 @@ struct CachedRegistrySnapshot {
     document: RegistryDocument,
 }
 
+impl RawRegistryAgent {
+    fn revision(&self, source: &str, platform: &str) -> String {
+        // All maps in RawRegistryAgent have deterministic key ordering.
+        let bytes = serde_json::to_vec(&(source, platform, self))
+            .expect("registry metadata contains only strings, sequences and maps");
+        hex::encode(Sha256::digest(bytes))
+    }
+}
+
 enum ResolvedDistribution<'a> {
     Binary(&'a RawBinaryTarget),
     Npx(&'a RawPackageDistribution),
@@ -470,6 +479,9 @@ impl AcpRegistryManager {
                 );
 
                 AcpRegistryEntry {
+                    entry_revision: Some(
+                        agent.revision(&snapshot.source_url, &self.inner.host_platform),
+                    ),
                     id: agent.id,
                     name: agent.name,
                     version: agent.version,
@@ -516,6 +528,14 @@ impl AcpRegistryManager {
         &self,
         registry_id: &str,
     ) -> Result<PreparedRegistryAgent, AcpRegistryError> {
+        self.prepare_checked(registry_id, None).await
+    }
+
+    pub(crate) async fn prepare_checked(
+        &self,
+        registry_id: &str,
+        expected_revision: Option<&str>,
+    ) -> Result<PreparedRegistryAgent, AcpRegistryError> {
         let trimmed_id = registry_id.trim();
         validate_registry_segment(trimmed_id, "registryId")?;
 
@@ -529,10 +549,16 @@ impl AcpRegistryManager {
             return Err(AcpRegistryError::NotFound(trimmed_id.to_owned()));
         };
 
+        let revision = agent.revision(&snapshot.source_url, &self.inner.host_platform);
+        if expected_revision.is_some_and(|requested| requested != revision) {
+            return Err(AcpRegistryError::InvalidParams(
+                "目录条目已变化，请刷新并重新核对来源和版本".into(),
+            ));
+        }
         let version = agent.version.trim().to_owned();
         validate_registry_segment(&version, "version")?;
 
-        match agent.distribution.resolve_for(&self.inner.host_platform) {
+        let mut prepared = match agent.distribution.resolve_for(&self.inner.host_platform) {
             ResolvedDistribution::Binary(target) => {
                 self.install_binary(&agent.id, &agent.name, &version, target)
                     .await
@@ -547,7 +573,9 @@ impl AcpRegistryManager {
                 id: agent.id,
                 platform: self.inner.host_platform.clone(),
             }),
-        }
+        }?;
+        prepared.revision = revision;
+        Ok(prepared)
     }
 
     /// Removes `<profileDir>/acp-registry/<registry_id>/` if present, returning `true` when
@@ -959,6 +987,7 @@ impl AcpRegistryManager {
 
         let final_dir = registry_root.join(registry_id).join(version);
         Ok(PreparedRegistryAgent {
+            revision: String::new(),
             agent: InstalledRegistryAgent {
                 registry_id: registry_id.to_owned(),
                 name: name.to_owned(),
@@ -977,6 +1006,7 @@ impl AcpRegistryManager {
 /// Verified but not published. A dropped or expired handle owns only its
 /// private temporary tree, never a runtime from a previous installation.
 pub(crate) struct PreparedRegistryAgent {
+    pub revision: String,
     pub agent: InstalledRegistryAgent,
     staging: Option<StagingDirGuard>,
 }
@@ -984,6 +1014,7 @@ pub(crate) struct PreparedRegistryAgent {
 impl PreparedRegistryAgent {
     fn external(agent: InstalledRegistryAgent) -> Self {
         Self {
+            revision: String::new(),
             agent,
             staging: None,
         }

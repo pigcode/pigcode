@@ -1250,17 +1250,34 @@ async fn cross_host_noise_ik_m3_mcp_skills_acp_registry_and_mobile_isolation_e2e
     );
     assert!(reg_list_before.entries[0].installed_instance_id.is_none());
 
+    let listed = serde_json::to_value(&reg_list_before.entries[0]).unwrap();
+    let revision = listed["entryRevision"].as_str().expect("reviewed manifest");
+    assert_eq!(revision.len(), 64);
+    let changed = json!({"registryId":"mock-registry-acp","expectedRevision":"stale"});
+    assert!(
+        remote
+            .call_typed::<_, Value>("acp.registry.prepare", Some(&changed))
+            .await
+            .is_err()
+    );
     // The new flow must not silently install an instance before confirmation.
     let prepared: Value = remote
         .call_typed(
             "acp.registry.prepare",
             Some(&json!({
-                "registryId":"mock-registry-acp"
+                "registryId":"mock-registry-acp","expectedRevision":revision
             })),
         )
         .await
         .expect("prepare without creating");
     let prepared_id = prepared["preparedId"].as_str().unwrap();
+    // A staged copy from another revision cannot satisfy a new request.
+    assert!(
+        remote
+            .call_typed::<_, Value>("acp.registry.prepare", Some(&changed))
+            .await
+            .is_err()
+    );
     assert_eq!(prepared["registryId"], "mock-registry-acp");
     let runtime = profile_dir.join("acp-registry/mock-registry-acp/1.0.0");
     assert!(

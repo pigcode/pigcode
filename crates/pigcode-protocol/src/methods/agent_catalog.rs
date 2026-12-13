@@ -276,6 +276,8 @@ pub struct AgentResetParams {
 #[serde(rename_all = "camelCase")]
 pub struct AcpRegistryPrepareParams {
     pub registry_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

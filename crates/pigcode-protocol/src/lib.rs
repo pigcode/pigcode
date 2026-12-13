@@ -445,6 +445,7 @@ mod tests {
         );
 
         let entry = AcpRegistryEntry {
+            entry_revision: None,
             license: None,
             id: "codex-acp".into(),
             name: "Codex ACP".into(),
