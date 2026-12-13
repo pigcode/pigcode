@@ -11,7 +11,6 @@ use pigcode_protocol::{
     BotDocReadParams, BotDocWriteParams, BotGetParams, BotLearningClearGuardsParams,
     BotLearningListParams, BotLearningReviewParams, BotListParams, BotRoutineIdParams,
     BotRoutineListParams, BotSkillDeleteParams, BotSkillListParams, HostDesktopActivityParams,
-    HostId,
 };
 use tracing::{debug, warn};
 
@@ -328,17 +327,6 @@ pub(crate) fn dispatch_bot_command(ctx: &mut BridgeContext, cmd: BridgeCommand) 
                 Err(err) => {
                     warn!(host_id=%host_id.0,bot_id=%bot_id.0,%err,"bot.task.list target unavailable")
                 }
-            }
-        }
-        BridgeCommand::BotTerminalOpen { host_id, params } => {
-            if let Ok(RpcTarget::Remote(remote)) = resolve_rpc_target(ctx, &host_id) {
-                let emitter = ctx.emitter.clone();
-                drop(tokio::spawn(run_bot_terminal(
-                    host_id, params, remote, emitter,
-                )));
-            } else {
-                ctx.emitter
-                    .send(BridgeEvent::Toast("助手所属的远程主机未连接".into()));
             }
         }
         BridgeCommand::BotWorkspaceGet { host_id, params } => {
@@ -1615,102 +1603,4 @@ async fn resolve_legacy_topic_history(
         }
     }
     task
-}
-
-async fn run_bot_terminal(
-    host_id: HostId,
-    params: pigcode_protocol::methods::BotTerminalOpenParams,
-    remote: pigcode_client::RemoteRpcSession,
-    emitter: crate::host_bridge::UiEmitter,
-) {
-    use crate::terminal_view::RemoteTerminalInput;
-    use pigcode_client::remote::RemoteTerminalEvent;
-    use pigcode_protocol::methods::{
-        TerminalCloseParams, TerminalOpenResult, TerminalResizeParams, TerminalWriteParams,
-        desktop_only, shared,
-    };
-    let mut events = remote.subscribe_terminal_events();
-    let mut disconnected = remote.disconnected_rx();
-    let result = remote
-        .call_typed::<_, TerminalOpenResult>(desktop_only::BOT_TERMINAL_OPEN, Some(&params))
-        .await;
-    let terminal = match result {
-        Ok(terminal) => terminal,
-        Err(err) => {
-            emitter.send(BridgeEvent::Toast(format!("打开助手终端失败：{err}")));
-            return;
-        }
-    };
-    let (sender, mut commands) = tokio::sync::mpsc::unbounded_channel();
-    let session_id = terminal.session_id.clone();
-    let initial_size = (terminal.cols, terminal.rows);
-    emitter.send(BridgeEvent::BotTerminalOpened {
-        host_id: host_id.clone(),
-        bot_id: params.bot_id,
-        thread_id: params.thread_id,
-        terminal,
-        sender,
-    });
-    let resize = TerminalResizeParams {
-        session_id: session_id.clone(),
-        cols: initial_size.0,
-        rows: initial_size.1,
-    };
-    let ready = remote
-        .call_typed::<_, serde_json::Value>(shared::TERMINAL_RESIZE, Some(&resize))
-        .await;
-    if let Err(err) = &ready {
-        emitter.send(BridgeEvent::Toast(format!("终端初始化失败：{err}")));
-    }
-    while ready.is_ok() {
-        tokio::select! {
-            _ = disconnected.changed() => break,
-            event = events.recv() => match event {
-                Ok(RemoteTerminalEvent::Output(event)) if event.session_id == session_id => {
-                    emitter.send(BridgeEvent::BotTerminalOutput {
-                        host_id: host_id.clone(), session_id: session_id.clone(), data: Some(event.data),
-                    });
-                }
-                Ok(RemoteTerminalEvent::Exit(event)) if event.session_id == session_id => break,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    emitter.send(BridgeEvent::Toast("远程终端输出已中断，请重新打开终端".into()));
-                    break;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                _ => {}
-            },
-            cmd = commands.recv() => {
-                let result = match cmd {
-                    Some(RemoteTerminalInput::Write(data)) => {
-                        let request = TerminalWriteParams { session_id: session_id.clone(), data };
-                        remote.call_typed::<_, serde_json::Value>(shared::TERMINAL_WRITE, Some(&request)).await
-                    }
-                    Some(RemoteTerminalInput::Resize(size)) => {
-                        let request = TerminalResizeParams { session_id: session_id.clone(), cols: size.cols, rows: size.rows };
-                        remote.call_typed::<_, serde_json::Value>(shared::TERMINAL_RESIZE, Some(&request)).await
-                    }
-                    None => break,
-                };
-                if let Err(err) = result {
-                    emitter.send(BridgeEvent::Toast(format!("助手终端连接已中断：{err}")));
-                    break;
-                }
-            }
-        }
-    }
-    if remote.is_connected() {
-        let request = TerminalCloseParams {
-            session_id: session_id.clone(),
-        };
-        drop(
-            remote
-                .call_typed::<_, serde_json::Value>(shared::TERMINAL_CLOSE, Some(&request))
-                .await,
-        );
-    }
-    emitter.send(BridgeEvent::BotTerminalOutput {
-        host_id,
-        session_id,
-        data: None,
-    });
 }

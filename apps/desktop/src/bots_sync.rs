@@ -583,22 +583,6 @@ impl DesktopState {
                     }
                 }
             }
-            BridgeEvent::BotTerminalOutput {
-                host_id,
-                session_id,
-                data,
-            } => {
-                if let Some(view) = self
-                    .bot_workbench
-                    .iter_mut()
-                    .chain(self.bot_workbenches.values_mut())
-                    .filter(|pane| pane.host_id == host_id)
-                    .flat_map(|pane| pane.panel.terminals.values_mut())
-                    .find(|view| view.remote_id.as_deref() == Some(&session_id))
-                {
-                    view.on_remote_output(data.as_deref());
-                }
-            }
             BridgeEvent::BotTaskCreated {
                 host_id,
                 bot_id,

@@ -663,6 +663,11 @@ pub enum BridgeCommand {
         host_id: HostId,
         params: pigcode_protocol::BotTaskListParams,
     },
+    ProjectTerminalOpen {
+        request_id: Uuid,
+        host_id: HostId,
+        params: pigcode_protocol::methods::TerminalOpenParams,
+    },
     BotTerminalOpen {
         host_id: HostId,
         params: pigcode_protocol::methods::BotTerminalOpenParams,
@@ -1254,7 +1259,17 @@ pub enum BridgeEvent {
         terminal: pigcode_protocol::methods::TerminalOpenResult,
         sender: tokio_mpsc::UnboundedSender<crate::terminal_view::RemoteTerminalInput>,
     },
-    BotTerminalOutput {
+    ProjectTerminalOpened {
+        request_id: Uuid,
+        result: Result<
+            (
+                pigcode_protocol::methods::TerminalOpenResult,
+                tokio_mpsc::UnboundedSender<crate::terminal_view::RemoteTerminalInput>,
+            ),
+            String,
+        >,
+    },
+    RemoteTerminalOutput {
         host_id: HostId,
         session_id: String,
         data: Option<String>,
@@ -4314,7 +4329,6 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
         | BridgeCommand::BotTaskCreate { .. }
         | BridgeCommand::BotTaskRename { .. }
         | BridgeCommand::BotWorkspaceGet { .. }
-        | BridgeCommand::BotTerminalOpen { .. }
         | BridgeCommand::BotTaskArchive { .. }
         | BridgeCommand::BotItemList { .. }
         | BridgeCommand::BotItemAnswer { .. }
@@ -4348,6 +4362,16 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
         | BridgeCommand::BotChannelRetry { .. }
         | BridgeCommand::HostDesktopActivity { .. }) => {
             crate::bots_bridge::dispatch_bot_command(ctx, cmd);
+        }
+        BridgeCommand::BotTerminalOpen { host_id, params } => {
+            terminal::open(ctx, host_id, terminal::Target::Bot(params));
+        }
+        BridgeCommand::ProjectTerminalOpen {
+            request_id,
+            host_id,
+            params,
+        } => {
+            terminal::open(ctx, host_id, terminal::Target::Project(request_id, params));
         }
         BridgeCommand::Shutdown => {}
     }
@@ -4967,3 +4991,4 @@ mod agent_setup;
 mod connections;
 mod hydration;
 mod remote_profiles;
+mod terminal;

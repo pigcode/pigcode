@@ -414,7 +414,7 @@ impl WorkspaceFilesState {
         self.ensure_loaded(rel_path);
     }
 
-    fn inside_root(&self, rel_path: &str) -> bool {
+    pub(crate) fn inside_root(&self, rel_path: &str) -> bool {
         if self.root.as_os_str().is_empty() {
             return false;
         }

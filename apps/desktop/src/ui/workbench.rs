@@ -545,6 +545,11 @@ fn build_active_tab_content(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         WorkbenchTabKind::Files if state.nav == PrimaryNav::Bots => {
             crate::ui::bots::workspace::build_files(state, t, layer)
         }
+        WorkbenchTabKind::Files | WorkbenchTabKind::FilePreview(_)
+            if state.remote_workspace_active() =>
+        {
+            remote_files_placeholder(state, t)
+        }
         WorkbenchTabKind::Files => file_viewer::build_files_tab_body(state, t, layer),
         WorkbenchTabKind::Diff => build_diff_tab_body(state, t, layer),
         WorkbenchTabKind::FilePreview(path) => {
@@ -558,6 +563,89 @@ fn build_active_tab_content(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             crate::ui::bots::workspace::build_settings(state, t, layer)
         }
     }
+}
+
+/// This protocol currently offers project PTYs and checkpoint diffs, but
+/// does not expose a remote filesystem browser for regular conversations.
+fn remote_files_placeholder(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let host = state.host_meta(&state.selected_host_id);
+    let online = host.is_some_and(|h| h.online);
+    let name = host.map_or("远程主机", |h| h.name.as_str());
+    let title = format!("{} · {}", name, state.selected_project_name);
+    let mut body = col()
+        .w_full()
+        .max_w(328.0)
+        .gap(8.0)
+        .items_center()
+        .child(
+            el().size(42.0, 42.0)
+                .radius(12.0)
+                .center()
+                .fill(t.field_bg)
+                .child(icon(&icons::HOST_NODE, 21.0).color(t.text_secondary)),
+        )
+        .child(
+            text(title.clone())
+                .font(t.ty_ui_medium)
+                .color(t.text_primary)
+                .max_w(240.0)
+                .truncate()
+                .help(title),
+        )
+        .child(
+            text(if online {
+                "此主机暂不支持文件树预览，可在远程终端查看项目文件。"
+            } else {
+                "主机已离线。重新连接后可使用远程终端。"
+            })
+            .font(t.ty_caption)
+            .color(t.text_secondary)
+            .wrap(),
+        )
+        .child(el().h(4.0));
+    if online {
+        body = body.child(launch_row(
+            "remote-files-terminal",
+            &icons::TERMINAL,
+            "打开远程终端",
+            None,
+            t,
+            |s| {
+                s.open_new_workbench_terminal();
+            },
+        ));
+        if matches!(state.home_view, HomeView::Thread(_)) {
+            body = body.child(launch_row(
+                "remote-files-diff",
+                &icons::DIFF_PM,
+                "查看会话改动",
+                None,
+                t,
+                |s| s.open_diff_for_turn_or_session(None),
+            ));
+        }
+    } else {
+        body = body.child(launch_row(
+            "remote-files-reconnect",
+            &icons::REFRESH,
+            "重新连接",
+            None,
+            t,
+            |s| s.reconnect_remote_host(&s.selected_host_id.clone()),
+        ));
+    }
+    el().key("wb-remote-files")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .px(24.0)
+        .py(18.0)
+        .center()
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(body)
 }
 
 pub(crate) fn looks_like_url(raw: &str) -> bool {
@@ -692,6 +780,7 @@ fn submit_new_tab_query(s: &mut DesktopState) {
 /// Shared scoped workspace search and tool list for conversations and assistants.
 fn build_new_tab_home(state: &DesktopState, t: &PigcodeTheme) -> El {
     let assistant = state.nav == PrimaryNav::Bots;
+    let remote = state.remote_workspace_active();
     let panel = state.current_workbench();
     let query = panel.new_tab_query.text.trim();
     let is_url = looks_like_url(query);
@@ -716,8 +805,16 @@ fn build_new_tab_home(state: &DesktopState, t: &PigcodeTheme) -> El {
             el().grow(1.0).shrink().min_w(0.0).child(
                 TextInput::new(&panel.new_tab_query)
                     .plain()
-                    .label("搜索文件或输入 URL")
-                    .placeholder("搜索文件或输入网址")
+                    .label(if remote {
+                        "输入网址"
+                    } else {
+                        "搜索文件或输入 URL"
+                    })
+                    .placeholder(if remote {
+                        "输入网址"
+                    } else {
+                        "搜索文件或输入网址"
+                    })
                     .width(None)
                     .on_edit(|s: &mut DesktopState| &mut s.current_workbench_mut().new_tab_query)
                     .on_change(|s: &mut DesktopState, _tx| {
@@ -880,7 +977,7 @@ fn build_new_tab_home(state: &DesktopState, t: &PigcodeTheme) -> El {
                     })
                     .child(icon(&icons::TERMINAL, 21.0).color(hex_rgb(255, 255, 255))),
             ),
-            "终端",
+            if remote { "远程终端" } else { "终端" },
             t,
             |s| {
                 s.open_new_workbench_terminal();

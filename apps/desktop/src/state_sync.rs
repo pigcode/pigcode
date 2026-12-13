@@ -553,6 +553,7 @@ impl DesktopState {
                 }
             }
             BridgeEvent::HostDisconnected { host_id, reason } => {
+                self.forget_remote_terminals(&host_id);
                 let detail_floor = self.alloc_bot_update_gen();
                 self.bots
                     .host_bot_detail_floor_gen
@@ -1189,6 +1190,12 @@ impl DesktopState {
                     .retain(|(_, pid, _)| pid != &project_id);
                 self.store.set_project_worktrees(&project_id, worktrees);
                 self.sync_from_store();
+                if self.selected_project_id.as_ref() == Some(&project_id.0)
+                    && self.selected_worktree_id.is_some()
+                    && !self.is_active_workspace_remote()
+                {
+                    self.select_draft_worktree(self.selected_worktree_id.clone());
+                }
             }
             BridgeEvent::WorktreeCreated {
                 project_id,
@@ -2720,15 +2727,39 @@ impl DesktopState {
                 }
             }
             BridgeEvent::RemoteHostRemoved(host_id) => {
+                self.forget_remote_terminals(&host_id);
                 self.project_agents.forget_host(&host_id.0);
                 self.agent_defaults_by_host.remove(&host_id.0);
                 self.store.remove_host(&host_id);
                 self.cleanup_removed_host_bots_state(&host_id);
+                let fallback = self.selected_host_id == host_id.0;
+                if fallback && let Some(local) = &self.local_host_id {
+                    self.switch_draft_host(&local.0.clone());
+                }
                 self.sync_from_store();
+                if fallback {
+                    self.bind_local_workspace();
+                    if self.selected_project_id.is_none() {
+                        self.clear_local_workspace();
+                        self.selected_host_name = self
+                            .host_meta(&self.selected_host_id)
+                            .map_or_else(|| "本机".to_owned(), |h| h.name.clone());
+                    }
+                }
                 self.send_bridge(BridgeCommand::SaveOfflineSnapshot(
                     self.store.export_remote_snapshot(),
                 ));
                 self.show_toast("已移除远程主机");
+            }
+            BridgeEvent::ProjectTerminalOpened { request_id, result } => {
+                self.finish_project_terminal(request_id, result);
+            }
+            BridgeEvent::RemoteTerminalOutput {
+                host_id,
+                session_id,
+                data,
+            } => {
+                self.remote_terminal_output(&host_id, &session_id, data.as_deref());
             }
             BridgeEvent::WorkspaceGitFailed { request_id, error } => {
                 if self.workbench.workspace_git_request == Some(request_id) {
@@ -2916,7 +2947,6 @@ impl DesktopState {
             | BridgeEvent::BotTasksLoaded { .. }
             | BridgeEvent::BotTaskCreated { .. }
             | BridgeEvent::BotTerminalOpened { .. }
-            | BridgeEvent::BotTerminalOutput { .. }
             | BridgeEvent::BotWorkspaceLoaded { .. }
             | BridgeEvent::BotTaskArchived { .. }
             | BridgeEvent::BotItemsLoaded { .. }
@@ -3091,6 +3121,10 @@ impl DesktopState {
                 .map(|p| p.id.clone())
             {
                 self.select_project(&next);
+            } else if self.is_active_workspace_remote() {
+                self.bind_remote_workspace(HostId(self.selected_host_id.clone()), None, None);
+                self.workbench.open = false;
+                self.workbench.maximized = false;
             } else if self.workbench.open || self.terminal_drawer_open {
                 if self.prepare_home_tool_workspace() {
                     if self.terminal_drawer_open {
@@ -3100,6 +3134,9 @@ impl DesktopState {
                     self.workbench.open = false;
                     self.terminal_drawer_open = false;
                 }
+            } else {
+                self.bind_local_workspace();
+                self.clear_local_workspace();
             }
         }
 
@@ -3477,7 +3514,17 @@ impl DesktopState {
         let is_local = self.host_meta(&proj.host_id).is_some_and(|h| h.is_local);
         if is_local && let Some(root) = &proj.root_path {
             self.sync_local_workspace(Path::new(root));
+        } else if !is_local && self.live_mode {
+            self.bind_remote_workspace(
+                HostId(proj.host_id.clone()),
+                Some(ProjectId(proj.id.clone())),
+                None,
+            );
         } else {
+            if self.live_mode {
+                self.bind_local_workspace();
+                self.clear_local_workspace();
+            }
             self.workspace_is_git = false;
             self.workspace_branches.clear();
             self.selected_branch.clear();
@@ -3529,6 +3576,14 @@ impl DesktopState {
             self.selected_project_id = None;
             self.selected_project_name = "未选择项目".into();
             self.selected_worktree_id = None;
+            if self.live_mode {
+                if host.is_local {
+                    self.bind_local_workspace();
+                    self.clear_local_workspace();
+                } else {
+                    self.bind_remote_workspace(HostId(host.id), None, None);
+                }
+            }
             self.selected_branch.clear();
             self.workspace_is_git = false;
             self.workspace_branches.clear();
@@ -3548,20 +3603,26 @@ impl DesktopState {
         };
         let is_local = self.host_meta(&proj.host_id).is_some_and(|h| h.is_local);
         if !is_local {
+            self.bind_remote_workspace(
+                HostId(proj.host_id),
+                Some(ProjectId(pid)),
+                worktree_id.map(WorktreeId),
+            );
             return;
         }
         let target_path = if let Some(wid) = worktree_id {
             self.store
                 .worktrees_for_project(&ProjectId(pid))
                 .iter()
-                .find(|w| w.id.0 == wid)
+                .find(|w| w.id.0 == wid && w.status == WorktreeStatus::Active)
                 .map(|w| w.cwd.clone().unwrap_or_else(|| w.path.clone()))
-                .or(proj.root_path)
         } else {
             proj.root_path
         };
         if let Some(path) = target_path {
             self.sync_local_workspace(Path::new(&path));
+        } else if self.live_mode {
+            self.clear_local_workspace();
         }
     }
 
@@ -3689,40 +3750,70 @@ impl DesktopState {
 
     fn sync_workspace_for_thread(&mut self, thread_id: &str) {
         let Some(th) = self.store.thread(&ThreadId(thread_id.to_owned())).cloned() else {
+            self.clear_local_workspace();
             return;
         };
-        if let Some(proj) = self.project_by_id(&th.project_id.0).cloned() {
-            self.selected_project_name = proj.name;
-            if let Some(host) = self.host_meta(&proj.host_id) {
-                self.selected_host_name = host.name.clone();
-            }
-            let is_local = self.host_meta(&proj.host_id).is_some_and(|h| h.is_local);
-            if is_local {
-                let wt_path = th.worktree_id.as_ref().and_then(|wt_id| {
-                    self.store
-                        .worktrees_for_project(&th.project_id)
-                        .iter()
-                        .find(|w| &w.id == wt_id && w.status == WorktreeStatus::Active)
-                        .map(|w| w.cwd.clone().unwrap_or_else(|| w.path.clone()))
-                });
-                if let Some(path) = wt_path.or(proj.root_path) {
-                    self.sync_local_workspace(Path::new(&path));
-                }
-            }
+        self.selected_worktree_id = th.worktree_id.as_ref().map(|id| id.0.clone());
+        let project = self
+            .project_by_id(&th.project_id.0)
+            .cloned()
+            .filter(|p| p.host_id == th.host_id.0);
+        self.selected_project_name = project
+            .as_ref()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "未选择项目".into());
+        let host = self.host_meta(&th.host_id.0);
+        let local = host.is_some_and(|h| h.is_local);
+        if let Some(host) = host {
+            self.selected_host_name = host.name.clone();
+        }
+        if !local {
+            self.bind_remote_workspace(th.host_id, Some(th.project_id), th.worktree_id);
+            return;
+        }
+        self.bind_local_workspace();
+        let path = match th.worktree_id {
+            Some(id) => self
+                .store
+                .worktrees_for_project(&th.project_id)
+                .iter()
+                .find(|w| w.id == id && w.status == WorktreeStatus::Active)
+                .map(|w| w.cwd.clone().unwrap_or_else(|| w.path.clone())),
+            None => project.and_then(|p| p.root_path),
+        };
+        if let Some(path) = path {
+            self.sync_local_workspace(Path::new(&path));
+        } else {
+            self.clear_local_workspace();
         }
     }
 
     fn sync_local_workspace(&mut self, root: &Path) {
+        self.bind_local_workspace();
         if !root.is_dir() {
+            self.clear_local_workspace();
             return;
         }
         let changed = self
             .workbench
             .switch_workspace_root_deferred_diff(root.to_path_buf());
+        if changed {
+            self.file_tree_context_menu = None;
+            self.workspace_is_git = false;
+            self.workspace_branches.clear();
+            if self.terminal_drawer_open {
+                self.show_bottom_terminal_for_workspace();
+            }
+        }
         let files = self.workbench.files.file_index_paths().to_vec();
         self.composer.workspace_files = files;
         if changed || self.selected_branch.is_empty() {
-            self.selected_branch = "main".into();
+            self.selected_branch = self
+                .selected_project_id
+                .as_deref()
+                .and_then(|id| self.project_by_id(id))
+                .and_then(|p| p.default_branch.clone())
+                .unwrap_or_default();
             if self.live_mode {
                 self.refresh_draft_git();
             } else {
@@ -7542,11 +7633,15 @@ impl DesktopState {
     /// Opens a workspace file path (relative or absolute) in the right workbench Files tab.
     pub fn open_workspace_file_from_trace(&mut self, raw_path: &str) {
         let root = self.workbench.files.root.clone();
+        if root.as_os_str().is_empty() || self.remote_workspace_active() {
+            self.show_toast("当前工作区不支持在本机预览文件");
+            return;
+        }
         let rel = Path::new(raw_path)
             .strip_prefix(&root)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| raw_path.trim_start_matches("./").replace('\\', "/"));
-        if root.join(&rel).is_file() {
+        if self.workbench.files.inside_root(&rel) && root.join(&rel).is_file() {
             self.workbench.open_file_preview(&rel, false);
         }
     }

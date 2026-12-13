@@ -6345,6 +6345,7 @@ pub struct DesktopState {
     pub bottom_terminals: Vec<BottomTerminalTab>,
     pub active_bottom_terminal_seq: Option<usize>,
     pub next_bottom_terminal_seq: usize,
+    pub(crate) project_tools: project_tools::ProjectTools,
     // Appearance & window chrome
     pub theme_mode: ThemeMode,
     pub accent: AccentPreset,
@@ -6973,6 +6974,7 @@ impl Default for DesktopState {
             }],
             active_bottom_terminal_seq: Some(1),
             next_bottom_terminal_seq: 2,
+            project_tools: Default::default(),
             theme_mode: ThemeMode::Light,
             accent: AccentPreset::Graphite,
             frosted_chrome: true,
@@ -7242,6 +7244,7 @@ impl DesktopState {
             }],
             active_bottom_terminal_seq: Some(1),
             next_bottom_terminal_seq: 2,
+            project_tools: Default::default(),
             theme_mode: ThemeMode::Light,
             accent: AccentPreset::Graphite,
             frosted_chrome: true,
@@ -8275,6 +8278,9 @@ impl DesktopState {
     /// Before a project exists the desktop has one local draft workspace shared by
     /// its file browser and terminals. It is outside the project list.
     pub(crate) fn prepare_home_tool_workspace(&mut self) -> bool {
+        if self.live_mode && self.is_active_workspace_remote() {
+            return self.prepare_remote_tools();
+        }
         if !self.live_mode
             || !matches!(self.home_view, HomeView::NewThread)
             || self
@@ -8284,10 +8290,7 @@ impl DesktopState {
         {
             return true;
         }
-        if self.is_active_workspace_remote() {
-            self.show_toast("请先在远程主机选择项目");
-            return false;
-        }
+        self.bind_local_workspace();
         let Some(dir) = self
             .local_profile_dir
             .as_ref()
@@ -8302,6 +8305,7 @@ impl DesktopState {
         }
         if self.workbench.switch_workspace_root_deferred_diff(dir) {
             self.workbench.files.root_name = "草稿工作区".into();
+            self.composer.workspace_files = self.workbench.files.file_index_paths().to_vec();
             if self.workbench.open
                 && self
                     .workbench
@@ -8318,7 +8322,10 @@ impl DesktopState {
     }
 
     pub fn open_new_bottom_terminal(&mut self) -> usize {
-        if !self.prepare_home_tool_workspace() {
+        if !self.prepare_home_tool_workspace()
+            || self.request_project_terminal(project_tools::Location::Drawer)
+            || !self.local_terminal_ready()
+        {
             return 0;
         }
         let seq = self.next_bottom_terminal_seq;
@@ -8375,6 +8382,18 @@ impl DesktopState {
     }
 
     pub fn toggle_terminal_drawer(&mut self) {
+        if self.nav == PrimaryNav::Bots {
+            if self.bots.selected_channel.is_none()
+                && !self.bots.create_draft.open
+                && self.active_bot_thread_id().is_some()
+            {
+                self.toggle_bot_terminal();
+            }
+            return;
+        }
+        if self.nav != PrimaryNav::Home {
+            return;
+        }
         if self.terminal_drawer_open {
             self.terminal_drawer_open = false;
             return;
@@ -8386,6 +8405,20 @@ impl DesktopState {
     }
 
     pub(crate) fn show_bottom_terminal_for_workspace(&mut self) {
+        if self.remote_workspace_active() {
+            if self
+                .active_bottom_terminal()
+                .is_some_and(|t| t.remote_id.is_some() && !t.is_exited())
+            {
+                self.terminal_drawer_open = true;
+            } else {
+                self.request_project_terminal(project_tools::Location::Drawer);
+            }
+            return;
+        }
+        if !self.local_terminal_ready() {
+            return;
+        }
         let cwd = self.workbench.files.root.clone();
         if self.bottom_terminals.is_empty() {
             self.open_new_bottom_terminal();
@@ -8618,7 +8651,11 @@ impl DesktopState {
     }
 
     pub fn open_new_workbench_terminal(&mut self) -> usize {
-        if self.nav != PrimaryNav::Bots && !self.prepare_home_tool_workspace() {
+        if self.nav != PrimaryNav::Bots
+            && (!self.prepare_home_tool_workspace()
+                || self.request_project_terminal(project_tools::Location::Workbench)
+                || !self.local_terminal_ready())
+        {
             return 0;
         }
         let light = self.theme_mode != ThemeMode::Dark;
@@ -8685,6 +8722,17 @@ impl DesktopState {
             return;
         }
         if !self.prepare_home_tool_workspace() {
+            return;
+        }
+        if self
+            .workbench
+            .recently_closed
+            .last()
+            .is_some_and(|tab| matches!(tab.kind, WorkbenchTabKind::Terminal(_)))
+            && self.remote_workspace_active()
+        {
+            self.workbench.recently_closed.pop();
+            self.request_project_terminal(project_tools::Location::Workbench);
             return;
         }
         let light = self.theme_mode != ThemeMode::Dark;
@@ -10163,6 +10211,7 @@ mod agent_setup;
 mod claude_compaction;
 mod pairing;
 mod project_agents;
+mod project_tools;
 mod read_receipts;
 pub(crate) use claude_compaction::ClaudeCompactionDraft;
 

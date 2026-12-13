@@ -5644,17 +5644,29 @@ mod tests {
             hydration_diagnostics(&rt.state)
         );
 
-        // 2. Register real local git repo as project -> workbench switches to its root.
+        // 2. A project can appear before the asynchronous branch scan. A
+        // non-default branch makes it impossible to pass on placeholder data.
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(repo_dir.path())
+                .args(["branch", "-m", "review-fixture"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
         let repo_path_str = repo_dir.path().to_string_lossy().into_owned();
         rt.update(|s, _| s.add_project_path(repo_path_str, Some("e2e-repo".into())));
         assert!(
             poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
                 s.projects.iter().any(|p| p.name == "e2e-repo")
+                    && s.workspace_is_git
+                    && s.workbench.workspace_git_request.is_none()
             }),
-            "newly added project should appear in sidebar"
+            "new project should appear and its branch probe should finish"
         );
         assert_eq!(rt.state.selected_project_name, "e2e-repo");
-        assert_eq!(rt.state.selected_branch, "main");
+        assert_eq!(rt.state.selected_branch, "review-fixture");
         assert!(!rt.state.composer.workspace_files.is_empty());
 
         // 3. Select mock-e2e agent with ApprovalRequired and submit New Thread prompt.
@@ -5921,6 +5933,53 @@ mod tests {
         rt.update(|s, _| s.nav = PrimaryNav::Home);
         rt.frame(1.0);
         assert!(rt.find("work-sidebar").is_some());
+
+        // A remote workspace must never re-use the previous local explorer or
+        // launch a local PTY. Exercise the same command as the drawer button.
+        rt.update(|s, tx| {
+            let local = s.local_host_id.clone().unwrap();
+            s.select_draft_host(&local.0);
+            s.open_new_thread(tx);
+            assert!(s.prepare_home_tool_workspace());
+            assert!(!s.workbench.files.root.as_os_str().is_empty());
+            let project = s
+                .projects
+                .iter()
+                .find(|p| p.host_id == remote_host_id.0)
+                .unwrap()
+                .id
+                .clone();
+            s.open_new_thread_for_project(&project, tx);
+            assert!(s.is_active_workspace_remote());
+            assert!(s.workbench.files.root.as_os_str().is_empty());
+            assert!(s.composer.workspace_files.is_empty());
+            assert!(s.workbench.workspace_git_request.is_none());
+            s.toggle_terminal_drawer();
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.terminal_drawer_open
+                    && s.active_bottom_terminal()
+                        .is_some_and(|t| t.remote_id.is_some())
+            }),
+            "remote PTY should be connected: {:?}",
+            rt.state.toast_message
+        );
+        #[cfg(unix)]
+        {
+            rt.update(|s, _| {
+                let term = s.active_bottom_terminal_mut().unwrap();
+                assert!(term.launch_directory.is_none());
+                term.send_bytes(b"printf '%s' pigcode-remote > .pigcode-terminal-smoke\r");
+            });
+            assert!(
+                poll_until(&mut rt, std::time::Duration::from_secs(5), |_| {
+                    std::fs::read_to_string(remote_repo.path().join(".pigcode-terminal-smoke"))
+                        .is_ok_and(|text| text == "pigcode-remote")
+                }),
+                "the authenticated host PTY must run inside its own project"
+            );
+        }
 
         if let Some(mut b) = rt.state.host_bridge.take() {
             b.shutdown();
