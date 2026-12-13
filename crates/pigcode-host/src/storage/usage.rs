@@ -29,6 +29,16 @@ pub const DEFAULT_USAGE_PAGE_SIZE: u32 = 25;
 /// Hard upper bound per page for [`UsageSummaryParams::page_size`].
 pub const MAX_USAGE_PAGE_SIZE: u32 = 100;
 
+/// The v1 Claude and ACP adapters store cache reads and writes together in
+/// run_usage.cached_input_tokens. All other adapters store only cache reads.
+/// Decode at the storage boundary, before summing tokens or matching CLI logs.
+fn run_cache_reads(agent_id: &str, cached: u64, writes: u64) -> u64 {
+    match agent_id {
+        "claude" | "acp" => cached.saturating_sub(writes),
+        _ => cached,
+    }
+}
+
 /// Single completed-run token/cost record persisted into SQLite `run_usage`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewRunUsage {
@@ -358,19 +368,24 @@ pub(crate) fn get_thread_context_usage_conn(
                 context_used_tokens, context_window,
                 last_input_tokens, last_cache_read_tokens, last_cache_creation_tokens,
                 last_output_tokens, last_reasoning_tokens,
-                cost_usd, created_at_ms
+                cost_usd, created_at_ms, agent_id
          FROM run_usage
          WHERE thread_id = ?1
          ORDER BY created_at_ms ASC",
     )?;
     let run_rows: Vec<RunUsageThreadRow> = run_stmt
         .query_map(params![thread_id.0], |row| {
+            let writes = to_u64(row.get(4)?);
             Ok(RunUsageThreadRow {
                 model_id: row.get::<_, Option<String>>(0)?,
                 input_tokens: to_u64(row.get::<_, i64>(1)?),
                 output_tokens: to_u64(row.get::<_, i64>(2)?),
-                cached_input_tokens: to_u64(row.get::<_, i64>(3)?),
-                cache_creation_tokens: to_u64(row.get::<_, i64>(4)?),
+                cached_input_tokens: run_cache_reads(
+                    &row.get::<_, String>(15)?,
+                    to_u64(row.get(3)?),
+                    writes,
+                ),
+                cache_creation_tokens: writes,
                 reasoning_tokens: to_u64(row.get::<_, i64>(5)?),
                 context_used_tokens: opt_u64(row.get::<_, Option<i64>>(6)?),
                 context_window: opt_u64(row.get::<_, Option<i64>>(7)?),
@@ -445,7 +460,7 @@ pub(crate) fn get_thread_context_usage_conn(
             .unwrap_or(last.cache_creation_tokens);
         let mut last_cache_read = last
             .last_cache_read_tokens
-            .unwrap_or_else(|| last.cached_input_tokens.saturating_sub(last_cache_creation));
+            .unwrap_or(last.cached_input_tokens);
         let mut last_output = last.last_output_tokens.unwrap_or(last.output_tokens);
         let mut last_reasoning = last.last_reasoning_tokens.unwrap_or(last.reasoning_tokens);
         let mut context_used = last.context_used_tokens.unwrap_or_else(|| {
@@ -508,7 +523,8 @@ pub(crate) fn get_thread_context_usage_conn(
         for r in &run_rows {
             total_input = total_input
                 .saturating_add(r.input_tokens)
-                .saturating_add(r.cached_input_tokens);
+                .saturating_add(r.cached_input_tokens)
+                .saturating_add(r.cache_creation_tokens);
             total_output = total_output.saturating_add(r.output_tokens);
             if let Some(c) = r.cost_usd {
                 cost_sum += c;
@@ -713,7 +729,7 @@ pub(crate) fn summarize_instance_usage_conn(
     {
         let mut stmt = conn.prepare(
             "SELECT model_id, input_tokens, output_tokens, cached_input_tokens,
-                    cache_creation_tokens, cost_usd, created_at_ms
+                    cache_creation_tokens, cost_usd, created_at_ms, agent_id
              FROM run_usage
              WHERE instance_id = ?1",
         )?;
@@ -729,7 +745,11 @@ pub(crate) fn summarize_instance_usage_conn(
                 model_id,
                 u64::try_from(input_tokens.max(0)).unwrap_or(0),
                 u64::try_from(output_tokens.max(0)).unwrap_or(0),
-                u64::try_from(cached_tokens.max(0)).unwrap_or(0),
+                run_cache_reads(
+                    &row.get::<_, String>(7)?,
+                    cached_tokens.max(0) as u64,
+                    cache_creation.max(0) as u64,
+                ),
                 u64::try_from(cache_creation.max(0)).unwrap_or(0),
                 cost_usd.filter(|c| c.is_finite() && *c >= 0.0),
                 created_at_ms,
@@ -1061,7 +1081,12 @@ fn local_day_start_ms(now_ms: i64, offset_days: i64) -> i64 {
         .timestamp_millis_opt(now_ms)
         .single()
         .unwrap_or_else(Local::now);
-    let target_date = dt.date_naive() + ChronoDuration::days(offset_days);
+    let Some(target_date) = dt
+        .date_naive()
+        .checked_add_signed(ChronoDuration::days(offset_days))
+    else {
+        return now_ms.saturating_add(offset_days.saturating_mul(ROLLING_DAY_MS));
+    };
     let naive_midnight = target_date
         .and_hms_opt(0, 0, 0)
         .unwrap_or_else(|| dt.naive_local());
@@ -1080,15 +1105,21 @@ fn build_hourly_buckets(start_ms: i64, end_ms: i64, multi_day: bool) -> Vec<Buck
     let mut specs = Vec::new();
     let mut cursor = start_ms;
     while cursor < end_ms && specs.len() < 48 {
-        let next = (cursor + hour_ms).min(end_ms);
+        let next = cursor.saturating_add(hour_ms).min(end_ms);
         let dt = Local
             .timestamp_millis_opt(cursor)
             .single()
             .unwrap_or_else(Local::now);
         let label = if multi_day {
-            format!("{:02}-{:02} {:02}:00", dt.month(), dt.day(), dt.hour())
+            format!(
+                "{:02}-{:02} {:02}:{:02}",
+                dt.month(),
+                dt.day(),
+                dt.hour(),
+                dt.minute()
+            )
         } else {
-            format!("{:02}:00", dt.hour())
+            format!("{:02}:{:02}", dt.hour(), dt.minute())
         };
         specs.push((cursor, next, label));
         if next <= cursor {
@@ -1110,7 +1141,8 @@ fn build_day_span_buckets(start_ms: i64, end_ms: i64) -> Vec<BucketSpec> {
     let mut specs = Vec::new();
     let mut cursor = first_day;
     while cursor < end_ms && specs.len() < 48 {
-        let next = (cursor + step_days * ROLLING_DAY_MS).min(end_ms);
+        // Local days can be 23 or 25 hours across a daylight-saving transition.
+        let next = local_day_start_ms(cursor, step_days).min(end_ms);
         let dt = Local
             .timestamp_millis_opt(cursor)
             .single()
@@ -1161,46 +1193,36 @@ fn build_time_buckets(
             (Some(today_start), Some(tomorrow_start), specs)
         }
         UsageRange::Last24Hours => {
-            let hour_ms = 60 * 60 * 1000_i64;
-            let end_aligned = ((now_ms / hour_ms) + 1) * hour_ms;
-            let start_aligned = end_aligned - 24 * hour_ms;
-            let specs = build_hourly_buckets(start_aligned, end_aligned, false);
-            (
-                Some(now_ms.saturating_sub(ROLLING_DAY_MS)),
-                Some(now_ms + 1),
-                specs,
-            )
+            // Anchor all 24 intervals to the same rolling boundary as the SQL
+            // query. Extend the last exclusive bound to include the sample at now.
+            let start = now_ms.saturating_sub(ROLLING_DAY_MS);
+            let end = now_ms.saturating_add(1);
+            let mut specs = build_hourly_buckets(start, now_ms, false);
+            if let Some(last) = specs.last_mut() {
+                last.1 = end;
+            }
+            (Some(start), Some(end), specs)
         }
         UsageRange::Last7Days => build_recent_days_window(now_ms, 7),
         UsageRange::Last14Days => build_recent_days_window(now_ms, 14),
         UsageRange::Last30Days => build_recent_days_window(now_ms, 30),
         UsageRange::Custom => {
-            let raw_start = custom_start_ms.unwrap_or(today_start).max(0);
-            let raw_end = custom_end_ms.unwrap_or(now_ms + 1).max(raw_start + 1);
-            let (start_ms, end_ms) = if raw_start <= raw_end {
-                (raw_start, raw_end)
-            } else {
-                (raw_end, raw_start + 1)
-            };
+            let start_ms = custom_start_ms.unwrap_or(today_start);
+            let end_ms = custom_end_ms.unwrap_or_else(|| now_ms.saturating_add(1));
             let span_ms = end_ms.saturating_sub(start_ms);
             let specs = if span_ms <= 36 * 60 * 60 * 1000_i64 {
                 let hour_ms = 60 * 60 * 1000_i64;
-                let aligned_start = (start_ms / hour_ms) * hour_ms;
-                let aligned_end = ((end_ms + hour_ms - 1) / hour_ms) * hour_ms;
+                let aligned_start = start_ms.div_euclid(hour_ms) * hour_ms;
                 let multi_day = local_day_start_ms(start_ms, 0)
                     != local_day_start_ms(end_ms.saturating_sub(1), 0);
-                build_hourly_buckets(
-                    aligned_start,
-                    aligned_end.max(aligned_start + hour_ms),
-                    multi_day,
-                )
+                build_hourly_buckets(aligned_start, end_ms, multi_day)
             } else {
                 build_day_span_buckets(start_ms, end_ms)
             };
             (Some(start_ms), Some(end_ms), specs)
         }
         UsageRange::All => {
-            let Some(earliest) = min_row_ms.filter(|t| *t > 0) else {
+            let Some(earliest) = min_row_ms else {
                 return (None, None, Vec::new());
             };
             let specs = build_day_span_buckets(earliest, tomorrow_start);
@@ -1266,6 +1288,17 @@ pub(crate) fn query_usage_summary_conn(
         .map(|m| (m.instance_id.as_str(), m))
         .collect();
 
+    if params.range == UsageRange::Custom {
+        let start = params
+            .start_ms
+            .unwrap_or_else(|| local_day_start_ms(now_ms, 0));
+        let end = params.end_ms.unwrap_or_else(|| now_ms.saturating_add(1));
+        if start < 0 || end <= start || chrono::DateTime::from_timestamp_millis(end).is_none() {
+            return Err(StorageError::InvalidInput(
+                "用量查询的时间范围无效，结束时间须晚于开始时间".into(),
+            ));
+        }
+    }
     let (range_start_ms, range_end_ms, _) =
         build_time_buckets(params.range, params.start_ms, params.end_ms, now_ms, None);
     let min_ts = range_start_ms.unwrap_or(0);
@@ -1276,7 +1309,8 @@ pub(crate) fn query_usage_summary_conn(
     {
         let mut stmt = conn.prepare(
             "SELECT run_id, thread_id, instance_id, agent_id, model_id,
-                    input_tokens, output_tokens, cached_input_tokens, cost_usd, created_at_ms
+                    input_tokens, output_tokens, cached_input_tokens, cost_usd, created_at_ms,
+                    cache_creation_tokens, reasoning_tokens
              FROM run_usage
              WHERE created_at_ms >= ?1 AND created_at_ms < ?2",
         )?;
@@ -1291,37 +1325,13 @@ pub(crate) fn query_usage_summary_conn(
             let cached_tokens: i64 = row.get(7)?;
             let cost_usd: Option<f64> = row.get(8)?;
             let created_at_ms: i64 = row.get(9)?;
-            Ok((
-                run_id,
-                thread_id,
-                instance_id,
-                agent_id,
-                model_id,
-                u64::try_from(input_tokens.max(0)).unwrap_or(0),
-                u64::try_from(output_tokens.max(0)).unwrap_or(0),
-                u64::try_from(cached_tokens.max(0)).unwrap_or(0),
-                clean_opt_nonneg(cost_usd),
-                created_at_ms,
-            ))
-        })?;
-        for row in rows {
-            let (
-                run_id,
-                thread_id,
-                instance_id,
-                agent_id,
-                model_id,
-                input,
-                output,
-                cached,
-                cost,
-                ts,
-            ) = row?;
+            let writes = row.get::<_, i64>(10)?.max(0) as u64;
+            let reasoning = row.get::<_, i64>(11)?.max(0) as u64;
             let provider_kind = meta_by_id
                 .get(instance_id.as_str())
                 .map(|m| m.provider_kind.clone())
                 .unwrap_or_else(|| infer_provider_kind_fallback(&instance_id, &agent_id));
-            run_rows.push(MergedUsageRow {
+            Ok(MergedUsageRow {
                 id: format!("run:{run_id}"),
                 instance_id,
                 provider_kind,
@@ -1331,12 +1341,16 @@ pub(crate) fn query_usage_summary_conn(
                     .filter(|s| !s.is_empty())
                     .unwrap_or("unknown")
                     .to_owned(),
-                input_tokens: input,
-                output_tokens: output,
-                cached_input_tokens: cached,
-                cache_creation_tokens: 0,
-                reasoning_tokens: 0,
-                cost_usd: cost,
+                input_tokens: input_tokens.max(0) as u64,
+                output_tokens: output_tokens.max(0) as u64,
+                cached_input_tokens: run_cache_reads(
+                    &agent_id,
+                    cached_tokens.max(0) as u64,
+                    writes,
+                ),
+                cache_creation_tokens: writes,
+                reasoning_tokens: reasoning,
+                cost_usd: clean_opt_nonneg(cost_usd),
                 input_cost_usd: None,
                 output_cost_usd: None,
                 cache_read_cost_usd: None,
@@ -1346,8 +1360,11 @@ pub(crate) fn query_usage_summary_conn(
                 output_tps: None,
                 session_id: (!thread_id.trim().is_empty()).then_some(thread_id),
                 data_source: Some("pigcode_run".to_owned()),
-                created_at_ms: ts,
-            });
+                created_at_ms,
+            })
+        })?;
+        for row in rows {
+            run_rows.push(row?);
         }
     }
 
@@ -1796,30 +1813,24 @@ pub(crate) fn query_usage_summary_conn(
     });
 
     // 5. Sort & paginate individual invocation logs.
-    filtered.sort_by(|a, b| match params.sort_by {
-        UsageLogSortBy::TimeDesc => b
-            .created_at_ms
-            .cmp(&a.created_at_ms)
-            .then_with(|| b.id.cmp(&a.id)),
-        UsageLogSortBy::CostDesc => b
-            .cost_usd
-            .unwrap_or(-1.0)
-            .total_cmp(&a.cost_usd.unwrap_or(-1.0))
-            .then_with(|| b.created_at_ms.cmp(&a.created_at_ms)),
-        UsageLogSortBy::TokensDesc => b
-            .total_tokens()
-            .cmp(&a.total_tokens())
-            .then_with(|| b.created_at_ms.cmp(&a.created_at_ms)),
-        UsageLogSortBy::LatencyDesc => b
-            .latency_ms
-            .unwrap_or(0)
-            .cmp(&a.latency_ms.unwrap_or(0))
-            .then_with(|| b.created_at_ms.cmp(&a.created_at_ms)),
-        UsageLogSortBy::SpeedDesc => b
-            .output_tps
-            .unwrap_or(-1.0)
-            .total_cmp(&a.output_tps.unwrap_or(-1.0))
-            .then_with(|| b.created_at_ms.cmp(&a.created_at_ms)),
+    filtered.sort_by(|a, b| {
+        match params.sort_by {
+            UsageLogSortBy::TimeDesc => std::cmp::Ordering::Equal,
+            UsageLogSortBy::CostDesc => b
+                .cost_usd
+                .unwrap_or(-1.0)
+                .total_cmp(&a.cost_usd.unwrap_or(-1.0)),
+            UsageLogSortBy::TokensDesc => b.total_tokens().cmp(&a.total_tokens()),
+            UsageLogSortBy::LatencyDesc => {
+                b.latency_ms.unwrap_or(0).cmp(&a.latency_ms.unwrap_or(0))
+            }
+            UsageLogSortBy::SpeedDesc => b
+                .output_tps
+                .unwrap_or(-1.0)
+                .total_cmp(&a.output_tps.unwrap_or(-1.0)),
+        }
+        .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+        .then_with(|| b.id.cmp(&a.id))
     });
 
     let total_log_count = filtered.len() as u64;
@@ -2099,3 +2110,6 @@ mod thread_context_usage_tests {
         assert_eq!(healed.total_cost_usd, Some(1.01));
     }
 }
+
+#[cfg(test)]
+mod dashboard_tests;
