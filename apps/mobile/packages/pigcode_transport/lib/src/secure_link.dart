@@ -133,7 +133,7 @@ void validateMobilePairPayload(
   bool allowInsecureLoopback = false,
 }) {
   if (payload.type != PairingConstants.mobilePairType) {
-    throw SecureLinkException(
+    throw const SecureLinkException(
       SecureLinkErrorCode.invalidPairingPayload,
       'Invalid pairing payload type: expected "${PairingConstants.mobilePairType}".',
     );
