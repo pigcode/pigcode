@@ -784,6 +784,9 @@ pub(super) fn config_fields(state: &DesktopState, t: &PigcodeTheme) -> El {
                 t,
             ));
     }
+    if provider == Provider::Claude && state.claude_compaction_supported() {
+        rows = compaction_rows(state, rows, t, false);
+    }
     settings_group_section("启动配置", None, rows, t)
 }
 
@@ -1107,4 +1110,70 @@ pub(super) fn cli_account(agent: &AgentConfigItem, t: &PigcodeTheme) -> Option<E
         )
         .key("agent-cli-account"),
     )
+}
+
+pub(super) fn compaction_rows(
+    state: &DesktopState,
+    rows: El,
+    t: &PigcodeTheme,
+    detail: bool,
+) -> El {
+    use pigcode_protocol::domain::ClaudeIdleCompaction as Mode;
+    let draft = if detail {
+        &state.settings.agent_detail.claude_compaction
+    } else {
+        &state.settings.new_instance_draft.claude_compaction
+    };
+    let idle_help = match draft.idle {
+        Mode::OnReturn => "超过 20 万 token 且缓存过期后，在会话中提示压缩。",
+        Mode::BeforeCacheExpires => "测试功能。超过 20 万 token 时自动压缩，会消耗额度。",
+        Mode::Off => "关闭空闲提示和到期前压缩，手动压缩仍可用。",
+    };
+    rows.child(hairline(t.hairline).w_full())
+        .child(settings_flat_row(
+            "自动压缩阈值",
+            "10 万至 100 万 token，留空沿用 Claude 默认值。",
+            settings_field_input(
+                Some(178.),
+                10.,
+                &draft.window,
+                "自动压缩阈值",
+                "例如 300000",
+                t,
+                move |s| {
+                    if detail {
+                        s.settings.agent_detail.error = None;
+                        &mut s.settings.agent_detail.claude_compaction.window
+                    } else {
+                        s.settings.new_instance_draft.error = None;
+                        &mut s.settings.new_instance_draft.claude_compaction.window
+                    }
+                },
+            )
+            .key("claude-compact-window"),
+            t,
+        ))
+        .child(hairline(t.hairline).w_full())
+        .child(settings_flat_row(
+            "空闲会话",
+            idle_help,
+            build_inline_choice_pill(
+                "claude-idle-mode",
+                &[
+                    ("返回时提示", Mode::OnReturn),
+                    ("到期前自动", Mode::BeforeCacheExpires),
+                    ("关闭", Mode::Off),
+                ],
+                draft.idle,
+                t,
+                move |s, mode| {
+                    if detail {
+                        s.settings.agent_detail.claude_compaction.idle = mode;
+                    } else {
+                        s.settings.new_instance_draft.claude_compaction.idle = mode;
+                    }
+                },
+            ),
+            t,
+        ))
 }

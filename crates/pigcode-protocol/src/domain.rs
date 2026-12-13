@@ -1282,6 +1282,9 @@ pub enum ThreadContextUsageSource {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadContextUsage {
+    /// Live Claude cache expiry, derived only from a main-request cache write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_expires_at_ms: Option<i64>,
     /// Current context window occupancy in tokens (latest turn's `input + cache_read + cache_creation`,
     /// or the adapter's direct `used` window count).
     #[serde(default)]
@@ -1406,11 +1409,28 @@ pub struct AgentFallbackNotice {
     pub window_label: String,
 }
 
+/// Per-instance Claude settings. Automatic background work is opt-in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ClaudeIdleCompaction {
+    #[default]
+    OnReturn,
+    BeforeCacheExpires,
+    Off,
+}
+
+pub const CLAUDE_IDLE_MIN_TOKENS: u64 = 200_000;
+pub const CLAUDE_COMPACT_RANGE: std::ops::RangeInclusive<u32> = 100_000..=1_000_000;
+
 /// Desktop-only sanitized Agent launch configuration summary returned on [`AgentInstanceOption`]
 /// (never includes plaintext secrets; omitted for [`DeviceRole::Mobile`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentConfigSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_compaction: Option<ClaudeIdleCompaction>,
     /// Desktop only. "managed" uses the host's pinned Codex runtime and a private home.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_mode: Option<String>,

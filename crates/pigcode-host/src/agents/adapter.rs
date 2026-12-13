@@ -783,6 +783,7 @@ pub enum AgentEvent {
 /// Token & cost telemetry captured during or on completion of an agent turn.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TurnUsageStats {
+    pub prompt_cache_expires_at_ms: Option<i64>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_input_tokens: u64,

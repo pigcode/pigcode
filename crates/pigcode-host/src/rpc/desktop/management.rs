@@ -3348,6 +3348,15 @@ pub(crate) fn build_agent_config_summary(
         .is_some_and(|s| !s.trim().is_empty());
 
     AgentConfigSummary {
+        auto_compact_window: stored
+            .extra
+            .get("autoCompactWindow")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok()),
+        idle_compaction: stored
+            .extra
+            .get("idleCompaction")
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
         setup_mode: stored
             .extra
             .get("setupMode")

@@ -2768,6 +2768,7 @@ impl AgentAuthFlowUiState {
 
 /// Inline editable detail draft for the currently selected Agent instance (auth, launch, env & naming).
 pub struct AgentDetailDraft {
+    pub claude_compaction: ClaudeCompactionDraft,
     pub server_url_edit: TextEdit,
     pub literal_args: Vec<TextEdit>,
     pub instance_id: String,
@@ -2799,6 +2800,7 @@ pub struct AgentDetailDraft {
 impl Default for AgentDetailDraft {
     fn default() -> Self {
         Self {
+            claude_compaction: Default::default(),
             server_url_edit: TextEdit::default(),
             literal_args: Vec::new(),
             instance_id: String::new(),
@@ -2831,6 +2833,7 @@ impl Default for AgentDetailDraft {
 
 /// Draft form for creating a new T3-style multi-instance Agent profile in `+ 添加 Agent`.
 pub struct NewInstanceDraft {
+    pub claude_compaction: ClaudeCompactionDraft,
     pub provider: MultiInstanceProvider,
     pub display_name_edit: TextEdit,
     pub instance_id_edit: TextEdit,
@@ -2888,6 +2891,7 @@ impl NewInstanceDraft {
 impl Default for NewInstanceDraft {
     fn default() -> Self {
         Self {
+            claude_compaction: Default::default(),
             provider: MultiInstanceProvider::Claude,
             display_name_edit: TextEdit::new(""),
             instance_id_edit: TextEdit::new(""),
@@ -4017,6 +4021,8 @@ impl SettingsState {
                     },
                 ],
                 config_summary: Some(AgentConfigSummary {
+                    auto_compact_window: None,
+                    idle_compaction: None,
                     setup_mode: None,
                     server_url: None,
                     command: None,
@@ -4099,6 +4105,8 @@ impl SettingsState {
                     },
                 ],
                 config_summary: Some(AgentConfigSummary {
+                    auto_compact_window: None,
+                    idle_compaction: None,
                     setup_mode: None,
                     server_url: None,
                     command: None,
@@ -4174,6 +4182,8 @@ impl SettingsState {
                     },
                 ],
                 config_summary: Some(AgentConfigSummary {
+                    auto_compact_window: None,
+                    idle_compaction: None,
                     setup_mode: None,
                     server_url: None,
                     command: Some("codex".into()),
@@ -4306,6 +4316,8 @@ impl SettingsState {
                     },
                 ],
                 config_summary: Some(AgentConfigSummary {
+                    auto_compact_window: None,
+                    idle_compaction: None,
                     setup_mode: None,
                     server_url: None,
                     command: Some("agy".into()),
@@ -4458,6 +4470,8 @@ impl SettingsState {
                     },
                 ],
                 config_summary: Some(AgentConfigSummary {
+                    auto_compact_window: None,
+                    idle_compaction: None,
                     setup_mode: None,
                     server_url: None,
                     command: Some("opencode".into()),
@@ -4540,6 +4554,8 @@ impl SettingsState {
                     },
                 ],
                 config_summary: Some(AgentConfigSummary {
+                    auto_compact_window: None,
+                    idle_compaction: None,
                     setup_mode: None,
                     server_url: None,
                     command: Some("opencode".into()),
@@ -6452,6 +6468,7 @@ pub struct DesktopState {
     pub usage_ring_instance_id: Option<String>,
     pub last_usage_warmup_at: Option<Instant>,
     pub project_agents: project_agents::ProjectAgents,
+    pub dismissed_claude_compaction: Option<(HostId, ThreadId, i64)>,
     pub agent_defaults_by_host: HashMap<String, AgentDefaultsConfig>,
     pub draft_default_model_by_host: HashMap<String, Option<String>>,
     pub draft_fallback_notice: Option<AgentFallbackNotice>,
@@ -6987,6 +7004,7 @@ impl Default for DesktopState {
             usage_ring_instance_id: None,
             last_usage_warmup_at: None,
             project_agents: Default::default(),
+            dismissed_claude_compaction: None,
             agent_defaults_by_host: HashMap::new(),
             draft_default_model_by_host: HashMap::new(),
             draft_fallback_notice: None,
@@ -7251,6 +7269,7 @@ impl DesktopState {
             usage_ring_instance_id: None,
             last_usage_warmup_at: None,
             project_agents: Default::default(),
+            dismissed_claude_compaction: None,
             agent_defaults_by_host: HashMap::new(),
             draft_default_model_by_host: HashMap::new(),
             draft_fallback_notice: None,
@@ -9980,4 +9999,6 @@ index 3a90f12..c409e2a 100644
 ";
 
 mod agent_setup;
+mod claude_compaction;
 mod project_agents;
+pub(crate) use claude_compaction::ClaudeCompactionDraft;

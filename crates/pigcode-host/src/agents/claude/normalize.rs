@@ -416,10 +416,33 @@ enum AnthropicStreamEvent {
 /// `message_delta`. Merging non-zero fields across both frames handles both protocols accurately.
 #[derive(Debug, Clone, Default)]
 struct StreamCallUsage {
+    prompt_cache_expires_at_ms: Option<i64>,
     input_tokens: u64,
     output_tokens: u64,
     cache_read_input_tokens: u64,
     cache_creation_input_tokens: u64,
+}
+
+/// Never infer cache lifetime from a subscription or the turn's cumulative
+/// usage. A cache-only read gives no reliable deadline for background work.
+fn cache_expiry(usage: &Value, first_observed_ms: i64) -> Option<i64> {
+    let creation = usage.get("cache_creation")?;
+    let minutes = if creation
+        .get("ephemeral_1h_input_tokens")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > 0)
+    {
+        60
+    } else if creation
+        .get("ephemeral_5m_input_tokens")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > 0)
+    {
+        5
+    } else {
+        return None;
+    };
+    first_observed_ms.checked_add(minutes * 60_000)
 }
 
 impl StreamCallUsage {
@@ -427,6 +450,10 @@ impl StreamCallUsage {
         let Some(u) = usage_val.as_object() else {
             return;
         };
+        if self.prompt_cache_expires_at_ms.is_none() {
+            self.prompt_cache_expires_at_ms =
+                cache_expiry(usage_val, chrono::Utc::now().timestamp_millis());
+        }
         if let Some(v) = u.get("input_tokens").and_then(Value::as_u64)
             && (v > 0 || self.input_tokens == 0)
         {
@@ -462,6 +489,7 @@ impl StreamCallUsage {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
         Some(TurnUsageStats {
+            prompt_cache_expires_at_ms: self.prompt_cache_expires_at_ms,
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
             cached_input_tokens,
@@ -822,10 +850,23 @@ impl StreamNormalizer {
                     self.anonymous_main_assistant_calls.saturating_add(1);
             }
             if let Some(usage_val) = env.message.usage.as_ref()
-                && let Some(stats) =
+                && let Some(mut stats) =
                     extract_claude_assistant_usage(usage_val, self.model_id.as_deref())
             {
                 if stats.context_used_tokens.unwrap_or(0) > 0 {
+                    if let Some(expires) =
+                        cache_expiry(usage_val, chrono::Utc::now().timestamp_millis())
+                    {
+                        stats.prompt_cache_expires_at_ms = Some(
+                            self.last_context_usage
+                                .as_ref()
+                                .filter(|prev| {
+                                    prev.context_used_tokens == stats.context_used_tokens
+                                })
+                                .and_then(|prev| prev.prompt_cache_expires_at_ms)
+                                .map_or(expires, |earlier| earlier.min(expires)),
+                        );
+                    }
                     self.last_context_usage = Some(stats.clone());
                     events.push(AgentEvent::ContextUsageUpdated(stats));
                 } else if stats.last_output_tokens.unwrap_or(0) > 0
@@ -1202,6 +1243,7 @@ fn extract_claude_assistant_usage(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
     Some(TurnUsageStats {
+        prompt_cache_expires_at_ms: None,
         input_tokens,
         output_tokens,
         cached_input_tokens,
@@ -1420,6 +1462,7 @@ fn extract_claude_result_usage(
         .or_else(|| (allow_result_fallback && output_tokens > 0).then_some(output_tokens));
 
     let stats = TurnUsageStats {
+        prompt_cache_expires_at_ms: last_context.and_then(|u| u.prompt_cache_expires_at_ms),
         input_tokens,
         output_tokens,
         cached_input_tokens,
@@ -2103,6 +2146,29 @@ mod tests {
         assert!(!matches_session_not_found_message(
             "Rate limit exceeded, retry later"
         ));
+    }
+
+    #[test]
+    fn cache_deadline_requires_a_write_with_a_known_lifetime() {
+        let now = 1_000_000;
+        assert_eq!(
+            cache_expiry(&json!({"cache_read_input_tokens":410000}), now),
+            None
+        );
+        assert_eq!(
+            cache_expiry(
+                &json!({"cache_creation":{"ephemeral_5m_input_tokens":16}}),
+                now
+            ),
+            Some(now + 300000)
+        );
+        assert_eq!(
+            cache_expiry(
+                &json!({"cache_creation":{"ephemeral_1h_input_tokens":1,"ephemeral_5m_input_tokens":120}}),
+                now
+            ),
+            Some(now + 3600000)
+        );
     }
 
     #[test]

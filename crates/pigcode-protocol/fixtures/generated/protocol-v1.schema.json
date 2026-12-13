@@ -652,6 +652,14 @@
             "null"
           ]
         },
+        "autoCompactWindow": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "command": {
           "type": [
             "string",
@@ -688,6 +696,16 @@
         "hasApiKey": {
           "description": "Whether a legacy single-slot API key secret exists on this instance.",
           "type": "boolean"
+        },
+        "idleCompaction": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClaudeIdleCompaction"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "liveOnly": {
           "default": false,
@@ -978,6 +996,12 @@
     "AgentDriverInfo": {
       "properties": {
         "authModes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "capabilities": {
           "items": {
             "type": "string"
           },
@@ -6013,6 +6037,15 @@
       ],
       "type": "object"
     },
+    "ClaudeIdleCompaction": {
+      "description": "Per-instance Claude settings. Automatic background work is opt-in.",
+      "enum": [
+        "onReturn",
+        "beforeCacheExpires",
+        "off"
+      ],
+      "type": "string"
+    },
     "CommandId": {
       "description": "Strongly-typed idempotent Command identifier (UUID).",
       "type": "string"
@@ -10739,6 +10772,14 @@
           "description": "Model identifier associated with the latest context reading.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "promptCacheExpiresAtMs": {
+          "description": "Live Claude cache expiry, derived only from a main-request cache write.",
+          "format": "int64",
+          "type": [
+            "integer",
             "null"
           ]
         },

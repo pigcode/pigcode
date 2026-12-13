@@ -3152,6 +3152,9 @@ fn build_agent_launch_section(
             ));
     }
 
+    if provider == Some(MultiInstanceProvider::Claude) && state.claude_compaction_supported() {
+        group = add::compaction_rows(state, group, t, true);
+    }
     if provider == Some(MultiInstanceProvider::Codex) {
         group = group
             .child(
@@ -3524,8 +3527,14 @@ fn build_wizard_breadcrumb(state: &DesktopState, t: &PigcodeTheme) -> El {
         .map(|a| a.name.trim())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| draft.display_name_edit.text.trim());
+    let draft_id = wizard
+        .created_instance_id
+        .as_deref()
+        .unwrap_or(draft.instance_id_edit.text.trim());
     let name = if wizard.step == AddAgentWizardStep::Identity || display_name.is_empty() {
-        "命名与标识"
+        "名称与标识"
+    } else if display_name == provider.short_name() && !draft_id.is_empty() {
+        draft_id
     } else {
         display_name
     };
@@ -4150,7 +4159,7 @@ fn build_wizard_step_auth_config(
                 .cursor(cursor)
                 .w_full()
                 .py(8.0)
-                .px(4.0)
+                .px(16.0)
                 .gap(6.0)
                 .center_y()
                 .radius(6.0)
@@ -4208,17 +4217,33 @@ fn build_wizard_step_auth_config(
                 draft.antigravity_auth_mode,
                 t,
                 |s, mode| {
+                    if s.settings.new_instance_draft.antigravity_auth_mode != mode {
+                        s.settings
+                            .new_instance_draft
+                            .auth_api_key_edit
+                            .replace_text("");
+                    }
                     s.settings.new_instance_draft.antigravity_auth_mode = mode;
                     s.settings.new_instance_draft.error = None;
                 },
             );
             body = body.child(
-                col()
+                row()
                     .w_full()
-                    .pb(10.0)
-                    .gap(8.0)
-                    .child(text("认证方式").font(t.ty_caption).color(t.text_secondary))
-                    .child(mode_bar),
+                    .px(16.)
+                    .py(9.)
+                    .gaps(8., 12.)
+                    .flex_wrap()
+                    .center_y()
+                    .justify_end()
+                    .child(
+                        text("认证方式")
+                            .font(t.ty_ui_medium)
+                            .color(t.text_primary)
+                            .grow(1.)
+                            .min_w(62.),
+                    )
+                    .child(mode_bar.flex_wrap().shrink()),
             );
 
             match draft.antigravity_auth_mode {
@@ -4226,7 +4251,7 @@ fn build_wizard_step_auth_config(
                     body = body
                         .child(hairline(t.hairline).w_full())
                         .child(
-                            el().w_full().py(10.0).child(
+                            el().w_full().px(16.).py(8.).child(
                                 text("登录信息保存在独立目录，不影响主机原有的 agy 账号。")
                                     .font(t.ty_caption)
                                     .color(t.text_secondary)
@@ -4246,7 +4271,7 @@ fn build_wizard_step_auth_config(
                         .child(hairline(t.hairline).w_full())
                         .child(settings_flat_row(
                             "GEMINI_API_KEY",
-                            "仅作用于该实例，以 local:v1: 加密存储",
+                            "在所选主机加密保存，仅用于此实例",
                             settings_secure_field_input(
                                 Some(240.0),
                                 8.0,
@@ -4265,7 +4290,7 @@ fn build_wizard_step_auth_config(
                         .child(hairline(t.hairline).w_full())
                         .child(settings_flat_row(
                             "GOOGLE_API_KEY（可选）",
-                            "仅作用于该实例，以 local:v1: 加密存储",
+                            "在所选主机加密保存，仅用于此实例",
                             settings_secure_field_input(
                                 Some(240.0),
                                 8.0,
@@ -4328,12 +4353,22 @@ fn build_wizard_step_auth_config(
                 },
             );
             body = body.child(
-                col()
+                row()
                     .w_full()
-                    .pb(10.0)
-                    .gap(8.0)
-                    .child(text("认证方式").font(t.ty_caption).color(t.text_secondary))
-                    .child(mode_bar),
+                    .px(16.)
+                    .py(9.)
+                    .gaps(8., 12.)
+                    .flex_wrap()
+                    .center_y()
+                    .justify_end()
+                    .child(
+                        text("认证方式")
+                            .font(t.ty_ui_medium)
+                            .color(t.text_primary)
+                            .grow(1.)
+                            .min_w(62.),
+                    )
+                    .child(mode_bar.flex_wrap().shrink()),
             );
 
             match draft.claude_auth_mode {
@@ -4341,8 +4376,8 @@ fn build_wizard_step_auth_config(
                     body = body
                         .child(hairline(t.hairline).w_full())
                         .child(
-                            el().w_full().py(10.0).child(
-                                text("自动创建独立 CLAUDE_CONFIG_DIR，自动继承全局 Skills 与插件")
+                            el().w_full().px(16.).py(8.).child(
+                                text("登录信息单独保存，沿用主机已有的技能与插件。")
                                     .font(t.ty_caption)
                                     .color(t.text_secondary)
                                     .wrap(),
@@ -4364,6 +4399,7 @@ fn build_wizard_step_auth_config(
                         .child(
                             col()
                                 .w_full()
+                                .px(16.)
                                 .py(10.0)
                                 .gap(8.0)
                                 .child(text("快捷预设").font(t.ty_caption).color(t.text_secondary))
@@ -4398,7 +4434,7 @@ fn build_wizard_step_auth_config(
                         .child(hairline(t.hairline).w_full())
                         .child(settings_flat_row(
                             "API Key",
-                            format!("加密写入 {}（local:v1:）", active_preset.3),
+                            format!("加密存储到 {}", active_preset.3),
                             settings_secure_field_input(
                                 Some(240.0),
                                 8.0,
@@ -4430,12 +4466,22 @@ fn build_wizard_step_auth_config(
                 },
             );
             body = body.child(
-                col()
+                row()
                     .w_full()
-                    .pb(10.0)
-                    .gap(8.0)
-                    .child(text("认证方式").font(t.ty_caption).color(t.text_secondary))
-                    .child(mode_bar),
+                    .px(16.)
+                    .py(9.)
+                    .gaps(8., 12.)
+                    .flex_wrap()
+                    .center_y()
+                    .justify_end()
+                    .child(
+                        text("认证方式")
+                            .font(t.ty_ui_medium)
+                            .color(t.text_primary)
+                            .grow(1.)
+                            .min_w(62.),
+                    )
+                    .child(mode_bar.flex_wrap().shrink()),
             );
 
             match draft.codex_auth_mode {
@@ -4443,8 +4489,8 @@ fn build_wizard_step_auth_config(
                     body = body
                         .child(hairline(t.hairline).w_full())
                         .child(
-                            el().w_full().py(10.0).child(
-                                text("自动创建独立 Shadow Home：隔离登录态，同时共享本机 ~/.codex 会话与配置")
+                            el().w_full().px(16.).py(8.).child(
+                                text("登录信息单独保存，沿用主机已有的会话与配置。")
                                     .font(t.ty_caption)
                                     .color(t.text_secondary)
                                     .wrap(),
@@ -4457,8 +4503,8 @@ fn build_wizard_step_auth_config(
                     body = body
                         .child(hairline(t.hairline).w_full())
                         .child(
-                            el().w_full().py(10.0).child(
-                                text("自动创建完全独立 CODEX_HOME，与本机 ~/.codex 会话、技能与登录态完全隔离")
+                            el().w_full().px(16.).py(8.).child(
+                                text("单独保存登录信息、会话和技能，不与主机上的其他账号共享。")
                                     .font(t.ty_caption)
                                     .color(t.text_secondary)
                                     .wrap(),
@@ -4488,7 +4534,7 @@ fn build_wizard_step_auth_config(
                         .child(hairline(t.hairline).w_full())
                         .child(settings_flat_row(
                             "OPENAI_API_KEY",
-                            "仅作用于该实例，以 local:v1: 加密存储",
+                            "在所选主机加密保存，仅用于此实例",
                             settings_secure_field_input(
                                 Some(240.0),
                                 8.0,
@@ -4625,15 +4671,15 @@ fn build_wizard_step_auth_config(
         _ => {}
     }
 
+    if matches!(
+        provider,
+        MultiInstanceProvider::Claude
+            | MultiInstanceProvider::Codex
+            | MultiInstanceProvider::Antigravity
+    ) {
+        body = col().w_full().gap(12.).child(settings_group_card(body, t));
+    }
     if !state.settings.agent_setup.legacy && provider != MultiInstanceProvider::Acp {
-        if matches!(
-            provider,
-            MultiInstanceProvider::Codex
-                | MultiInstanceProvider::Claude
-                | MultiInstanceProvider::Antigravity
-        ) {
-            body = body.child(el().h(12.));
-        }
         body = body.child(add::config_fields(state, t));
     }
     if let Some(err) = &draft.error {

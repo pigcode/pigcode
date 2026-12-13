@@ -6160,6 +6160,7 @@ fn build_composer_context_indicator(
 ) -> Option<El> {
     let usage = state.active_thread_context_usage()?;
     let open = state.composer_context_popover_open;
+    let reminder = state.idle_compaction_reminder(crate::state::now_unix_ms());
 
     let used_pct = usage
         .context_window
@@ -6176,6 +6177,7 @@ fn build_composer_context_indicator(
     let ring = build_context_ring_icon(used_pct.map(|p| p as f32), accent_color, track_color, 13.0);
 
     let chip_label = match used_pct {
+        _ if reminder.is_some() => "建议压缩".into(),
         Some(p) if p > 0.0 && p < 1.0 => "<1%".to_owned(),
         Some(p) => format!("{:.0}%", p.round()),
         None => format_compact_tokens(usage.context_used_tokens),
@@ -6185,7 +6187,11 @@ fn build_composer_context_indicator(
         .key("composer-context-chip")
         .role("button")
         .label("查看当前会话上下文详情")
-        .help("当前会话上下文详情")
+        .help(if reminder.is_some() {
+            "此 Claude 会话已空闲一段时间。可压缩上下文，或保留当前历史。"
+        } else {
+            "当前会话上下文详情"
+        })
         .help_above()
         .h(26.0)
         .px(6.0)
@@ -6228,6 +6234,7 @@ fn build_composer_context_indicator(
             used_pct,
             state.is_active_thread_running(),
             supports_compact_instructions,
+            reminder.is_some(),
             t,
             layer,
         );
@@ -6328,6 +6335,7 @@ fn mount_composer_context_popover(
     used_pct: Option<f64>,
     is_running: bool,
     supports_compact_instructions: bool,
+    show_idle_choice: bool,
     t: &PigcodeTheme,
     layer: &mut Vec<El>,
 ) {
@@ -6615,6 +6623,42 @@ fn mount_composer_context_popover(
             text("上下文接近上限，可压缩上下文或开启新会话")
                 .font(t.ty_small)
                 .color(hint_color),
+        );
+    }
+
+    if show_idle_choice {
+        body = body.child(hairline(t.hairline).w_full()).child(
+            row()
+                .key("claude-idle-suggestion")
+                .center_y()
+                .w_full()
+                .gap(8.)
+                .child(
+                    text("空闲会话已超过 20 万 token，压缩会消耗额度。")
+                        .font(t.ty_small)
+                        .color(t.text_secondary)
+                        .grow(1.)
+                        .min_w(0.)
+                        .wrap(),
+                )
+                .child(instant_interactive(
+                    el().key("claude-idle-keep")
+                        .role("button")
+                        .label("本轮保留上下文")
+                        .h(26.)
+                        .px(9.)
+                        .radius(13.)
+                        .center()
+                        .cursor(t.interactive_cursor())
+                        .hover(t.hover)
+                        .press(t.selected)
+                        .on_press(|s: &mut DesktopState| {
+                            s.dismissed_claude_compaction =
+                                s.idle_compaction_reminder(crate::state::now_unix_ms());
+                            s.composer_context_popover_open = false;
+                        })
+                        .child(text("保留").font(t.ty_caption).color(t.text_primary)),
+                )),
         );
     }
 

@@ -569,6 +569,7 @@ pub fn extract_usage_from_acp_value(val: &Value) -> Option<TurnUsageStats> {
         .map(ToOwned::to_owned);
 
     let stats = TurnUsageStats {
+        prompt_cache_expires_at_ms: None,
         input_tokens,
         output_tokens,
         cached_input_tokens,
@@ -598,6 +599,7 @@ pub fn merge_acp_usage(
     match (primary, fallback) {
         (Some(p), Some(f)) => {
             let merged = TurnUsageStats {
+                prompt_cache_expires_at_ms: None,
                 input_tokens: if p.input_tokens > 0 {
                     p.input_tokens
                 } else {

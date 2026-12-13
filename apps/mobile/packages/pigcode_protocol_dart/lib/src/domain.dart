@@ -960,6 +960,32 @@ enum CheckpointPhase {
   String toJson() => wireValue;
 }
 
+/// Per-instance Claude settings. Automatic background work is opt-in.
+enum ClaudeIdleCompaction {
+  onReturn('onReturn'),
+  beforeCacheExpires('beforeCacheExpires'),
+  off('off'),
+  unknown('unknown');
+
+  const ClaudeIdleCompaction(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static ClaudeIdleCompaction fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
 /// Lifecycle state of a cross-agent delegated child task.
 enum DelegatedTaskStatus {
   queued('queued'),
@@ -1793,12 +1819,14 @@ final class AgentConfigSummary {
   const AgentConfigSummary({
     this.args = const <String>[],
     this.authMethodId,
+    this.autoCompactWindow,
     this.command,
     this.configDir,
     this.env,
     this.gcpLocation,
     this.gcpProject,
     this.hasApiKey = false,
+    this.idleCompaction,
     this.liveOnly = false,
     this.resolvedBinaryPath,
     this.secretEnvKeys = const <String>[],
@@ -1811,12 +1839,14 @@ final class AgentConfigSummary {
     return AgentConfigSummary(
       args: readOptionalJsonList<String>(json, 'args', (item) => coerceJsonString(item, 'args')) ?? const <String>[],
       authMethodId: readOptionalJsonString(json, 'authMethodId'),
+      autoCompactWindow: readOptionalJsonInt(json, 'autoCompactWindow'),
       command: readOptionalJsonString(json, 'command'),
       configDir: readOptionalJsonString(json, 'configDir'),
       env: json['env'],
       gcpLocation: readOptionalJsonString(json, 'gcpLocation'),
       gcpProject: readOptionalJsonString(json, 'gcpProject'),
       hasApiKey: readOptionalJsonBool(json, 'hasApiKey') ?? false,
+      idleCompaction: readOptionalJsonEnum(json, 'idleCompaction', ClaudeIdleCompaction.fromJson),
       liveOnly: readOptionalJsonBool(json, 'liveOnly') ?? false,
       resolvedBinaryPath: readOptionalJsonString(json, 'resolvedBinaryPath'),
       secretEnvKeys: readOptionalJsonList<String>(json, 'secretEnvKeys', (item) => coerceJsonString(item, 'secretEnvKeys')) ?? const <String>[],
@@ -1828,12 +1858,14 @@ final class AgentConfigSummary {
 
   final List<String> args;
   final String? authMethodId;
+  final int? autoCompactWindow;
   final String? command;
   final String? configDir;
   final Object? env;
   final String? gcpLocation;
   final String? gcpProject;
   final bool hasApiKey;
+  final ClaudeIdleCompaction? idleCompaction;
   final bool liveOnly;
   final String? resolvedBinaryPath;
   final List<String> secretEnvKeys;
@@ -1844,12 +1876,14 @@ final class AgentConfigSummary {
   Map<String, Object?> toJson() => <String, Object?>{
         if (args.isNotEmpty) 'args': args,
         if (authMethodId != null) 'authMethodId': authMethodId,
+        if (autoCompactWindow != null) 'autoCompactWindow': autoCompactWindow,
         if (command != null) 'command': command,
         if (configDir != null) 'configDir': configDir,
         'env': env,
         if (gcpLocation != null) 'gcpLocation': gcpLocation,
         if (gcpProject != null) 'gcpProject': gcpProject,
         if (hasApiKey != false) 'hasApiKey': hasApiKey,
+        if (idleCompaction case final value?) 'idleCompaction': value.toJson(),
         'liveOnly': liveOnly,
         if (resolvedBinaryPath != null) 'resolvedBinaryPath': resolvedBinaryPath,
         if (secretEnvKeys.isNotEmpty) 'secretEnvKeys': secretEnvKeys,
@@ -1864,12 +1898,14 @@ final class AgentConfigSummary {
       (other is AgentConfigSummary &&
           jsonDeepEquals(args, other.args) &&
           authMethodId == other.authMethodId &&
+          autoCompactWindow == other.autoCompactWindow &&
           command == other.command &&
           configDir == other.configDir &&
           jsonDeepEquals(env, other.env) &&
           gcpLocation == other.gcpLocation &&
           gcpProject == other.gcpProject &&
           hasApiKey == other.hasApiKey &&
+          idleCompaction == other.idleCompaction &&
           liveOnly == other.liveOnly &&
           resolvedBinaryPath == other.resolvedBinaryPath &&
           jsonDeepEquals(secretEnvKeys, other.secretEnvKeys) &&
@@ -1881,12 +1917,14 @@ final class AgentConfigSummary {
   int get hashCode => Object.hash(
         jsonDeepHash(args),
         authMethodId.hashCode,
+        autoCompactWindow.hashCode,
         command.hashCode,
         configDir.hashCode,
         jsonDeepHash(env),
         gcpLocation.hashCode,
         gcpProject.hashCode,
         hasApiKey.hashCode,
+        idleCompaction.hashCode,
         liveOnly.hashCode,
         resolvedBinaryPath.hashCode,
         jsonDeepHash(secretEnvKeys),
@@ -1896,7 +1934,7 @@ final class AgentConfigSummary {
       );
 
   @override
-  String toString() => 'AgentConfigSummary(args: $args, authMethodId: $authMethodId, command: $command, configDir: $configDir, env: $env, gcpLocation: $gcpLocation, gcpProject: $gcpProject, hasApiKey: $hasApiKey, liveOnly: $liveOnly, resolvedBinaryPath: $resolvedBinaryPath, secretEnvKeys: $secretEnvKeys, serverUrl: $serverUrl, setupMode: $setupMode, shadowHome: $shadowHome)';
+  String toString() => 'AgentConfigSummary(args: $args, authMethodId: $authMethodId, autoCompactWindow: $autoCompactWindow, command: $command, configDir: $configDir, env: $env, gcpLocation: $gcpLocation, gcpProject: $gcpProject, hasApiKey: $hasApiKey, idleCompaction: $idleCompaction, liveOnly: $liveOnly, resolvedBinaryPath: $resolvedBinaryPath, secretEnvKeys: $secretEnvKeys, serverUrl: $serverUrl, setupMode: $setupMode, shadowHome: $shadowHome)';
 }
 
 /// Host-persisted global default Agent selection, quota-exhaustion fallback, and per-project overrides.
@@ -6246,6 +6284,7 @@ final class ThreadContextUsage {
     this.lastOutputTokens = 0,
     this.lastReasoningTokens = 0,
     this.modelId,
+    this.promptCacheExpiresAtMs,
     this.source = ThreadContextUsageSource.live,
     this.totalCostUsd,
     this.totalInputTokens = 0,
@@ -6264,6 +6303,7 @@ final class ThreadContextUsage {
       lastOutputTokens: readOptionalJsonInt(json, 'lastOutputTokens') ?? 0,
       lastReasoningTokens: readOptionalJsonInt(json, 'lastReasoningTokens') ?? 0,
       modelId: readOptionalJsonString(json, 'modelId'),
+      promptCacheExpiresAtMs: readOptionalJsonInt(json, 'promptCacheExpiresAtMs'),
       source: readOptionalJsonEnum(json, 'source', ThreadContextUsageSource.fromJson) ?? ThreadContextUsageSource.live,
       totalCostUsd: readOptionalJsonDouble(json, 'totalCostUsd'),
       totalInputTokens: readOptionalJsonInt(json, 'totalInputTokens') ?? 0,
@@ -6281,6 +6321,7 @@ final class ThreadContextUsage {
   final int lastOutputTokens;
   final int lastReasoningTokens;
   final String? modelId;
+  final int? promptCacheExpiresAtMs;
   final ThreadContextUsageSource source;
   final double? totalCostUsd;
   final int totalInputTokens;
@@ -6297,6 +6338,7 @@ final class ThreadContextUsage {
         'lastOutputTokens': lastOutputTokens,
         'lastReasoningTokens': lastReasoningTokens,
         if (modelId != null) 'modelId': modelId,
+        if (promptCacheExpiresAtMs != null) 'promptCacheExpiresAtMs': promptCacheExpiresAtMs,
         'source': source.toJson(),
         if (totalCostUsd != null) 'totalCostUsd': totalCostUsd,
         'totalInputTokens': totalInputTokens,
@@ -6317,6 +6359,7 @@ final class ThreadContextUsage {
           lastOutputTokens == other.lastOutputTokens &&
           lastReasoningTokens == other.lastReasoningTokens &&
           modelId == other.modelId &&
+          promptCacheExpiresAtMs == other.promptCacheExpiresAtMs &&
           source == other.source &&
           totalCostUsd == other.totalCostUsd &&
           totalInputTokens == other.totalInputTokens &&
@@ -6334,6 +6377,7 @@ final class ThreadContextUsage {
         lastOutputTokens.hashCode,
         lastReasoningTokens.hashCode,
         modelId.hashCode,
+        promptCacheExpiresAtMs.hashCode,
         source.hashCode,
         totalCostUsd.hashCode,
         totalInputTokens.hashCode,
@@ -6343,7 +6387,7 @@ final class ThreadContextUsage {
       );
 
   @override
-  String toString() => 'ThreadContextUsage(contextUsedTokens: $contextUsedTokens, contextWindow: $contextWindow, lastCacheCreationTokens: $lastCacheCreationTokens, lastCacheReadTokens: $lastCacheReadTokens, lastInputTokens: $lastInputTokens, lastOutputTokens: $lastOutputTokens, lastReasoningTokens: $lastReasoningTokens, modelId: $modelId, source: $source, totalCostUsd: $totalCostUsd, totalInputTokens: $totalInputTokens, totalOutputTokens: $totalOutputTokens, turnCount: $turnCount, updatedAtMs: $updatedAtMs)';
+  String toString() => 'ThreadContextUsage(contextUsedTokens: $contextUsedTokens, contextWindow: $contextWindow, lastCacheCreationTokens: $lastCacheCreationTokens, lastCacheReadTokens: $lastCacheReadTokens, lastInputTokens: $lastInputTokens, lastOutputTokens: $lastOutputTokens, lastReasoningTokens: $lastReasoningTokens, modelId: $modelId, promptCacheExpiresAtMs: $promptCacheExpiresAtMs, source: $source, totalCostUsd: $totalCostUsd, totalInputTokens: $totalInputTokens, totalOutputTokens: $totalOutputTokens, turnCount: $turnCount, updatedAtMs: $updatedAtMs)';
 }
 
 /// Append-only thread timeline event paginated strictly by monotonic `seq`.

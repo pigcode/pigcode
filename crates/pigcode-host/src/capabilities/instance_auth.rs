@@ -591,8 +591,6 @@ impl InstanceAuthManager {
                             InstanceAuthInspection {
                                 auth_state: if has_token {
                                     AgentAuthState::Authenticated
-                                } else if has_proj {
-                                    AgentAuthState::Configured
                                 } else {
                                     AgentAuthState::Unauthenticated
                                 },
@@ -690,6 +688,16 @@ impl InstanceAuthManager {
                 }
 
                 env.extend(user_env);
+
+                if let Some(window) = input
+                    .extra
+                    .get("autoCompactWindow")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    && pigcode_protocol::domain::CLAUDE_COMPACT_RANGE.contains(&window)
+                {
+                    env.insert("CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(), window.to_string());
+                }
 
                 // Claude API Gateway guard: when `ANTHROPIC_AUTH_TOKEN` + `ANTHROPIC_BASE_URL` are
                 // configured and `ANTHROPIC_API_KEY` is not set, inject `ANTHROPIC_API_KEY=""` so

@@ -1049,7 +1049,7 @@ mod tests {
             supported_permission_modes: vec![PermissionMode::FullAccess],
             supports_plan_mode: true,
             config_summary: Some(AgentConfigSummary {
-                setup_mode: None, server_url:None,
+                auto_compact_window:None,idle_compaction:None,setup_mode: None, server_url:None,
                 command: Some("/usr/local/bin/my-acp".to_owned()),
                 args: vec!["--stdio".to_owned()],
                 env: std::collections::BTreeMap::from([("MODE".to_owned(), "fast".to_owned())]),

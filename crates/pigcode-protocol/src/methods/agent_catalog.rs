@@ -46,6 +46,8 @@ impl AgentInstanceReferences {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentDriverInfo {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
     pub driver_kind: String,
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -148,6 +150,10 @@ impl AgentDriver {
     #[must_use]
     pub fn info(self) -> AgentDriverInfo {
         AgentDriverInfo {
+            capabilities: match self.kind {
+                "claudeAgent" => vec!["claudeCompaction".into()],
+                _ => Vec::new(),
+            },
             driver_kind: self.kind.to_owned(),
             label: self.label.to_owned(),
             default_instance_id: self.default_id.map(str::to_owned),

@@ -3711,6 +3711,10 @@ impl RunScheduler {
                             "failed to persist final native_session_id"
                         );
                     }
+                    let prompt_cache_expires_at_ms = outcome
+                        .usage
+                        .as_ref()
+                        .and_then(|u| u.prompt_cache_expires_at_ms);
                     if is_compact_run {
                         // Persist the post-compaction context size (real post_tokens or 0 when
                         // stale usage was cleared) as a zero-spend `run_usage` row so thread
@@ -3887,21 +3891,26 @@ impl RunScheduler {
                             );
                         }
                     }
-                    if let Ok(Some(ctx_usage)) = self
+                    if let Ok(Some(mut usage)) = self
                         .inner
                         .storage
                         .get_thread_context_usage(job.thread_id.clone())
                         .await
-                        && self
+                    {
+                        if !is_compact_run && job.agent_id == "claude" {
+                            usage.prompt_cache_expires_at_ms = prompt_cache_expires_at_ms;
+                        }
+                        if self
                             .inner
                             .events_tx
                             .send(HostEvent::ThreadContextUsageUpdated {
                                 thread_id: job.thread_id.clone(),
-                                usage: ctx_usage,
+                                usage,
                             })
                             .is_err()
-                    {
-                        debug!("no subscribers for final thread context usage");
+                        {
+                            debug!("no subscribers for final thread context usage");
+                        }
                     }
                     if outcome.dispose_after_turn
                         && let Err(err) = job.adapter.dispose(&adapter_session_id).await
@@ -4914,6 +4923,7 @@ impl RunEventSink for SchedulerEventSink {
                             )
                         });
                         let usage = ThreadContextUsage {
+                            prompt_cache_expires_at_ms: None,
                             context_used_tokens: new_ctx_used,
                             context_window,
                             last_input_tokens: new_ctx_used,
@@ -5017,6 +5027,7 @@ impl RunEventSink for SchedulerEventSink {
                         (None, None) => None,
                     };
                     let usage = ThreadContextUsage {
+                        prompt_cache_expires_at_ms: stats.prompt_cache_expires_at_ms,
                         context_used_tokens,
                         context_window,
                         last_input_tokens: last_input,

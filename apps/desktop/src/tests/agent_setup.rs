@@ -589,3 +589,55 @@ fn renamed_agents_keep_their_driver_icon() {
         .is_none()
     );
 }
+
+#[test]
+fn claude_compaction_draft_preserves_existing_settings_and_clears_a_window_explicitly() {
+    use crate::state::ClaudeCompactionDraft;
+    use pigcode_protocol::domain::ClaudeIdleCompaction as Mode;
+    let saved = pigcode_protocol::AgentConfigSummary {
+        idle_compaction: Some(Mode::Off),
+        auto_compact_window: Some(350_000),
+        ..Default::default()
+    };
+    let mut draft = ClaudeCompactionDraft::from_config(Some(&saved));
+    assert!(draft.patch(Some(&saved)).unwrap().is_empty());
+    for bad in ["5000", "1000001", "300k", "123 456"] {
+        draft.window.replace_text(bad);
+        assert!(draft.settings().is_err());
+    }
+    draft.window.replace_text("");
+    draft.idle = Mode::BeforeCacheExpires;
+    let patch = draft.patch(Some(&saved)).unwrap();
+    assert!(patch["autoCompactWindow"].is_null());
+    assert_eq!(patch["idleCompaction"], "beforeCacheExpires");
+    assert_eq!(ClaudeCompactionDraft::default().idle, Mode::OnReturn);
+}
+
+#[test]
+fn idle_reminder_respects_account_and_is_dismissible_without_starting_a_turn() {
+    use pigcode_protocol::{HostEvent, ThreadContextUsage, ThreadId, ThreadStatus};
+    let mut s = DesktopState::default();
+    crate::scene_active_thread_light(&mut s);
+    let id = ThreadId("th_showcase".into());
+    let mut th = s.store.thread(&id).unwrap().clone();
+    th.status = ThreadStatus::Completed;
+    s.store.apply_event(HostEvent::ThreadChanged { thread: th });
+    let usage = ThreadContextUsage {
+        context_used_tokens: 225_000,
+        updated_at_ms: Some(1000),
+        prompt_cache_expires_at_ms: Some(301000),
+        ..Default::default()
+    };
+    s.store.apply_event(HostEvent::ThreadContextUsageUpdated {
+        thread_id: id.clone(),
+        usage,
+    });
+    s.selected_instance_id = Some("claude".into());
+    assert!(s.idle_compaction_reminder(300999).is_none());
+    let reminder = s.idle_compaction_reminder(301000).expect("eligible");
+    s.selected_instance_id = Some("claude-glm".into());
+    assert!(s.idle_compaction_reminder(301001).is_none());
+    s.selected_instance_id = Some("claude".into());
+    s.dismissed_claude_compaction = Some(reminder);
+    assert!(s.idle_compaction_reminder(301002).is_none());
+}

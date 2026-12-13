@@ -4217,3 +4217,338 @@ async fn bot_backup_and_subagent_bindings_prevent_accidental_removal() {
     );
     fixture.shutdown().await;
 }
+
+#[tokio::test]
+async fn claude_compaction_policy_is_instance_scoped_checked_and_clearable() {
+    let f = Rfc06Fixture::new(None).await;
+    let rpc = &f.dispatcher;
+    let request = |id: &str, window: Value, mode: &str| {
+        json!({
+            "commandId":format!("settings-{id}"),"instanceId":id,"driverKind":"claudeAgent","source":{"kind":"builtin"},
+            "config":{"autoCompactWindow":window,"idleCompaction":mode}
+        })
+    };
+    for bad in [
+        json!(99999),
+        json!(1000001),
+        json!("250k"),
+        json!(-1),
+        json!(true),
+    ] {
+        assert_eq!(
+            call_err(rpc, "agent.create", Some(request("work", bad, "onReturn"))).await,
+            ErrorCode::InvalidParams
+        );
+    }
+    assert_eq!(
+        call_err(
+            rpc,
+            "agent.create",
+            Some(request("work", json!(200000), "wrong"))
+        )
+        .await,
+        ErrorCode::InvalidParams
+    );
+    let _: Value = call_ok(
+        rpc,
+        "agent.create",
+        Some(request("work", json!("100000"), "beforeCacheExpires")),
+    )
+    .await;
+    let _: Value = call_ok(
+        rpc,
+        "agent.create",
+        Some(request("home", json!(1000000), "off")),
+    )
+    .await;
+    for (id, window, idle) in [
+        ("work", 100000, "beforeCacheExpires"),
+        ("home", 1000000, "off"),
+    ] {
+        let launch = rpc
+            .bot_agent_resolver()
+            .resolve_instance(id)
+            .unwrap()
+            .launch_config;
+        assert_eq!(
+            launch.env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+            Some(&window.to_string())
+        );
+        let list: Value = call_ok(rpc, "agent.list", None).await;
+        let item = list["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap();
+        assert_eq!(item["configSummary"]["autoCompactWindow"], window);
+        assert_eq!(item["configSummary"]["idleCompaction"], idle);
+    }
+    let launch = rpc
+        .bot_agent_resolver()
+        .resolve_instance("claude")
+        .unwrap()
+        .launch_config;
+    assert!(!launch.env.contains_key("CLAUDE_CODE_AUTO_COMPACT_WINDOW"));
+    let cleared: Value = call_ok(
+        rpc,
+        "agent.configure",
+        Some(json!({"instanceId":"work","agentId":"claude",
+        "config":{"autoCompactWindow":null,"idleCompaction":null}})),
+    )
+    .await;
+    assert!(cleared["instance"]["configSummary"]["autoCompactWindow"].is_null());
+    assert!(cleared["instance"]["configSummary"]["idleCompaction"].is_null());
+    assert!(
+        !rpc.bot_agent_resolver()
+            .resolve_instance("work")
+            .unwrap()
+            .launch_config
+            .env
+            .contains_key("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+    );
+    assert_eq!(call_err(rpc,"agent.configure",Some(json!({"instanceId":"codex","agentId":"codex","config":{"autoCompactWindow":300000}}))).await,ErrorCode::InvalidParams);
+    f.shutdown().await;
+}
+
+/// No real provider credentials. A completed call reports a warm prompt cache
+/// with less than two minutes remaining so the scheduler can be exercised now.
+struct WarmClaude(tokio::sync::mpsc::UnboundedSender<(String, pigcode_protocol::RunId)>);
+impl AgentAdapter for WarmClaude {
+    fn id(&self) -> &str {
+        "claude"
+    }
+    fn display_name(&self) -> &str {
+        "Warm mock"
+    }
+    fn features(&self) -> AgentFeatures {
+        AgentFeatures {
+            session_resume: true,
+            ..Default::default()
+        }
+    }
+    fn detect<'a>(
+        &'a self,
+        _: &'a AgentLaunchConfig,
+    ) -> BoxFuture<'a, Result<AgentDetection, AgentError>> {
+        Box::pin(async {
+            Ok(AgentDetection {
+                available: true,
+                ..Default::default()
+            })
+        })
+    }
+    fn list_models<'a>(
+        &'a self,
+        _: &'a AgentLaunchConfig,
+    ) -> BoxFuture<'a, Result<Vec<pigcode_protocol::AgentModelOption>, AgentError>> {
+        Box::pin(async { Ok(vec![]) })
+    }
+    fn list_commands<'a>(
+        &'a self,
+        _: &'a AgentLaunchConfig,
+    ) -> BoxFuture<'a, Result<Vec<AgentSlashCommand>, AgentError>> {
+        Box::pin(async { Ok(vec![]) })
+    }
+    fn create_session<'a>(
+        &'a self,
+        req: CreateSessionRequest,
+    ) -> BoxFuture<'a, Result<AdapterSessionHandle, AgentError>> {
+        Box::pin(async move {
+            Ok(AdapterSessionHandle {
+                session_id: req.host_session_id,
+                native_session_id: Some("warm-1".into()),
+                live_only: false,
+            })
+        })
+    }
+    fn send<'a>(
+        &'a self,
+        _: SendTurnRequest,
+        _: Arc<dyn RunEventSink>,
+    ) -> BoxFuture<'a, Result<TurnOutcome, AgentError>> {
+        Box::pin(async {
+            Ok(TurnOutcome {
+                native_session_id: Some("warm-1".into()),
+                usage: Some(pigcode_host::agents::TurnUsageStats {
+                    input_tokens: 250_000,
+                    context_used_tokens: Some(250_000),
+                    cache_creation_tokens: 4000,
+                    prompt_cache_expires_at_ms: Some(
+                        chrono::Utc::now().timestamp_millis() + 60_000,
+                    ),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        })
+    }
+    fn compaction_support(
+        &self,
+        _: &AgentLaunchConfig,
+    ) -> pigcode_host::agents::AgentCompactionSupport {
+        pigcode_host::agents::AgentCompactionSupport {
+            supported: true,
+            supports_instructions: true,
+        }
+    }
+    fn compact_turn<'a>(
+        &'a self,
+        req: pigcode_host::agents::CompactTurnRequest,
+        _: Arc<dyn RunEventSink>,
+    ) -> BoxFuture<'a, Result<TurnOutcome, AgentError>> {
+        Box::pin(async move {
+            self.0
+                .send((req.native_session_id.unwrap(), req.run_id))
+                .unwrap();
+            Ok(TurnOutcome::default())
+        })
+    }
+    fn interrupt<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a pigcode_protocol::RunId,
+    ) -> BoxFuture<'a, Result<(), AgentError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn dispose<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), AgentError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn only_explicit_idle_policy_may_compact_the_matching_completed_session_once() {
+    let f = Rfc06Fixture::new(None).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    f.scheduler.registry().register(Arc::new(WarmClaude(tx)));
+    let project: ProjectAddResult = call_ok(
+        &f.dispatcher,
+        "project.add",
+        Some(json!({"rootPath":f.bin_dir,"name":"Work"})),
+    )
+    .await;
+    for mode in ["off", "onReturn", "beforeCacheExpires"] {
+        let _: Value = call_ok(
+            &f.dispatcher,
+            "agent.create",
+            Some(json!({
+                "commandId":format!("create-{mode}"),"instanceId":mode,"driverKind":"claudeAgent",
+                "source":{"kind":"builtin"},"config":{"idleCompaction":mode}
+            })),
+        )
+        .await;
+        let launch = f
+            .dispatcher
+            .bot_agent_resolver()
+            .resolve_instance(mode)
+            .unwrap()
+            .launch_config;
+        let thread = f
+            .storage
+            .create_thread(NewThread {
+                id: None,
+                project_id: project.project.id.clone(),
+                parent_thread_id: None,
+                worktree_id: None,
+                title: "Warm".into(),
+                default_agent_id: "claude".into(),
+                default_instance_id: Some(mode.into()),
+                permission_mode: PermissionMode::ApprovalRequired,
+                plan_mode: false,
+                pinned: false,
+                created_at: None,
+            })
+            .await
+            .unwrap();
+        let mut request = pigcode_host::agents::StartRunRequest::new(thread.id.clone(), "test");
+        request.instance_id = Some(mode.to_owned());
+        request.launch_config = Some(launch);
+        let started = f.scheduler.start_run(request).await.unwrap();
+        let report = f.scheduler.wait_for_run(&started.run_id).await.unwrap();
+        assert_eq!(report.status, pigcode_protocol::RunStatus::Completed);
+        if mode == "beforeCacheExpires" {
+            let (native, run) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("scheduled compaction")
+                .unwrap();
+            let compact = f.scheduler.wait_for_run(&run).await.unwrap();
+            assert_eq!(native, "warm-1");
+            assert_eq!(compact.thread_id, thread.id);
+            assert!(run.0.starts_with("run_compact_"));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn antigravity_platform_accepts_a_sealed_api_key_or_project_and_enterprise_needs_login() {
+    let fixture = Rfc06Fixture::new(None).await;
+    let rpc = &fixture.dispatcher;
+    let request = |id: &str, mode: &str, project: &str, secret: Value| {
+        json!({
+            "driverKind":"antigravity","source":{"kind":"builtin"},"commandId":id,"instanceId":id,
+            "config":{"authMethodId":mode,"gcpProject":if project.is_empty(){Value::Null}else{json!(project)},
+                "secretEnv":secret,"binaryPath":fixture.bin_dir.join("missing-agy")}
+        })
+    };
+    for mode in ["agent-platform", "oauth-business", "gemini-api-key"] {
+        assert_eq!(
+            call_err(
+                rpc,
+                "agent.create",
+                Some(request("invalid", mode, "", json!({})))
+            )
+            .await,
+            ErrorCode::InvalidParams
+        );
+    }
+    let _: Value = call_ok(
+        rpc,
+        "agent.create",
+        Some(request(
+            "key",
+            "agent-platform",
+            "",
+            json!({"GOOGLE_API_KEY":"qa-private-placeholder"}),
+        )),
+    )
+    .await;
+    let _: Value = call_ok(
+        rpc,
+        "agent.create",
+        Some(request("project", "agent-platform", "qa", json!({}))),
+    )
+    .await;
+    let _: Value = call_ok(
+        rpc,
+        "agent.create",
+        Some(request("enterprise", "oauth-business", "qa", json!({}))),
+    )
+    .await;
+    let list: AgentListResult = call_ok(rpc, "agent.list", None).await;
+    for id in ["key", "project"] {
+        assert_eq!(
+            list.instances
+                .iter()
+                .find(|i| i.id == id)
+                .unwrap()
+                .auth_state,
+            Some(AgentAuthState::Configured)
+        );
+    }
+    assert_eq!(
+        list.instances
+            .iter()
+            .find(|i| i.id == "enterprise")
+            .unwrap()
+            .auth_state,
+        Some(AgentAuthState::Unauthenticated)
+    );
+    assert!(
+        !std::fs::read_to_string(fixture.settings_store.path())
+            .unwrap()
+            .contains("qa-private-placeholder")
+    );
+    fixture.shutdown().await;
+}

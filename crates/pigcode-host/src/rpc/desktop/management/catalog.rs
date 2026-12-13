@@ -107,6 +107,7 @@ pub(super) fn validate_config(
                 matches!(driver.kind, "codex" | "claudeAgent" | "pi" | "acpRegistry")
             }
             "serverUrl" => driver.kind == "opencode",
+            "idleCompaction" | "autoCompactWindow" => driver.kind == "claudeAgent",
             "command" | "liveOnly" => driver.kind == "acpRegistry",
             "shadowHome" | "useShadowHome" | "setupMode" => driver.kind == "codex",
             "apiKey" => matches!(driver.kind, "codex" | "claudeAgent" | "antigravity"),
@@ -212,15 +213,34 @@ pub(crate) async fn agent_create(inner: &DesktopRpcInner, params: Option<Value>)
                     _ => return Err(invalid("不支持的 Codex 安装方式")),
                 },
                 ("builtin", "antigravity") => {
-                    if matches!(
-                        config.get("authMethodId").and_then(Value::as_str),
-                        Some("oauth-business" | "agent-platform")
-                    ) && config
+                    let project = config
                         .get("gcpProject")
                         .and_then(Value::as_str)
-                        .is_none_or(|s| s.trim().is_empty())
-                    {
-                        return Err(invalid("请填写 Google Cloud 项目 ID"));
+                        .is_some_and(|s| !s.trim().is_empty());
+                    let secret = |key: &str| {
+                        config
+                            .get("secretEnv")
+                            .and_then(|env| env.get(key))
+                            .and_then(Value::as_str)
+                            .is_some_and(|v| !v.trim().is_empty())
+                    };
+                    match config.get("authMethodId").and_then(Value::as_str) {
+                        Some("oauth-business") if !project => {
+                            return Err(invalid("请填写 Gemini Enterprise 的 GCP 项目 ID"));
+                        }
+                        Some("agent-platform") if !project && !secret("GOOGLE_API_KEY") => {
+                            return Err(invalid("请提供 GOOGLE_API_KEY 或 GCP 项目 ID"));
+                        }
+                        Some("gemini-api-key")
+                            if !secret("GEMINI_API_KEY")
+                                && config
+                                    .get("apiKey")
+                                    .and_then(Value::as_str)
+                                    .is_none_or(|s| s.trim().is_empty()) =>
+                        {
+                            return Err(invalid("请提供 GEMINI_API_KEY"));
+                        }
+                        _ => {}
                     }
                     config.insert("presetId".into(), json!("antigravity-acp"));
                     config.insert("isolatedProfile".into(), json!(true));

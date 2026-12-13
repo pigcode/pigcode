@@ -10891,6 +10891,8 @@ impl DesktopState {
                 default_model_id,
                 models,
                 config_summary: Some(AgentConfigSummary {
+                    auto_compact_window: None,
+                    idle_compaction: None,
                     setup_mode: None,
                     server_url: None,
                     command: Some(cmd),
@@ -13004,6 +13006,7 @@ impl DesktopState {
             String::new()
         };
         let mut draft = AgentDetailDraft {
+            claude_compaction: crate::state::ClaudeCompactionDraft::from_config(summary.as_ref()),
             server_url_edit: rune::TextEdit::new(
                 summary
                     .as_ref()
@@ -13089,10 +13092,11 @@ impl DesktopState {
             .unwrap_or("");
         let orig_live_only = summary.is_some_and(|s| s.live_only);
 
-        if draft.server_url_edit.text.trim()
-            != summary
-                .and_then(|s| s.server_url.as_deref())
-                .unwrap_or_default()
+        if (agent.agent_id == "claude" && draft.claude_compaction.changed(summary))
+            || draft.server_url_edit.text.trim()
+                != summary
+                    .and_then(|s| s.server_url.as_deref())
+                    .unwrap_or_default()
             || draft.display_name_edit.text.trim() != agent.name.trim()
             || draft.command_edit.text.trim() != orig_cmd.trim()
             || draft.args_edit.text.trim() != orig_args.trim()
@@ -13209,6 +13213,22 @@ impl DesktopState {
             self.settings.agent_detail.error = Some("显示名称不能为空".into());
             return;
         }
+        let compaction = if agent.agent_id == "claude" && self.claude_compaction_supported() {
+            match self
+                .settings
+                .agent_detail
+                .claude_compaction
+                .patch(agent.config_summary.as_ref())
+            {
+                Ok(patch) => patch,
+                Err(err) => {
+                    self.settings.agent_detail.error = Some(err);
+                    return;
+                }
+            }
+        } else {
+            serde_json::Map::new()
+        };
         if agent.managed_codex() || agent.uses_legacy_slot(self.settings.agent_setup.legacy) {
             if !self.live_mode {
                 if let Some(agent) = self
@@ -13330,6 +13350,15 @@ impl DesktopState {
                 let prev_gcp_project = slot.gcp_project.clone();
                 let prev_gcp_location = slot.gcp_location.clone();
                 slot.config_summary = Some(AgentConfigSummary {
+                    auto_compact_window: self
+                        .settings
+                        .agent_detail
+                        .claude_compaction
+                        .settings()
+                        .ok()
+                        .flatten(),
+                    idle_compaction: (agent.agent_id == "claude")
+                        .then_some(self.settings.agent_detail.claude_compaction.idle),
                     setup_mode: None,
                     server_url: None,
                     command: (!command.is_empty()).then_some(command),
@@ -13352,7 +13381,7 @@ impl DesktopState {
             return;
         }
 
-        let mut cfg = serde_json::Map::new();
+        let mut cfg = compaction;
         cfg.insert("displayName".into(), serde_json::json!(display_name));
         cfg.insert(
             "binaryPath".into(),
@@ -15144,6 +15173,23 @@ impl DesktopState {
             }
         }
         self.settings.new_instance_draft.error = None;
+        let compaction =
+            if provider == MultiInstanceProvider::Claude && self.claude_compaction_supported() {
+                match self
+                    .settings
+                    .new_instance_draft
+                    .claude_compaction
+                    .patch(None)
+                {
+                    Ok(patch) => patch,
+                    Err(error) => {
+                        self.settings.new_instance_draft.error = Some(error);
+                        return;
+                    }
+                }
+            } else {
+                serde_json::Map::new()
+            };
 
         if !self.live_mode {
             let template = self
@@ -15256,6 +15302,15 @@ impl DesktopState {
                 default_model_id,
                 models,
                 config_summary: Some(AgentConfigSummary {
+                    auto_compact_window: self
+                        .settings
+                        .new_instance_draft
+                        .claude_compaction
+                        .settings()
+                        .ok()
+                        .flatten(),
+                    idle_compaction: (provider == MultiInstanceProvider::Claude)
+                        .then_some(self.settings.new_instance_draft.claude_compaction.idle),
                     setup_mode: None,
                     server_url: None,
                     command: (!binary_path.is_empty()).then_some(binary_path),
@@ -15294,7 +15349,7 @@ impl DesktopState {
             return;
         }
 
-        let mut cfg = serde_json::Map::new();
+        let mut cfg = compaction;
         cfg.insert("displayName".into(), serde_json::json!(display_name));
         cfg.insert("enabled".into(), serde_json::json!(true));
         if let Some(preset_id) = provider.preset_id() {

@@ -544,6 +544,7 @@ pub(crate) fn get_thread_context_usage_conn(
         });
 
         return Ok(Some(ThreadContextUsage {
+            prompt_cache_expires_at_ms: None,
             context_used_tokens: context_used,
             context_window,
             last_input_tokens: last_input,
@@ -608,6 +609,7 @@ pub(crate) fn get_thread_context_usage_conn(
         );
 
         return Ok(Some(ThreadContextUsage {
+            prompt_cache_expires_at_ms: None,
             context_used_tokens: context_used,
             context_window,
             last_input_tokens: last.input_tokens,

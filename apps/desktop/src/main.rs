@@ -2484,6 +2484,7 @@ fn seed_showcase_thread_context_usage(s: &mut DesktopState, used: u64, window: u
         .apply_event(pigcode_protocol::HostEvent::ThreadContextUsageUpdated {
             thread_id: tid,
             usage: pigcode_protocol::ThreadContextUsage {
+                prompt_cache_expires_at_ms: None,
                 context_used_tokens: used,
                 context_window: Some(window),
                 last_input_tokens: fresh_input,
@@ -2793,6 +2794,24 @@ fn scene_opencode_server_light(s: &mut DesktopState) {
 fn scene_opencode_server_dark(s: &mut DesktopState) {
     scene_opencode_server_light(s);
     s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_claude_setup_light(s: &mut DesktopState) {
+    scene_wizard_step1_select_light(s);
+    s.select_new_instance_provider(crate::state::MultiInstanceProvider::Claude);
+    s.wizard_confirm_agent_type();
+    s.wizard_advance_from_identity();
+    s.settings
+        .new_instance_draft
+        .claude_compaction
+        .window
+        .replace_text("300000");
+}
+fn scene_claude_setup_dark(s: &mut DesktopState) {
+    scene_claude_setup_light(s);
+    s.theme_mode = ThemeMode::Dark;
+    s.settings.new_instance_draft.claude_compaction.idle =
+        pigcode_protocol::domain::ClaudeIdleCompaction::BeforeCacheExpires;
 }
 
 fn scene_agent_references_dark(s: &mut DesktopState) {
@@ -3889,6 +3908,8 @@ fn main() {
         ("opencode-server-light", scene_opencode_server_light),
         ("opencode-server-dark", scene_opencode_server_dark),
         ("agent-full-width-light", scene_agent_full_width_light),
+        ("claude-config-light", scene_claude_setup_light),
+        ("claude-config-dark", scene_claude_setup_dark),
         ("agent-references-dark", scene_agent_references_dark),
         ("agent-projects-light", scene_agent_projects_light),
         ("agent-projects-dark", scene_agent_projects_dark),

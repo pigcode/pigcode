@@ -10,6 +10,7 @@ pub mod attachments;
 pub mod bots;
 pub mod capabilities;
 pub mod checkpoints;
+mod idle_compaction;
 pub mod management;
 pub mod projects;
 pub mod runs;
@@ -1092,6 +1093,7 @@ fn spawn_scheduler_event_bridge(
     };
 
     let _join = handle.spawn(async move {
+        let mut idle = idle_compaction::IdleWindows::default();
         loop {
             let received = tokio::select! {
                 biased;
@@ -1104,9 +1106,11 @@ fn spawn_scheduler_event_bridge(
                     let Some(strong) = inner.upgrade() else {
                         break;
                     };
+                    idle.observe(&strong, &event);
                     strong.emit_host_event(event);
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    idle = idle_compaction::IdleWindows::default();
                     warn!(
                         skipped,
                         "desktop event bridge lagged behind scheduler event bus"

@@ -41,6 +41,49 @@ pub(super) fn save(
     let slot = DefaultAgentSlot::find(&instance_id);
 
     let mut parsed_patch = parse_agent_config_patch(config_map)?;
+    if let Some(window) = parsed_patch.extra_patch.get_mut("autoCompactWindow") {
+        if agent_id != "claude" {
+            return Err(catalog::invalid("此实例不支持 Claude 自动压缩"));
+        }
+        if !window.is_null() {
+            let number = window
+                .as_str()
+                .map(str::trim)
+                .map(str::to_owned)
+                .unwrap_or_else(|| window.to_string());
+            *window = if number.is_empty() {
+                Value::Null
+            } else {
+                let valid = number
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| {
+                        n.to_string() == number
+                            && pigcode_protocol::domain::CLAUDE_COMPACT_RANGE.contains(n)
+                    })
+                    .ok_or_else(|| {
+                        catalog::invalid("自动压缩阈值需为 100000 至 1000000 之间的整数")
+                    })?;
+                serde_json::json!(valid)
+            };
+        }
+    }
+    if let Some(idle) = parsed_patch.extra_patch.get_mut("idleCompaction") {
+        if agent_id != "claude" {
+            return Err(catalog::invalid("此实例不支持 Claude 空闲压缩"));
+        }
+        if idle.as_str() == Some("default") {
+            *idle = Value::Null;
+        }
+        if !idle.is_null()
+            && serde_json::from_value::<pigcode_protocol::domain::ClaudeIdleCompaction>(
+                idle.clone(),
+            )
+            .is_err()
+        {
+            return Err(catalog::invalid("不支持的空闲压缩方式"));
+        }
+    }
     let _lock = inner
         .agent_config_lock
         .lock()

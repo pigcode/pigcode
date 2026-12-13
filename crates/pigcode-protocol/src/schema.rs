@@ -1046,6 +1046,7 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "ThreadContextUsage"
         | "AgentModelSelection"
         | "AgentDefaultsConfig"
+        | "ClaudeIdleCompaction"
         | "AgentFallbackNotice"
         | "AgentConfigSummary"
         | "AgentInstanceOption"

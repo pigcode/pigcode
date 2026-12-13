@@ -1027,6 +1027,7 @@ final class AgentDeleteResult {
 final class AgentDriverInfo {
   const AgentDriverInfo({
     required this.authModes,
+    this.capabilities = const <String>[],
     this.defaultInstanceId,
     required this.driverKind,
     required this.earlyAccess,
@@ -1039,6 +1040,7 @@ final class AgentDriverInfo {
   factory AgentDriverInfo.fromJson(Map<String, Object?> json) {
     return AgentDriverInfo(
       authModes: readJsonList<String>(json, 'authModes', (item) => coerceJsonString(item, 'authModes')),
+      capabilities: readOptionalJsonList<String>(json, 'capabilities', (item) => coerceJsonString(item, 'capabilities')) ?? const <String>[],
       defaultInstanceId: readOptionalJsonString(json, 'defaultInstanceId'),
       driverKind: readJsonString(json, 'driverKind'),
       earlyAccess: readJsonBool(json, 'earlyAccess'),
@@ -1050,6 +1052,7 @@ final class AgentDriverInfo {
   }
 
   final List<String> authModes;
+  final List<String> capabilities;
   final String? defaultInstanceId;
   final String driverKind;
   final bool earlyAccess;
@@ -1060,6 +1063,7 @@ final class AgentDriverInfo {
 
   Map<String, Object?> toJson() => <String, Object?>{
         'authModes': authModes,
+        if (capabilities.isNotEmpty) 'capabilities': capabilities,
         if (defaultInstanceId != null) 'defaultInstanceId': defaultInstanceId,
         'driverKind': driverKind,
         'earlyAccess': earlyAccess,
@@ -1074,6 +1078,7 @@ final class AgentDriverInfo {
       identical(this, other) ||
       (other is AgentDriverInfo &&
           jsonDeepEquals(authModes, other.authModes) &&
+          jsonDeepEquals(capabilities, other.capabilities) &&
           defaultInstanceId == other.defaultInstanceId &&
           driverKind == other.driverKind &&
           earlyAccess == other.earlyAccess &&
@@ -1085,6 +1090,7 @@ final class AgentDriverInfo {
   @override
   int get hashCode => Object.hash(
         jsonDeepHash(authModes),
+        jsonDeepHash(capabilities),
         defaultInstanceId.hashCode,
         driverKind.hashCode,
         earlyAccess.hashCode,
@@ -1095,7 +1101,7 @@ final class AgentDriverInfo {
       );
 
   @override
-  String toString() => 'AgentDriverInfo(authModes: $authModes, defaultInstanceId: $defaultInstanceId, driverKind: $driverKind, earlyAccess: $earlyAccess, enabledByDefault: $enabledByDefault, featured: $featured, label: $label, registryAliases: $registryAliases)';
+  String toString() => 'AgentDriverInfo(authModes: $authModes, capabilities: $capabilities, defaultInstanceId: $defaultInstanceId, driverKind: $driverKind, earlyAccess: $earlyAccess, enabledByDefault: $enabledByDefault, featured: $featured, label: $label, registryAliases: $registryAliases)';
 }
 
 /// Counts only, with no thread contents, names of projects, credentials, or paths.
