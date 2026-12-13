@@ -563,6 +563,24 @@ pub struct ThreadTimeline {
 }
 
 impl ThreadTimeline {
+    /// Clone only the persisted tail. In-progress deltas can be far larger
+    /// than the final answer and do not belong in a disconnected snapshot.
+    pub(crate) fn offline_tail(&self) -> Self {
+        const OFFLINE_EVENTS: usize = 200;
+        let start = self.events.len().saturating_sub(OFFLINE_EVENTS);
+        Self {
+            events: self.events[start..].to_vec(),
+            latest_seq: self.latest_seq,
+            has_more: start > 0 || self.has_more,
+            active_run: self.active_run.clone(),
+            context_usage: self.context_usage.clone(),
+            checkpoints: self.checkpoints.clone(),
+            plan_steps: self.plan_steps.clone(),
+            pending_requests: self.pending_requests.clone(),
+            ..Self::default()
+        }
+    }
+
     /// Applies the initial/catch-up snapshot returned by `thread.subscribe`.
     pub fn apply_subscribe_snapshot(&mut self, res: ThreadSubscribeResult) {
         // A paged tail ends at the host tip. Keep older cached pages only when the
@@ -1695,17 +1713,24 @@ impl ThreadTimeline {
             .collect()
     }
 
-    fn merge_events(&mut self, incoming: Vec<ThreadEvent>) {
+    fn merge_events(&mut self, mut incoming: Vec<ThreadEvent>) {
         let Some(first) = incoming.first() else {
             return;
         };
-        // Initial snapshots and contiguous catch-up pages are already sorted. Keep the
-        // merge fallback for overlapping pages, repeated sequence numbers and backfills.
-        if self.events.last().is_none_or(|last| last.seq < first.seq)
-            && incoming.is_sorted_by(|a, b| a.seq < b.seq)
-        {
-            self.events.extend(incoming);
-            return;
+        // The normal forward and backward pages are sorted and disjoint.
+        // Reserve the last-write-wins merge for overlaps and unordered input.
+        if incoming.is_sorted_by(|a, b| a.seq < b.seq) {
+            if self.events.last().is_none_or(|last| last.seq < first.seq) {
+                self.events.extend(incoming);
+                return;
+            }
+            if let (Some(previous), Some(current)) = (incoming.last(), self.events.first())
+                && previous.seq < current.seq
+            {
+                incoming.append(&mut self.events);
+                self.events = incoming;
+                return;
+            }
         }
         let mut by_seq: BTreeMap<u64, ThreadEvent> =
             self.events.drain(..).map(|e| (e.seq, e)).collect();
@@ -3027,6 +3052,41 @@ mod tests {
             created_at: created_at.into(),
             payload,
         }
+    }
+
+    #[test]
+    fn offline_tail_skips_live_buffers_and_preserves_tail_order_and_paging() {
+        let message = |seq| {
+            mk_event(
+                seq,
+                Some("r"),
+                "2026-12-01T00:00:02Z",
+                ThreadEventPayload::MessageAssistant {
+                    text: seq.to_string(),
+                    parent_tool_use_id: None,
+                },
+            )
+        };
+        let mut timeline = ThreadTimeline {
+            events: (205..=410).map(message).collect(),
+            latest_seq: 410,
+            streaming_text: "unused".repeat(100_000),
+            streaming_reasoning: "unused".into(),
+            streaming_run_id: Some(RunId("current".into())),
+            ..Default::default()
+        };
+        timeline.merge_events((1..=204).map(message).collect());
+        assert!(timeline.events.iter().map(|e| e.seq).eq(1..=410));
+        let cache = timeline.offline_tail();
+        assert!(cache.has_more);
+        assert_eq!(cache.latest_seq, 410);
+        assert!(cache.events.iter().map(|e| e.seq).eq(211..=410));
+        assert!(cache.streaming_text.is_empty() && cache.streaming_reasoning.is_empty());
+        assert!(cache.streaming_run_id.is_none());
+        assert_eq!(timeline.events.len(), 410);
+        assert!(!timeline.streaming_text.is_empty());
+        assert!(cache.offline_tail().has_more);
+        assert!(!ThreadTimeline::default().offline_tail().has_more);
     }
 
     #[test]

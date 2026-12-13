@@ -925,14 +925,7 @@ impl ClientStore {
         let mut timelines = BTreeMap::new();
         for th in &threads {
             if let Some(tl) = self.timelines.get(&th.id.0) {
-                let mut trimmed = tl.clone();
-                // Retain last 200 events per thread to keep offline cache fast and compact.
-                if trimmed.events.len() > 200 {
-                    let drop_n = trimmed.events.len() - 200;
-                    trimmed.events.drain(0..drop_n);
-                    trimmed.has_more = true;
-                }
-                timelines.insert(th.id.0.clone(), trimmed);
+                timelines.insert(th.id.0.clone(), tl.offline_tail());
             }
         }
 
