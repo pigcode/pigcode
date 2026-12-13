@@ -115,7 +115,9 @@ impl CodexTurnNormalizer {
 
     #[must_use]
     pub fn final_usage(&self) -> Option<TurnUsageStats> {
-        self.usage.has_data().then(|| self.usage.clone())
+        self.usage
+            .has_data()
+            .then(|| self.usage.clone().with_split_cache_fallback())
     }
 
     #[must_use]
@@ -787,7 +789,13 @@ impl CodexTurnNormalizer {
         }
 
         if self.usage.has_data() {
-            vec![AgentEvent::ContextUsageUpdated(self.usage.clone())]
+            // Live events include writes in the cached total. Keep the stored
+            // Codex v1 read/write counters separate, even across repeated frames.
+            let mut live = self.usage.clone();
+            live.cached_input_tokens = live
+                .cached_input_tokens
+                .saturating_add(live.cache_creation_tokens);
+            vec![AgentEvent::ContextUsageUpdated(live)]
         } else {
             Vec::new()
         }
@@ -1101,10 +1109,13 @@ mod tests {
                 }
             }),
         );
-        assert!(matches!(
-            evs.as_slice(),
-            [AgentEvent::ContextUsageUpdated(_)]
-        ));
+        let [AgentEvent::ContextUsageUpdated(live)] = evs.as_slice() else {
+            panic!("missing live usage");
+        };
+        assert_eq!(live.input_tokens + live.cached_input_tokens, 50_000);
+        assert_eq!(live.last_cache_read_tokens, Some(25_000));
+        assert_eq!(live.last_cache_creation_tokens, Some(1_000));
+        assert_eq!(live.effective_context_used(), 30_000);
         let usage = norm.final_usage().unwrap();
         assert_eq!(usage.input_tokens, 8000);
         assert_eq!(usage.cached_input_tokens, 40000);
@@ -1140,6 +1151,30 @@ mod tests {
             &json!({"threadId": "th_1", "turn": {"id": "turn_1", "status": "completed"}}),
         );
         assert_eq!(norm.terminal_status(), Some(&CodexTurnStatus::Completed));
+    }
+
+    #[test]
+    fn total_only_usage_preserves_writes_in_live_and_persisted_context() {
+        let mut norm = CodexTurnNormalizer::new("th_1".into(), None);
+        for input in [50_000, 52_000] {
+            let events = norm.handle_notification(
+                "thread/tokenUsage/updated",
+                &json!({
+                    "threadId": "th_1",
+                    "tokenUsage": {
+                        "total": {"inputTokens": input, "cachedInputTokens": 40000, "cacheWriteInputTokens": 2000}
+                    }
+                }),
+            );
+            let [AgentEvent::ContextUsageUpdated(live)] = events.as_slice() else {
+                panic!("missing live usage");
+            };
+            assert_eq!(live.effective_context_used(), input);
+            let persisted = norm.final_usage().unwrap();
+            assert_eq!(persisted.effective_context_used(), input);
+            assert_eq!(persisted.cached_input_tokens, 40_000);
+            assert_eq!(persisted.cache_creation_tokens, 2_000);
+        }
     }
 
     #[test]

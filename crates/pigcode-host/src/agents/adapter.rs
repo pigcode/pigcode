@@ -763,7 +763,8 @@ pub enum AgentEvent {
     },
     /// Ephemeral live context window occupancy & token breakdown observed mid-turn
     /// (e.g. Claude `assistant.message.usage` or ACP `usage_update`), forwarded via
-    /// `HostEvent::ThreadContextUsageUpdated`.
+    /// `HostEvent::ThreadContextUsageUpdated`. This event's `cached_input_tokens`
+    /// includes cache reads and writes. The `last_*` fields remain separate.
     ContextUsageUpdated(TurnUsageStats),
     /// Native context compaction boundary observed (either manual `/compact` or passive
     /// auto-compaction by the underlying Agent).
@@ -824,22 +825,39 @@ impl TurnUsageStats {
             || self.cost_usd.is_some()
     }
 
-    /// Returns the effective current context occupancy in tokens.
-    #[must_use]
-    pub fn effective_context_used(&self) -> u64 {
-        self.context_used_tokens.unwrap_or_else(|| {
-            if self.last_input_tokens.is_some()
+    fn single_request_tokens(&self) -> Option<u64> {
+        self.context_used_tokens.or_else(|| {
+            (self.last_input_tokens.is_some()
                 || self.last_cache_read_tokens.is_some()
-                || self.last_cache_creation_tokens.is_some()
-            {
+                || self.last_cache_creation_tokens.is_some())
+            .then(|| {
                 self.last_input_tokens
                     .unwrap_or(0)
                     .saturating_add(self.last_cache_read_tokens.unwrap_or(0))
                     .saturating_add(self.last_cache_creation_tokens.unwrap_or(0))
-            } else {
-                self.input_tokens.saturating_add(self.cached_input_tokens)
-            }
+            })
         })
+    }
+
+    /// Final v1 records from adapters reporting cache reads and writes
+    /// separately must include writes when only the totals are known.
+    #[must_use]
+    pub(super) fn with_split_cache_fallback(mut self) -> Self {
+        if self.cache_creation_tokens > 0 && self.single_request_tokens().is_none() {
+            self.context_used_tokens = Some(
+                self.input_tokens
+                    .saturating_add(self.cached_input_tokens)
+                    .saturating_add(self.cache_creation_tokens),
+            );
+        }
+        self
+    }
+
+    /// Returns the effective current context occupancy in tokens.
+    #[must_use]
+    pub fn effective_context_used(&self) -> u64 {
+        self.single_request_tokens()
+            .unwrap_or_else(|| self.input_tokens.saturating_add(self.cached_input_tokens))
     }
 }
 
@@ -1294,6 +1312,37 @@ fn semver_numeric_part_count(token: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_cache_fallback_preserves_measured_context_and_saturates_totals() {
+        let mut stats = TurnUsageStats {
+            input_tokens: 4,
+            cached_input_tokens: u64::MAX - 5,
+            cache_creation_tokens: 10,
+            ..Default::default()
+        };
+        assert_eq!(
+            stats
+                .clone()
+                .with_split_cache_fallback()
+                .effective_context_used(),
+            u64::MAX
+        );
+        stats.last_cache_read_tokens = Some(7);
+        stats.last_cache_creation_tokens = Some(3);
+        assert_eq!(
+            stats
+                .clone()
+                .with_split_cache_fallback()
+                .effective_context_used(),
+            10
+        );
+        stats.context_used_tokens = Some(5);
+        assert_eq!(
+            stats.with_split_cache_fallback().effective_context_used(),
+            5
+        );
+    }
 
     #[test]
     fn normalize_cli_version_extracts_clean_semver_and_fallbacks() {

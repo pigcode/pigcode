@@ -312,7 +312,7 @@ impl GrokSession {
                         native_session_id: Some(self.id.clone()),
                         final_text: Some(full),
                         stop_reason: Some("finished".into()),
-                        usage: usage.has_data().then_some(usage),
+                        usage: usage.has_data().then(|| usage.with_split_cache_fallback()),
                         dispose_after_turn: true,
                     });
                 }

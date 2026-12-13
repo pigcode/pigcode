@@ -171,7 +171,7 @@ impl Msp {
                             final_text: (!result.is_empty()).then_some(result),
                             stop_reason: Some("completed".into()),
                             dispose_after_turn: true,
-                            usage: usage.has_data().then_some(usage),
+                            usage: usage.has_data().then(|| usage.with_split_cache_fallback()),
                         }),
                         "cancelled" => Err(AgentError::Interrupted {
                             reason: "Muse Code 已中断".into(),

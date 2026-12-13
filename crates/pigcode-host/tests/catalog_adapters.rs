@@ -830,7 +830,7 @@ function local(id, options){
          yield {type:"tool_call",name:"read",call_id:"t1",status:"completed",result:{}};
          yield {type:"assistant",message:{content:[{type:"text",text:"echo: "+prompt}]}};
        },
-       async wait(){return {status:"finished",result:"echo: "+prompt,usage:{inputTokens:2,outputTokens:3}};}
+       async wait(){return {status:"finished",result:"echo: "+prompt,usage:{inputTokens:2,outputTokens:3,cacheReadTokens:5,cacheWriteTokens:7}};}
     }
   }};
 }
@@ -858,7 +858,9 @@ exports.Cursor={auth:{status:async()=>({status:"logged-out"})},models:{list:asyn
             .await
             .unwrap();
         assert_eq!(result.final_text.as_deref(), Some("echo: ping"));
-        assert_eq!(result.usage.unwrap().output_tokens, 3);
+        let usage = result.usage.unwrap();
+        assert_eq!(usage.output_tokens, 3);
+        assert_eq!(usage.effective_context_used(), 14);
         assert!(
             sink.0
                 .lock()
