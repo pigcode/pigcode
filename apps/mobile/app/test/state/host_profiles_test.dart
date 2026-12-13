@@ -1,12 +1,121 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pigcode_mobile/core/secure_store.dart';
 import 'package:pigcode_mobile/state/providers.dart';
 
 import '../helpers/fake_rpc_transport.dart';
 import '../helpers/test_fixtures.dart';
 
+final class _FailingHostStore implements KeyValueSecureStore {
+  final backing = InMemorySecureStore();
+  String? failWrite;
+  String? failRead;
+
+  @override
+  Future<String?> read(String key) async {
+    if (key == failRead) throw StateError('keychain unavailable');
+    return backing.read(key);
+  }
+
+  @override
+  Future<void> write(String key, String value) async {
+    if (key == failWrite) throw StateError('write interrupted');
+    await backing.write(key, value);
+  }
+
+  @override
+  Future<void> delete(String key) => backing.delete(key);
+}
+
 void main() {
   group('HostProfilesNotifier', () {
+    test('配对、换中继和删除期间写入失败时，保留原主机和中继令牌', () async {
+      final store = _FailingHostStore();
+      final container = ProviderContainer(
+        overrides: [secureStoreProvider.overrideWithValue(store)],
+      );
+      addTearDown(container.dispose);
+      final notifier = container.read(hostProfilesProvider.notifier);
+      final hostKey = await testHostKeyPair(seedByte: 20);
+      final hostId = await hostKey.fingerprintHex();
+      Future<HostProfile> save() => notifier.savePairedHost(
+        hostId: hostId,
+        hostName: '工作站',
+        hostPublicKey: hostKey.publicKeyBase64Url,
+        relayUrl: 'wss://old.example.com/ws/v1/connect',
+        relayToken: 'old-token',
+      );
+      await notifier.initialize();
+      final original = Map.of(store.backing.data);
+      store.failWrite = 'pigcode.mobile.selected_host_id_v1';
+      await expectLater(save(), throwsStateError);
+      expect(store.backing.data, original);
+      expect(container.read(hostProfilesProvider).hosts, isEmpty);
+
+      store.failWrite = null;
+      final saved = await save();
+      final baseline = Map.of(store.backing.data);
+      store.failWrite = 'pigcode.mobile.host_profiles_v1';
+      await expectLater(
+        notifier.updateRelayConfig(
+          hostId: hostId,
+          relayUrl: 'wss://new.example.com/ws/v1/connect',
+          relayToken: 'new-token',
+        ),
+        throwsStateError,
+      );
+      expect(store.backing.data, baseline);
+      await expectLater(notifier.removeHost(hostId), throwsStateError);
+      expect(store.backing.data, baseline);
+      expect(container.read(hostProfilesProvider).selectedHost, saved);
+
+      final restarted = ProviderContainer(
+        overrides: [secureStoreProvider.overrideWithValue(store)],
+      );
+      addTearDown(restarted.dispose);
+      store.failRead = 'pigcode.mobile.relay_token_v1.$hostId';
+      final reload = restarted.read(hostProfilesProvider.notifier);
+      await expectLater(reload.initialize(), throwsStateError);
+      expect(restarted.read(hostProfilesProvider).initialized, isFalse);
+      store.failRead = null;
+      await reload.initialize();
+      expect(
+        restarted.read(hostProfilesProvider).selectedHost?.relayToken,
+        'old-token',
+      );
+    });
+
+    test('并行添加两台主机不相互覆盖，最后选择写入完成后可恢复', () async {
+      final store = InMemorySecureStore();
+      ProviderContainer create() => ProviderContainer(
+        overrides: [secureStoreProvider.overrideWithValue(store)],
+      );
+      final container = create();
+      addTearDown(container.dispose);
+      final notifier = container.read(hostProfilesProvider.notifier);
+      final hosts = [
+        await testHostKeyPair(seedByte: 21),
+        await testHostKeyPair(seedByte: 22),
+      ];
+      final ids = await Future.wait(hosts.map((host) => host.fingerprintHex()));
+      await Future.wait([
+        for (var i = 0; i < hosts.length; i++)
+          notifier.savePairedHost(
+            hostId: ids[i],
+            hostName: '测试主机$i',
+            hostPublicKey: hosts[i].publicKeyBase64Url,
+            relayUrl: 'wss://relay.example.com/ws/v1/connect',
+            relayToken: 'sample-$i',
+          ),
+      ]);
+      final restarted = create();
+      addTearDown(restarted.dispose);
+      await restarted.read(hostProfilesProvider.notifier).initialize();
+      final profiles = restarted.read(hostProfilesProvider);
+      expect(profiles.hosts.map((h) => h.hostId), unorderedEquals(ids));
+      expect(profiles.selectedHostId, ids.last);
+    });
+
     test(
       'persists static X25519 device identity and host relay tokens securely',
       () async {

@@ -220,6 +220,7 @@ final class HostProfilesState {
 /// and per-host relay tokens persisted through [KeyValueSecureStore].
 final class HostProfilesNotifier extends Notifier<HostProfilesState> {
   Future<void>? _initFuture;
+  Future<void> _pendingWrite = Future<void>.value();
   bool _disposed = false;
 
   @override
@@ -269,12 +270,12 @@ final class HostProfilesNotifier extends Notifier<HostProfilesState> {
         hosts: List<HostProfile>.unmodifiable(hosts),
         selectedHostId: selectedHostId,
       );
-    } catch (err) {
+    } catch (_) {
       _initFuture = null;
       if (!_disposed) {
         state = state.copyWith(
           isLoading: false,
-          errorMessage: '读取已配对主机配置失败：$err',
+          errorMessage: '读取已配对主机配置失败，请解锁设备后重试。',
         );
       }
       rethrow;
@@ -300,6 +301,46 @@ final class HostProfilesNotifier extends Notifier<HostProfilesState> {
     return created;
   }
 
+  // Every mutation replaces a shared list. Build it from the latest committed
+  // state, not from the snapshot another async write is still replacing.
+  Future<T> _mutate<T>(Future<T> Function() operation) {
+    final next = _pendingWrite.then((_) async {
+      await initialize();
+      return operation();
+    });
+    // Only the caller of a failed operation receives its error. A subsequent
+    // repair, retry or removal must still be able to run.
+    _pendingWrite = next.then<void>((_) {}, onError: (Object _) {});
+    return next;
+  }
+
+  // The keychain has no multi-key transaction. Keep the prior values in memory
+  // until the token, metadata and optional selection have all been committed.
+  Future<void> _persistProfileChange(Map<String, String?> updates) async {
+    final store = ref.read(secureStoreProvider);
+    final applied = <MapEntry<String, String?>>[];
+    Future<void> put(String key, String? value) =>
+        value == null ? store.delete(key) : store.write(key, value);
+    try {
+      for (final entry in updates.entries) {
+        final previous = await store.read(entry.key);
+        if (previous == entry.value) continue;
+        await put(entry.key, entry.value);
+        applied.add(MapEntry(entry.key, previous));
+      }
+    } catch (_) {
+      for (final entry in applied.reversed) {
+        try {
+          await put(entry.key, entry.value);
+        } catch (_) {
+          // A locked keychain may also reject rollback. Still restore the
+          // remaining keys and surface the original failure to the caller.
+        }
+      }
+      rethrow;
+    }
+  }
+
   /// Persists a newly paired (or re-paired) Host and selects it.
   Future<HostProfile> savePairedHost({
     required HostId hostId,
@@ -311,8 +352,7 @@ final class HostProfilesNotifier extends Notifier<HostProfilesState> {
     List<String> lanAddresses = const <String>[],
     DeviceId? deviceId,
     bool select = true,
-  }) async {
-    await initialize();
+  }) => _mutate(() async {
     final nowIso = ref.read(clockProvider)().toUtc().toIso8601String();
     final profile = HostProfile(
       hostId: hostId,
@@ -327,18 +367,17 @@ final class HostProfilesNotifier extends Notifier<HostProfilesState> {
       revoked: false,
     );
 
-    final store = ref.read(secureStoreProvider);
-    await store.write('$_relayTokenStoragePrefix$hostId', relayToken);
-
     final next = <HostProfile>[
       profile,
       for (final existing in state.hosts)
         if (existing.hostId != hostId) existing,
     ];
-    await _persistMetadata(store, next);
-
     final nextSelected = select ? hostId : (state.selectedHostId ?? hostId);
-    await store.write(_selectedHostStorageKey, nextSelected);
+    await _persistProfileChange({
+      '$_relayTokenStoragePrefix$hostId': relayToken,
+      _hostProfilesStorageKey: _metadata(next),
+      _selectedHostStorageKey: nextSelected,
+    });
 
     if (!_disposed) {
       state = state.copyWith(
@@ -348,7 +387,7 @@ final class HostProfilesNotifier extends Notifier<HostProfilesState> {
       );
     }
     return profile;
-  }
+  });
 
   /// Updates an existing Host's relay configuration and persists the new token.
   Future<HostProfile?> updateRelayConfig({
@@ -358,8 +397,7 @@ final class HostProfilesNotifier extends Notifier<HostProfilesState> {
     String? relayRevision,
     String? hostName,
     List<String>? lanAddresses,
-  }) async {
-    await initialize();
+  }) => _mutate(() async {
     final existing = state.findById(hostId);
     if (existing == null) {
       return null;
@@ -376,12 +414,13 @@ final class HostProfilesNotifier extends Notifier<HostProfilesState> {
       clearRevokedAt: true,
     );
 
-    final store = ref.read(secureStoreProvider);
-    await store.write('$_relayTokenStoragePrefix$hostId', relayToken);
     final next = state.hosts
         .map((host) => host.hostId == hostId ? updated : host)
         .toList(growable: false);
-    await _persistMetadata(store, next);
+    await _persistProfileChange({
+      '$_relayTokenStoragePrefix$hostId': relayToken,
+      _hostProfilesStorageKey: _metadata(next),
+    });
 
     if (!_disposed) {
       state = state.copyWith(
@@ -390,7 +429,7 @@ final class HostProfilesNotifier extends Notifier<HostProfilesState> {
       );
     }
     return updated;
-  }
+  });
 
   /// Updates cached LAN addresses and live metadata learned from `session.welcome`.
   Future<void> updateRuntimeMetadata({
@@ -398,8 +437,7 @@ final class HostProfilesNotifier extends Notifier<HostProfilesState> {
     List<String>? lanAddresses,
     String? hostName,
     DeviceId? deviceId,
-  }) async {
-    await initialize();
+  }) => _mutate(() async {
     final existing = state.findById(hostId);
     if (existing == null) {
       return;
@@ -424,16 +462,15 @@ final class HostProfilesNotifier extends Notifier<HostProfilesState> {
     final next = state.hosts
         .map((host) => host.hostId == hostId ? updated : host)
         .toList(growable: false);
-    await _persistMetadata(store, next);
+    await store.write(_hostProfilesStorageKey, _metadata(next));
 
     if (!_disposed) {
       state = state.copyWith(hosts: List<HostProfile>.unmodifiable(next));
     }
-  }
+  });
 
   /// Marks a paired Host as revoked after receiving `device.revoked` or `DEVICE_REVOKED`.
-  Future<void> markHostRevoked(HostId hostId) async {
-    await initialize();
+  Future<void> markHostRevoked(HostId hostId) => _mutate(() async {
     final existing = state.findById(hostId);
     if (existing == null || existing.revoked) {
       return;
@@ -444,33 +481,27 @@ final class HostProfilesNotifier extends Notifier<HostProfilesState> {
     final next = state.hosts
         .map((host) => host.hostId == hostId ? updated : host)
         .toList(growable: false);
-    await _persistMetadata(store, next);
+    await store.write(_hostProfilesStorageKey, _metadata(next));
 
     if (!_disposed) {
       state = state.copyWith(hosts: List<HostProfile>.unmodifiable(next));
     }
-  }
+  });
 
   /// Permanently removes a Host profile and deletes its stored relay token.
-  Future<void> removeHost(HostId hostId) async {
-    await initialize();
-    final store = ref.read(secureStoreProvider);
-    await store.delete('$_relayTokenStoragePrefix$hostId');
-
+  Future<void> removeHost(HostId hostId) => _mutate(() async {
     final next = state.hosts
         .where((host) => host.hostId != hostId)
         .toList(growable: false);
-    await _persistMetadata(store, next);
-
     HostId? nextSelected = state.selectedHostId;
     if (nextSelected == hostId) {
       nextSelected = next.isNotEmpty ? next.first.hostId : null;
     }
-    if (nextSelected != null) {
-      await store.write(_selectedHostStorageKey, nextSelected);
-    } else {
-      await store.delete(_selectedHostStorageKey);
-    }
+    await _persistProfileChange({
+      _hostProfilesStorageKey: _metadata(next),
+      _selectedHostStorageKey: nextSelected,
+      '$_relayTokenStoragePrefix$hostId': null,
+    });
 
     if (!_disposed) {
       state = state.copyWith(
@@ -479,11 +510,10 @@ final class HostProfilesNotifier extends Notifier<HostProfilesState> {
         clearSelectedHostId: nextSelected == null,
       );
     }
-  }
+  });
 
   /// Selects the active Host ID and persists the choice.
-  Future<void> selectHost(HostId? hostId) async {
-    await initialize();
+  Future<void> selectHost(HostId? hostId) => _mutate(() async {
     if (hostId != null && state.findById(hostId) == null) {
       return;
     }
@@ -499,7 +529,7 @@ final class HostProfilesNotifier extends Notifier<HostProfilesState> {
         clearSelectedHostId: hostId == null,
       );
     }
-  }
+  });
 
   Future<NoiseStaticKeyPair> _loadOrCreateDeviceKeyPair(
     KeyValueSecureStore store,
@@ -545,9 +575,10 @@ final class HostProfilesNotifier extends Notifier<HostProfilesState> {
       if (hostId is! String || hostId.isEmpty) {
         continue;
       }
+      // A temporary keychain error must not turn into a missing host on the
+      // next metadata write. It can be retried by initialize().
+      final token = await store.read('$_relayTokenStoragePrefix$hostId') ?? '';
       try {
-        final token =
-            await store.read('$_relayTokenStoragePrefix$hostId') ?? '';
         result.add(HostProfile.fromMetadataJson(entry, relayToken: token));
       } catch (_) {
         // Ignore malformed legacy/corrupt records.
@@ -556,15 +587,9 @@ final class HostProfilesNotifier extends Notifier<HostProfilesState> {
     return result;
   }
 
-  Future<void> _persistMetadata(
-    KeyValueSecureStore store,
-    List<HostProfile> hosts,
-  ) {
-    final payload = jsonEncode(
-      hosts.map((host) => host.toMetadataJson()).toList(growable: false),
-    );
-    return store.write(_hostProfilesStorageKey, payload);
-  }
+  String _metadata(List<HostProfile> hosts) => jsonEncode(
+    hosts.map((host) => host.toMetadataJson()).toList(growable: false),
+  );
 }
 
 /// Global Riverpod provider for paired Host profiles and device identity.
