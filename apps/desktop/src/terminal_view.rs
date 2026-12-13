@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
+use pigcode_host::terminal::{MAX_TERMINAL_WRITE_BYTES, clamp_terminal_size};
 use pigcode_terminal::{
     PtySession, Rgb, SpecialKey, TerminalEmulator, TerminalRow, TerminalSize, TerminalSnapshot,
     encode_special_key,
@@ -96,6 +97,7 @@ pub struct TerminalViewState {
     pub last_build_us: u64,
     pub cache_hits: usize,
     pub cache_misses: usize,
+    #[cfg(test)]
     pub sent_bytes_log: Vec<Vec<u8>>,
     cached_rows: Vec<CachedGridRow>,
     built_rows: Vec<Rc<GridRow>>,
@@ -131,6 +133,7 @@ impl Default for TerminalViewState {
             last_build_us: 0,
             cache_hits: 0,
             cache_misses: 0,
+            #[cfg(test)]
             sent_bytes_log: Vec::new(),
             cached_rows: Vec::new(),
             built_rows: Vec::new(),
@@ -253,15 +256,30 @@ impl TerminalViewState {
         if bytes.is_empty() {
             return;
         }
-        self.sent_bytes_log.push(bytes.to_vec());
-        if self.sent_bytes_log.len() > 16 {
-            self.sent_bytes_log.remove(0);
+        #[cfg(test)]
+        {
+            self.sent_bytes_log.push(bytes.to_vec());
+            if self.sent_bytes_log.len() > 16 {
+                self.sent_bytes_log.remove(0);
+            }
         }
         if self.remote_id.is_some() {
             if let Some(sender) = &self.remote_tx {
-                let _queued = sender.send(RemoteTerminalInput::Write(
-                    String::from_utf8_lossy(bytes).into_owned(),
-                ));
+                // Chunk after wrapping bracketed pastes so the shell still sees
+                // one paste and each RPC is a complete UTF-8 string.
+                let text = String::from_utf8_lossy(bytes);
+                let mut rest = text.as_ref();
+                while !rest.is_empty() {
+                    let end = rest.floor_char_boundary(MAX_TERMINAL_WRITE_BYTES);
+                    let (chunk, tail) = rest.split_at(end);
+                    if sender
+                        .send(RemoteTerminalInput::Write(chunk.into()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    rest = tail;
+                }
             }
             return;
         }
@@ -402,6 +420,11 @@ impl TerminalViewState {
         let inner_h = (rect[3] - 2.0 * PAD).max(CELL_H * 4.0);
         let cols = (inner_w / cell_w).floor().clamp(16.0, 240.0) as u16;
         let rows = (inner_h / CELL_H).floor().clamp(4.0, 120.0) as u16;
+        let (cols, rows) = if self.remote_id.is_some() {
+            clamp_terminal_size(cols, rows)
+        } else {
+            (cols, rows)
+        };
         let next = TerminalSize { cols, rows };
         if next == self.size {
             return;
@@ -901,4 +924,53 @@ pub fn sample_cjk_ansi_banner() -> String {
         "user@macbook:~/pigcode$ ",
     ]
     .join("\r\n")
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+
+    fn remote() -> (
+        TerminalViewState,
+        tokio::sync::mpsc::UnboundedReceiver<RemoteTerminalInput>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut terminal = TerminalViewState::default();
+        terminal.connect_remote("session".into(), "workspace".into(), terminal.size, tx);
+        (terminal, rx)
+    }
+
+    #[test]
+    fn long_paste_preserves_utf8_and_one_pair_of_bracketed_paste_markers() {
+        let (mut terminal, mut rx) = remote();
+        terminal.on_remote_output(Some("\x1b[?2004h"));
+        let body = format!(
+            "{}🦀\n{}",
+            "a".repeat(MAX_TERMINAL_WRITE_BYTES - 7),
+            "中文".repeat(3000)
+        );
+        terminal.paste(&body);
+        let mut received = String::new();
+        while let Ok(RemoteTerminalInput::Write(chunk)) = rx.try_recv() {
+            assert!(!chunk.is_empty() && chunk.len() <= MAX_TERMINAL_WRITE_BYTES);
+            received.push_str(&chunk);
+        }
+        assert_eq!(received, format!("\x1b[200~{body}\x1b[201~"));
+    }
+
+    #[test]
+    fn remote_grid_and_resize_requests_obey_the_hosts_size_limits() {
+        let (mut terminal, mut rx) = remote();
+        for (width, height) in [(50.0, 44.0), (3000.0, 3000.0)] {
+            terminal.handle_layout([0.0, 0.0, width, height]);
+            let RemoteTerminalInput::Resize(size) = rx.try_recv().unwrap() else {
+                panic!("missing resize");
+            };
+            assert_eq!(size, terminal.size);
+            assert_eq!(
+                (size.cols, size.rows),
+                clamp_terminal_size(size.cols, size.rows)
+            );
+        }
+    }
 }
