@@ -2052,6 +2052,13 @@ fn build_detail_section(
             .summary
             .as_ref()
             .map_or_else(String::new, |s| match state.usage.detail_tab {
+                UsageDetailTab::RecentLogs if state.usage.error.is_some() => {
+                    "刷新失败，保留上次结果".into()
+                }
+                UsageDetailTab::RecentLogs if state.usage.loading && state.usage.page != s.page => {
+                    format!("正在加载第 {} 页…", state.usage.page.saturating_add(1))
+                }
+                UsageDetailTab::RecentLogs if state.usage.loading => "正在更新…".into(),
                 UsageDetailTab::RecentLogs => {
                     format!("共 {} 条", format_int_commas(s.total_log_count))
                 }
@@ -2106,7 +2113,12 @@ fn build_detail_section(
 
 fn build_log_sort_dropdown(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let open = state.usage.open_dropdown == Some(UsageDropdownKind::LogSort);
-    let label = log_sort_label(state.usage.sort_by);
+    let displayed_order = state
+        .usage
+        .query
+        .as_ref()
+        .map_or(state.usage.sort_by, |q| q.sort_by);
+    let label = log_sort_label(displayed_order);
     let mut trigger = instant_interactive(
         row()
             .key("usage-log-sort-dd")
@@ -2152,7 +2164,7 @@ fn build_log_sort_dropdown(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         .into_iter()
         .enumerate()
         {
-            let selected = state.usage.sort_by == opt;
+            let selected = displayed_order == opt;
             menu = menu.child(build_dropdown_item(
                 format!("usage-log-sort-opt-{idx}"),
                 log_sort_label(opt),
@@ -2734,7 +2746,10 @@ fn build_pager_btn(
             .hover(t.hover)
             .press(t.selected)
             .cursor(t.interactive_cursor())
-            .on_press(on_press);
+            .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                on_press(s);
+                tx.scroll_into_view_in("usage-main-scroll", "usage-detail-tabs");
+            });
     }
     btn.child(text(label).font(t.ty_small).color(if enabled {
         t.text_primary

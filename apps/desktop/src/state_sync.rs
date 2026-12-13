@@ -2242,6 +2242,7 @@ impl DesktopState {
                             self.usage.page = summary.page;
                             if let Some(query) = &mut self.usage.query {
                                 query.page = summary.page;
+                                query.sort_by = self.usage.sort_by;
                             }
                             if let Some(ref sel) = self.usage.selected_log_id
                                 && !summary.recent_logs.iter().any(|l| l.id == *sel)
@@ -2252,6 +2253,14 @@ impl DesktopState {
                             self.usage.error = None;
                         }
                         Err(err) => {
+                            // Keep controls aligned with the last page still
+                            // shown. The failed action must be retryable.
+                            if self.usage.summary.is_some()
+                                && let Some(query) = &self.usage.query
+                            {
+                                self.usage.page = query.page;
+                                self.usage.sort_by = query.sort_by;
+                            }
                             self.usage.error = Some(err);
                         }
                     }
@@ -11977,9 +11986,15 @@ impl DesktopState {
             page_size: self.usage.page_size,
             force_sync: false,
         };
-        // Refreshing the same data may keep its last good result. Never
-        // display the previous totals with new filter or time-range labels.
-        if self.usage.query.as_ref() != Some(&params) {
+        // Replacing the table with a placeholder during pagination collapses
+        // the scroll range. Preserve it only while the filters still match.
+        let same_filters = self.usage.query.as_ref().is_some_and(|previous| {
+            let mut comparable = previous.clone();
+            comparable.page = params.page;
+            comparable.sort_by = params.sort_by;
+            comparable == params
+        });
+        if !same_filters || self.usage.summary.is_none() {
             self.usage.summary = None;
             self.usage.query = Some(params.clone());
         }

@@ -321,6 +321,55 @@ fn quota_refresh_is_per_host_even_with_auto_refresh_disabled() {
 }
 
 #[test]
+fn paging_and_sorting_preserve_table_height_and_restore_previous_page_on_failure() {
+    let (mut state, mut rx) = live_dashboard();
+    state.request_usage_summary(false);
+    let (host_id, request_id, query) = receive_request(&mut rx);
+    let mut page = sample_usage_summary(query.range);
+    page.total_log_count = 49;
+    page.page_size = 25;
+    state.apply_bridge_event(BridgeEvent::UsageSummaryLoaded {
+        host_id: host_id.clone(),
+        request_id,
+        result: Ok(page.clone()),
+    });
+    state.set_usage_page(1);
+    let (_, next, sent) = receive_request(&mut rx);
+    assert_eq!(sent.page, 1);
+    assert_eq!(state.usage.summary.as_ref(), Some(&page));
+    assert_eq!(state.usage_total_pages(), 2);
+    state.apply_bridge_event(BridgeEvent::UsageSummaryLoaded {
+        host_id: host_id.clone(),
+        request_id: next,
+        result: Err("offline".into()),
+    });
+    assert_eq!(state.usage.page, 0);
+    assert_eq!(state.usage.summary.as_ref(), Some(&page));
+    state.set_usage_page(1);
+    let (_, retry, _) = receive_request(&mut rx);
+    page.page = 1;
+    state.apply_bridge_event(BridgeEvent::UsageSummaryLoaded {
+        host_id: host_id.clone(),
+        request_id: retry,
+        result: Ok(page.clone()),
+    });
+    state.set_usage_log_sort(UsageLogSortBy::CostDesc);
+    let (_, sort, sent) = receive_request(&mut rx);
+    assert_eq!(sent.page, 0);
+    assert_eq!(state.usage.summary.as_ref(), Some(&page));
+    assert_eq!(state.usage.query.as_ref().unwrap().sort_by, query.sort_by);
+    state.apply_bridge_event(BridgeEvent::UsageSummaryLoaded {
+        host_id,
+        request_id: sort,
+        result: Err("offline".into()),
+    });
+    assert_eq!(state.usage.page, 1);
+    assert_eq!(state.usage.sort_by, query.sort_by);
+    state.set_usage_model_filter(Some("new-model".into()));
+    assert!(state.usage.summary.is_none());
+}
+
+#[test]
 fn errors_can_retain_data_only_for_the_exact_same_filters() {
     let (mut s, mut rx) = live_dashboard();
     s.request_usage_summary(false);
