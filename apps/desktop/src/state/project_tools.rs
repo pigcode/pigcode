@@ -245,7 +245,7 @@ impl DesktopState {
             Location::Workbench => {
                 let seq = self
                     .workbench
-                    .open_new_terminal_tab_with_pty(light, None, None);
+                    .add_terminal_tab(TerminalViewState::default());
                 self.workbench.terminals.get_mut(&seq)
             }
         };
@@ -486,5 +486,29 @@ mod tests {
         });
         rt.frame(0.1);
         assert!(rt.find("remote-files-reconnect").is_some());
+    }
+
+    #[test]
+    fn failing_local_pty_launch_does_not_publish_a_sample_terminal_or_lose_reopen_history() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = DesktopState::default();
+        let seq = state.open_new_workbench_terminal();
+        state.workbench.close_tab(&format!("tab:terminal:{seq}"));
+        let closed = state.workbench.recently_closed.len();
+        let before = state.workbench.tabs.len();
+        state.wake_cb = Some(std::sync::Arc::new(|| {}));
+        state.workbench.files.root = root.path().join("no-such-dir");
+        assert_eq!(state.open_new_workbench_terminal(), 0);
+        assert_eq!(state.workbench.tabs.len(), before);
+        assert!(
+            state
+                .toast_message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("无法打开终端"))
+        );
+        state.reopen_last_closed_workbench_tab();
+        assert_eq!(state.workbench.tabs.len(), before);
+        assert_eq!(state.workbench.recently_closed.len(), closed);
+        assert!(!state.workbench.terminals.contains_key(&seq));
     }
 }

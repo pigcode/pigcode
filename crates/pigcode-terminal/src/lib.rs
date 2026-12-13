@@ -550,13 +550,46 @@ impl TerminalEmulator {
     }
 }
 
+/// A reader keeps its own master descriptor. Dropping the UI's handle alone
+/// will not wake a blocked read. The reader and the tab share a single owner
+/// of the child handle so only one of them can terminate or reap it.
+struct SessionChild(Box<dyn portable_pty::Child + Send + Sync>);
+
+impl Drop for SessionChild {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _termination = self.0.kill();
+            let _status = self.0.wait();
+        }
+    }
+}
+
 /// Live PTY-backed terminal session running its reader on a background OS thread.
 pub struct PtySession {
+    child: Arc<Mutex<Option<SessionChild>>>,
     emulator: Arc<Mutex<TerminalEmulator>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     shell_name: String,
     cwd: Option<PathBuf>,
+}
+
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        let child = self
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(child) = child {
+            // portable-pty allows a shell a grace period on Unix. Never pay
+            // for that wait in the Rune tab-close callback. On spawn failure
+            // the guard is still dropped along with the unstarted closure.
+            let _cleanup = thread::Builder::new()
+                .name("pigcode-pty-close".into())
+                .spawn(move || drop(child));
+        }
+    }
 }
 
 impl PtySession {
@@ -629,10 +662,11 @@ impl PtySession {
             })
             .map_err(|err| TerminalError::OpenPty(err.to_string()))?;
 
-        let _child = pair
+        let child = pair
             .slave
             .spawn_command(cmd)
             .map_err(|err| TerminalError::Spawn(err.to_string()))?;
+        let child = Arc::new(Mutex::new(Some(SessionChild(child))));
         drop(pair.slave);
 
         let mut reader = pair
@@ -650,6 +684,7 @@ impl PtySession {
             Arc::clone(&writer),
         )));
         let reader_emu = Arc::clone(&emulator);
+        let reader_child = Arc::clone(&child);
 
         thread::Builder::new()
             .name("pigcode-pty-reader".into())
@@ -666,6 +701,7 @@ impl PtySession {
                                 wake();
                             }
                         }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
                 }
@@ -675,10 +711,18 @@ impl PtySession {
                 if let Some(wake) = &on_output {
                     wake();
                 }
+                // EOF may arrive while the user keeps the exited tab open.
+                // Take the handle out of the lock before waiting for the shell.
+                let finished = reader_child
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                drop(finished);
             })
             .map_err(TerminalError::Io)?;
 
         Ok(Self {
+            child,
             emulator,
             master: Mutex::new(pair.master),
             writer,
@@ -767,6 +811,31 @@ impl PtySession {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    #[cfg(unix)]
+    fn closing_a_tab_releases_a_quiet_pty_before_its_command_finishes() {
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg("printf 'ready\\n'; exec sleep 10");
+        let pty = PtySession::spawn_command(cmd, TerminalSize { cols: 40, rows: 8 }).unwrap();
+        let reader = Arc::downgrade(&pty.emulator);
+        let start = Instant::now();
+        while pty.snapshot().bytes_processed == 0 && start.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(pty.snapshot().bytes_processed > 0 && !pty.snapshot().exited);
+        drop(pty);
+        let until = Instant::now() + Duration::from_secs(2);
+        while reader.strong_count() != 0 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            reader.strong_count(),
+            0,
+            "the PTY reader must not keep the shell alive after its tab is closed"
+        );
+    }
 
     #[test]
     fn emulator_tracks_cjk_wide_cells_and_ansi_colors() {

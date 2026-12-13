@@ -2113,19 +2113,10 @@ impl WorkbenchState {
         });
     }
 
-    pub fn open_new_terminal_tab_with_pty(
-        &mut self,
-        light_theme: bool,
-        cwd: Option<&Path>,
-        wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> usize {
+    /// Publish a terminal only after its backend is ready.
+    pub(crate) fn add_terminal_tab(&mut self, term: TerminalViewState) -> usize {
         let seq = self.next_terminal_seq;
         self.next_terminal_seq += 1;
-        let mut term = TerminalViewState::default();
-        term.set_light_theme(light_theme);
-        if let Some(cb) = wake_cb {
-            drop(term.attach_live_pty(cwd, cb));
-        }
         self.terminals.insert(seq, term);
         let id = format!("tab:terminal:{seq}");
         self.open_or_replace_new_tab(WorkbenchTab {
@@ -2182,25 +2173,6 @@ impl WorkbenchState {
             } else {
                 self.browser_pane.handle_focus_change(false);
             }
-        }
-    }
-
-    pub fn reopen_last_closed_with_pty(
-        &mut self,
-        light_theme: bool,
-        cwd: Option<&Path>,
-        wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) {
-        if let Some(tab) = self.recently_closed.pop() {
-            if let WorkbenchTabKind::Terminal(seq) = tab.kind {
-                let mut term = TerminalViewState::default();
-                term.set_light_theme(light_theme);
-                if let Some(cb) = wake_cb {
-                    drop(term.attach_live_pty(cwd, cb));
-                }
-                self.terminals.insert(seq, term);
-            }
-            self.open_or_replace_new_tab(tab);
         }
     }
 
@@ -8350,7 +8322,6 @@ impl DesktopState {
         term.cwd_name = self.workbench.files.root_name.clone();
         term.launch_directory = (!cwd.as_os_str().is_empty()).then(|| cwd.clone());
         if let Some(cb) = self.wake_cb.clone()
-            && cwd.is_dir()
             && let Err(err) = term.attach_live_pty(Some(&cwd), cb)
         {
             self.show_toast(format!("无法打开终端：{err}"));
@@ -8452,9 +8423,7 @@ impl DesktopState {
                 return;
             }
         }
-        self.terminal_drawer_open = true;
         if self.live_mode
-            && cwd.is_dir()
             && let Some(wake) = self.wake_cb.clone()
             && let Some(term) = self.active_bottom_terminal_mut()
             && matches!(
@@ -8463,8 +8432,11 @@ impl DesktopState {
             )
             && let Err(err) = term.attach_live_pty(Some(&cwd), wake)
         {
+            self.terminal_drawer_open = false;
             self.show_toast(format!("无法打开终端：{err}"));
+            return;
         }
+        self.terminal_drawer_open = true;
     }
 
     pub fn toggle_workbench(&mut self) {
@@ -8671,7 +8643,6 @@ impl DesktopState {
         {
             return 0;
         }
-        let light = self.theme_mode != ThemeMode::Dark;
         let cwd = if self.nav == PrimaryNav::Bots {
             self.open_bot_workbench();
             if self.is_active_bot_thread_archived() {
@@ -8712,9 +8683,22 @@ impl DesktopState {
         } else {
             self.workbench.files.root.clone()
         };
-        let wake = self.wake_cb.clone();
-        self.current_workbench_mut()
-            .open_new_terminal_tab_with_pty(light, Some(&cwd), wake)
+        let Some(term) = self.start_workbench_shell(&cwd) else {
+            return 0;
+        };
+        self.current_workbench_mut().add_terminal_tab(term)
+    }
+
+    fn start_workbench_shell(&mut self, cwd: &Path) -> Option<TerminalViewState> {
+        let mut term = TerminalViewState::default();
+        term.set_light_theme(self.theme_mode != ThemeMode::Dark);
+        if let Some(wake) = self.wake_cb.clone()
+            && let Err(error) = term.attach_live_pty(Some(cwd), wake)
+        {
+            self.show_toast(format!("无法打开终端：{error}"));
+            return None;
+        }
+        Some(term)
     }
 
     pub fn reopen_last_closed_workbench_tab(&mut self) {
@@ -8737,22 +8721,26 @@ impl DesktopState {
         if !self.prepare_home_tool_workspace() {
             return;
         }
-        if self
-            .workbench
-            .recently_closed
-            .last()
-            .is_some_and(|tab| matches!(tab.kind, WorkbenchTabKind::Terminal(_)))
-            && self.remote_workspace_active()
-        {
-            self.workbench.recently_closed.pop();
-            self.request_project_terminal(project_tools::Location::Workbench);
+        let Some(last) = self.workbench.recently_closed.last().cloned() else {
             return;
+        };
+        if let WorkbenchTabKind::Terminal(seq) = last.kind {
+            if self.remote_workspace_active() {
+                self.workbench.recently_closed.pop();
+                self.request_project_terminal(project_tools::Location::Workbench);
+                return;
+            }
+            if !self.local_terminal_ready() {
+                return;
+            }
+            let cwd = self.workbench.files.root.clone();
+            let Some(term) = self.start_workbench_shell(&cwd) else {
+                return;
+            };
+            self.workbench.terminals.insert(seq, term);
         }
-        let light = self.theme_mode != ThemeMode::Dark;
-        let cwd = self.workbench.files.root.clone();
-        let wake = self.wake_cb.clone();
-        self.workbench
-            .reopen_last_closed_with_pty(light, Some(&cwd), wake);
+        self.workbench.recently_closed.pop();
+        self.workbench.open_or_replace_new_tab(last);
     }
 
     fn unfocus_all_terminals(&mut self) {

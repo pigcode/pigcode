@@ -569,18 +569,18 @@ impl DesktopState {
                     })
                     .or_else(|| self.bot_workbenches.get_mut(&(host_id, bot_id, thread_id)));
                 if let Some(pane) = pane {
-                    let seq = pane.panel.open_new_terminal_tab_with_pty(light, None, None);
-                    if let Some(view) = pane.panel.terminals.get_mut(&seq) {
-                        view.connect_remote(
-                            terminal.session_id,
-                            terminal.cwd_label,
-                            pigcode_terminal::TerminalSize {
-                                cols: terminal.cols,
-                                rows: terminal.rows,
-                            },
-                            sender,
-                        );
-                    }
+                    let mut view = crate::terminal_view::TerminalViewState::default();
+                    view.set_light_theme(light);
+                    view.connect_remote(
+                        terminal.session_id,
+                        terminal.cwd_label,
+                        pigcode_terminal::TerminalSize {
+                            cols: terminal.cols,
+                            rows: terminal.rows,
+                        },
+                        sender,
+                    );
+                    pane.panel.add_terminal_tab(view);
                 }
             }
             BridgeEvent::BotTaskCreated {

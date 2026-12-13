@@ -177,6 +177,9 @@ impl TerminalViewState {
         cwd: Option<&Path>,
         on_output: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<(), String> {
+        if cwd.is_some_and(|dir| !dir.is_dir()) {
+            return Err("工作目录不存在或不可用".into());
+        }
         let pty = PtySession::spawn_shell_in_dir_with_wake(self.size, cwd, Some(on_output))
             .map_err(|err| err.to_string())?;
         self.shell_name = pty.shell_name().to_owned();
