@@ -19,8 +19,8 @@ use rune_kit::{Placement, Switch, TextInput, popover, scrim};
 
 use crate::host_bridge::format_relative_timestamp;
 use crate::state::{
-    DesktopState, SettingsSection, UsageAggSortBy, UsageChartMetric, UsageDateField,
-    UsageDetailTab, UsageDropdownKind, UsageTopTab,
+    DesktopState, UsageAggSortBy, UsageChartMetric, UsageDateField, UsageDetailTab,
+    UsageDropdownKind, UsageTopTab,
 };
 use crate::ui::icons;
 use crate::ui::settings::{instant_interactive, quiet_badge};
@@ -4562,7 +4562,7 @@ fn build_quota_unavailable_card(inst: &AgentInstanceOption, t: &PigcodeTheme) ->
             .hover(t.hover)
             .press(t.selected)
             .cursor(t.interactive_cursor())
-            .on_press(|s: &mut DesktopState| s.open_settings(SettingsSection::Agents)),
+            .on_press(|s: &mut DesktopState| s.open_agent_settings_on(&s.usage_host_id().0)),
     )
     .child(text("Agent 设置").font(t.ty_small).color(t.text_primary))
     .child(icon(&icons::CHEVRON_RIGHT, 11.5).color(t.text_muted));

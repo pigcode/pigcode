@@ -139,11 +139,7 @@ pub fn filtered_entries(state: &DesktopState) -> Vec<PaletteEntry> {
             (
                 "打开改动（Diff）标签页",
                 "在右侧工作台查看当前工作区的统一 / 分栏差异",
-                if cfg!(target_os = "macos") {
-                    "⇧⌘R"
-                } else {
-                    "Ctrl Shift R"
-                },
+                "",
                 &icons::DIFF_PM,
                 PaletteAction::OpenDiff,
             ),
@@ -460,7 +456,8 @@ fn result_list(entries: Vec<PaletteEntry>, selected: usize, t: &PigcodeTheme) ->
         .clip_soft(0.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
-        });
+        })
+        .scroll_edge_fade(8.0);
     if entries.is_empty() {
         return list.child(
             col()

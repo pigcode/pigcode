@@ -7542,6 +7542,15 @@ impl DesktopState {
         (self.content_width - left_used - MAIN_MIN_W - 1.0).max(WORKBENCH_MIN_W)
     }
 
+    /// Persisted widths can come from a larger window. Constrain the very
+    /// first layout too, even when content_width already equals the viewport.
+    #[must_use]
+    pub fn workbench_split_width(&self) -> f32 {
+        self.current_workbench()
+            .width
+            .clamp(WORKBENCH_MIN_W, self.workbench_split_max())
+    }
+
     pub fn workbench_uses_overlay(&self) -> bool {
         self.show_workbench()
             && !self.current_workbench().maximized

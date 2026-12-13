@@ -448,3 +448,14 @@ fn settings_host_switch_keeps_same_host_drafts_and_resets_secrets_on_fallback() 
     assert!(s.settings.relay_token_edit.text.is_empty());
     assert!(s.settings.share_name_edit.text.is_empty());
 }
+
+#[test]
+fn lan_status_never_offers_bind_wildcards_as_destinations() {
+    for address in ["ws://0.0.0.0:39871/ws", "ws://[::]:39871/ws"] {
+        assert_eq!(lan_listener_label(address), "局域网监听已开启 · 端口 39871");
+    }
+    assert_eq!(
+        lan_listener_label("ws://[::1]:5555/ws"),
+        "仅监听本机 · 端口 5555"
+    );
+}

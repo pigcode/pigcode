@@ -39,6 +39,8 @@ use crate::workspace_fs::{
     is_code_path, is_image_path, is_text_doc_path,
 };
 
+// Leave room for a file name and a usable source or table pane. Below
+// this width selecting a file replaces the directory until it is reopened.
 const FILES_SPLIT_BREAKPOINT: f32 = 390.0;
 
 #[must_use]
@@ -1730,10 +1732,16 @@ fn build_csv_viewer(path: &str, file: &LoadedFile, t: &PigcodeTheme) -> El {
                 },
             )
     } else {
-        let mut widths = vec![84.0f32; col_count];
+        let mut widths = vec![56.0f32; col_count];
         for cells in file.csv_rows.iter().take(60) {
             for (width, cell) in widths.iter_mut().zip(cells) {
-                let estimate = cell.chars().take(32).count() as f32 * 8.2 + 24.0;
+                let estimate = cell
+                    .chars()
+                    .take(32)
+                    .map(|ch| if ch.is_ascii() { 0.62 } else { 1.0 })
+                    .sum::<f32>()
+                    * t.ty_cv_ui.size
+                    + 24.0;
                 *width = width.max(estimate.min(260.0));
             }
         }
@@ -1770,7 +1778,7 @@ fn build_csv_viewer(path: &str, file: &LoadedFile, t: &PigcodeTheme) -> El {
             )
     };
 
-    let mut inner = col().px(16.0).py(12.0).gap(10.0).child(table);
+    let mut inner = col().px(10.0).py(10.0).gap(10.0).child(table);
     if file.csv_total_rows > file.csv_rows.len() {
         inner = inner.child(
             text(format!(

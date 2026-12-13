@@ -6297,7 +6297,18 @@ impl DesktopState {
                 true
             }
             Err(err) => {
-                self.show_toast(err);
+                // The active editor keeps the full conflict message visible.
+                // A background tab still needs a notification.
+                if self.active_workbench_file_path().as_deref() != Some(rel_path)
+                    || !self
+                        .current_workbench()
+                        .files
+                        .drafts
+                        .get(rel_path)
+                        .is_some_and(|draft| draft.save_error.is_some())
+                {
+                    self.show_toast(err);
+                }
                 false
             }
         }
@@ -7771,6 +7782,14 @@ impl DesktopState {
             self.settings.agent_detail = AgentDetailDraft::default();
             self.settings.pending_confirm_delete_agent_id = None;
         }
+    }
+
+    /// A model picker's target can differ from the last host visited in settings.
+    pub(crate) fn open_agent_settings_on(&mut self, host_id: &str) {
+        if let Some(host) = self.host_meta(host_id).cloned() {
+            self.select_settings_host(host.id, host.name);
+        }
+        self.open_settings(SettingsSection::Agents);
     }
 
     pub fn select_settings_host(&mut self, host_id: String, host_name: String) {

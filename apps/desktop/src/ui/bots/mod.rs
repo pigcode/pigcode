@@ -20,9 +20,7 @@ use rune::{Color, El, ScrollSpec, col, el, hairline, icon, row, text};
 use rune_kit::{Switch, TextArea, TextInput, scrim};
 
 use crate::bots_types::BotCreateAgentStatus;
-use crate::state::{
-    BOT_AVATAR_COLORS, BotPolicyConfirmKind, DesktopState, PrimaryNav, SettingsSection,
-};
+use crate::state::{BOT_AVATAR_COLORS, BotPolicyConfirmKind, DesktopState, PrimaryNav};
 use crate::ui::icons;
 use crate::ui::settings::{instant_interactive, pill_primary_btn, pill_secondary_btn};
 use crate::ui::theme::{PigcodeTheme, hex_rgb, parse_hex_rgb};
@@ -638,8 +636,9 @@ fn build_create_bot_page(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
                     false,
                     t,
                     |s| {
+                        let host_id = s.bot_create_target_host();
                         s.close_all_bot_popovers();
-                        s.open_settings(SettingsSection::Agents);
+                        s.open_agent_settings_on(&host_id.0);
                     },
                 )),
         );

@@ -10,7 +10,7 @@ use pigcode_protocol::{AgentInstanceOption, BotBackupModel, BotSummary, HostId, 
 use rune::{Color, El, Icon, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Placement, TextInput, popover, scrim};
 
-use crate::state::{DesktopState, HomeSchedulePopover, SettingsSection};
+use crate::state::{DesktopState, HomeSchedulePopover};
 use crate::state_sync::{effort_short_label, permission_mode_label};
 use crate::ui::icons;
 use crate::ui::settings::instant_interactive;
@@ -449,12 +449,16 @@ pub fn build_composer_agent_selector(
     let (perm_icon, perm_color) = permission_icon_and_color(state.selected_permission_mode, t);
     let open = state.agent_picker_open;
 
+    let compact = super::transcript::effective_transcript_stage_width(state) < 460.0;
     let mut chip = model_chip(
         "composer-agent-chip",
         format!("切换 Agent 与模型：{}", state.selected_agent_label),
         open,
         t,
     )
+    .shrink()
+    .min_w(68.0)
+    .help(state.selected_agent_label.clone())
     .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
         let next = !s.agent_picker_open;
         s.agent_picker_open = next;
@@ -499,10 +503,12 @@ pub fn build_composer_agent_selector(
             .font(t.ty_caption)
             .color(t.text_primary)
             .truncate()
+            .min_w(0.0)
+            .shrink()
             .max_w(164.0),
     );
 
-    if let Some(eff) = state.effective_selected_effort() {
+    if !compact && let Some(eff) = state.effective_selected_effort() {
         let fallback_label = state
             .selected_composer_model()
             .and_then(|m| {
@@ -518,7 +524,7 @@ pub fn build_composer_agent_selector(
                 .color(t.text_muted),
         );
     }
-    if state.selected_plan_mode {
+    if state.selected_plan_mode && !compact {
         chip = chip.child(text("Plan").font(t.ty_small).color(t.text_secondary));
     }
 
@@ -769,8 +775,9 @@ pub(super) fn mount_model_picker(
                         .hover(t.hover)
                         .press(t.selected)
                         .on_press(move |s: &mut DesktopState| {
+                            let host = target.host_id(s);
                             target.close(s);
-                            s.open_settings(SettingsSection::Agents);
+                            s.open_agent_settings_on(&host);
                         })
                         .child(
                             text("打开 Agent 设置…")
@@ -2149,7 +2156,7 @@ fn mount_schedule_model_picker_popover(
                         .press(t.selected)
                         .on_press(|s: &mut DesktopState| {
                             s.home_schedules.open_popover = None;
-                            s.open_settings(SettingsSection::Agents);
+                            s.open_agent_settings_on(&s.home_schedule_active_host_id());
                         })
                         .child(
                             text("打开 Agent 设置…")

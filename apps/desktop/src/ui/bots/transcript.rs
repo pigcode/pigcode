@@ -16,7 +16,7 @@ use pigcode_protocol::{BotSummary, HostId, NoticeLevel, ThreadId};
 use rune::{Color, El, ScrollSpec, col, el, hairline, icon, row, text};
 use rune_kit::{Placement, popover, scrim};
 
-use crate::state::{BOT_REACTION_EMOJIS, BotDrawerPage, DesktopState, SettingsSection};
+use crate::state::{BOT_REACTION_EMOJIS, BotDrawerPage, DesktopState};
 use crate::ui::icons;
 use crate::ui::settings::instant_interactive;
 use crate::ui::theme::{PigcodeTheme, hex_rgb, parse_hex_rgb};
@@ -1793,6 +1793,7 @@ fn build_bot_turn_error_card(
     }
 
     if let Some(nav) = nav_action {
+        let host_id = bot.host_id.clone();
         let (btn_label, btn_key_suffix) = match nav {
             BotErrorNavAction::OpenAgentSettings => ("前往 Agent 设置", "agent-settings"),
             BotErrorNavAction::OpenBotSettings => ("打开 Bot 设置", "bot-settings"),
@@ -1811,7 +1812,7 @@ fn build_bot_turn_error_card(
                 .press(t.selected)
                 .on_press(move |s: &mut DesktopState| match nav {
                     BotErrorNavAction::OpenAgentSettings => {
-                        s.open_settings(SettingsSection::Agents);
+                        s.open_agent_settings_on(&host_id.0);
                     }
                     BotErrorNavAction::OpenBotSettings => {
                         s.open_bot_drawer_page(BotDrawerPage::Root);

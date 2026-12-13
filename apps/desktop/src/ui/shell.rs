@@ -434,7 +434,7 @@ pub fn build_icon_rail(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         t,
         layer,
         PrimaryNav::Bots,
-        "Bots",
+        "助手",
         &icons::BOT,
         bots_badge,
         expanded,

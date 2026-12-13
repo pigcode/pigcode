@@ -132,6 +132,14 @@ pub fn build_home_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
 }
 
 fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
+    let available_h = state.main_col_height
+        - 36.0
+        - if state.terminal_drawer_open {
+            (state.main_col_height * state.terminal_drawer_frac).max(96.0) + 1.0
+        } else {
+            0.0
+        };
+    let compact = available_h < 360.0;
     let logo = el()
         .key("new-thread-logo")
         .size(32.0, 32.0)
@@ -338,7 +346,17 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     let editor = TextArea::new(&state.composer.edit)
         .plain()
         .label("新会话输入框")
-        .placeholder("想做什么？输入 @ 引用文件，/ 触发命令或技能，$ / ¥ 调用 Skill 与 MCP")
+        .placeholder(if start::setup_needed(state) {
+            if state.projects.is_empty() {
+                "先写下任务，添加项目后即可继续"
+            } else {
+                "先写下任务，选择项目后即可继续"
+            }
+        } else if state.main_col_width < 410.0 || t.ty_ui.size > 16.0 {
+            "输入任务，@ 文件，/ 命令，$ 技能"
+        } else {
+            "输入任务，@ 引用文件，/ 命令，$ 技能与 MCP"
+        })
         .auto_grow(2, 6)
         .width(None)
         .pill_style(composer_pill_style(t))
@@ -401,45 +419,7 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         outer_frame = outer_frame.max_w(680.0);
     }
 
-    let mut quick_pills = row()
-        .key("new-thread-quick-pills")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .justify_center()
-        .center_y()
-        .flex_wrap()
-        .child(quick_capsule(
-            "pill-intro",
-            &icons::BOT,
-            "介绍项目",
-            "帮我梳理一下这个仓库的模块结构与核心入口",
-            t,
-        ))
-        .child(quick_capsule(
-            "pill-fix",
-            &icons::REFRESH,
-            "修复问题",
-            "帮我排查当前分支里最可能出问题的边界条件",
-            t,
-        ))
-        .child(quick_capsule(
-            "pill-test",
-            &icons::SLIDERS,
-            "补测试",
-            "为核心状态机补充单元与回归测试",
-            t,
-        ))
-        .child(quick_capsule(
-            "pill-review",
-            &icons::CHECK,
-            "检查改动",
-            "检查当前工作区改动是否符合规范与测试要求",
-            t,
-        ));
-    if !state.appearance.full_width_page {
-        quick_pills = quick_pills.max_w(680.0);
-    }
+    let quick_pills = start::shortcuts(state, t);
 
     let top_bar = row()
         .key("new-thread-header")
@@ -454,14 +434,17 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     let mut stage = col()
         .key("new-thread-stage")
         .w_full()
-        .grow(1.0)
-        .shrink()
         .min_w(0.0)
-        .min_h(0.0)
-        .px(24.0)
+        .min_h(available_h.max(0.0))
+        .px(if state.main_col_width < 420.0 {
+            16.0
+        } else {
+            24.0
+        })
+        .py(12.0)
         .justify_center()
         .items_center()
-        .gap(16.0);
+        .gap(if compact { 10.0 } else { 16.0 });
 
     if let Some(err) = &state.local_host_error {
         stage = stage.child(
@@ -485,15 +468,17 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         );
     }
 
-    stage = stage.child(logo).child(greeting);
-    if state.live_mode && !has_project && state.local_host_error.is_none() {
-        stage = stage.child(
-            text("请先添加或选择一个项目文件夹开始对话")
-                .font(t.ty_caption)
-                .color(t.text_muted),
-        );
+    if !compact {
+        stage = stage.child(logo);
     }
-    stage = stage.child(el().h(6.0));
+    if available_h > 300.0 {
+        stage = stage.child(greeting);
+    }
+    if let Some(hint) = start::agent_hint(state, t) {
+        stage = stage.child(hint);
+    } else if !compact {
+        stage = stage.child(el().h(6.0));
+    }
     if let Some(mut fallback_banner) = build_draft_fallback_banner(state, t) {
         if !state.appearance.full_width_page {
             fallback_banner = fallback_banner.max_w(680.0);
@@ -523,7 +508,19 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         .min_h(0.0)
         .clip_rounded(0.0)
         .child(top_bar)
-        .child(stage)
+        .child(
+            col()
+                .key("new-thread-scroll")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(stage),
+        )
 }
 
 /// Center panel layout controls matching legacy Electron `PanelLayoutControls(maximizable = false)`:
@@ -6072,7 +6069,10 @@ fn build_agent_and_send_cluster(state: &DesktopState, t: &PigcodeTheme, layer: &
                     .hover(t.hover)
                     .press(t.selected)
                     .on_press_tx(|s: &mut DesktopState, tx| s.submit_composer_live_tx(tx))
-                    .child(icon(&icons::ARROW_UP, 11.0).color(t.text_primary))
+                    .children(
+                        (super::transcript::effective_transcript_stage_width(state) >= 460.0)
+                            .then(|| icon(&icons::ARROW_UP, 11.0).color(t.text_primary)),
+                    )
                     .child(text(pill_label).font(t.ty_caption).color(t.text_primary)),
             );
             row()
@@ -6110,7 +6110,12 @@ fn build_agent_and_send_cluster(state: &DesktopState, t: &PigcodeTheme, layer: &
             .child(icon(&icons::ARROW_UP, 13.0).color(t.text_muted))
     };
 
-    let mut cluster = row().gap(5.0).center_y().child(agent_selector);
+    let mut cluster = row()
+        .shrink()
+        .min_w(0.0)
+        .gap(5.0)
+        .center_y()
+        .child(agent_selector);
     if let Some(chip) = context_chip {
         cluster = cluster.child(chip);
     }
@@ -6270,8 +6275,12 @@ fn build_composer_context_indicator(
             s.branch_picker_open = false;
             s.thread_details_popover_open = false;
         })
-        .child(ring)
-        .child(text(chip_label).font(t.ty_cv_mono_sm).color(accent_color));
+        .child(ring);
+    if super::transcript::effective_transcript_stage_width(state) < 460.0 {
+        chip = chip.help(format!("上下文 · {chip_label}"));
+    } else {
+        chip = chip.child(text(chip_label).font(t.ty_cv_mono_sm).color(accent_color));
+    }
     if !open {
         chip = chip.hover(t.hover).press(t.selected);
     }
@@ -7767,34 +7776,7 @@ fn quiet_trigger(
     trigger
 }
 
-fn quick_capsule(
-    key: &'static str,
-    glyph: &'static Icon,
-    label: &'static str,
-    prompt: &'static str,
-    t: &PigcodeTheme,
-) -> El {
-    row()
-        .key(key)
-        .role("button")
-        .h(28.0)
-        .px(12.0)
-        .gap(6.0)
-        .center_y()
-        .radius(14.0)
-        .fill(t.content_bg)
-        .border(0.5, t.control_border)
-        .hover(t.hover)
-        .press(t.selected)
-        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
-            s.composer.edit.replace_text(prompt);
-            s.composer.edit.set_caret(s.composer.edit.text.len());
-            s.composer.edit.focused = true;
-            tx.focus("composer_input", false);
-        })
-        .child(icon(glyph, 13.0).color(t.text_secondary))
-        .child(text(label).font(t.ty_caption).color(t.text_body))
-}
+mod start;
 
 #[cfg(test)]
 mod approval_layout_tests {

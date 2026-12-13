@@ -68,6 +68,27 @@ fn scene_new_thread(s: &mut DesktopState) {
     s.workbench.open = false;
 }
 
+fn scene_home_first_use_light(s: &mut DesktopState) {
+    *s = DesktopState::new_live();
+    s.theme_mode = ThemeMode::Light;
+    s.selected_host_id = "local".into();
+    s.local_host_id = Some(pigcode_protocol::HostId("local".into()));
+    s.selected_host_name = "我的电脑".into();
+    s.hosts.push(state::HostUiMeta {
+        id: "local".into(),
+        name: "我的电脑".into(),
+        is_local: true,
+        online: true,
+        channel_label: "本机".into(),
+        dot: ui::theme::HostDotColor::Blue,
+    });
+}
+
+fn scene_home_first_use_dark(s: &mut DesktopState) {
+    scene_home_first_use_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
 fn scene_new_thread_narrow(s: &mut DesktopState) {
     s.home_view = HomeView::NewThread;
     s.sidebar_open = true;
@@ -4038,6 +4059,8 @@ fn main() {
             "settings-subagents-model-picker-dark",
             scene_settings_subagents_model_picker_dark,
         ),
+        ("home-first-use-light", scene_home_first_use_light),
+        ("home-first-use-dark", scene_home_first_use_dark),
     ];
     spec.poll = Some(|s: &mut DesktopState, now, tx| {
         s.workbench.browser_pane.set_scale_factor(tx.scale());

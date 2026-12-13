@@ -103,7 +103,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     let sidebar_divider = build_vertical_divider(SplitterId::Sidebar, show_sidebar, state, &t);
 
     let show_workbench = state.show_workbench();
-    let workbench_width = state.current_workbench().width;
+    let workbench_width = state.workbench_split_width();
     let maximized = show_workbench && state.current_workbench().maximized;
     let compact_workbench = state.workbench_uses_overlay();
     let compact_bot_workbench = compact_workbench && state.nav == PrimaryNav::Bots;
@@ -277,7 +277,9 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
             if rect[2] > 320.0 {
                 let changed = (s.content_width - rect[2]).abs() > 0.5;
                 s.content_width = rect[2];
-                if changed {
+                if changed
+                    || (s.show_workbench() && s.current_workbench().width > s.workbench_split_max())
+                {
                     s.clamp_panes_to_content_width();
                 }
             }

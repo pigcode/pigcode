@@ -3125,7 +3125,7 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         state
             .local_lan_addr
             .as_deref()
-            .map(|a| format!("局域网 {a}"))
+            .map(lan_listener_label)
             .unwrap_or_else(|| "未开启局域网监听".into())
     } else {
         format!("远程主机 · {host_name}")
@@ -3598,6 +3598,29 @@ fn format_apns_environments(envs: &[RelayApnsEnvironment]) -> String {
     labels.join(" / ")
 }
 
+/// The transport reports its *bind* address. Wildcards such as 0.0.0.0
+/// are never destinations for a phone or another machine.
+fn lan_listener_label(address: &str) -> String {
+    let Ok(url) = url::Url::parse(address) else {
+        return "局域网监听已开启".into();
+    };
+    let local = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    let status = if local {
+        "仅监听本机"
+    } else {
+        "局域网监听已开启"
+    };
+    url.port_or_known_default().map_or_else(
+        || status.to_owned(),
+        |port| format!("{status} · 端口 {port}"),
+    )
+}
+
 fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
     let host = state.host_meta(&state.settings.active_host_id);
     let remote = host.is_some_and(|h| !h.is_local);
@@ -3607,7 +3630,7 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         state
             .local_lan_addr
             .as_deref()
-            .map(|a| format!("局域网监听中：{a}"))
+            .map(lan_listener_label)
             .unwrap_or_else(|| "在同一局域网时，手机可直接连接主机".into())
     };
     let relay_desc = match &state.settings.relay_view {
@@ -4679,7 +4702,7 @@ fn build_daemon_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
             "主机识别色",
-            "仅在侧栏远端会话元信息行与主机列表以 6px 小圆点呈现",
+            "在会话侧栏和主机列表中用小圆点区分主机",
             dots,
             t,
         ))

@@ -46,12 +46,13 @@ pub(super) const TAB_BAR_HEIGHT: f32 = 36.0;
 /// Use the visible span for overlays without changing the preferred split width.
 pub(super) fn effective_workbench_width(state: &DesktopState) -> f32 {
     let panel = state.current_workbench();
+    let split_width = state.workbench_split_width();
     if panel.maximized || state.workbench_uses_overlay() {
         state.workbench_full_avail()
-    } else if panel.rendered_width > 60.0 && (panel.rendered_width - panel.width).abs() <= 24.0 {
+    } else if panel.rendered_width > 60.0 && (panel.rendered_width - split_width).abs() <= 24.0 {
         panel.rendered_width
     } else {
-        panel.width
+        split_width
     }
 }
 

@@ -81,7 +81,7 @@ pub(super) fn effective_transcript_stage_width(state: &DesktopState) -> f32 {
     let workbench = state.current_workbench();
     let workbench_used =
         if state.show_workbench() && !workbench.maximized && !state.workbench_uses_overlay() {
-            workbench.width + 1.0
+            state.workbench_split_width() + 1.0
         } else {
             0.0
         };

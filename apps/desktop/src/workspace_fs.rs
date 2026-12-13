@@ -356,14 +356,19 @@ impl WorkspaceFilesState {
     }
 
     pub fn set_explorer_width(&mut self, width: f32, container_w: f32) {
-        let max_w = (container_w * 0.5).clamp(180.0, 420.0);
-        self.explorer_width = width.clamp(FILE_EXPLORER_MIN_W, max_w);
+        self.explorer_width = width.clamp(FILE_EXPLORER_MIN_W, Self::explorer_limit(container_w));
     }
 
     #[must_use]
     pub fn clamped_explorer_width(&self, container_w: f32) -> f32 {
-        let max_w = (container_w * 0.5).clamp(180.0, 420.0);
-        self.explorer_width.clamp(FILE_EXPLORER_MIN_W, max_w)
+        self.explorer_width
+            .clamp(FILE_EXPLORER_MIN_W, Self::explorer_limit(container_w))
+    }
+
+    fn explorer_limit(container_w: f32) -> f32 {
+        (container_w * 0.5)
+            .min(container_w - 300.0)
+            .clamp(FILE_EXPLORER_MIN_W, 420.0)
     }
 
     pub fn toggle_dir(&mut self, rel_path: &str) {
