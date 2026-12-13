@@ -120,7 +120,12 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         Some(match state.nav {
             PrimaryNav::Home => thread::build_home_main(state, &t, &mut layer),
             PrimaryNav::Bots => bots::build_bots_main(state, &t, &mut layer),
-            PrimaryNav::Usage => usage::build_usage_main(state, &t, &mut layer),
+            PrimaryNav::Usage => usage::build_usage_main(
+                state,
+                &t,
+                &mut layer,
+                cx.window_size().0 - state.rail_width - RING_MARGIN,
+            ),
             PrimaryNav::Settings => settings::build_settings_main(state, &t, &mut layer),
         })
     };

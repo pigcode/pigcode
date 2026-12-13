@@ -150,3 +150,142 @@ fn explicit_driver_precedes_an_unrelated_provider_name_in_the_id() {
         assert_eq!(DesktopState::provider_kind_for_agent(&opt), kind);
     }
 }
+
+#[test]
+fn request_inspector_never_covers_filters_metrics_or_costs_when_resizing() {
+    use rune::{Env, Runtime};
+    let mut state = DesktopState::default();
+    crate::scene_usage_detail_drawer_light(&mut state);
+    let mut rt = Runtime::new(state, crate::view, (1360.0, 860.0), Env::new(false, 1.0));
+    for (width, rail, font, full) in [
+        (1360.0, 48.0, 13, false),
+        (960.0, 48.0, 13, false),
+        (960.0, 176.0, 18, true),
+        (1100.0, 176.0, 15, false),
+        (1600.0, 48.0, 13, true),
+    ] {
+        rt.update(|s, _| {
+            s.rail_width = rail;
+            s.appearance.ui_font_size = font;
+            s.appearance.full_width_page = full;
+        });
+        rt.set_viewport((width, 620.0), 1.0);
+        for _ in 0..4 {
+            rt.frame(0.1);
+        }
+        rt.settle_all();
+        rt.frame(0.0);
+        let bounds = |key: &str| {
+            rt.presented(key)
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .0
+        };
+        let drawer = bounds("usage-detail-drawer");
+        let column = bounds("usage-content-column");
+        for key in [
+            "usage-top-tabs",
+            "usage-refresh-btn",
+            "usage-search-input",
+            "usage-filter-model-dd",
+            "usage-total",
+            "usage-cost",
+            "usage-speed",
+            "usage-turns",
+            "usage-metric-tabs",
+            "usage-log-cost-0",
+            "usage-pagination-bar",
+        ] {
+            let r = bounds(key);
+            assert!(
+                r[2] > 0.0
+                    && r[0] >= column[0] - 0.51
+                    && r[0] + r[2] <= column[0] + column[2] + 0.51
+                    && r[0] + r[2] < drawer[0],
+                "{key} {r:?} escapes {column:?} at {width} rail {rail} font {font}"
+            );
+        }
+        let a = bounds("usage-total");
+        let b = bounds("usage-cost");
+        assert!(a[0] + a[2] < b[0], "{a:?} vs {b:?}");
+        assert!(drawer[0] + drawer[2] <= width && drawer[1] + drawer[3] <= 620.0);
+        let close = bounds("usage-detail-drawer-close");
+        assert!(close[0] > drawer[0] && close[0] + close[2] < width);
+    }
+}
+
+#[test]
+fn reselecting_an_active_filter_dismisses_without_another_query() {
+    let (mut s, mut rx) = live_dashboard();
+    s.usage.open_dropdown = Some(UsageDropdownKind::Model);
+    s.set_usage_model_filter(None);
+    assert!(s.usage.open_dropdown.is_none());
+    s.usage.open_dropdown = Some(UsageDropdownKind::Instance);
+    s.set_usage_instance_filter(None);
+    assert!(s.usage.open_dropdown.is_none());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn calendar_clamps_whole_months_and_blank_end_includes_the_last_second() {
+    use chrono::{Local, TimeZone};
+    let (mut s, mut rx) = live_dashboard();
+    s.usage.cal_year = 2020;
+    s.usage.cal_month = 1;
+    s.shift_usage_calendar_month(-1);
+    assert_eq!((s.usage.cal_year, s.usage.cal_month), (2020, 1));
+    s.shift_usage_calendar_month(i32::MAX);
+    assert_eq!((s.usage.cal_year, s.usage.cal_month), (2099, 12));
+    s.usage.start_date_edit.replace_text("2025-01-06");
+    s.usage.end_date_edit.replace_text("2025-01-06");
+    s.usage.start_time_edit.replace_text("");
+    s.usage.end_time_edit.replace_text("");
+    s.usage.draft_live_end = false;
+    s.apply_usage_custom_range();
+    let (_, _, request) = receive_request(&mut rx);
+    let midnight = Local.with_ymd_and_hms(2025, 1, 7, 0, 0, 0).unwrap();
+    assert_eq!(request.end_ms, Some(midnight.timestamp_millis()));
+}
+
+#[test]
+fn narrow_layout_is_ready_before_the_first_measurement_callback() {
+    use rune::{Env, Runtime};
+    let mut state = DesktopState::default();
+    crate::scene_usage_detail_drawer_light(&mut state);
+    let mut rt = Runtime::new(state, crate::view, (960.0, 620.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let (cost, _) = rt.presented("usage-log-cost-0").unwrap();
+    let (drawer, _) = rt.presented("usage-detail-drawer").unwrap();
+    assert!(cost[0] + cost[2] < drawer[0], "{cost:?} vs {drawer:?}");
+    let (total, _) = rt.presented("usage-total").unwrap();
+    let (speed, _) = rt.presented("usage-speed").unwrap();
+    assert!(total[1] + total[3] < speed[1]);
+}
+
+#[test]
+fn six_week_calendar_keeps_validation_and_actions_in_view() {
+    use rune::{Env, Runtime};
+    let mut state = DesktopState::default();
+    crate::scene_usage_detail_drawer_dark(&mut state);
+    state.appearance.ui_font_size = 18;
+    state.toggle_usage_date_picker();
+    state.usage.cal_year = 2026;
+    state.usage.cal_month = 11;
+    state.pick_usage_calendar_day(2026, 11, 30);
+    state.pick_usage_calendar_day(2026, 11, 1);
+    state.apply_usage_custom_range();
+    assert!(state.usage.date_error.is_some());
+    let mut rt = Runtime::new(state, crate::view, (960.0, 620.0), Env::new(true, 1.0));
+    for _ in 0..4 {
+        rt.frame(0.1);
+    }
+    rt.settle_all();
+    rt.frame(0.0);
+    for key in [
+        "usage-cal-day-2026-11-30",
+        "usage-custom-range-apply",
+        "usage-custom-range-cancel",
+    ] {
+        let (r, _) = rt.presented(key).unwrap();
+        assert!(r[1] > 0.0 && r[1] + r[3] < 620.0, "{key}: {r:?}");
+    }
+}

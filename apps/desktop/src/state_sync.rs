@@ -11924,18 +11924,14 @@ impl DesktopState {
     }
 
     pub fn shift_usage_calendar_month(&mut self, delta: i32) {
-        let mut y = self.usage.cal_year;
-        let mut m = self.usage.cal_month as i32 + delta;
-        while m < 1 {
-            m += 12;
-            y -= 1;
-        }
-        while m > 12 {
-            m -= 12;
-            y += 1;
-        }
-        self.usage.cal_year = y.clamp(2020, 2099);
-        self.usage.cal_month = m as u32;
+        // Clamp the month as a single value, so January at the lower
+        // bound cannot jump forward to December of that same year.
+        let current = self.usage.cal_year * 12 + self.usage.cal_month as i32 - 1;
+        let target = current
+            .saturating_add(delta)
+            .clamp(2020 * 12, 2099 * 12 + 11);
+        self.usage.cal_year = target / 12;
+        self.usage.cal_month = (target % 12 + 1) as u32;
     }
 
     pub fn pick_usage_calendar_day(&mut self, year: i32, month: u32, day: u32) {
@@ -11995,7 +11991,12 @@ impl DesktopState {
                     Some("结束日期或时间格式无效（需 YYYY-MM-DD / HH:MM）".into());
                 return;
             };
-            e
+            // A blank time means the whole final day. RPC ends are exclusive.
+            if self.usage.end_time_edit.text.trim().is_empty() {
+                e.saturating_add(1_000)
+            } else {
+                e
+            }
         };
 
         if end_ms <= start_ms {
@@ -12019,6 +12020,7 @@ impl DesktopState {
     }
 
     pub fn set_usage_provider_filter(&mut self, provider: Option<String>) {
+        self.usage.open_dropdown = None;
         if self.usage.provider_filter == provider {
             return;
         }
@@ -12026,32 +12028,31 @@ impl DesktopState {
         self.usage.instance_filter = None;
         self.usage.model_filter = None;
         self.usage.page = 0;
-        self.usage.open_dropdown = None;
         self.usage.hovered_bucket = None;
         self.usage.selected_log_id = None;
         self.request_usage_summary(false);
     }
 
     pub fn set_usage_instance_filter(&mut self, instance_id: Option<String>) {
+        self.usage.open_dropdown = None;
         if self.usage.instance_filter == instance_id {
             return;
         }
         self.usage.instance_filter = instance_id;
         self.usage.model_filter = None;
         self.usage.page = 0;
-        self.usage.open_dropdown = None;
         self.usage.hovered_bucket = None;
         self.usage.selected_log_id = None;
         self.request_usage_summary(false);
     }
 
     pub fn set_usage_model_filter(&mut self, model_id: Option<String>) {
+        self.usage.open_dropdown = None;
         if self.usage.model_filter == model_id {
             return;
         }
         self.usage.model_filter = model_id;
         self.usage.page = 0;
-        self.usage.open_dropdown = None;
         self.usage.hovered_bucket = None;
         self.usage.selected_log_id = None;
         self.request_usage_summary(false);
