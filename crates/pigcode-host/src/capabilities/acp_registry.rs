@@ -553,13 +553,28 @@ impl AcpRegistryManager {
     /// Removes `<profileDir>/acp-registry/<registry_id>/` if present, returning `true` when
     /// files were actually removed.
     pub fn uninstall_registry_files(&self, registry_id: &str) -> Result<bool, AcpRegistryError> {
+        self.uninstall_with(registry_id, || Ok(()))?
+    }
+
+    /// Detach a managed tree while the caller holds the instance write lock.
+    /// Failed settings commits put the exact directory back in place.
+    pub(crate) fn uninstall_with<E>(
+        &self,
+        registry_id: &str,
+        save: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Result<bool, E>, AcpRegistryError> {
         let trimmed_id = registry_id.trim();
         validate_registry_segment(trimmed_id, "registryId")?;
-
-        let target = self.registry_root_dir().join(trimmed_id);
+        let root = self.registry_root_dir();
+        if root.is_symlink() {
+            return Err(AcpRegistryError::UnsafeArchive(
+                "refusing to remove files through a linked registry root".into(),
+            ));
+        }
+        let target = root.join(trimmed_id);
         let meta = match fs::symlink_metadata(&target) {
             Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(save().map(|_| false)),
             Err(source) => {
                 return Err(AcpRegistryError::Io {
                     path: target,
@@ -573,11 +588,19 @@ impl AcpRegistryManager {
                 target.display()
             )));
         }
-        fs::remove_dir_all(&target).map_err(|source| AcpRegistryError::Io {
-            path: target,
-            source,
-        })?;
-        Ok(true)
+        if !meta.is_dir() {
+            return Err(AcpRegistryError::UnsafeArchive(
+                "expected a registry directory".into(),
+            ));
+        }
+        let retired = root.join(format!(".old-{}", Uuid::new_v4()));
+        rename_tree(&target, &retired)?;
+        if let Err(err) = save() {
+            rename_tree(&retired, &target)?;
+            return Ok(Err(err));
+        }
+        drop(StagingDirGuard::new(retired));
+        Ok(Ok(true))
     }
 
     /// Sweeps orphaned `.tmp-*` or `.old-*` staging directories left under
@@ -2227,6 +2250,13 @@ mod tests {
             .expect("zip entry");
         assert_eq!(zip_entry.installed_instance_id.as_deref(), Some("inst-zip"));
         assert!(zip_entry.update_available);
+
+        assert_eq!(
+            mgr.uninstall_with("tar-agent", || Err("settings unavailable"))
+                .unwrap(),
+            Err("settings unavailable")
+        );
+        assert!(installed_tar.command.is_file());
 
         // Clean uninstall removes files on first call and returns false on second.
         assert!(

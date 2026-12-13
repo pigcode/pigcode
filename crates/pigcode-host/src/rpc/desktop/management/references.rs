@@ -68,6 +68,15 @@ impl References {
     }
 
     pub fn guard_new_id(&self, id: &str) -> Result<(), RpcError> {
+        if DefaultAgentSlot::ALL
+            .iter()
+            .any(|slot| slot.id != id && slot.id.eq_ignore_ascii_case(id))
+        {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                "实例 ID 与内置实例大小写冲突",
+            ));
+        }
         if self.0.keys().any(|other| other.eq_ignore_ascii_case(id)) {
             return Err(RpcError::new(
                 ErrorCode::Conflict,

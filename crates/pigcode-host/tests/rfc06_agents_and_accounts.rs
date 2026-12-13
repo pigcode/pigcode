@@ -4713,3 +4713,20 @@ async fn changing_one_copy_keeps_shared_legacy_slots_until_last_reference_is_gon
     assert!(!env.exists() && !api.exists());
     f.shutdown().await;
 }
+
+#[tokio::test]
+async fn legacy_clients_cannot_claim_reserved_spellings_of_builtin_ids() {
+    let f = Rfc06Fixture::new(None).await;
+    for id in ["Codex", "CLAUDE", "OpenCode-ACP", "ANTIGRAVITY"] {
+        let err = call_err(
+            &f.dispatcher,
+            "agent.configure",
+            Some(json!({
+                "instanceId":id,"agentId":"claude","config":{"enabled":false}
+            })),
+        )
+        .await;
+        assert_eq!(err, ErrorCode::Conflict);
+    }
+    f.shutdown().await;
+}

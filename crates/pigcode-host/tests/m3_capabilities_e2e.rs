@@ -1415,6 +1415,49 @@ async fn cross_host_noise_ik_m3_mcp_skills_acp_registry_and_mobile_isolation_e2e
         Some("1.0.0")
     );
 
+    // A user may have configured a local instance with a program in
+    // the managed tree. That does not give the local instance a registry ID.
+    let managed_program = installed_reg
+        .instance
+        .config_summary
+        .as_ref()
+        .unwrap()
+        .command
+        .as_ref()
+        .unwrap();
+    let _:Value=remote.call_typed("agent.create",Some(&json!({
+        "commandId":"local-runtime", "instanceId":"uses_runtime", "driverKind":"acpRegistry",
+        "source":{"kind":"local"}, "config":{"binaryPath":managed_program}
+    }))).await.unwrap();
+    let uninstall = AcpRegistryUninstallParams {
+        instance_id: "acp-mock-registry-acp".into(),
+        remove_files: true,
+    };
+    assert!(
+        CapabilityRpcExt::acp_registry_uninstall(&remote, &uninstall)
+            .await
+            .is_err()
+    );
+    assert!(std::path::Path::new(managed_program).is_file());
+    #[cfg(unix)]
+    {
+        let link = tmp_project.path().join("alternate-link");
+        std::os::unix::fs::symlink(managed_program, &link).unwrap();
+        let _:Value=remote.call_typed("agent.configure",Some(&json!({
+            "agentId":"acp","instanceId":"uses_runtime","config":{"binaryPath":link,"enabled":false}
+        }))).await.unwrap();
+        assert!(
+            CapabilityRpcExt::acp_registry_uninstall(&remote, &uninstall)
+                .await
+                .is_err()
+        );
+        assert!(link.is_file());
+    }
+    let _: Value = remote
+        .call_typed("agent.delete", Some(&json!({"instanceId":"uses_runtime"})))
+        .await
+        .unwrap();
+
     let uninstalled_reg = CapabilityRpcExt::acp_registry_uninstall(
         &remote,
         &AcpRegistryUninstallParams {

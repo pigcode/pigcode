@@ -828,7 +828,7 @@ pub(crate) async fn delete_agent_instance_inner(
         None
     };
     let refs = references::References::load(inner).await?;
-    let removed = {
+    let removed_registry_files = {
         let _lock = inner
             .agent_config_lock
             .lock()
@@ -845,61 +845,45 @@ pub(crate) async fn delete_agent_instance_inner(
         }
         lifecycle::ensure_idle(inner, instance_id)?;
         refs.with_settings(inner)?.guard_removal(instance_id)?;
-        if remove_registry_files
-            && let Some(installed) =
-                extract_installed_registry_info(&instances[pos].instance_id, &instances[pos].extra)
-            && instances.iter().enumerate().any(|(index, entry)| {
-                index != pos
-                    && extract_installed_registry_info(&entry.instance_id, &entry.extra)
-                        .is_some_and(|info| info.registry_id == installed.registry_id)
-            })
-        {
-            return Err(RpcError::new(
-                ErrorCode::Conflict,
-                "此运行时仍被其他实例使用，可以单独删除实例",
-            ));
-        }
         let removed = instances.remove(pos);
-        inner
-            .deps
-            .settings_store
-            .try_update(|doc| {
-                let mut defaults = doc
-                    .get_typed::<AgentDefaultsConfig>(KEY_AGENT_DEFAULTS)?
-                    .unwrap_or_default();
-                defaults.forget_instance_switches(instance_id);
-                doc.set_typed(KEY_AGENT_DEFAULTS, &defaults)?;
-                doc.set_typed(KEY_AGENT_INSTANCES, &instances)
-            })
-            .map_err(|err| {
-                RpcError::new(
-                    ErrorCode::InternalError,
-                    format!("failed to persist agent deletion: {err}"),
-                )
-            })?;
-
+        let persist = || {
+            inner
+                .deps
+                .settings_store
+                .try_update(|doc| {
+                    let mut defaults = doc
+                        .get_typed::<AgentDefaultsConfig>(KEY_AGENT_DEFAULTS)?
+                        .unwrap_or_default();
+                    defaults.forget_instance_switches(instance_id);
+                    doc.set_typed(KEY_AGENT_DEFAULTS, &defaults)?;
+                    doc.set_typed(KEY_AGENT_INSTANCES, &instances)
+                })
+                .map(|_| ())
+                .map_err(|err| {
+                    RpcError::new(
+                        ErrorCode::InternalError,
+                        format!("failed to persist agent deletion: {err}"),
+                    )
+                })
+        };
+        let removed_files = if remove_registry_files
+            && let Some(info) =
+                extract_installed_registry_info(&removed.instance_id, &removed.extra)
+        {
+            let registry = &inner.deps.acp_registry;
+            let root = registry.registry_root_dir().join(&info.registry_id);
+            lifecycle::guard_runtime_removal(&instances, &info.registry_id, &root)?;
+            registry
+                .uninstall_with(&info.registry_id, persist)
+                .map_err(super::capabilities::map_acp_registry_error)??
+        } else {
+            persist()?;
+            false
+        };
         lifecycle::retire(inner, &removed, &instances);
-        removed
+        removed_files
     };
     inner.deps.agent_usage.invalidate_instance(instance_id);
-    let mut removed_registry_files = false;
-    if remove_registry_files
-        && let Some(info) = extract_installed_registry_info(&removed.instance_id, &removed.extra)
-    {
-        removed_registry_files = inner
-            .deps
-            .acp_registry
-            .uninstall_registry_files(&info.registry_id)
-            .map_err(|err| {
-                RpcError::new(
-                    ErrorCode::InternalError,
-                    format!(
-                        "failed to remove ACP registry files for `{}`: {err}",
-                        info.registry_id
-                    ),
-                )
-            })?;
-    }
     inner.emit_host_event(HostEvent::CapabilitiesChanged {
         kind: CapabilityChangeKind::Agents,
         project_id: None,

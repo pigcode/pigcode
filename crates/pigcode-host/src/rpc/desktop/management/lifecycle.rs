@@ -33,6 +33,51 @@ pub(super) fn ensure_idle(inner: &DesktopRpcInner, id: &str) -> Result<(), RpcEr
     Ok(())
 }
 
+/// Legacy clients can share an installation. A local command can also refer
+/// to it directly (even through a symlink) without any registry metadata.
+pub(super) fn guard_runtime_removal(
+    records: &[StoredAgentInstanceConfig],
+    registry_id: &str,
+    target: &std::path::Path,
+) -> Result<(), RpcError> {
+    let canonical = target.canonicalize().ok();
+    let references = |path: &std::path::Path| {
+        path.starts_with(target)
+            || canonical
+                .as_ref()
+                .is_some_and(|root| path.canonicalize().is_ok_and(|p| p.starts_with(root)))
+    };
+    for record in records {
+        let same_registry = extract_installed_registry_info(&record.instance_id, &record.extra)
+            .is_some_and(|info| info.registry_id.eq_ignore_ascii_case(registry_id));
+        let command = record
+            .extra
+            .get("command")
+            .and_then(Value::as_str)
+            .map(expand_tilde_path);
+        if same_registry
+            || [
+                record.binary_path.as_deref(),
+                command.as_deref(),
+                record.config_dir.as_deref(),
+                record.shadow_home.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(references)
+        {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "实例「{}」仍在使用此程序，可以仅删除当前实例",
+                    record.instance_id
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn check_account(
     records: &[StoredAgentInstanceConfig],
     id: &str,
