@@ -307,12 +307,14 @@ fn quota_refresh_is_per_host_even_with_auto_refresh_disabled() {
         matches!(rx.try_recv().unwrap(),BridgeCommand::AgentUsageCheck{host_id,instance_id:None,..} if host_id==second)
     );
     s.apply_bridge_event(BridgeEvent::AgentUsageChecked {
+        force_refresh: false,
         host_id: first,
         instance_id: None,
         result: Err("first failed".into()),
     });
     assert!(s.usage_quotas_pending());
     s.apply_bridge_event(BridgeEvent::AgentUsageChecked {
+        force_refresh: false,
         host_id: second,
         instance_id: None,
         result: Err("second failed".into()),
@@ -396,4 +398,33 @@ fn errors_can_retain_data_only_for_the_exact_same_filters() {
         result: Err("new range failed".into()),
     });
     assert!(s.usage.summary.is_none() && s.usage.error.is_some());
+}
+
+#[test]
+fn offline_background_checks_do_not_send_rpcs_or_displace_action_feedback() {
+    let (mut s, mut rx) = live_dashboard();
+    let host = HostId("offline-peer".into());
+    s.store.register_host(pigcode_protocol::HostSummary {
+        id: host.clone(),
+        name: "离线工作站".into(),
+        is_local: false,
+        protocol_version: 1,
+    });
+    s.settings.active_host_id = host.0.clone();
+    s.show_toast("输入已保留");
+    s.check_agent_usage(None, false);
+    assert!(rx.try_recv().is_err());
+    assert!(!s.settings.agent_usage_checking);
+    assert!(!s.settings.agent_usage_checked_hosts.contains(&host.0));
+    s.apply_bridge_event(BridgeEvent::AgentUsageChecked {
+        host_id: host.clone(),
+        force_refresh: false,
+        instance_id: None,
+        result: Err("offline".into()),
+    });
+    assert_eq!(s.toast_message.as_deref(), Some("输入已保留"));
+    s.check_agent_usage(None, true);
+    assert!(s.toast_message.as_deref().unwrap().contains("主机当前离线"));
+    assert!(!s.usage.pending_quota_hosts.contains(&host));
+    assert!(rx.try_recv().is_err());
 }

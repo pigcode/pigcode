@@ -1018,6 +1018,7 @@ pub enum BridgeEvent {
         result: Result<Box<AgentVersionUpdateResult>, String>,
     },
     AgentUsageChecked {
+        force_refresh: bool,
         host_id: HostId,
         instance_id: Option<String>,
         result: Result<AgentUsageCheckResult, String>,
@@ -1770,6 +1771,7 @@ async fn run_bridge_actor(
                     )
                     .await;
                     warm_emitter.send(BridgeEvent::AgentUsageChecked {
+                        force_refresh: false,
                         host_id: warm_host_id,
                         instance_id: None,
                         result,
@@ -3189,6 +3191,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                             .map_err(|e| e.to_string()),
                     };
                     emitter.send(BridgeEvent::AgentUsageChecked {
+                        force_refresh,
                         host_id,
                         instance_id,
                         result,
@@ -3196,6 +3199,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 }));
             }
             Err(err) => ctx.emitter.send(BridgeEvent::AgentUsageChecked {
+                force_refresh,
                 host_id,
                 instance_id,
                 result: Err(err),

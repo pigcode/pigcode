@@ -235,6 +235,7 @@ impl BridgeContext {
                             .map_err(|e| e.to_string());
                         if session.is_connected() {
                             emitter.send(BridgeEvent::AgentUsageChecked {
+                                force_refresh: false,
                                 host_id,
                                 instance_id: None,
                                 result,

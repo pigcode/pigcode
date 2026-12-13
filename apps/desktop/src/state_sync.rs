@@ -2163,10 +2163,19 @@ impl DesktopState {
                 }
             }
             BridgeEvent::AgentUsageChecked {
+                force_refresh,
                 host_id,
                 instance_id,
                 result,
             } => {
+                let on_dashboard = self.nav == PrimaryNav::Usage && self.usage_host_id() == host_id;
+                let current_settings = self.settings.active_host_id == host_id.0;
+                if force_refresh
+                    && (current_settings || on_dashboard)
+                    && let Err(err) = &result
+                {
+                    self.show_toast(format!("查询额度失败：{err}"));
+                }
                 let is_empty_probe_failure = |limits: &pigcode_protocol::AgentUsageLimits| {
                     limits.unavailable_reason
                         == Some(pigcode_protocol::AgentUsageUnavailableReason::ProbeFailed)
@@ -2202,7 +2211,7 @@ impl DesktopState {
                 if instance_id.is_none() {
                     self.usage.pending_quota_hosts.remove(&host_id);
                 }
-                if self.settings.active_host_id == host_id.0 {
+                if current_settings {
                     if let Some(iid) = &instance_id {
                         self.settings.agent_usage_checking_ids.remove(iid);
                     } else {
@@ -2245,17 +2254,18 @@ impl DesktopState {
                                     agent.local_usage = Some(snap.local_usage);
                                 }
                             }
-                            if let Some(err_msg) = single_probe_error {
-                                self.show_toast(format!("查询额度失败：{err_msg}"));
-                            } else if instance_id.is_some() {
-                                self.show_toast("已刷新 Agent 额度与用量");
+                            if force_refresh && instance_id.is_some() {
+                                if let Some(err_msg) = single_probe_error {
+                                    self.show_toast(format!("查询额度失败：{err_msg}"));
+                                } else {
+                                    self.show_toast("已刷新 Agent 额度与用量");
+                                }
                             }
                         }
                         Err(err) => {
                             if let Some(iid) = instance_id {
-                                self.settings.agent_usage_errors.insert(iid, err.clone());
+                                self.settings.agent_usage_errors.insert(iid, err);
                             }
-                            self.show_toast(format!("查询额度失败：{err}"));
                         }
                     }
                 }
@@ -11801,7 +11811,12 @@ impl DesktopState {
     /// Queries remote subscription quota windows & local token/cost telemetry for one Agent
     /// instance or all instances on the active Settings host.
     pub fn check_agent_usage(&mut self, instance_id: Option<&str>, force_refresh: bool) {
-        if instance_id.is_none() {
+        if instance_id.is_none()
+            && self
+                .store
+                .host_slot(&self.settings_target_host_id())
+                .is_none_or(|host| host.online)
+        {
             self.settings
                 .agent_usage_checked_hosts
                 .insert(self.settings.active_host_id.clone());
@@ -11845,6 +11860,16 @@ impl DesktopState {
     }
 
     fn request_host_quotas(&mut self, host_id: HostId, force_refresh: bool) -> bool {
+        if self
+            .store
+            .host_slot(&host_id)
+            .is_some_and(|slot| !slot.online)
+        {
+            if force_refresh {
+                self.show_toast("主机当前离线，重连后可刷新额度");
+            }
+            return false;
+        }
         if self.settings.active_host_id == host_id.0 {
             self.settings.agent_usage_checking = true;
         }

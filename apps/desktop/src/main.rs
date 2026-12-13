@@ -16796,6 +16796,7 @@ new file mode 100644
 
         // Error on full-host check unmarks host so re-opening Settings retries cleanly.
         live.apply_bridge_event(BridgeEvent::AgentUsageChecked {
+            force_refresh: false,
             host_id: local_host_id.clone(),
             instance_id: None,
             result: Err("temporary network failure".into()),
@@ -16868,6 +16869,7 @@ new file mode 100644
             },
         );
         live.apply_bridge_event(BridgeEvent::AgentUsageChecked {
+            force_refresh: false,
             host_id: local_host_id.clone(),
             instance_id: None,
             result: Ok(AgentUsageCheckResult {
@@ -16929,6 +16931,7 @@ new file mode 100644
             },
         );
         live.apply_bridge_event(BridgeEvent::AgentUsageChecked {
+            force_refresh: true,
             host_id: local_host_id.clone(),
             instance_id: Some("claude".into()),
             result: Ok(AgentUsageCheckResult {
