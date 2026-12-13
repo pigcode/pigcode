@@ -29,6 +29,7 @@ enum PairingStageStatus {
   connecting,
   awaitingApproval,
   completing,
+  saving,
   succeeded,
   failed,
   cancelled,
@@ -56,10 +57,13 @@ final class PairingSessionState {
   final int? expiresAtMs;
   final String? errorMessage;
 
+  bool get isSaving => stage == PairingStageStatus.saving;
+
   bool get isBusy =>
       stage == PairingStageStatus.connecting ||
       stage == PairingStageStatus.awaitingApproval ||
-      stage == PairingStageStatus.completing;
+      stage == PairingStageStatus.completing ||
+      isSaving;
 
   PairingSessionState copyWith({
     PairingStageStatus? stage,
@@ -296,6 +300,7 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
     String rawJson, {
     String? deviceName,
   }) async {
+    if (state.pairing.isSaving) return null;
     final allowLoopback = ref.read(allowInsecureLoopbackProvider);
     final nowMs = ref.read(clockProvider)().millisecondsSinceEpoch;
     final MobilePairPayload payload;
@@ -339,6 +344,7 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
     required String rawJson,
     String? deviceName,
   }) async {
+    if (state.pairing.isSaving) return null;
     final allowLoopback = ref.read(allowInsecureLoopbackProvider);
     final nowMs = ref.read(clockProvider)().millisecondsSinceEpoch;
     final MobilePairPayload payload;
@@ -375,6 +381,7 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
     required HostId? targetHostId,
     String? deviceName,
   }) async {
+    if (state.pairing.isSaving) return null;
     final pairingGen = ++_pairingGeneration;
     _pairingCancelled = false;
     await _teardownPairingDriver();
@@ -521,6 +528,17 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
         return null;
       }
 
+      // Once the host has accepted us, committing the credentials is a single
+      // non-cancellable step. Stop listening to handshake progress first.
+      state = state.copyWith(
+        pairing: state.pairing.copyWith(
+          stage: PairingStageStatus.saving,
+          clearVerificationCode: true,
+        ),
+      );
+      await stateSub.cancel();
+      if (_disposed) return null;
+      _pairingStateSub = null;
       final approval = driver.state.approval;
       final relayRevision = approval?.relayRevision;
       final profilesNotifier = ref.read(hostProfilesProvider.notifier);
@@ -559,10 +577,6 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
         );
       }
 
-      await stateSub.cancel();
-      if (identical(_pairingStateSub, stateSub)) {
-        _pairingStateSub = null;
-      }
       if (identical(_pairingDriver, driver)) {
         _pairingDriver = null;
       }
@@ -572,6 +586,9 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
         return null;
       }
 
+      state = state.copyWith(
+        pairing: state.pairing.copyWith(stage: PairingStageStatus.completing),
+      );
       final promoted = await _promoteDriverToActive(
         driver: driver,
         profile: savedProfile,
@@ -579,10 +596,16 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
         relayRevisionToAck: relayRevision,
         pairingGeneration: pairingGen,
       );
-      if (!promoted ||
-          _disposed ||
-          _pairingCancelled ||
-          pairingGen != _pairingGeneration) {
+      if (_disposed || _pairingCancelled || pairingGen != _pairingGeneration) {
+        return null;
+      }
+      if (!promoted) {
+        state = state.copyWith(
+          pairing: state.pairing.copyWith(
+            stage: PairingStageStatus.failed,
+            errorMessage: '配对信息已保存，请在主机列表重新连接。',
+          ),
+        );
         return null;
       }
 
@@ -593,7 +616,6 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
           targetHostId: savedProfile.hostId,
           hostName: savedProfile.hostName,
           relayUrl: savedProfile.relayUrl,
-          verificationCode: driver.state.verificationCode,
         ),
         clearRevokedNotice: true,
       );
@@ -623,7 +645,10 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
       state = state.copyWith(
         pairing: state.pairing.copyWith(
           stage: PairingStageStatus.failed,
-          errorMessage: describeError(err),
+          clearVerificationCode: true,
+          errorMessage: state.pairing.isSaving
+              ? '无法保存配对信息，请检查设备存储后重试。'
+              : describeError(err),
         ),
       );
       return null;
@@ -632,6 +657,7 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
 
   /// Aborts an in-progress pairing session.
   Future<void> cancelPairing() async {
+    if (_disposed || state.pairing.isSaving) return;
     final generation = ++_pairingGeneration;
     _pairingCancelled = true;
     await _teardownPairingDriver();

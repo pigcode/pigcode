@@ -18,6 +18,7 @@ import '../helpers/test_fixtures.dart';
 final class _TemporarilyLockedStore implements KeyValueSecureStore {
   final store = InMemorySecureStore();
   bool locked = true;
+  Completer<void>? writeGate;
 
   @override
   Future<String?> read(String key) async {
@@ -26,7 +27,10 @@ final class _TemporarilyLockedStore implements KeyValueSecureStore {
   }
 
   @override
-  Future<void> write(String key, String value) => store.write(key, value);
+  Future<void> write(String key, String value) async {
+    if (writeGate != null) await writeGate!.future;
+    await store.write(key, value);
+  }
 
   @override
   Future<void> delete(String key) => store.delete(key);
@@ -108,7 +112,7 @@ void main() {
     testWidgets(
       'paste pairing JSON -> shows 6-digit verification code -> enters paired host list',
       (tester) async {
-        final store = InMemorySecureStore();
+        final store = _TemporarilyLockedStore()..locked = false;
         final hostKey = await testHostKeyPair(seedByte: 71);
         final hostId = await hostKey.fingerprintHex();
         final pairingGate = Completer<void>();
@@ -206,16 +210,39 @@ void main() {
         expect(find.text('请在主机确认 6 位核对码'), findsOneWidget);
         expect(find.text('042 719'), findsOneWidget);
 
-        // Host confirms pairing.
+        // After host approval, a slow keychain write must not offer a
+        // cancellation that can no longer prevent the profile from being saved.
+        final writeGate = Completer<void>();
+        store.writeGate = writeGate;
         pairingGate.complete();
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 20)),
         );
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(find.text('正在保存配对信息…'), findsOneWidget);
+        expect(find.text('042 719'), findsNothing);
+        expect(find.text('取消配对'), findsNothing);
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(HostListPage, skipOffstage: false)),
+          listen: false,
+        );
+        final notifier = container.read(connectionProvider.notifier);
+        await notifier.cancelPairing();
+        expect(await notifier.pairWithRawJson(payloadJson), isNull);
+        await tester.binding.handlePopRoute();
+        await tester.pump();
+        expect(find.text('正在保存配对信息…'), findsOneWidget);
+        expect(container.read(hostProfilesProvider).hosts, isEmpty);
+        writeGate.complete();
         await tester.pumpAndSettle();
 
         // Returned to paired hosts list with the newly paired host visible.
         expect(find.text('工作室 Mac'), findsOneWidget);
         expect(find.text('已配对主机（1）'), findsOneWidget);
+        expect(
+          container.read(connectionProvider).pairing.stage,
+          PairingStageStatus.succeeded,
+        );
       },
     );
 

@@ -126,6 +126,7 @@ class _PairingPageState extends ConsumerState<PairingPage> {
         : '配对新主机';
 
     return PopScope(
+      canPop: !pairing.isSaving,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop && ref.read(connectionProvider).pairing.isBusy) {
           unawaited(Future<void>.microtask(_connectionNotifier.cancelPairing));
@@ -134,6 +135,7 @@ class _PairingPageState extends ConsumerState<PairingPage> {
       child: Scaffold(
         backgroundColor: c.canvas,
         appBar: AppBar(
+          automaticallyImplyLeading: !pairing.isSaving,
           backgroundColor: c.canvas,
           surfaceTintColor: Colors.transparent,
           elevation: 0,
@@ -144,6 +146,7 @@ class _PairingPageState extends ConsumerState<PairingPage> {
           child: switch (pairing.stage) {
             PairingStageStatus.connecting ||
             PairingStageStatus.awaitingApproval ||
+            PairingStageStatus.saving ||
             PairingStageStatus.completing => _VerificationWaitingView(
               pairing: pairing,
               nowProvider: ref.read(clockProvider),
@@ -475,12 +478,15 @@ class _VerificationWaitingViewState extends State<_VerificationWaitingView> {
   Widget build(BuildContext context) {
     final c = PigcodeColors.of(context);
     final pairing = widget.pairing;
-    final code = pairing.verificationCode;
+    final code = pairing.stage == PairingStageStatus.awaitingApproval
+        ? pairing.verificationCode
+        : null;
 
     final String stepLabel = switch (pairing.stage) {
       PairingStageStatus.connecting => '步骤 1 / 2 · 建立加密连接',
       PairingStageStatus.awaitingApproval => '步骤 2 / 2 · 核对确认码',
       PairingStageStatus.completing => '步骤 2 / 2 · 完成会话握手',
+      PairingStageStatus.saving => '步骤 2 / 2 · 主机已确认',
       _ => '正在配对',
     };
 
@@ -488,6 +494,7 @@ class _VerificationWaitingViewState extends State<_VerificationWaitingView> {
       PairingStageStatus.connecting => '正在连接中继并建立加密通道…',
       PairingStageStatus.awaitingApproval => '请在主机确认 6 位核对码',
       PairingStageStatus.completing => '主机已确认，正在完成会话握手…',
+      PairingStageStatus.saving => '正在保存配对信息…',
       _ => '正在配对…',
     };
 
@@ -632,15 +639,21 @@ class _VerificationWaitingViewState extends State<_VerificationWaitingView> {
                   ),
                 ),
               ],
-              const SizedBox(height: 28),
-              OutlinedButton(
-                key: const ValueKey<String>('pairing-cancel-button'),
-                style: OutlinedButton.styleFrom(
-                  minimumSize: const Size(140, 40),
+              if (!pairing.isSaving) ...[
+                const SizedBox(height: 28),
+                OutlinedButton(
+                  key: const ValueKey<String>('pairing-cancel-button'),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(140, 40),
+                  ),
+                  onPressed: widget.onCancel,
+                  child: Text(
+                    pairing.stage == PairingStageStatus.completing
+                        ? '停止连接'
+                        : '取消配对',
+                  ),
                 ),
-                onPressed: widget.onCancel,
-                child: const Text('取消配对'),
-              ),
+              ],
             ],
           ),
         ),
