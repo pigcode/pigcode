@@ -4663,7 +4663,7 @@ fn build_daemon_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(settings_flat_row(
             "访问令牌",
             "中继服务端配置的认证 Token（本地加密存储）",
-            settings_field_input(
+            settings_secure_field_input(
                 Some(280.0),
                 10.0,
                 &state.settings.relay_token_edit,

@@ -366,3 +366,85 @@ fn mcp_probe_uses_the_saved_project_not_an_unrelated_list_filter() {
         selected
     );
 }
+
+#[test]
+fn settings_search_filters_both_groups_without_discarding_the_active_form() {
+    let mut state = DesktopState::default();
+    state.open_settings(SettingsSection::Daemon);
+    state
+        .settings
+        .relay_url_edit
+        .replace_text("https://draft.test");
+    let mut rt = rendered(state, 960.0);
+    rt.click("settings-search-input");
+    rt.frame(0.0);
+    let key = |key| rune::KeyEvent {
+        key,
+        mods: rune::Mods::default(),
+    };
+    rt.key(key(rune::Key::Text("mCp".into())));
+    rt.frame(0.1);
+    assert!(rt.find("settings-nav-Mcp").is_some());
+    assert!(rt.find("settings-nav-Agents").is_none());
+    assert!(rt.find("settings-nav-Mobile").is_none());
+    assert_eq!(rt.state.settings.section, SettingsSection::Daemon);
+    rt.key(key(rune::Key::Text("-unknown".into())));
+    rt.frame(0.1);
+    assert!(rt.find("settings-no-results").is_some());
+    assert!(rt.find("settings-host-picker").is_none());
+    rt.click("settings-search-clear");
+    rt.frame(0.1);
+    assert!(rt.find("settings-nav-Agents").is_some());
+    rt.key(key(rune::Key::Text("字体".into())));
+    rt.frame(0.1);
+    assert!(rt.find("settings-nav-Appearance").is_some());
+    assert!(rt.find("settings-nav-Mcp").is_none());
+    rt.key(key(rune::Key::Enter));
+    rt.frame(0.1);
+    assert_eq!(rt.state.settings.section, SettingsSection::Appearance);
+    assert!(rt.state.settings.search_edit.text.is_empty());
+    assert_eq!(rt.state.settings.relay_url_edit.text, "https://draft.test");
+}
+
+#[test]
+fn settings_host_switch_keeps_same_host_drafts_and_resets_secrets_on_fallback() {
+    use pigcode_protocol::{HostId, HostSummary, methods::RelayViewResult};
+    let mut s = DesktopState::new_live();
+    for id in ["a", "b"] {
+        let hid = HostId(id.into());
+        s.store.register_host(HostSummary {
+            id: hid.clone(),
+            name: id.into(),
+            is_local: id == "a",
+            protocol_version: 1,
+        });
+        s.store.host_slot_mut(&hid).unwrap().relay_view = Some(RelayViewResult {
+            configured: true,
+            connected: true,
+            relay_url: Some(format!("https://{id}.test")),
+            relay_revision: None,
+        });
+    }
+    s.sync_from_store();
+    assert_eq!(s.settings.relay_url_edit.text, "https://a.test");
+    s.settings.relay_url_edit.clear();
+    s.settings.relay_token_edit.replace_text("a-test-secret");
+    s.settings.config_host_menu_open = true;
+    s.select_settings_host("a".into(), "a".into());
+    s.sync_from_store();
+    assert!(!s.settings.config_host_menu_open);
+    assert!(s.settings.relay_url_edit.text.is_empty());
+    assert_eq!(s.settings.relay_token_edit.text, "a-test-secret");
+
+    s.select_settings_host("b".into(), "b".into());
+    assert_eq!(s.settings.relay_url_edit.text, "https://b.test");
+    assert!(s.settings.relay_token_edit.text.is_empty());
+    s.settings.relay_token_edit.replace_text("b-test-secret");
+    s.settings.confirm_code_edit.replace_text("test");
+    s.store.remove_host(&HostId("b".into()));
+    s.sync_from_store();
+    assert_eq!(s.settings.active_host_id, "a");
+    assert_eq!(s.settings.relay_url_edit.text, "https://a.test");
+    assert!(s.settings.relay_token_edit.text.is_empty());
+    assert!(s.settings.confirm_code_edit.text.is_empty());
+}

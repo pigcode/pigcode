@@ -3477,6 +3477,7 @@ pub struct SettingsState {
     pub remote_pair_allow_loopback: bool,
     pub remote_pairing_banner: Option<RemotePairingBanner>,
     pub default_host_menu_open: bool,
+    pub config_host_menu_open: bool,
     pub share_editing_name: bool,
     pub active_pairing: Option<ActivePairingState>,
     pub confirm_code_edit: TextEdit,
@@ -4756,6 +4757,7 @@ impl SettingsState {
             remote_pair_allow_loopback: false,
             remote_pairing_banner: None,
             default_host_menu_open: false,
+            config_host_menu_open: false,
             share_editing_name: false,
             active_pairing: None,
             confirm_code_edit: TextEdit::new(""),
@@ -8140,6 +8142,8 @@ impl DesktopState {
         self.bots.clear_confirmations();
         self.sidebar_open = true;
         self.settings.section = section;
+        self.settings.config_host_menu_open = false;
+        self.settings.search_edit = TextEdit::new("");
         self.settings.agent_version_picker_open = false;
         self.settings.browser_default_browser_menu_open = false;
         self.settings.browser_clear_all_confirm_open = false;

@@ -924,6 +924,10 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.close_command_palette();
             return true;
         }
+        if state.settings.config_host_menu_open {
+            state.settings.config_host_menu_open = false;
+            return true;
+        }
         if state.app_menu.open {
             state.app_menu.open = false;
             state.app_menu.submenu = None;

@@ -13232,7 +13232,20 @@ new file mode 100644
         rt.pointer_down(hx, hy);
         rt.pointer_up(hx, hy);
         rt.frame(0.1);
-        assert_ne!(rt.state.settings.active_host_id, prev_host);
+        assert_eq!(rt.state.settings.active_host_id, prev_host);
+        assert!(rt.find("config-host-options").is_some());
+        let next = rt
+            .state
+            .hosts
+            .iter()
+            .find(|h| h.id != prev_host)
+            .unwrap()
+            .id
+            .clone();
+        rt.click(&format!("config-host-{next}"));
+        rt.frame(0.1);
+        assert_eq!(rt.state.settings.active_host_id, next);
+        assert!(rt.find("config-host-options").is_none());
     }
 
     #[test]

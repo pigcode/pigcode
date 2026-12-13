@@ -13,22 +13,23 @@
 use pigcode_protocol::AgentModelSelection;
 use pigcode_protocol::{ProjectId, ThreadStatus, WorktreeStatus};
 use rune::{Anim, Color, El, Icon, ScrollSpec, Tx, col, el, hairline, icon, row, text};
-use rune_kit::{Menu, MenuEntry, MenuItem, Placement, TextInput, popover, scrim};
+use rune_kit::{Menu, MenuEntry, MenuItem, Placement, popover, scrim};
 
 use crate::state::{
-    DesktopState, HomeView, PrimaryNav, ProjectUiItem, SettingsSection, SidebarContextMenu,
-    SidebarGrouping, SidebarStatusScope, SidebarThreadOrder, ThreadDisplay, WorkbenchTab,
-    WorkbenchTabKind,
+    DesktopState, HomeView, PrimaryNav, ProjectUiItem, SidebarContextMenu, SidebarGrouping,
+    SidebarStatusScope, SidebarThreadOrder, ThreadDisplay, WorkbenchTab, WorkbenchTabKind,
 };
 use crate::ui::icons;
-use crate::ui::theme::{HostDotColor, PigcodeTheme, hex_rgba};
+use crate::ui::theme::{PigcodeTheme, hex_rgba};
+
+mod settings_nav;
 
 pub fn build_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     match state.nav {
         PrimaryNav::Home => build_work_sidebar(state, t, layer),
         PrimaryNav::Bots => crate::ui::bots::list::build_bot_list(state, t, layer),
         PrimaryNav::Usage => el().w_full().h_full().fill(t.pane_bg),
-        PrimaryNav::Settings => build_settings_sidebar(state, t),
+        PrimaryNav::Settings => settings_nav::build(state, t, layer),
     }
 }
 
@@ -1774,130 +1775,6 @@ fn mount_sidebar_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
     }
 }
 
-fn build_settings_sidebar(state: &DesktopState, t: &PigcodeTheme) -> El {
-    let search = el()
-        .w_full()
-        .radius(8.0)
-        .fill(t.settings_input_bg)
-        .border(0.5, t.control_border)
-        .child(
-            TextInput::new(&state.settings.search_edit)
-                .plain()
-                .label("搜索设置")
-                .placeholder("搜索设置")
-                .leading_icon(&icons::SEARCH)
-                .width(None)
-                .on_edit(|s: &mut DesktopState| &mut s.settings.search_edit)
-                .build(&t.kit),
-        );
-
-    let active_host = state
-        .host_meta(&state.settings.active_host_id)
-        .or_else(|| state.hosts.first());
-
-    let host_dot = active_host.map_or(HostDotColor::Blue, |h| h.dot);
-    let host_name = active_host.map_or("MacBook Pro", |h| h.name.as_str());
-
-    let host_picker = row()
-        .key("settings-host-picker")
-        .role("button")
-        .w_full()
-        .h(32.0)
-        .px(10.0)
-        .gap(8.0)
-        .center_y()
-        .radius(8.0)
-        .cursor(t.interactive_cursor())
-        .fill(t.settings_control_bg)
-        .border(0.5, t.control_border)
-        .hover(t.hover)
-        .on_press(|s: &mut DesktopState| {
-            if !s.hosts.is_empty() {
-                let idx = s
-                    .hosts
-                    .iter()
-                    .position(|h| h.id == s.settings.active_host_id)
-                    .unwrap_or(0);
-                let next = (idx + 1) % s.hosts.len();
-                let next_id = s.hosts[next].id.clone();
-                let next_name = s.hosts[next].name.clone();
-                s.select_settings_host(next_id, next_name);
-            }
-        })
-        .child(el().size(6.0, 6.0).radius(3.0).fill(host_dot.color(t.dark)))
-        .child(
-            text(host_name)
-                .font(t.ty_ui)
-                .color(t.text_primary)
-                .grow(1.0),
-        )
-        .child(icon(&icons::CHEVRON_DOWN, 13.0).color(t.text_muted));
-
-    let has_app_update = state.settings.app_update.has_available_update();
-    let sec_row = |sec: SettingsSection, glyph: &'static Icon| {
-        let active = state.settings.section == sec;
-        let show_dot = sec == SettingsSection::General && has_app_update;
-        let mut r = flat_nav_row(
-            format!("settings-nav-{sec:?}"),
-            glyph,
-            sec.label(),
-            None,
-            active,
-            t,
-        )
-        .on_press(move |s: &mut DesktopState| {
-            s.open_settings(sec);
-        });
-        if show_dot {
-            r = r.child(
-                el().key("settings-nav-general-update-dot")
-                    .size(6.0, 6.0)
-                    .radius(3.0)
-                    .fill(t.primary_bg)
-                    .a11y_hidden(),
-            );
-        }
-        r
-    };
-
-    col()
-        .key("settings-sidebar")
-        .w(state.sidebar_width)
-        .min_w(0.0)
-        .h_full()
-        .clip_rounded(0.0)
-        .px(12.0)
-        .py(12.0)
-        .gap(4.0)
-        .fill(t.pane_bg)
-        .child(search)
-        .child(
-            el().px(8.0)
-                .pt(12.0)
-                .pb(4.0)
-                .child(text("应用与连接").font(t.ty_caption).color(t.text_muted)),
-        )
-        .child(sec_row(SettingsSection::General, &icons::SLIDERS))
-        .child(sec_row(SettingsSection::Appearance, &icons::PALETTE))
-        .child(sec_row(SettingsSection::Mobile, &icons::SMARTPHONE))
-        .child(sec_row(SettingsSection::RemoteHosts, &icons::HOST_NODE))
-        .child(
-            el().px(8.0)
-                .pt(14.0)
-                .pb(4.0)
-                .child(text("当前配置主机").font(t.ty_caption).color(t.text_muted)),
-        )
-        .child(host_picker)
-        .child(el().h(4.0))
-        .child(sec_row(SettingsSection::Agents, &icons::BOT))
-        .child(sec_row(SettingsSection::Subagents, &icons::FORK))
-        .child(sec_row(SettingsSection::Mcp, &icons::PLUG))
-        .child(sec_row(SettingsSection::Skills, &icons::SPARK))
-        .child(sec_row(SettingsSection::BrowserUse, &icons::GLOBE))
-        .child(sec_row(SettingsSection::ComputerUse, &icons::LAPTOP))
-        .child(sec_row(SettingsSection::Daemon, &icons::SHIELD))
-}
-
 fn flat_nav_row(
     key: impl Into<String>,
     glyph: &'static Icon,
@@ -1934,7 +1811,10 @@ fn flat_nav_row(
             text(label)
                 .font(t.ty_ui)
                 .color(if active { t.text_primary } else { t.text_body })
-                .grow(1.0),
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
         );
     if let Some(sc) = shortcut {
         row_el = row_el.child(

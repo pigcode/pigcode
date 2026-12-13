@@ -3005,11 +3005,7 @@ impl DesktopState {
                 .iter()
                 .any(|h| h.id == self.settings.active_host_id)
         {
-            self.settings.active_host_id = self.hosts[0].id.clone();
-            self.settings.skills.clear();
-            self.settings
-                .host_name_edit
-                .replace_text(&self.hosts[0].name);
+            self.reset_settings_host(self.hosts[0].id.clone(), self.hosts[0].name.clone());
         }
 
         // 2. Projects (local host projects first, then remote projects by name).
@@ -3215,15 +3211,24 @@ impl DesktopState {
                     .replace_text(&sel.binary_path);
             }
             self.settings.devices = slot.devices;
-            self.settings.relay_view = slot.relay_view.clone();
-            if let Some(rv) = &slot.relay_view {
-                if self.settings.relay_url_edit.text.is_empty()
-                    && let Some(url) = &rv.relay_url
-                {
-                    self.settings.relay_url_edit.replace_text(url);
-                }
-                self.settings.relay_enabled = rv.configured;
+            // Only update the field if it still mirrors the last server value.
+            // An intentionally emptied draft is also an edit.
+            let previous_url = self
+                .settings
+                .relay_view
+                .as_ref()
+                .and_then(|view| view.relay_url.as_deref())
+                .unwrap_or_default();
+            let next_url = slot
+                .relay_view
+                .as_ref()
+                .and_then(|view| view.relay_url.as_deref())
+                .unwrap_or_default();
+            if self.settings.relay_url_edit.text == previous_url && previous_url != next_url {
+                self.settings.relay_url_edit.replace_text(next_url);
             }
+            self.settings.relay_enabled = slot.relay_view.as_ref().is_some_and(|r| r.configured);
+            self.settings.relay_view = slot.relay_view;
         }
 
         // 5. Sync active thread checkpoints if a thread is open.
@@ -7565,9 +7570,25 @@ impl DesktopState {
             .collect()
     }
 
-    /// Switches the active Settings host, resetting host-scoped capability state and reloading
-    /// MCP, Skills, Agents, and ACP Registry data for the newly selected host.
-    pub fn select_settings_host(&mut self, host_id: String, host_name: String) {
+    // Shared by explicit selection and automatic fallback after a host is removed.
+    // Reset before hydrating: two hosts can have identical instance IDs.
+    fn reset_settings_host(&mut self, host_id: String, host_name: String) {
+        self.settings.config_host_menu_open = false;
+        self.settings.default_host_menu_open = false;
+        self.settings.relay_url_edit.clear();
+        self.settings.relay_token_edit.clear();
+        self.settings.relay_view = None;
+        self.settings.relay_enabled = false;
+        self.settings.devices.clear();
+        self.settings.confirm_code_edit.clear();
+        self.settings.remote_host_dialog = None;
+        self.settings.agent_binary_edit.clear();
+        self.settings.mcp_loading = false;
+        self.settings.mcp_error = None;
+        self.settings.skills_loading = false;
+        self.settings.skills_error = None;
+        self.settings.skill_editor = SkillEditorDraft::default();
+        self.settings.skill_import = SkillImportDraft::default();
         self.settings.agent_setup = Default::default();
         self.settings.new_instance_draft = Default::default();
         self.settings.custom_acp = Default::default();
@@ -7577,9 +7598,6 @@ impl DesktopState {
         self.settings.mcp_project_menu_open = false;
         self.settings.skills_project_menu_open = false;
         self.close_mcp_modal();
-        self.settings.skill_editor.open = false;
-        self.settings.skill_import.open = false;
-        self.settings.custom_acp.open = false;
         self.settings.add_agent_wizard = AddAgentWizardState::default();
         self.settings.mcp_expanded_ids.clear();
         self.settings.mcp_pending_probes.clear();
@@ -7602,8 +7620,10 @@ impl DesktopState {
         let first_proj = self.settings_host_projects().first().map(|p| p.id.clone());
         self.settings.mcp_project_id = first_proj.clone();
         self.settings.skills_project_id = first_proj;
-        self.sync_from_store();
         if self.live_mode {
+            self.settings.agents.clear();
+            self.settings.selected_agent_id = None;
+            self.settings.selected_agent_idx = 0;
             self.settings.mcp_servers.clear();
             self.settings.mcp_discovered_files.clear();
             self.settings.skills.clear();
@@ -7617,6 +7637,17 @@ impl DesktopState {
             self.settings.acp_registry_loading = false;
             self.settings.agent_detail = AgentDetailDraft::default();
             self.settings.pending_confirm_delete_agent_id = None;
+        }
+    }
+
+    pub fn select_settings_host(&mut self, host_id: String, host_name: String) {
+        self.settings.config_host_menu_open = false;
+        if self.settings.active_host_id == host_id {
+            return;
+        }
+        self.reset_settings_host(host_id, host_name);
+        self.sync_from_store();
+        if self.live_mode {
             self.refresh_settings_mcp();
             self.refresh_settings_skills();
             self.request_agent_catalog();
