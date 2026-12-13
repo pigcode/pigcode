@@ -19,6 +19,7 @@ final class _TemporarilyLockedStore implements KeyValueSecureStore {
   final store = InMemorySecureStore();
   bool locked = true;
   Completer<void>? writeGate;
+  final writeStarted = Completer<void>();
 
   @override
   Future<String?> read(String key) async {
@@ -28,7 +29,10 @@ final class _TemporarilyLockedStore implements KeyValueSecureStore {
 
   @override
   Future<void> write(String key, String value) async {
-    if (writeGate != null) await writeGate!.future;
+    if (writeGate != null) {
+      if (!writeStarted.isCompleted) writeStarted.complete();
+      await writeGate!.future;
+    }
     await store.write(key, value);
   }
 
@@ -38,6 +42,44 @@ final class _TemporarilyLockedStore implements KeyValueSecureStore {
 
 void main() {
   group('Pairing & Host List widget flows', () {
+    test('等待主机选择写入时断开，迟到的请求不会再连接', () async {
+      final store = _TemporarilyLockedStore()..locked = false;
+      final driver = FakeHostConnectionDriver(transport: FakeRpcTransport());
+      final container = ProviderContainer(
+        overrides: [
+          secureStoreProvider.overrideWithValue(store),
+          connectionDriverFactoryProvider.overrideWithValue(
+            FakeHostConnectionDriverFactory(driverBuilder: (_) => driver),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      final key = await testHostKeyPair(seedByte: 89);
+      final id = await key.fingerprintHex();
+      await container
+          .read(hostProfilesProvider.notifier)
+          .savePairedHost(
+            hostId: id,
+            hostName: '测试主机',
+            hostPublicKey: key.publicKeyBase64Url,
+            relayUrl: 'wss://relay.example.com/ws/v1/connect',
+            relayToken: 'fixture',
+          );
+      store.writeGate = Completer<void>();
+      final notifier = container.read(connectionProvider.notifier);
+      final pending = notifier.connectToHost(id);
+      await store.writeStarted.future.timeout(const Duration(seconds: 2));
+      await notifier.disconnect();
+      store.writeGate!.complete();
+      expect(await pending, isFalse);
+      expect(driver.connectCalls, 0);
+      expect(notifier.rpcClient, isNull);
+      expect(
+        container.read(connectionProvider).linkStatus,
+        SecureLinkStatus.disconnected,
+      );
+    });
+
     test('设备密钥暂时不可读时，配对退出忙碌状态且不显示底层错误', () async {
       final store = _TemporarilyLockedStore();
       final container = ProviderContainer(

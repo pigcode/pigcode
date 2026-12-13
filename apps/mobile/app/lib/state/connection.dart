@@ -237,7 +237,7 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
 
   Timer? _reconnectTimer;
   int _connectGeneration = 0;
-  ({HostId hostId, Future<bool> result})? _pendingConnect;
+  ({HostId hostId, Object ticket, Future<bool> result})? _pendingConnect;
   bool _manualDisconnect = false;
   bool _disposed = false;
 
@@ -682,32 +682,44 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
       return pending.result;
     }
 
-    final result = _connectToHost(hostId);
-    _pendingConnect = (hostId: hostId, result: result);
+    // The active driver generation only changes after selection succeeds.
+    // An earlier disconnect or host switch must also cancel the preparation.
+    final ticket = Object();
+    final result = _connectToHost(hostId, ticket);
+    _pendingConnect = (hostId: hostId, ticket: ticket, result: result);
     try {
       return await result;
     } finally {
-      if (_pendingConnect?.result == result) {
+      if (identical(_pendingConnect?.ticket, ticket)) {
         _pendingConnect = null;
       }
     }
   }
 
-  Future<bool> _connectToHost(HostId hostId) async {
-    await ref.read(hostProfilesProvider.notifier).initialize();
-    if (_disposed) {
+  Future<bool> _connectToHost(HostId hostId, Object ticket) async {
+    bool current() => !_disposed && identical(_pendingConnect?.ticket, ticket);
+    final profiles = ref.read(hostProfilesProvider.notifier);
+    try {
+      await profiles.initialize();
+      if (!current() ||
+          ref.read(hostProfilesProvider).findById(hostId) == null) {
+        return false;
+      }
+      await profiles.selectHost(hostId);
+    } catch (_) {
+      if (current()) {
+        state = state.copyWith(errorMessage: '无法读取或保存主机配置，请解锁设备后重试。');
+      }
       return false;
     }
+    if (!current()) return false;
     final profile = ref.read(hostProfilesProvider).findById(hostId);
     if (profile == null) {
       return false;
     }
-    await ref.read(hostProfilesProvider.notifier).selectHost(hostId);
-    if (_disposed) {
-      return false;
-    }
     if (profile.revoked) {
       _manualDisconnect = true;
+      _connectGeneration += 1;
       // R10-P2-9: Transition `linkStatus` out of `ready` BEFORE closing the
       // active RPC client so listeners such as `ApprovalNotifier` detach
       // `_boundSessionId` before `rpc.close()` rejects in-flight RPCs.
