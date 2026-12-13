@@ -690,6 +690,19 @@ pub enum AgentBrand {
     Muse,
 }
 
+/// Explicit driver metadata wins over user-chosen instance ids and display names.
+pub fn driver_key<'a>(adapter: &'a str, kind: Option<&'a str>) -> &'a str {
+    match kind {
+        Some("cursor") => "grok",
+        Some(key) => key,
+        None => adapter,
+    }
+}
+
+pub fn option_key(option: &pigcode_protocol::AgentInstanceOption) -> &str {
+    driver_key(&option.agent_id, option.driver_kind.as_deref())
+}
+
 /// Resolves an Agent's official brand from its driver `agent_id`, `instance_id`, or display `name`.
 #[must_use]
 pub fn detect_agent_brand(
@@ -697,6 +710,9 @@ pub fn detect_agent_brand(
     instance_id: Option<&str>,
     name: &str,
 ) -> Option<AgentBrand> {
+    if agent_id == "acpRegistry" {
+        return None;
+    }
     if name == "Grok Build" && agent_id == "cursor" {
         return Some(AgentBrand::Grok);
     }

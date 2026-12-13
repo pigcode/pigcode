@@ -10,7 +10,7 @@ pub(super) fn supported_drivers(inner: &DesktopRpcInner) -> impl Iterator<Item =
         .filter(|driver| inner.deps.scheduler.registry().contains(driver.adapter))
 }
 
-pub(crate) fn agent_catalog(inner: &DesktopRpcInner) -> RpcResult {
+pub(crate) async fn agent_catalog(inner: &DesktopRpcInner) -> RpcResult {
     let drivers = supported_drivers(inner)
         .map(|driver| {
             let mut info = driver.info();
@@ -21,12 +21,21 @@ pub(crate) fn agent_catalog(inner: &DesktopRpcInner) -> RpcResult {
         })
         .collect();
     let mut reserved = BTreeSet::from(["codex".to_owned(), "claude".to_owned()]);
-    reserved.extend(
-        load_stored_instances(inner)?
-            .into_iter()
-            .map(|r| r.instance_id),
-    );
+    let references = super::references::References::load(inner)
+        .await?
+        .with_settings(inner)?
+        .into_list();
+    reserved.extend(references.iter().map(|row| row.instance_id.clone()));
+    let mut unsupported_instance_ids = Vec::new();
+    for row in load_stored_instances(inner)? {
+        if !known_definition(&row) || !inner.deps.scheduler.registry().contains(&row.agent_id) {
+            unsupported_instance_ids.push(row.instance_id.clone());
+        }
+        reserved.insert(row.instance_id);
+    }
     encode_result(&AgentCatalogResult {
+        references,
+        unsupported_instance_ids,
         supports_project_availability: true,
         version: 1,
         drivers,
@@ -49,6 +58,20 @@ pub(super) fn invalid(message: impl Into<String>) -> RpcError {
 pub(super) fn explicit_driver(record: &StoredAgentInstanceConfig) -> Option<AgentDriver> {
     AgentDriver::find(record.extra.get("driverKind")?.as_str()?)
         .filter(|driver| driver.adapter == record.agent_id)
+}
+
+pub(crate) fn known_definition(record: &StoredAgentInstanceConfig) -> bool {
+    record.extra.get("driverKind").is_none() || explicit_driver(record).is_some()
+}
+
+pub(super) fn require_known(record: &StoredAgentInstanceConfig) -> Result<(), RpcError> {
+    if !known_definition(record) {
+        return Err(RpcError::new(
+            ErrorCode::AgentUnavailable,
+            "当前主机缺少此实例的驱动，已保留原配置",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn managed_codex(record: &StoredAgentInstanceConfig) -> bool {
@@ -148,6 +171,7 @@ pub(crate) async fn agent_create(inner: &DesktopRpcInner, params: Option<Value>)
         ));
     }
     let command_id = parsed.command_id.clone();
+    let refs = super::references::References::load(inner).await?;
     command::commit(
         inner,
         desktop_only::AGENT_CREATE,
@@ -252,6 +276,7 @@ pub(crate) async fn agent_create(inner: &DesktopRpcInner, params: Option<Value>)
                                 config: Value::Object(values),
                             },
                             Some(cmd),
+                            refs,
                         )?;
                         Ok(())
                     });
@@ -288,6 +313,7 @@ pub(crate) async fn agent_create(inner: &DesktopRpcInner, params: Option<Value>)
                     config: Value::Object(config),
                 },
                 Some(cmd),
+                refs,
             )?;
             Ok(())
         },

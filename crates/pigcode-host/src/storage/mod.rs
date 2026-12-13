@@ -2,6 +2,7 @@
 //!
 //! All storage entrypoints take an explicit `db_path: &Path` without coupling to `crate::config`.
 
+mod agent_references;
 pub mod attachments;
 pub(crate) mod bot_approvals;
 pub(crate) mod bot_channels;

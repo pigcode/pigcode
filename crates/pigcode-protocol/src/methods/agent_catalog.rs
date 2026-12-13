@@ -6,11 +6,41 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentCatalogResult {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<AgentInstanceReferences>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsupported_instance_ids: Vec<String>,
     #[serde(default)]
     pub supports_project_availability: bool,
     pub version: u32,
     pub drivers: Vec<AgentDriverInfo>,
     pub reserved_instance_ids: Vec<String>,
+}
+
+/// Counts only, with no thread contents, names of projects, credentials, or paths.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInstanceReferences {
+    pub instance_id: String,
+    pub threads: u32,
+    pub bots: u32,
+    pub routines: u32,
+    pub subagents: u32,
+    pub global_default: bool,
+    pub fallback: bool,
+    pub project_defaults: u32,
+}
+
+impl AgentInstanceReferences {
+    #[must_use]
+    pub fn has_active_bindings(&self) -> bool {
+        self.global_default
+            || self.fallback
+            || self.project_defaults > 0
+            || self.bots > 0
+            || self.routines > 0
+            || self.subagents > 0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -6,6 +6,7 @@ pub(crate) async fn agent_reset(inner: &DesktopRpcInner, params: Option<Value>) 
     let payload = params.ok_or_else(|| catalog::invalid("缺少重置参数"))?;
     let parsed: AgentResetParams = decode_required_params(Some(payload.clone()))?;
     let id = parsed.instance_id;
+    let refs = references::References::load(inner).await?;
     command::commit(
         inner,
         desktop_only::AGENT_RESET,
@@ -13,7 +14,7 @@ pub(crate) async fn agent_reset(inner: &DesktopRpcInner, params: Option<Value>) 
         &payload,
         id.clone(),
         |cmd| {
-            reset(inner, &id, Some(cmd))?;
+            reset(inner, &id, Some(cmd), refs)?;
             Ok(())
         },
     )
@@ -36,6 +37,9 @@ pub(super) fn check_account(
     records: &[StoredAgentInstanceConfig],
     id: &str,
 ) -> Result<(), RpcError> {
+    if let Some(record) = records.iter().find(|r| r.instance_id == id) {
+        catalog::require_known(record)?;
+    }
     if DefaultAgentSlot::find(id).is_some()
         && !records.iter().any(|r| {
             r.instance_id == id
@@ -54,6 +58,7 @@ pub(super) fn reset(
     inner: &DesktopRpcInner,
     id: &str,
     command: Option<&mut command::Commit>,
+    refs: references::References,
 ) -> Result<Option<StoredAgentInstanceConfig>, RpcError> {
     let _lock = inner
         .agent_config_lock
@@ -66,6 +71,9 @@ pub(super) fn reset(
         .iter()
         .position(|r| r.instance_id == id)
         .map(|pos| records.remove(pos));
+    if let Some(record) = previous.as_ref() {
+        catalog::require_known(record)?;
+    }
     if previous.as_ref().is_some_and(|r| !catalog::is_default(r)) {
         return Err(catalog::invalid("独立实例不能重置为默认实例"));
     }
@@ -80,7 +88,10 @@ pub(super) fn reset(
             records.push(record.clone());
             Some(record)
         }
-        _ if previous.is_some() => None,
+        _ if previous.is_some() => {
+            refs.with_settings(inner)?.guard_removal(id)?;
+            None
+        }
         _ => return Err(RpcError::new(ErrorCode::NotFound, "默认实例尚未添加")),
     };
     let store = &inner.deps.settings_store;

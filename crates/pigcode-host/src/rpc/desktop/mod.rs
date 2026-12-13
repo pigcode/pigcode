@@ -766,7 +766,7 @@ impl DesktopRpcDispatcher {
             desktop_only::ACP_REGISTRY_PREPARE => {
                 management::prepared::prepare(&self.inner, params).await
             }
-            desktop_only::AGENT_CATALOG => management::catalog::agent_catalog(&self.inner),
+            desktop_only::AGENT_CATALOG => management::catalog::agent_catalog(&self.inner).await,
 
             // --- Bots & Desktop Activity (shared + desktop-only methods) ---
             other => {

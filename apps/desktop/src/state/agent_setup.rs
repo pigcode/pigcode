@@ -42,6 +42,26 @@ pub struct AgentSetup {
 }
 
 impl AgentSetup {
+    pub fn missing_driver(&self, id: &str) -> bool {
+        self.catalog.as_ref().is_some_and(|catalog| {
+            catalog
+                .unsupported_instance_ids
+                .iter()
+                .any(|missing| missing == id)
+        })
+    }
+
+    pub fn references(
+        &self,
+        id: &str,
+    ) -> Option<&pigcode_protocol::methods::AgentInstanceReferences> {
+        self.catalog
+            .as_ref()?
+            .references
+            .iter()
+            .find(|r| r.instance_id == id)
+    }
+
     pub fn supports_managed_codex(&self) -> bool {
         !self.legacy
             && self.catalog.as_ref().is_some_and(|c| {
@@ -183,6 +203,8 @@ impl DesktopState {
         if !self.live_mode {
             setup.legacy = false;
             setup.catalog = Some(AgentCatalogResult {
+                references: Vec::new(),
+                unsupported_instance_ids: Vec::new(),
                 supports_project_availability: true,
                 version: 1,
                 drivers: AgentDriver::ALL
@@ -498,6 +520,13 @@ impl DesktopState {
         );
     }
 
+    pub fn confirm_agent_removal(&mut self, id: &str) {
+        self.settings.pending_confirm_delete_agent_id = Some(id.to_owned());
+        if self.live_mode && !self.settings.agent_setup.legacy {
+            self.request_agent_catalog();
+        }
+    }
+
     pub fn quick_codex_login(&mut self) {
         if self.settings.add_agent_wizard.awaiting_creation
             || self.settings.agent_setup.loading.is_some()
@@ -570,6 +599,9 @@ impl DesktopState {
 }
 
 impl super::AgentConfigItem {
+    pub fn brand_key(&self) -> &str {
+        crate::ui::icons::driver_key(&self.agent_id, self.driver_kind.as_deref())
+    }
     pub fn managed_codex(&self) -> bool {
         self.driver_kind.as_deref() == Some("codex")
             && self
@@ -578,9 +610,16 @@ impl super::AgentConfigItem {
                 .and_then(|cfg| cfg.setup_mode.as_deref())
                 == Some("managed")
     }
+    pub fn disappears_on_reset(&self) -> bool {
+        !self.is_default()
+            || pigcode_protocol::domain::DefaultAgentSlot::find(&self.id)
+                .is_none_or(|s| !s.enabled_by_default && !s.id.ends_with("-acp"))
+    }
+
     pub fn is_default(&self) -> bool {
         self.origin == Some(pigcode_protocol::AgentInstanceOrigin::BuiltinDefault)
-            || (self.driver_kind.is_none()
+            || (self.origin.is_none()
+                && self.driver_kind.is_none()
                 && pigcode_protocol::domain::DefaultAgentSlot::find(&self.id).is_some())
     }
     pub fn literal_argv(&self) -> bool {

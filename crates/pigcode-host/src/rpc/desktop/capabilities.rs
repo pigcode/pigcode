@@ -406,7 +406,8 @@ pub(crate) async fn acp_registry_install(
         &installed,
         parsed.instance_id,
         parsed.display_name,
-    )?;
+    )
+    .await?;
 
     let probe = probe_acp_launch(&launch_cfg, None, None).await;
     let instance =

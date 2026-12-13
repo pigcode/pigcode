@@ -57,6 +57,8 @@ fn host_catalog_preserves_edited_id_and_create_waits_for_its_own_receipt() {
         host_id: host_id.clone(),
         request_id,
         result: Ok(Some(AgentCatalogResult {
+            references: Vec::new(),
+            unsupported_instance_ids: Vec::new(),
             supports_project_availability: true,
             version: 1,
             drivers: AgentDriver::ALL
@@ -233,6 +235,8 @@ fn enterprise_setup_requires_project_and_local_acp_does_not_interpret_arguments(
             host_id,
             request_id,
             result: Ok(Some(AgentCatalogResult {
+                references: Vec::new(),
+                unsupported_instance_ids: Vec::new(),
                 supports_project_availability: true,
                 version: 1,
                 drivers: AgentDriver::ALL
@@ -373,6 +377,8 @@ fn managed_chatgpt_is_an_explicit_independent_account_and_retries_the_same_creat
         host_id: host_id.clone(),
         request_id,
         result: Ok(Some(AgentCatalogResult {
+            references: Vec::new(),
+            unsupported_instance_ids: Vec::new(),
             supports_project_availability: true,
             version: 1,
             drivers: AgentDriver::ALL
@@ -521,4 +527,65 @@ fn project_switch_is_a_separate_setting_and_can_return_to_inherit() {
         );
         assert!(prefs.project_overrides.is_empty());
     }
+}
+
+#[test]
+fn deletion_lists_dependencies_and_hides_confirmation_until_unbound() {
+    use pigcode_protocol::methods::AgentInstanceReferences;
+    use rune::{Env, Runtime};
+    let mut state = DesktopState::default();
+    state.open_settings(crate::state::SettingsSection::Agents);
+    state.request_agent_catalog();
+    state.select_agent_instance("claude-glm");
+    state
+        .settings
+        .agent_setup
+        .catalog
+        .as_mut()
+        .unwrap()
+        .references
+        .push(AgentInstanceReferences {
+            instance_id: "claude-glm".into(),
+            threads: 3,
+            bots: 1,
+            ..Default::default()
+        });
+    state.confirm_agent_removal("claude-glm");
+    let mut ui = Runtime::new(state, crate::view, (1300., 930.), Env::new(false, 1.));
+    ui.frame(0.);
+    ui.settle_all();
+    assert!(ui.find("agent-removal-summary").is_some());
+    assert!(ui.find("agent-delete-confirm-claude-glm").is_none());
+    ui.update(|s, _| s.settings.agent_setup.catalog.as_mut().unwrap().references[0].bots = 0);
+    ui.frame(0.);
+    ui.settle_all();
+    assert!(ui.find("agent-delete-confirm-claude-glm").is_some());
+}
+
+#[test]
+fn renamed_agents_keep_their_driver_icon() {
+    use crate::ui::icons::{self, AgentBrand};
+    for (kind, brand) in [
+        ("cursor", AgentBrand::Grok),
+        ("kiro", AgentBrand::Kiro),
+        ("fx", AgentBrand::Fx),
+        ("claudeAgent", AgentBrand::Claude),
+    ] {
+        assert_eq!(
+            icons::detect_agent_brand(
+                icons::driver_key("acp", Some(kind)),
+                Some("codex-work"),
+                "研发"
+            ),
+            Some(brand)
+        );
+    }
+    assert!(
+        icons::detect_agent_brand(
+            icons::driver_key("acp", Some("acpRegistry")),
+            Some("codex-team"),
+            "Codex"
+        )
+        .is_none()
+    );
 }

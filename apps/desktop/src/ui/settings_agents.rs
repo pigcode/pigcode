@@ -338,7 +338,9 @@ fn build_master_agent_row(
         .or(agent.version.as_deref())
         .and_then(format_display_version);
 
-    let (status_dot, status_text) = if !agent.enabled {
+    let (status_dot, status_text) = if state.settings.agent_setup.missing_driver(&agent.id) {
+        (t.warning, "缺少驱动".into())
+    } else if !agent.enabled {
         (t.text_muted.alpha(0.45), "已停用".to_owned())
     } else if updating_ver {
         (t.warning, "正在更新版本…".to_owned())
@@ -389,21 +391,21 @@ fn build_master_agent_row(
     };
 
     let same_brand_count = icons::count_same_brand(
-        &agent.agent_id,
+        agent.brand_key(),
         Some(&agent.id),
         &agent.name,
         state
             .settings
             .agents
             .iter()
-            .map(|a| (a.agent_id.as_str(), Some(a.id.as_str()), a.name.as_str())),
+            .map(|a| (a.brand_key(), Some(a.id.as_str()), a.name.as_str())),
     );
     let show_badge =
         icons::should_show_instance_badge(same_brand_count, agent.accent_color.as_deref());
     let cutout_bg = if selected { t.selected } else { t.content_bg };
 
     let mut brand = icons::agent_instance_icon(
-        &agent.agent_id,
+        agent.brand_key(),
         Some(&agent.id),
         &agent.name,
         agent.accent_color.as_deref(),
@@ -533,14 +535,14 @@ fn build_agent_detail_pane(
     let probe = state.settings.agent_probes.get(&agent.id);
 
     let same_brand_count = icons::count_same_brand(
-        &agent.agent_id,
+        agent.brand_key(),
         Some(&agent.id),
         &agent.name,
         state
             .settings
             .agents
             .iter()
-            .map(|a| (a.agent_id.as_str(), Some(a.id.as_str()), a.name.as_str())),
+            .map(|a| (a.brand_key(), Some(a.id.as_str()), a.name.as_str())),
     );
     let show_badge =
         icons::should_show_instance_badge(same_brand_count, agent.accent_color.as_deref());
@@ -554,10 +556,12 @@ fn build_agent_detail_pane(
         None => "ACP",
     };
 
-    let (status_dot, status_text) = if !agent.enabled {
+    let (status_dot, status_text) = if state.settings.agent_setup.missing_driver(&agent.id) {
+        (t.warning, "缺少驱动".into())
+    } else if !agent.enabled {
         (
             t.text_muted.alpha(0.5),
-            "已停用（不在模型选择器中显示）".to_owned(),
+            "主机已停用，可单独为项目启用".to_owned(),
         )
     } else if probing {
         (t.warning, "正在探测握手…".to_owned())
@@ -605,14 +609,21 @@ fn build_agent_detail_pane(
     let confirming_delete =
         state.settings.pending_confirm_delete_agent_id.as_deref() == Some(agent.id.as_str());
 
+    let setup = &state.settings.agent_setup;
+    let missing = setup.missing_driver(&agent.id);
+    let blocked = agent.disappears_on_reset()
+        && setup
+            .references(&agent.id)
+            .is_some_and(|r| r.has_active_bindings());
     let mut header_actions = row()
         .key("settings-agent-detail-actions")
         .gap(8.0)
         .center_y()
         .justify_end()
         .flex_wrap()
-        .shrink()
-        .child(pill_secondary_btn(
+        .shrink();
+    if !missing && !confirming_delete {
+        header_actions = header_actions.child(pill_secondary_btn(
             "agent-detail-probe",
             if probing { "探测中…" } else { "探测" },
             Some(&icons::REFRESH),
@@ -620,40 +631,40 @@ fn build_agent_detail_pane(
             t,
             move |s| s.probe_agent_instance(&id_probe),
         ));
-    header_actions = header_actions.child(
-        Switch::new(agent.enabled)
-            .flat()
-            .label(format!("启用 {}", agent.name))
-            .hide_label()
-            .on_toggle(move |s: &mut DesktopState| s.toggle_agent_enabled(&id_toggle))
-            .build(&t.kit)
-            .key(format!("agent-enable-switch-{}", agent.id)),
-    );
-
+        header_actions = header_actions.child(
+            Switch::new(agent.enabled)
+                .flat()
+                .label(format!("启用 {}", agent.name))
+                .hide_label()
+                .on_toggle(move |s: &mut DesktopState| s.toggle_agent_enabled(&id_toggle))
+                .build(&t.kit)
+                .key(format!("agent-enable-switch-{}", agent.id)),
+        );
+    }
     if is_builtin && !confirming_delete {
-        if agent.customized {
+        if agent.customized && !missing {
             header_actions = header_actions.child(quiet_text_btn(
                 format!("agent-reset-{}", agent.id),
                 "重置默认",
                 t.text_secondary,
                 t,
-                move |s| s.settings.pending_confirm_delete_agent_id = Some(id_delete.clone()),
+                move |s| s.confirm_agent_removal(&id_delete),
             ));
         }
     } else if confirming_delete {
-        if remove_registry_files {
-            let keep = agent.id.clone();
-            header_actions = header_actions.child(pill_secondary_btn(
-                format!("agent-keep-runtime-{}", agent.id),
-                "仅删除实例",
-                None,
-                false,
-                t,
-                move |s| s.reset_or_delete_agent(&keep, false),
-            ));
-        }
-        header_actions = header_actions
-            .child(pill_primary_btn(
+        if !blocked && setup.loading.is_none() {
+            if remove_registry_files {
+                let keep = agent.id.clone();
+                header_actions = header_actions.child(pill_secondary_btn(
+                    format!("agent-keep-runtime-{}", agent.id),
+                    "仅删除实例",
+                    None,
+                    false,
+                    t,
+                    move |s| s.reset_or_delete_agent(&keep, false),
+                ));
+            }
+            header_actions = header_actions.child(pill_primary_btn(
                 format!("agent-delete-confirm-{}", agent.id),
                 if is_builtin {
                     "确认重置"
@@ -664,14 +675,15 @@ fn build_agent_detail_pane(
                 },
                 t,
                 move |s| s.reset_or_delete_agent(&id_delete_confirm, remove_registry_files),
-            ))
-            .child(quiet_text_btn(
-                format!("agent-delete-cancel-{}", agent.id),
-                "取消",
-                t.text_secondary,
-                t,
-                |s| s.settings.pending_confirm_delete_agent_id = None,
             ));
+        }
+        header_actions = header_actions.child(quiet_text_btn(
+            format!("agent-delete-cancel-{}", agent.id),
+            "取消",
+            t.text_secondary,
+            t,
+            |s| s.settings.pending_confirm_delete_agent_id = None,
+        ));
     } else {
         header_actions = header_actions.child(quiet_text_btn(
             format!("agent-delete-{}", agent.id),
@@ -683,7 +695,7 @@ fn build_agent_detail_pane(
             t.danger,
             t,
             move |s| {
-                s.settings.pending_confirm_delete_agent_id = Some(id_delete.clone());
+                s.confirm_agent_removal(&id_delete);
             },
         ));
     }
@@ -695,7 +707,7 @@ fn build_agent_detail_pane(
         .items_start()
         .gap(12.0)
         .child(icons::agent_instance_icon(
-            &agent.agent_id,
+            agent.brand_key(),
             Some(&agent.id),
             &agent.name,
             agent.accent_color.as_deref(),
@@ -738,6 +750,14 @@ fn build_agent_detail_pane(
         .gap(20.0)
         .child(detail_header);
 
+    if confirming_delete {
+        page = page.child(add::removal_summary(state, agent, blocked, t));
+    }
+    if missing {
+        return page.child(settings_group_section("驱动不可用",None,settings_flat_row(&agent.name,
+            "此主机暂不支持该实例的驱动。原配置与历史会话已保留，可在支持该驱动的主机版本中继续使用。",
+            text(agent.id.clone()).max_w(180.).truncate().font(t.ty_caption).color(t.text_muted),t),t));
+    }
     if let Some(p) = probe {
         page = page.child(build_probe_result_strip(&agent.id, p, false, t));
     }
@@ -1929,6 +1949,42 @@ fn build_agent_identity_section(
             t,
         ));
 
+    let copied = agent.id.clone();
+    let id_label = instant_interactive(
+        row()
+            .key("agent-copy-instance-id")
+            .role("button")
+            .label(format!("复制实例 ID {}", agent.id))
+            .cursor(cursor)
+            .center_y()
+            .gap(7.)
+            .h(28.)
+            .px(10.)
+            .radius(14.)
+            .hover(t.hover)
+            .press(t.selected)
+            .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                tx.copy(&copied);
+                s.show_toast("已复制实例 ID");
+            })
+            .child(
+                text(agent.id.clone())
+                    .max_w(228.)
+                    .font(t.ty_caption)
+                    .color(t.text_secondary)
+                    .truncate()
+                    .help_when_truncated(agent.id.clone()),
+            )
+            .child(icon(&icons::COPY, 12.).color(t.text_muted)),
+    );
+    let body = body
+        .child(hairline(t.hairline).w_full())
+        .child(settings_flat_row(
+            "实例 ID",
+            "创建后固定，可复制",
+            id_label,
+            t,
+        ));
     let body = add::project_availability(state, agent, body, t);
     settings_group_section("名称与使用范围", None, body, t).key("settings-agent-identity-section")
 }
@@ -3765,7 +3821,7 @@ fn build_wizard_step_identity(
         .gap(12.0)
         .center_y()
         .child(icons::agent_instance_icon(
-            provider.agent_id(),
+            provider.brand_id(),
             Some(provider.brand_id()),
             &preview_name,
             draft.accent_color.as_deref(),
@@ -4647,7 +4703,7 @@ fn build_wizard_step_authenticate(
         .radius(10.0)
         .fill(t.field_bg)
         .child(icons::agent_instance_icon(
-            provider.agent_id(),
+            provider.brand_id(),
             Some(provider.brand_id()),
             &instance_name,
             accent,

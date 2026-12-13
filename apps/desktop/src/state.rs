@@ -2489,7 +2489,7 @@ impl MultiInstanceProvider {
     }
     #[must_use]
     pub fn brand_id(self) -> &'static str {
-        self.slug_prefix()
+        crate::ui::icons::driver_key(self.agent_id(), Some(self.driver_kind()))
     }
 
     #[must_use]

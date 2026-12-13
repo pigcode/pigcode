@@ -602,6 +602,12 @@
           },
           "type": "array"
         },
+        "references": {
+          "items": {
+            "$ref": "#/$defs/AgentInstanceReferences"
+          },
+          "type": "array"
+        },
         "reservedInstanceIds": {
           "items": {
             "type": "string"
@@ -611,6 +617,12 @@
         "supportsProjectAvailability": {
           "default": false,
           "type": "boolean"
+        },
+        "unsupportedInstanceIds": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "version": {
           "format": "uint32",
@@ -1255,6 +1267,56 @@
           "type": "string"
         }
       ]
+    },
+    "AgentInstanceReferences": {
+      "description": "Counts only, with no thread contents, names of projects, credentials, or paths.",
+      "properties": {
+        "bots": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fallback": {
+          "type": "boolean"
+        },
+        "globalDefault": {
+          "type": "boolean"
+        },
+        "instanceId": {
+          "type": "string"
+        },
+        "projectDefaults": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "routines": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "subagents": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "threads": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "bots",
+        "fallback",
+        "globalDefault",
+        "instanceId",
+        "projectDefaults",
+        "routines",
+        "subagents",
+        "threads"
+      ],
+      "type": "object"
     },
     "AgentInstanceUsageSnapshot": {
       "description": "Combined remote quota limits and local token/cost telemetry for a single Agent instance.",

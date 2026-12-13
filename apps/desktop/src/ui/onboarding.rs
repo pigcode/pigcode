@@ -317,7 +317,7 @@ fn build_step_setup_agent(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
         .settings
         .agents
         .iter()
-        .map(|a| (a.agent_id.as_str(), Some(a.id.as_str()), a.name.as_str()))
+        .map(|a| (a.brand_key(), Some(a.id.as_str()), a.name.as_str()))
         .collect();
 
     let mut list_col = col().key("onboarding-agent-list").w_full();
@@ -343,7 +343,7 @@ fn build_step_setup_agent(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
                 list_col = list_col.child(hairline(t.hairline).w_full());
             }
             let same_brand = icons::count_same_brand(
-                &agent.agent_id,
+                agent.brand_key(),
                 Some(&agent.id),
                 &agent.name,
                 brand_tuples.iter().copied(),
@@ -351,7 +351,7 @@ fn build_step_setup_agent(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
             let show_badge =
                 icons::should_show_instance_badge(same_brand, agent.accent_color.as_deref());
             let brand_icon = icons::agent_instance_icon(
-                &agent.agent_id,
+                agent.brand_key(),
                 Some(&agent.id),
                 &agent.name,
                 agent.accent_color.as_deref(),

@@ -1452,7 +1452,7 @@ pub struct AgentConfigSummary {
 }
 
 /// Configured agent instance offered in thread draft options and agent management.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentInstanceOption {
     /// Public catalog type. The adapter (e.g. acp) can be shared by several drivers.

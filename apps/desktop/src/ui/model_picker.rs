@@ -272,7 +272,7 @@ pub(super) fn assistant_model_chip(
         .iter()
         .find(|inst| Some(inst.id.as_str()) == instance_id);
     let agent_id = instance
-        .map(|inst| inst.agent_id.as_str())
+        .map(icons::option_key)
         .or_else(|| header.as_ref().map(|h| h.agent_id.as_str()))
         .unwrap_or("");
     let model = instance.and_then(|inst| {
@@ -298,7 +298,7 @@ pub(super) fn assistant_model_chip(
         instance_name,
         options.iter().map(|inst| {
             (
-                inst.agent_id.as_str(),
+                icons::option_key(inst),
                 Some(inst.id.as_str()),
                 inst.display_name.as_str(),
             )
@@ -386,7 +386,7 @@ pub fn build_composer_agent_selector(
     let selected_agent = state.selected_composer_agent();
     let (chip_agent_id, chip_instance_id, chip_agent_name) = match selected_agent {
         Some(inst) => (
-            inst.agent_id.as_str(),
+            icons::option_key(inst),
             Some(inst.id.as_str()),
             inst.display_name.as_str(),
         ),
@@ -405,7 +405,7 @@ pub fn build_composer_agent_selector(
         chip_agent_name,
         enabled_options.iter().map(|a| {
             (
-                a.agent_id.as_str(),
+                icons::option_key(a),
                 Some(a.id.as_str()),
                 a.display_name.as_str(),
             )
@@ -573,12 +573,12 @@ pub(super) fn mount_model_picker(
         let is_current = instance.as_deref() == Some(inst.id.as_str());
         let tab_id = inst.id.clone();
         let same_brand_count = icons::count_same_brand(
-            &inst.agent_id,
+            icons::option_key(inst),
             Some(&inst.id),
             &inst.display_name,
             options.iter().map(|a| {
                 (
-                    a.agent_id.as_str(),
+                    icons::option_key(a),
                     Some(a.id.as_str()),
                     a.display_name.as_str(),
                 )
@@ -589,7 +589,7 @@ pub(super) fn mount_model_picker(
         let cutout_bg = if selected { t.selected } else { t.field_bg };
 
         let mut brand_el = icons::agent_instance_icon(
-            &inst.agent_id,
+            icons::option_key(inst),
             Some(&inst.id),
             &inst.display_name,
             inst.accent_color.as_deref(),
@@ -609,8 +609,8 @@ pub(super) fn mount_model_picker(
             .key(format!("model-rail-agent-{}", inst.id))
             .role("tab")
             .checked(selected)
-            .label(inst.display_name.clone())
-            .help(inst.display_name.clone())
+            .label(instance_label(&options, inst))
+            .help(instance_label(&options, inst))
             .size(34.0, 34.0)
             .radius(8.0)
             .center()
@@ -797,7 +797,11 @@ pub(super) fn mount_model_picker(
                 line1 = line1.child(text("默认").font(t.ty_small).color(t.text_muted));
             }
 
-            let mut sub_parts = vec![item.instance_name.clone()];
+            let mut sub_parts = vec![instance_description(
+                &options,
+                &item.instance_id,
+                &item.instance_name,
+            )];
             if let Some(ctx) = item.context_window {
                 sub_parts.push(format_context_window(ctx));
             }
@@ -891,12 +895,12 @@ pub(super) fn mount_model_picker(
                 let fav_inst = options.iter().find(|a| a.id == item.instance_id);
                 let fav_accent = fav_inst.and_then(|a| a.accent_color.as_deref());
                 let fav_same = icons::count_same_brand(
-                    &item.agent_id,
+                    fav_inst.map_or(item.agent_id.as_str(), icons::option_key),
                     Some(&item.instance_id),
                     &item.instance_name,
                     options.iter().map(|a| {
                         (
-                            a.agent_id.as_str(),
+                            icons::option_key(a),
                             Some(a.id.as_str()),
                             a.display_name.as_str(),
                         )
@@ -904,7 +908,7 @@ pub(super) fn mount_model_picker(
                 );
                 let fav_badge = icons::should_show_instance_badge(fav_same, fav_accent);
                 row_el = row_el.child(icons::agent_instance_icon(
-                    &item.agent_id,
+                    fav_inst.map_or(item.agent_id.as_str(), icons::option_key),
                     Some(&item.instance_id),
                     &item.instance_name,
                     fav_accent,
@@ -963,7 +967,7 @@ pub(super) fn mount_model_picker(
                 hdr = hdr.child(el().size(6.0, 6.0).radius(3.0).fill(ac).a11y_hidden());
             }
             hdr = hdr.child(
-                text(inst.display_name.clone())
+                text(instance_label(&options, inst))
                     .font(t.ty_small)
                     .color(t.text_secondary)
                     .truncate(),
@@ -1379,6 +1383,21 @@ fn mount_permission_submenu(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
     ));
 }
 
+fn instance_label(options: &[AgentInstanceOption], agent: &AgentInstanceOption) -> String {
+    instance_description(options, &agent.id, &agent.display_name)
+}
+
+fn instance_description(options: &[AgentInstanceOption], id: &str, name: &str) -> String {
+    if options
+        .iter()
+        .any(|other| other.id != id && other.display_name == name)
+    {
+        format!("{name} · {id}")
+    } else {
+        name.to_owned()
+    }
+}
+
 fn visible_models(inst: &AgentInstanceOption) -> Vec<&pigcode_protocol::AgentModelOption> {
     inst.models
         .iter()
@@ -1652,7 +1671,7 @@ pub fn build_schedule_agent_selector(
         .map(|b| b.default_agent_id.clone())
         .unwrap_or_else(|| state.preferred_default_agent_id_for_host(&HostId(host_id.to_owned())));
     let chip_agent_id = selected_agent
-        .map(|a| a.agent_id.as_str())
+        .map(icons::option_key)
         .or_else(|| {
             form.agent_id
                 .as_deref()
@@ -1704,7 +1723,7 @@ pub fn build_schedule_agent_selector(
         chip_agent_name,
         options.iter().map(|a| {
             (
-                a.agent_id.as_str(),
+                icons::option_key(a),
                 Some(a.id.as_str()),
                 a.display_name.as_str(),
             )
@@ -1892,12 +1911,12 @@ fn mount_schedule_model_picker_popover(
         let is_current = effective_iid == Some(inst.id.as_str());
         let tab_id = inst.id.clone();
         let same_brand_count = icons::count_same_brand(
-            &inst.agent_id,
+            icons::option_key(inst),
             Some(&inst.id),
             &inst.display_name,
             options.iter().map(|a| {
                 (
-                    a.agent_id.as_str(),
+                    icons::option_key(a),
                     Some(a.id.as_str()),
                     a.display_name.as_str(),
                 )
@@ -1908,7 +1927,7 @@ fn mount_schedule_model_picker_popover(
         let cutout_bg = if selected { t.selected } else { t.field_bg };
 
         let mut brand_el = icons::agent_instance_icon(
-            &inst.agent_id,
+            icons::option_key(inst),
             Some(&inst.id),
             &inst.display_name,
             inst.accent_color.as_deref(),
@@ -1927,8 +1946,8 @@ fn mount_schedule_model_picker_popover(
         let mut tab_btn = el()
             .key(format!("schedule-model-rail-agent-{}", inst.id))
             .role("tab")
-            .label(inst.display_name.clone())
-            .help(inst.display_name.clone())
+            .label(instance_label(options, inst))
+            .help(instance_label(options, inst))
             .size(34.0, 34.0)
             .radius(8.0)
             .center()
@@ -2115,7 +2134,11 @@ fn mount_schedule_model_picker_popover(
                 line1 = line1.child(text("默认").font(t.ty_small).color(t.text_muted));
             }
 
-            let mut sub_parts = vec![item.instance_name.clone()];
+            let mut sub_parts = vec![instance_description(
+                options,
+                &item.instance_id,
+                &item.instance_name,
+            )];
             if let Some(ctx) = item.context_window {
                 sub_parts.push(format_context_window(ctx));
             }
@@ -2205,12 +2228,12 @@ fn mount_schedule_model_picker_popover(
                 let fav_inst = options.iter().find(|a| a.id == item.instance_id);
                 let fav_accent = fav_inst.and_then(|a| a.accent_color.as_deref());
                 let fav_same = icons::count_same_brand(
-                    &item.agent_id,
+                    fav_inst.map_or(item.agent_id.as_str(), icons::option_key),
                     Some(&item.instance_id),
                     &item.instance_name,
                     options.iter().map(|a| {
                         (
-                            a.agent_id.as_str(),
+                            icons::option_key(a),
                             Some(a.id.as_str()),
                             a.display_name.as_str(),
                         )
@@ -2219,7 +2242,7 @@ fn mount_schedule_model_picker_popover(
                 let fav_badge = icons::should_show_instance_badge(fav_same, fav_accent);
                 row_el = row_el.child(
                     icons::agent_instance_icon(
-                        &item.agent_id,
+                        fav_inst.map_or(item.agent_id.as_str(), icons::option_key),
                         Some(&item.instance_id),
                         &item.instance_name,
                         fav_accent,
@@ -2281,7 +2304,7 @@ fn mount_schedule_model_picker_popover(
                 hdr = hdr.child(el().size(6.0, 6.0).radius(3.0).fill(ac).a11y_hidden());
             }
             hdr = hdr.child(
-                text(inst.display_name.clone())
+                text(instance_label(options, inst))
                     .font(t.ty_small)
                     .color(t.text_secondary)
                     .truncate(),

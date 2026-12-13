@@ -13686,9 +13686,11 @@ impl DesktopState {
         let slot = DefaultAgentSlot::find(instance_id);
         if self.live_mode {
             let host_id = self.settings_target_host_id();
-            let is_default = self.settings.agents.iter().any(|item| {
-                item.id == instance_id && item.origin == Some(AgentInstanceOrigin::BuiltinDefault)
-            });
+            let is_default = self
+                .settings
+                .agents
+                .iter()
+                .any(|item| item.id == instance_id && item.is_default());
             if !self.settings.agent_setup.legacy
                 && self.settings.agent_setup.catalog.is_some()
                 && is_default
@@ -13702,7 +13704,7 @@ impl DesktopState {
                 });
                 return;
             }
-            if let Some(slot) = slot {
+            if let Some(slot) = slot.filter(|_| is_default || self.settings.agent_setup.legacy) {
                 self.send_bridge(BridgeCommand::AgentConfigure {
                     host_id,
                     instance_id: Some(slot.id.into()),

@@ -2795,6 +2795,24 @@ fn scene_opencode_server_dark(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Dark;
 }
 
+fn scene_agent_references_dark(s: &mut DesktopState) {
+    scene_m3_settings_agents_dark(s);
+    s.request_agent_catalog();
+    s.select_agent_instance("claude-glm");
+    if let Some(catalog) = &mut s.settings.agent_setup.catalog {
+        catalog
+            .references
+            .push(pigcode_protocol::methods::AgentInstanceReferences {
+                instance_id: "claude-glm".to_owned(),
+                threads: 12,
+                bots: 1,
+                project_defaults: 2,
+                ..Default::default()
+            });
+    }
+    s.confirm_agent_removal("claude-glm");
+}
+
 fn scene_agent_projects_light(s: &mut DesktopState) {
     scene_m3_settings_agents_light(s);
     s.request_agent_catalog();
@@ -3871,6 +3889,7 @@ fn main() {
         ("opencode-server-light", scene_opencode_server_light),
         ("opencode-server-dark", scene_opencode_server_dark),
         ("agent-full-width-light", scene_agent_full_width_light),
+        ("agent-references-dark", scene_agent_references_dark),
         ("agent-projects-light", scene_agent_projects_light),
         ("agent-projects-dark", scene_agent_projects_dark),
         ("agent-managed-codex-light", scene_managed_codex_light),

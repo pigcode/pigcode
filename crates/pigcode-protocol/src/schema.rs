@@ -1207,6 +1207,7 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "DevicesRevokeResult"
         | "HostSetNameParams"
         | "HostSetNameResult"
+        | "AgentInstanceReferences"
         | "AgentDriverInfo"
         | "AgentCatalogResult"
         | "AgentCreateParams"

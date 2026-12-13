@@ -587,29 +587,37 @@ final class AgentAuthStatusParams {
 final class AgentCatalogResult {
   const AgentCatalogResult({
     required this.drivers,
+    this.references = const <AgentInstanceReferences>[],
     required this.reservedInstanceIds,
     this.supportsProjectAvailability = false,
+    this.unsupportedInstanceIds = const <String>[],
     required this.version,
   });
 
   factory AgentCatalogResult.fromJson(Map<String, Object?> json) {
     return AgentCatalogResult(
       drivers: readJsonList<AgentDriverInfo>(json, 'drivers', (item) => AgentDriverInfo.fromJson(coerceJsonObject(item, 'drivers'))),
+      references: readOptionalJsonList<AgentInstanceReferences>(json, 'references', (item) => AgentInstanceReferences.fromJson(coerceJsonObject(item, 'references'))) ?? const <AgentInstanceReferences>[],
       reservedInstanceIds: readJsonList<String>(json, 'reservedInstanceIds', (item) => coerceJsonString(item, 'reservedInstanceIds')),
       supportsProjectAvailability: readOptionalJsonBool(json, 'supportsProjectAvailability') ?? false,
+      unsupportedInstanceIds: readOptionalJsonList<String>(json, 'unsupportedInstanceIds', (item) => coerceJsonString(item, 'unsupportedInstanceIds')) ?? const <String>[],
       version: readJsonInt(json, 'version'),
     );
   }
 
   final List<AgentDriverInfo> drivers;
+  final List<AgentInstanceReferences> references;
   final List<String> reservedInstanceIds;
   final bool supportsProjectAvailability;
+  final List<String> unsupportedInstanceIds;
   final int version;
 
   Map<String, Object?> toJson() => <String, Object?>{
         'drivers': drivers.map((item) => item.toJson()).toList(),
+        if (references.isNotEmpty) 'references': references.map((item) => item.toJson()).toList(),
         'reservedInstanceIds': reservedInstanceIds,
         'supportsProjectAvailability': supportsProjectAvailability,
+        if (unsupportedInstanceIds.isNotEmpty) 'unsupportedInstanceIds': unsupportedInstanceIds,
         'version': version,
       };
 
@@ -618,20 +626,24 @@ final class AgentCatalogResult {
       identical(this, other) ||
       (other is AgentCatalogResult &&
           jsonDeepEquals(drivers, other.drivers) &&
+          jsonDeepEquals(references, other.references) &&
           jsonDeepEquals(reservedInstanceIds, other.reservedInstanceIds) &&
           supportsProjectAvailability == other.supportsProjectAvailability &&
+          jsonDeepEquals(unsupportedInstanceIds, other.unsupportedInstanceIds) &&
           version == other.version);
 
   @override
   int get hashCode => Object.hash(
         jsonDeepHash(drivers),
+        jsonDeepHash(references),
         jsonDeepHash(reservedInstanceIds),
         supportsProjectAvailability.hashCode,
+        jsonDeepHash(unsupportedInstanceIds),
         version.hashCode,
       );
 
   @override
-  String toString() => 'AgentCatalogResult(drivers: $drivers, reservedInstanceIds: $reservedInstanceIds, supportsProjectAvailability: $supportsProjectAvailability, version: $version)';
+  String toString() => 'AgentCatalogResult(drivers: $drivers, references: $references, reservedInstanceIds: $reservedInstanceIds, supportsProjectAvailability: $supportsProjectAvailability, unsupportedInstanceIds: $unsupportedInstanceIds, version: $version)';
 }
 
 final class AgentConfigureParams {
@@ -1084,6 +1096,81 @@ final class AgentDriverInfo {
 
   @override
   String toString() => 'AgentDriverInfo(authModes: $authModes, defaultInstanceId: $defaultInstanceId, driverKind: $driverKind, earlyAccess: $earlyAccess, enabledByDefault: $enabledByDefault, featured: $featured, label: $label, registryAliases: $registryAliases)';
+}
+
+/// Counts only, with no thread contents, names of projects, credentials, or paths.
+final class AgentInstanceReferences {
+  const AgentInstanceReferences({
+    required this.bots,
+    required this.fallback,
+    required this.globalDefault,
+    required this.instanceId,
+    required this.projectDefaults,
+    required this.routines,
+    required this.subagents,
+    required this.threads,
+  });
+
+  factory AgentInstanceReferences.fromJson(Map<String, Object?> json) {
+    return AgentInstanceReferences(
+      bots: readJsonInt(json, 'bots'),
+      fallback: readJsonBool(json, 'fallback'),
+      globalDefault: readJsonBool(json, 'globalDefault'),
+      instanceId: readJsonString(json, 'instanceId'),
+      projectDefaults: readJsonInt(json, 'projectDefaults'),
+      routines: readJsonInt(json, 'routines'),
+      subagents: readJsonInt(json, 'subagents'),
+      threads: readJsonInt(json, 'threads'),
+    );
+  }
+
+  final int bots;
+  final bool fallback;
+  final bool globalDefault;
+  final String instanceId;
+  final int projectDefaults;
+  final int routines;
+  final int subagents;
+  final int threads;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'bots': bots,
+        'fallback': fallback,
+        'globalDefault': globalDefault,
+        'instanceId': instanceId,
+        'projectDefaults': projectDefaults,
+        'routines': routines,
+        'subagents': subagents,
+        'threads': threads,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentInstanceReferences &&
+          bots == other.bots &&
+          fallback == other.fallback &&
+          globalDefault == other.globalDefault &&
+          instanceId == other.instanceId &&
+          projectDefaults == other.projectDefaults &&
+          routines == other.routines &&
+          subagents == other.subagents &&
+          threads == other.threads);
+
+  @override
+  int get hashCode => Object.hash(
+        bots.hashCode,
+        fallback.hashCode,
+        globalDefault.hashCode,
+        instanceId.hashCode,
+        projectDefaults.hashCode,
+        routines.hashCode,
+        subagents.hashCode,
+        threads.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentInstanceReferences(bots: $bots, fallback: $fallback, globalDefault: $globalDefault, instanceId: $instanceId, projectDefaults: $projectDefaults, routines: $routines, subagents: $subagents, threads: $threads)';
 }
 
 final class AgentListResult {

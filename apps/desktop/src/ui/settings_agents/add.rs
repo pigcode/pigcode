@@ -936,3 +936,69 @@ pub(super) fn project_availability(
     }
     body
 }
+
+pub(super) fn removal_summary(
+    state: &DesktopState,
+    agent: &AgentConfigItem,
+    blocked: bool,
+    t: &PigcodeTheme,
+) -> El {
+    let setup = &state.settings.agent_setup;
+    let mut links = Vec::new();
+    let mut threads = 0;
+    if let Some(r) = setup.references(&agent.id) {
+        threads = r.threads;
+        if r.global_default {
+            links.push("全局默认".to_owned());
+        }
+        if r.fallback {
+            links.push("额度备用".to_owned());
+        }
+        for (count, kind) in [
+            (r.project_defaults, "个项目默认"),
+            (r.bots, "个 Bot"),
+            (r.routines, "个定时任务"),
+            (r.subagents, "个子代理"),
+            (threads, "条历史会话"),
+        ] {
+            if count > 0 {
+                links.push(format!("{count} {kind}"));
+            }
+        }
+    }
+    let label = if setup.loading.is_some() {
+        "正在检查实例引用…".to_owned()
+    } else if links.is_empty() {
+        format!("实例 ID · {}", agent.id)
+    } else {
+        links.join(" · ")
+    };
+    let description = if blocked {
+        "请先将使用此实例的默认选择、Bot 或任务改为其他实例。"
+    } else if !agent.disappears_on_reset() {
+        "将恢复主机 CLI 配置并清理此实例独占的托管凭据。已有会话和项目开关将保留。"
+    } else if threads > 0 {
+        "会话记录和实例 ID 将保留。此实例独占的托管目录和登录凭据将被清理。"
+    } else {
+        "将移除此实例的配置、独占的托管目录和登录凭据。自行安装的程序与外部目录将保留。"
+    };
+    let content = col()
+        .key("agent-removal-summary")
+        .w_full()
+        .px(16.)
+        .py(12.)
+        .gap(6.)
+        .child(
+            text(label)
+                .font(t.ty_ui_medium)
+                .color(if blocked { t.warning } else { t.text_primary })
+                .wrap_anywhere(),
+        )
+        .child(
+            text(description)
+                .font(t.ty_caption)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    settings_group_card(content, t)
+}

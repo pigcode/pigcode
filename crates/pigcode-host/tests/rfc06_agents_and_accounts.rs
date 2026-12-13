@@ -3964,3 +3964,256 @@ async fn project_availability_is_independent_of_defaults_and_applies_to_every_re
     roles.shutdown().await;
     fixture.shutdown().await;
 }
+
+#[tokio::test]
+async fn unknown_driver_is_visible_but_cannot_launch_or_lose_future_fields() {
+    let fixture = Rfc06Fixture::new(None).await;
+    let rpc = &fixture.dispatcher;
+    fixture
+        .settings_store
+        .update(|doc| {
+            doc.set_raw("agents.instances",json!([
+        {"instanceId":"future","agentId":"unregistered","displayName":"未来账号","enabled":true,
+         "futureSetting":{"keep":42},"extra":{"driverKind":"future-v2","newProperty":"keep"}},
+        {"instanceId":"local_agent","agentId":"acp","displayName":"新协议","enabled":true,
+         "extra":{"driverKind":"acp-v9","command":"missing"}},
+        {"instanceId":"pi","agentId":"acp","displayName":"旧的 Pi","enabled":false,
+         "extra":{"command":"legacy"}},
+    ]))
+        })
+        .unwrap();
+    let before: AgentListResult = call_ok(rpc, "agent.list", None).await;
+    for id in ["future", "local_agent"] {
+        let entry = before
+            .instances
+            .iter()
+            .find(|a| a.id == id)
+            .expect("unsupported stored instance");
+        assert!(!entry.is_selectable() && !entry.available && !entry.can_sign_in);
+        assert!(entry.status_message.as_ref().unwrap().contains("驱动"));
+        assert_eq!(
+            call_err(rpc, "agent.probe", Some(json!({"instanceId":id}))).await,
+            ErrorCode::AgentUnavailable
+        );
+    }
+    assert_eq!(
+        call_err(
+            rpc,
+            "agent.configure",
+            Some(
+                json!({"instanceId":"local_agent","agentId":"acp","config":{"binaryPath":"other"}})
+            )
+        )
+        .await,
+        ErrorCode::AgentUnavailable
+    );
+    let _: Value = call_ok(
+        rpc,
+        "agent.configure",
+        Some(json!({"instanceId":"codex","agentId":"codex","config":{"enabled":false}})),
+    )
+    .await;
+    let settings = fixture.settings_store.load().unwrap().document;
+    let row = settings
+        .get_raw("agents.instances")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["instanceId"] == "future")
+        .unwrap();
+    assert_eq!(row["futureSetting"]["keep"], 42);
+    assert_eq!(row["extra"]["newProperty"], "keep");
+    let custom = before.instances.iter().find(|a| a.id == "pi").unwrap();
+    assert_eq!(custom.origin, Some(AgentInstanceOrigin::Custom));
+    let _: Value = call_ok(rpc, "agent.delete", Some(json!({"instanceId":"pi"}))).await;
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn bindings_protect_defaults_and_reserve_retired_instance_ids_for_their_history() {
+    let fixture = Rfc06Fixture::new(None).await;
+    let rpc = &fixture.dispatcher;
+    let create = |command: &str, id: &str| {
+        json!({"commandId":command,"driverKind":"codex","instanceId":id,
+        "displayName":"历史账号","source":{"kind":"builtin"},"config":{"isolatedProfile":true}})
+    };
+    let id = "archive";
+    let _: Value = call_ok(rpc, "agent.create", Some(create("add", id))).await;
+    let project: ProjectAddResult = call_ok(
+        rpc,
+        "project.add",
+        Some(json!({"rootPath":fixture.bin_dir,"name":"历史项目"})),
+    )
+    .await;
+    let pid = project.project.id;
+    let thread = fixture
+        .storage
+        .create_thread(NewThread {
+            id: None,
+            project_id: pid.clone(),
+            parent_thread_id: None,
+            worktree_id: None,
+            title: "历史会话".into(),
+            default_agent_id: "codex".into(),
+            default_instance_id: Some(id.into()),
+            permission_mode: PermissionMode::ApprovalRequired,
+            plan_mode: false,
+            pinned: false,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let _:Value=call_ok(rpc,"agent.defaultsSet",Some(json!({"defaultSelection":{"instanceId":id},
+        "fallbackSelection":{"instanceId":id},"projectId":pid,"projectSelection":{"instanceId":id}}))).await;
+    let catalog: Value = call_ok(rpc, "agent.catalog", None).await;
+    let refs = catalog["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["instanceId"] == id)
+        .unwrap();
+    assert_eq!(refs["threads"], 1);
+    assert_eq!(refs["projectDefaults"], 1);
+    assert_eq!(refs["globalDefault"], true);
+    assert_eq!(refs["fallback"], true);
+    assert_eq!(
+        call_err(rpc, "agent.delete", Some(json!({"instanceId":id}))).await,
+        ErrorCode::Conflict
+    );
+    let _: Value = call_ok(
+        rpc,
+        "agent.defaultsSet",
+        Some(json!({"defaultSelection":null,"fallbackSelection":null,"projectId":pid})),
+    )
+    .await;
+    let _: Value = call_ok(rpc, "agent.delete", Some(json!({"instanceId":id}))).await;
+    let catalog: Value = call_ok(rpc, "agent.catalog", None).await;
+    assert!(
+        catalog["reservedInstanceIds"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(id))
+    );
+    for key in [id, "ARCHIVE"] {
+        assert_eq!(
+            call_err(rpc, "agent.create", Some(create("again", key))).await,
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            call_err(
+                rpc,
+                "agent.configure",
+                Some(json!({"agentId":"codex","instanceId":key,"config":{}}))
+            )
+            .await,
+            ErrorCode::Conflict
+        );
+    }
+    let _: Value = call_ok(rpc, "agent.create", Some(create("another", "archive_2"))).await;
+    let run = json!({"commandId":"old-account","threadId":thread.id,"text":"Continue"});
+    assert_eq!(
+        call_err(rpc, shared::RUN_START, Some(run)).await,
+        ErrorCode::AgentUnavailable
+    );
+    assert_eq!(
+        fixture
+            .storage
+            .get_thread(thread.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .default_instance_id
+            .as_deref(),
+        Some(id)
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn bot_backup_and_subagent_bindings_prevent_accidental_removal() {
+    use pigcode_host::storage::{BotPatch, NewBotWithHome};
+    use pigcode_protocol::BotBackupModel;
+    let fixture = Rfc06Fixture::new(None).await;
+    let rpc = &fixture.dispatcher;
+    let _: Value = call_ok(rpc,"agent.create",Some(json!({
+        "commandId":"add-backup","instanceId":"backup","driverKind":"codex","source":{"kind":"builtin"}
+    }))).await;
+    let bot = fixture
+        .storage
+        .create_bot_with_home(NewBotWithHome {
+            id: None,
+            slug: "review-bot".into(),
+            name: "Review".into(),
+            title: String::new(),
+            description: String::new(),
+            avatar: Default::default(),
+            default_agent_id: "claude".into(),
+            default_instance_id: Some("claude".into()),
+            default_model_id: None,
+            default_effort: None,
+            permission_level: Default::default(),
+            linked_project_ids: vec![],
+            home_dir: fixture
+                ._temp_dir
+                .path()
+                .join("home")
+                .to_string_lossy()
+                .into_owned(),
+        })
+        .await
+        .unwrap();
+    fixture
+        .storage
+        .update_bot(
+            bot.id.clone(),
+            BotPatch {
+                backup_models: Some(vec![BotBackupModel {
+                    agent_id: "codex".into(),
+                    instance_id: Some("backup".into()),
+                    model_id: None,
+                    effort: None,
+                }]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let catalog: Value = call_ok(rpc, "agent.catalog", None).await;
+    assert!(
+        catalog["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["instanceId"] == "backup" && r["bots"] == 1)
+    );
+    let remove = || Some(json!({"instanceId":"backup"}));
+    assert_eq!(
+        call_err(rpc, "agent.delete", remove()).await,
+        ErrorCode::Conflict
+    );
+    fixture
+        .storage
+        .update_bot(
+            bot.id,
+            BotPatch {
+                backup_models: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    fixture
+        .settings_store
+        .update(|doc| {
+            let mut profiles = doc.subagent_profiles().unwrap();
+            profiles[0].target_instance_id = Some("backup".into());
+            doc.set_subagent_profiles(&profiles).unwrap();
+        })
+        .unwrap();
+    assert_eq!(
+        call_err(rpc, "agent.delete", remove()).await,
+        ErrorCode::Conflict
+    );
+    fixture.shutdown().await;
+}

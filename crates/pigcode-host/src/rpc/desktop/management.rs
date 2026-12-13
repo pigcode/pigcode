@@ -122,6 +122,9 @@ pub struct StoredAgentInstanceConfig {
     pub secret_env_keys: Vec<String>,
     #[serde(default)]
     pub extra: Value,
+    /// Older hosts must round-trip fields from newer host versions on unrelated edits.
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, Value>,
 }
 
 /// Host [`AgentInstanceResolver`] backed by `DesktopRpcInner`, reusing the exact same
@@ -736,7 +739,8 @@ pub(crate) async fn agent_configure(inner: &DesktopRpcInner, params: Option<Valu
             })?;
         return reset_default_agent(inner, slot, adapter.as_ref()).await;
     }
-    let stored = write::save(inner, parsed, None)?;
+    let refs = references::References::load(inner).await?;
+    let stored = write::save(inner, parsed, None, refs)?;
     let (launch_cfg, resolved_auth) = build_launch_config_with_auth(inner, &stored)?;
     adapter.invalidate_model_cache(Some(&launch_cfg));
     inner
@@ -777,8 +781,9 @@ async fn reset_default_agent(
     slot: DefaultAgentSlot,
     adapter: &dyn AgentAdapter,
 ) -> RpcResult {
+    let refs = references::References::load(inner).await?;
     let record =
-        lifecycle::reset(inner, slot.id, None)?.unwrap_or_else(|| default_agent_record(slot));
+        lifecycle::reset(inner, slot.id, None, refs)?.unwrap_or_else(|| default_agent_record(slot));
     let (launch, auth) = build_launch_config_with_auth(inner, &record)?;
     adapter.invalidate_model_cache(Some(&launch));
     inner.deps.agent_usage.invalidate_instance(slot.id);
@@ -812,6 +817,7 @@ pub(crate) async fn delete_agent_instance_inner(
             format!("cannot delete built-in default agent instance `{instance_id}`"),
         ));
     }
+    let refs = references::References::load(inner).await?;
     let removed = {
         let _lock = inner
             .agent_config_lock
@@ -828,6 +834,7 @@ pub(crate) async fn delete_agent_instance_inner(
             return Err(catalog::invalid("默认实例只能重置，不能删除"));
         }
         lifecycle::ensure_idle(inner, instance_id)?;
+        refs.with_settings(inner)?.guard_removal(instance_id)?;
         if remove_registry_files
             && let Some(installed) =
                 extract_installed_registry_info(&instances[pos].instance_id, &instances[pos].extra)
@@ -1212,6 +1219,7 @@ pub(crate) async fn agent_version_check(
     let inputs: Vec<AgentInstallDetectInput<'_>> = target_options
         .iter()
         .zip(binary_bufs.iter_mut())
+        .filter(|(item, _)| !item.customized || item.config_summary.is_some())
         .filter(|(item, _)| {
             item.config_summary
                 .as_ref()
@@ -1271,6 +1279,12 @@ pub(crate) async fn agent_version_update(
         ));
     };
 
+    if target_opt.customized && target_opt.config_summary.is_none() {
+        return Err(RpcError::new(
+            ErrorCode::AgentUnavailable,
+            "此主机缺少对应驱动",
+        ));
+    }
     let previous_version = target_opt
         .version
         .clone()
@@ -1324,7 +1338,8 @@ pub(crate) async fn agent_version_update(
             &installed,
             Some(instance_id.clone()),
             Some(target_opt.display_name.clone()),
-        )?;
+        )
+        .await?;
     } else if let Some(ref plan) = cli_plan {
         inner
             .deps
@@ -1809,6 +1824,7 @@ pub(crate) async fn agent_defaults_set(
             if patch.enabled.is_some()
                 && !visible.iter().any(|(item, _)| {
                     item.instance_id == patch.instance_id
+                        && catalog::known_definition(item)
                         && inner.deps.scheduler.registry().contains(&item.agent_id)
                 })
             {
@@ -2246,6 +2262,9 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
             None
         };
 
+        if let Some(record) = existing_record.as_ref() {
+            catalog::require_known(record)?;
+        }
         if existing_record.as_ref().is_some_and(catalog::managed_codex) {
             return Err(catalog::invalid("请直接探测托管 Codex，不能覆盖其启动参数"));
         }
@@ -2724,12 +2743,13 @@ pub(crate) fn load_installed_registry_infos(
 
 /// Persists (or upgrades in place) a managed `acp` instance created from an official ACP Registry
 /// installation, returning the saved record and its resolved [`AgentLaunchConfig`].
-pub(crate) fn upsert_registry_installed_instance(
+pub(crate) async fn upsert_registry_installed_instance(
     inner: &DesktopRpcInner,
     installed: &InstalledRegistryAgent,
     requested_instance_id: Option<String>,
     requested_display_name: Option<String>,
 ) -> Result<(StoredAgentInstanceConfig, AgentLaunchConfig), RpcError> {
+    let refs = references::References::load(inner).await?;
     let stored = {
         let _lock = inner
             .agent_config_lock
@@ -2788,6 +2808,17 @@ pub(crate) fn upsert_registry_installed_instance(
             .find(|item| item.instance_id == instance_id)
             .cloned();
 
+        if let Some(previous) = existing.as_ref() {
+            catalog::require_known(previous)?;
+        } else {
+            refs.with_settings(inner)?.guard_new_id(&instance_id)?;
+            if instances
+                .iter()
+                .any(|r| r.instance_id.eq_ignore_ascii_case(&instance_id))
+            {
+                return Err(RpcError::new(ErrorCode::Conflict, "实例 ID 大小写冲突"));
+            }
+        }
         if existing.as_ref().is_some_and(|record| {
             extract_installed_registry_info(&record.instance_id, &record.extra)
                 .is_none_or(|info| info.registry_id != installed.registry_id)
@@ -2849,6 +2880,10 @@ pub(crate) fn upsert_registry_installed_instance(
                 .map(|e| e.secret_env_keys.clone())
                 .unwrap_or_default(),
             extra: Value::Object(extra_map),
+            extensions: existing
+                .as_ref()
+                .map(|r| r.extensions.clone())
+                .unwrap_or_default(),
         };
 
         if let Some(slot) = instances.iter_mut().find(|i| i.instance_id == instance_id) {
@@ -2917,7 +2952,33 @@ pub(crate) async fn collect_for_project(
                 defaults.instance_enabled(Some(project_id), &entry.instance_id, entry.enabled);
         }
         configured_agents.insert(entry.agent_id.clone());
-        let Some(adapter) = registry.get(&entry.agent_id) else {
+        let Some(adapter) = registry
+            .get(&entry.agent_id)
+            .filter(|_| catalog::known_definition(&entry))
+        else {
+            if customized {
+                results.push(AgentInstanceOption {
+                    driver_kind: entry
+                        .extra
+                        .get("driverKind")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    origin: Some(if catalog::is_default(&entry) {
+                        AgentInstanceOrigin::BuiltinDefault
+                    } else {
+                        AgentInstanceOrigin::Custom
+                    }),
+                    id: entry.instance_id,
+                    agent_id: entry.agent_id.clone(),
+                    display_name: entry.display_name.unwrap_or(entry.agent_id),
+                    enabled: entry.enabled,
+                    available: false,
+                    customized: true,
+                    accent_color: entry.accent_color,
+                    status_message: Some("此主机缺少对应驱动，已保留原配置".into()),
+                    ..Default::default()
+                });
+            }
             continue;
         };
         let (launch_cfg, resolved_auth) = match build_launch_config_with_auth(inner, &entry) {
@@ -2986,6 +3047,9 @@ pub(crate) async fn collect_for_project(
     // Attach synchronous local install-method + cached upstream version info & cached usage limits
     // (NEVER blocks on network or CLI usage probes!).
     for opt in &mut results {
+        if opt.customized && opt.config_summary.is_none() {
+            continue;
+        }
         attach_cached_version_info(inner, opt);
         attach_cached_usage_limits(inner, opt);
     }
@@ -3037,26 +3101,28 @@ pub(crate) async fn collect_for_project(
 }
 
 fn instance_family_rank(opt: &AgentInstanceOption) -> u8 {
-    let id = opt.id.to_ascii_lowercase();
-    let preset = opt
-        .preset_id
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    if opt.agent_id == CLAUDE_ADAPTER_ID || id.contains("claude") || preset.contains("claude") {
-        0
-    } else if id.contains("codex") || preset.contains("codex") {
-        1
-    } else if id.contains("opencode") || preset.contains("opencode") {
-        2
-    } else if id.contains("antigravity") || id.contains("agy") || preset.contains("antigravity") {
-        3
-    } else if id.contains("kiro") || preset.contains("kiro") {
-        4
-    } else if id.contains("goose") || preset.contains("goose") {
-        5
-    } else {
-        10
+    use pigcode_protocol::methods::AgentDriver;
+    if let Some(kind) = opt.driver_kind.as_deref() {
+        return AgentDriver::ALL
+            .iter()
+            .position(|d| d.kind == kind)
+            .map_or(11, |n| n as u8);
+    }
+    // Compatibility for old presets. A name or a user-supplied id alone must
+    // never reclassify a command as a particular native driver.
+    let key = opt.preset_id.as_deref().unwrap_or(&opt.agent_id);
+    match key {
+        "codex" | "codex-acp" => 0,
+        "claude" | "claude-agent-acp" | "claude-acp" => 1,
+        "cursor" => 2,
+        "opencode" | "opencode-acp" => 3,
+        "antigravity" | "antigravity-acp" => 4,
+        "muse" => 5,
+        "pi" => 6,
+        "fx" => 7,
+        "kiro" | "kiro-acp" => 8,
+        "goose-acp" => 9,
+        _ => 10,
     }
 }
 
@@ -3117,6 +3183,7 @@ pub(crate) fn resolve_for_project(
                 entry.enabled,
             );
         }
+        catalog::require_known(&entry)?;
         if !registry.contains(&entry.agent_id) {
             return Err(RpcError::new(
                 ErrorCode::AgentUnavailable,
@@ -3682,6 +3749,7 @@ pub(crate) fn stored_record_from_preset(preset: &AcpAgentPreset) -> StoredAgentI
         secret_slot_id: None,
         secret_env_slot_id: None,
         secret_env_keys: Vec::new(),
+        extensions: BTreeMap::new(),
         extra: Value::Object(extra),
     }
 }
@@ -3699,7 +3767,7 @@ fn default_agent_record(slot: DefaultAgentSlot) -> StoredAgentInstanceConfig {
 }
 
 fn effective_agent_record(stored: StoredAgentInstanceConfig) -> StoredAgentInstanceConfig {
-    if catalog::explicit_driver(&stored).is_some() {
+    if stored.extra.get("driverKind").is_some() || !catalog::is_default(&stored) {
         return stored;
     }
     let Some(slot) = DefaultAgentSlot::find(&stored.instance_id) else {
@@ -3712,6 +3780,7 @@ fn effective_agent_record(stored: StoredAgentInstanceConfig) -> StoredAgentInsta
     record.default_model_id = stored.default_model_id;
     record.custom_models = stored.custom_models;
     record.hidden_models = stored.hidden_models;
+    record.extensions = stored.extensions;
     record
 }
 
@@ -3769,6 +3838,7 @@ fn default_native_stored_record(instance_id: &str, agent_id: &str) -> StoredAgen
         secret_slot_id: None,
         secret_env_slot_id: None,
         secret_env_keys: Vec::new(),
+        extensions: BTreeMap::new(),
         extra: Value::Object(Map::new()),
     }
 }
@@ -4316,6 +4386,7 @@ mod tests {
             secret_slot_id: None,
             secret_env_slot_id: None,
             secret_env_keys: Vec::new(),
+            extensions: BTreeMap::new(),
             extra,
         }
     }
@@ -4560,6 +4631,7 @@ mod tests {
 
 pub(crate) mod catalog;
 mod command;
+mod references;
 mod write;
 
 pub(crate) mod lifecycle;

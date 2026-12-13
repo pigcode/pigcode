@@ -7,6 +7,7 @@ pub(super) fn save(
     inner: &DesktopRpcInner,
     parsed: AgentConfigureParams,
     create: Option<&command::Commit>,
+    refs: references::References,
 ) -> Result<StoredAgentInstanceConfig, RpcError> {
     let agent_id = parsed.agent_id.trim().to_owned();
     let Some(config_map) = parsed.config.as_object() else {
@@ -48,6 +49,17 @@ pub(super) fn save(
     let existing = instances
         .iter()
         .find(|item| item.instance_id == instance_id);
+    if let Some(record) = existing {
+        catalog::require_known(record)?;
+    } else if !slot.is_some_and(|s| s.enabled_by_default) {
+        refs.with_settings(inner)?.guard_new_id(&instance_id)?;
+        if instances
+            .iter()
+            .any(|r| r.instance_id.eq_ignore_ascii_case(&instance_id))
+        {
+            return Err(RpcError::new(ErrorCode::Conflict, "实例 ID 大小写冲突"));
+        }
+    }
     if create.is_some() {
         if let Some(registry) = config_map.get("registryId").and_then(Value::as_str)
             && instances
@@ -391,6 +403,10 @@ pub(super) fn save(
         secret_env_slot_id,
         secret_env_keys,
         extra: extra_value,
+        extensions: existing_record
+            .as_ref()
+            .map(|r| r.extensions.clone())
+            .unwrap_or_default(),
     };
 
     if let Some(slot) = instances.iter_mut().find(|i| i.instance_id == instance_id) {
