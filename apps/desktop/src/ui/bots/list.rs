@@ -8,7 +8,7 @@ use rune_kit::{Placement, TextInput, popover, scrim};
 use crate::state::{BotListFilter, DesktopState};
 use crate::ui::bots::{build_bot_avatar, format_short_bot_time};
 use crate::ui::icons;
-use crate::ui::settings::{build_inline_choice_pill, instant_interactive, pill_primary_btn};
+use crate::ui::settings::{build_inline_choice_pill, instant_interactive};
 use crate::ui::theme::PigcodeTheme;
 
 pub fn build_bot_list(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
@@ -69,7 +69,11 @@ pub fn build_bot_list(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
             .gap(2.0)
             .child(create_menu_item(
                 "bots-new-assistant",
-                "新建助手",
+                if state.bots.create_draft.open {
+                    "继续填写助手"
+                } else {
+                    "新建助手"
+                },
                 &icons::BOT,
                 t,
                 |s| {
@@ -275,25 +279,21 @@ pub fn build_bot_list(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
                 .py(36.0)
                 .gap(10.0)
                 .items_center()
-                .child(icon(&icons::BOT, 26.0).color(t.text_muted.alpha(0.75)))
                 .child(
-                    text("还没有助手")
-                        .font(t.ty_ui_medium)
-                        .color(t.text_primary),
+                    text(if state.bots.create_draft.open {
+                        "正在新建助手"
+                    } else {
+                        "还没有助手"
+                    })
+                    .font(t.ty_ui_medium)
+                    .color(t.text_secondary),
                 )
                 .child(
-                    text("创建常驻 Bot 协助巡检仓库、隔离 Worktree 修复问题或定时值守")
+                    text("创建后，助手会显示在这里。")
                         .font(t.ty_caption)
                         .color(t.text_muted)
                         .wrap(),
-                )
-                .child(el().h(4.0))
-                .child(pill_primary_btn(
-                    "bots-empty-create-btn",
-                    "创建第一个助手",
-                    t,
-                    |s| s.open_create_bot_modal(),
-                )),
+                ),
         );
     } else if entries.is_empty() {
         body = body.child(

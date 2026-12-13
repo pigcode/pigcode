@@ -89,6 +89,17 @@ fn scene_home_first_use_dark(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Dark;
 }
 
+fn scene_assistant_create_light(s: &mut DesktopState) {
+    scene_home_first_use_light(s);
+    s.open_bots_page();
+    s.open_create_bot_modal();
+}
+
+fn scene_assistant_create_dark(s: &mut DesktopState) {
+    scene_assistant_create_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
 fn scene_new_thread_narrow(s: &mut DesktopState) {
     s.home_view = HomeView::NewThread;
     s.sidebar_open = true;
@@ -4061,6 +4072,8 @@ fn main() {
         ),
         ("home-first-use-light", scene_home_first_use_light),
         ("home-first-use-dark", scene_home_first_use_dark),
+        ("assistant-create-light", scene_assistant_create_light),
+        ("assistant-create-dark", scene_assistant_create_dark),
     ];
     spec.poll = Some(|s: &mut DesktopState, now, tx| {
         s.workbench.browser_pane.set_scale_factor(tx.scale());

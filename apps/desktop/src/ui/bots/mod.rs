@@ -209,8 +209,21 @@ pub(crate) fn bot_col_field_input(
     t: &PigcodeTheme,
     on_edit: impl Fn(&mut DesktopState) -> &mut rune::TextEdit + 'static,
 ) -> El {
+    bot_form_text_field(radius, edit, label, placeholder, t, false, on_edit)
+}
+
+fn bot_form_text_field(
+    radius: f32,
+    edit: &rune::TextEdit,
+    label: &'static str,
+    placeholder: impl Into<String>,
+    t: &PigcodeTheme,
+    read_only: bool,
+    on_edit: impl Fn(&mut DesktopState) -> &mut rune::TextEdit + 'static,
+) -> El {
     let input = TextInput::new(edit)
         .plain()
+        .read_only(read_only)
         .label(label)
         .placeholder(placeholder)
         .text_style(t.ty_caption)
@@ -459,9 +472,11 @@ fn build_create_bot_page(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     use crate::ui::model_picker::{ModelPickerTarget, assistant_model_chip};
     let draft = &state.bots.create_draft;
     let agent = state.bot_create_selected_agent();
-    let can_submit = !draft.submitting
-        && !draft.name_edit.text.trim().is_empty()
-        && agent.is_some_and(|agent| BotCreateAgentStatus::from_instance(agent).can_create());
+    let offline = state.bot_create_host_offline();
+    let needs_agent =
+        agent.is_none_or(|agent| !BotCreateAgentStatus::from_instance(agent).can_create());
+    let invalid_name = draft.name_edit.text.trim().is_empty();
+    let can_submit = !draft.submitting && !offline && !invalid_name && !needs_agent;
     let logo = |emoji: Option<&str>, size: f32| match emoji {
         Some(value) => text(value.to_owned()).font(rune::TextStyle::new(size, 500.0)),
         None => icon(&icons::BOT, size).color(Color::WHITE),
@@ -478,6 +493,8 @@ fn build_create_bot_page(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         avatars = avatars.child(instant_interactive(
             el().key(format!("bot-create-avatar-{i}"))
                 .role("button")
+                .checked(selected)
+                .disabled(draft.submitting)
                 .label(glyph.map_or("默认头像".into(), |value| format!("头像 {value}")))
                 .cursor(t.interactive_cursor())
                 .size(36.0, 36.0)
@@ -489,6 +506,9 @@ fn build_create_bot_page(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
                 })
                 .center()
                 .on_press(move |s: &mut DesktopState| {
+                    if s.bots.create_draft.submitting {
+                        return;
+                    }
                     s.bots.create_draft.avatar_emoji = glyph.map(str::to_owned)
                 })
                 .child(if glyph.is_none() && !selected {
@@ -505,6 +525,8 @@ fn build_create_bot_page(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         colors = colors.child(instant_interactive(
             el().key(format!("bot-create-color-{i}"))
                 .role("button")
+                .checked(selected)
+                .disabled(draft.submitting)
                 .label(format!("颜色 {hex}"))
                 .cursor(t.interactive_cursor())
                 .size(25.0, 25.0)
@@ -519,6 +541,9 @@ fn build_create_bot_page(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
                     },
                 )
                 .on_press(move |s: &mut DesktopState| {
+                    if s.bots.create_draft.submitting {
+                        return;
+                    }
                     s.bots.create_draft.avatar_hex = hex.to_owned()
                 })
                 .child(el().size(17.0, 17.0).radius(9.0).fill(hex_rgb(r, g, b))),
@@ -541,10 +566,21 @@ fn build_create_bot_page(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         .border(0.5, t.settings_card_border)
         .fill(t.settings_card_bg)
         .child(
-            text("模型")
-                .font(t.ty_ui_medium)
-                .color(t.text_primary)
-                .grow(1.0),
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.)
+                .py(8.)
+                .gap(3.)
+                .child(text("模型").font(t.ty_ui_medium).color(t.text_primary))
+                .children(host_label.map(|host| {
+                    text(format!("主机 · {host}"))
+                        .key("bot-create-host-label")
+                        .help(host.to_owned())
+                        .font(t.ty_caption)
+                        .color(t.text_muted)
+                        .truncate()
+                })),
         )
         .child(assistant_model_chip(
             ModelPickerTarget::AssistantCreate,
@@ -578,13 +614,25 @@ fn build_create_bot_page(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
             col()
                 .w_full()
                 .gap(6.0)
-                .child(text("名称").font(t.ty_ui_medium).color(t.text_primary))
-                .child(bot_col_field_input(
+                .child(
+                    row()
+                        .w_full()
+                        .gap(7.0)
+                        .center_y()
+                        .child(text("名称").font(t.ty_ui_medium).color(t.text_primary))
+                        .children(
+                            (invalid_name && !draft.name_edit.text.is_empty()).then(|| {
+                                text("名称不能只有空格").font(t.ty_caption).color(t.danger)
+                            }),
+                        ),
+                )
+                .child(bot_form_text_field(
                     10.0,
                     &draft.name_edit,
                     "助手名称",
                     "例如代码值班助手",
                     t,
+                    draft.submitting,
                     |s| &mut s.bots.create_draft.name_edit,
                 )),
         )
@@ -604,6 +652,7 @@ fn build_create_bot_page(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
                         .child(
                             TextArea::new(&draft.desc_edit)
                                 .plain()
+                                .read_only(draft.submitting)
                                 .label("助手描述")
                                 .placeholder("这个助手要帮你做什么？")
                                 .width(None)
@@ -613,35 +662,49 @@ fn build_create_bot_page(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
                         ),
                 ),
         )
-        .child(model_trigger)
-        .children(
-            host_label.map(|host| text(host.to_owned()).font(t.ty_caption).color(t.text_muted)),
-        );
-    if agent.is_none_or(|a| !BotCreateAgentStatus::from_instance(a).can_create()) {
-        form = form.child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .flex_wrap()
-                .child(
-                    text("请先为目标主机配置可用的模型。")
-                        .font(t.ty_caption)
-                        .color(t.text_muted),
-                )
-                .child(pill_secondary_btn(
-                    "bot-create-agent-settings-btn",
-                    "Agent 设置",
-                    None,
-                    false,
-                    t,
-                    |s| {
-                        let host_id = s.bot_create_target_host();
-                        s.close_all_bot_popovers();
-                        s.open_agent_settings_on(&host_id.0);
-                    },
-                )),
-        );
+        .child(model_trigger);
+
+    let hint = if offline {
+        Some(("主机已离线", "重新连接", "bot-create-reconnect-btn"))
+    } else if needs_agent {
+        Some((
+            "当前主机暂无可用模型",
+            "Agent 设置",
+            "bot-create-agent-settings-btn",
+        ))
+    } else {
+        None
+    };
+    let mut footer = row()
+        .key("bot-create-footer")
+        .w_full()
+        .min_w(0.)
+        .px(18.)
+        .py(10.)
+        .gap(10.)
+        .center_y();
+    if let Some((note, action, key)) = hint.filter(|_| !draft.submitting) {
+        footer = footer
+            .child(
+                text(note)
+                    .font(t.ty_caption)
+                    .color(t.text_secondary)
+                    .grow(1.)
+                    .shrink()
+                    .min_w(0.)
+                    .wrap(),
+            )
+            .child(pill_secondary_btn(key, action, None, false, t, move |s| {
+                let host_id = s.bot_create_target_host();
+                s.close_all_bot_popovers();
+                if offline {
+                    s.reconnect_remote_host(&host_id.0)
+                } else {
+                    s.open_agent_settings_on(&host_id.0)
+                }
+            }));
+    } else {
+        footer = footer.child(el().grow(1.0));
     }
     if let Some(error) = &draft.error {
         form = form.child(
@@ -720,7 +783,7 @@ fn build_create_bot_page(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
                 .child(form),
         )
         .child(hairline(t.hairline).w_full())
-        .child(row().w_full().px(18.0).py(10.0).justify_end().child(submit))
+        .child(footer.child(submit))
 }
 
 /// Modal form for launching a new parallel side thread on the selected Bot.

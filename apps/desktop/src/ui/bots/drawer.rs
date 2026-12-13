@@ -273,8 +273,8 @@ fn build_drawer_root(
                             .child(
                                 TextInput::new(&state.bots.name_edit)
                                     .plain()
-                                    .label("Bot 名称")
-                                    .placeholder("Bot 名称")
+                                    .label("助手名称")
+                                    .placeholder("助手名称")
                                     .text_style(t.ty_caption)
                                     .height(26.0)
                                     .width(None)
@@ -310,7 +310,7 @@ fn build_drawer_root(
                             .child(
                                 TextArea::new(&state.bots.desc_edit)
                                     .plain()
-                                    .label("Bot 描述")
+                                    .label("助手描述")
                                     .placeholder("说明职责边界与日常任务…")
                                     .width(None)
                                     .auto_grow(2, 4)
@@ -461,7 +461,7 @@ fn build_drawer_root(
                     col()
                         .grow(1.0)
                         .gap(2.0)
-                        .child(text("暂停 Bot").font(t.ty_ui_medium).color(t.text_primary))
+                        .child(text("暂停助手").font(t.ty_ui_medium).color(t.text_primary))
                         .child(
                             text("暂停例程与后台自主任务")
                                 .font(t.ty_caption)
@@ -471,7 +471,7 @@ fn build_drawer_root(
                 .child(
                     Switch::new(bot.paused)
                         .flat()
-                        .label("暂停 Bot")
+                        .label("暂停助手")
                         .hide_label()
                         .on_toggle(|s: &mut DesktopState| s.toggle_bot_paused())
                         .build(&t.kit),
@@ -810,7 +810,7 @@ fn build_drawer_root(
                 .child(icon(&icons::TRASH, 14.0).color(t.danger))
                 .child(quiet_text_btn(
                     "bot-drawer-delete-btn",
-                    "删除 Bot",
+                    "删除助手",
                     t.danger,
                     t,
                     |s| s.bots.delete_confirm_open = true,
@@ -983,7 +983,7 @@ fn build_subpage_soul(state: &DesktopState, t: &PigcodeTheme) -> El {
             TextArea::new(&state.bots.soul_edit)
                 .plain()
                 .label("SOUL.md 指令")
-                .placeholder("编写 Bot 的核心行为准则与职责边界…")
+                .placeholder("说明助手的职责和工作方式…")
                 .width(None)
                 .rows(15)
                 .on_edit(|s: &mut DesktopState| &mut s.bots.soul_edit)

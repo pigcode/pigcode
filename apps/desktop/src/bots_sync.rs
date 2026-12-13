@@ -167,13 +167,13 @@ impl DesktopState {
                             self.bots.create_draft_gen = self.bots.create_draft_gen.wrapping_add(1);
                             self.select_bot(host_id, bot_id);
                         }
-                        self.show_toast(format!("已创建 Bot「{bot_name}」"));
+                        self.show_toast(format!("已创建助手「{bot_name}」"));
                     }
                     Err(err) => {
                         if matches_draft {
                             self.bots.create_draft.error = Some(err.clone());
                         }
-                        self.show_toast(format!("创建 Bot 失败: {err}"));
+                        self.show_toast(format!("创建助手失败：{err}"));
                     }
                 }
             }
@@ -5240,6 +5240,11 @@ impl DesktopState {
 
     pub fn open_create_bot_modal(&mut self) {
         self.close_all_bot_popovers();
+        if self.bots.create_draft.open {
+            // The sidebar stays interactive while this page is visible.
+            // A repeated New must not reset fields or abandon the request.
+            return;
+        }
         self.bots.clear_confirmations();
         self.bots.create_draft_gen = self.bots.create_draft_gen.wrapping_add(1);
         let host_id = self
@@ -5318,13 +5323,24 @@ impl DesktopState {
             .map(str::to_owned)
     }
 
+    pub(crate) fn bot_create_host_offline(&self) -> bool {
+        self.live_mode
+            && self
+                .host_meta(&self.bot_create_target_host().0)
+                .is_some_and(|host| !host.online)
+    }
+
     pub fn submit_create_bot(&mut self) {
         if self.bots.create_draft.submitting {
             return;
         }
+        if self.bot_create_host_offline() {
+            self.bots.create_draft.error = Some("主机已离线，请重连后再创建助手".into());
+            return;
+        }
         let name = self.bots.create_draft.name_edit.text.trim().to_owned();
         if name.is_empty() {
-            self.bots.create_draft.error = Some("请输入 Bot 名称".into());
+            self.bots.create_draft.error = Some("请输入助手名称".into());
             return;
         }
         let Some(agent) = self.bot_create_selected_agent() else {
@@ -5411,7 +5427,7 @@ impl DesktopState {
             self.store.bots_mut().set_bot_detail(&host_id, detail);
             self.bots.create_draft = BotCreateDraft::default();
             self.select_bot(host_id, bot_id);
-            self.show_toast(format!("已创建 Bot「{name}」"));
+            self.show_toast(format!("已创建助手「{name}」"));
         }
     }
 

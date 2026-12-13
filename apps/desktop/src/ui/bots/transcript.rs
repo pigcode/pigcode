@@ -1796,7 +1796,7 @@ fn build_bot_turn_error_card(
         let host_id = bot.host_id.clone();
         let (btn_label, btn_key_suffix) = match nav {
             BotErrorNavAction::OpenAgentSettings => ("前往 Agent 设置", "agent-settings"),
-            BotErrorNavAction::OpenBotSettings => ("打开 Bot 设置", "bot-settings"),
+            BotErrorNavAction::OpenBotSettings => ("打开助手设置", "bot-settings"),
         };
         actions = actions.child(instant_interactive(
             el().key(format!("bot-turn-nav-{btn_key_suffix}-{}", turn.key))

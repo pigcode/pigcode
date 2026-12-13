@@ -285,21 +285,28 @@ fn build_no_bot_selected_view(t: &PigcodeTheme) -> El {
         .fill(t.pane_bg)
         .center()
         .gap(12.0)
-        .child(icon(&icons::BOT, 34.0).color(t.text_muted.alpha(0.7)))
+        .px(20.0)
         .child(
-            text("选择或创建一个 Bot 开始协作")
+            el().size(56.0, 56.0)
+                .center()
+                .radius(17.0)
+                .fill(t.field_bg)
+                .child(icon(&icons::BOT, 30.0).color(t.text_secondary)),
+        )
+        .child(
+            text("让助手帮你处理日常任务")
                 .font(t.ty_heading)
                 .color(t.text_primary),
         )
         .child(
-            text("每个助手都有自己的主对话、可并行的话题、定时例程与持久记忆")
+            text("每个助手都有独立的对话、任务和记忆。")
                 .font(t.ty_caption)
                 .color(t.text_muted),
         )
         .child(el().h(4.0))
         .child(pill_primary_btn(
             "bots-center-create-btn",
-            "新建 Bot",
+            "新建助手",
             t,
             |s| s.open_create_bot_modal(),
         ))

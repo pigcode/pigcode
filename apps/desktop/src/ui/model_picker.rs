@@ -176,6 +176,10 @@ impl ModelPickerTarget {
             Self::Conversation => state.select_composer_agent_keep_open(instance, model),
             Self::AssistantCreate => {
                 let draft = &mut state.bots.create_draft;
+                if draft.submitting {
+                    return;
+                }
+                draft.error = None;
                 if draft.instance_id.as_deref() != Some(instance) || draft.model_id != model {
                     draft.effort = None;
                 }
@@ -339,7 +343,13 @@ pub(super) fn assistant_model_chip(
     );
     let width = super::transcript::effective_transcript_stage_width(state);
     let help = header.as_ref().map_or_else(
-        || format!("选择模型 · {name}"),
+        || {
+            if name == "选择模型" {
+                name.to_owned()
+            } else {
+                format!("选择模型 · {name}")
+            }
+        },
         |h| format!("已选 {name}。{}", h.help),
     );
     let mut base = model_chip(anchor, help.clone(), open, t);
@@ -357,7 +367,11 @@ pub(super) fn assistant_model_chip(
     }
     let mut chip = base
         .help(help)
+        .disabled(create && state.bots.create_draft.submitting)
         .on_press_tx(move |s: &mut DesktopState, tx| {
+            if create && s.bots.create_draft.submitting {
+                return;
+            }
             s.close_all_bot_popovers();
             if !open {
                 if create {
@@ -1123,7 +1137,15 @@ pub(super) fn mount_model_picker(
         .clip_rounded(11.0)
         .on_key_preview(handle_model_picker_key);
     if target == ModelPickerTarget::AssistantCreate && state.hosts.len() > 1 {
-        let mut hosts = row().w_full().px(8.0).py(6.0).gap(4.0).flex_wrap();
+        let mut hosts = row()
+            .key("bot-create-hosts")
+            .w_full()
+            .min_w(0.0)
+            .px(8.0)
+            .py(6.0)
+            .gap(4.0)
+            .scroll_x()
+            .scroll_edge_fade(10.0);
         for host in &state.hosts {
             let id = host.id.clone();
             hosts = hosts.child(crate::ui::settings::pill_secondary_btn(
@@ -1133,6 +1155,10 @@ pub(super) fn mount_model_picker(
                 state.bots.create_draft.host_id == id,
                 t,
                 move |s| {
+                    if s.bots.create_draft.submitting || s.bots.create_draft.host_id == id {
+                        return;
+                    }
+                    s.bots.create_draft.error = None;
                     s.bots.create_draft.host_id = id.clone();
                     s.bots.create_draft.instance_id = None;
                     s.bots.create_draft.model_id = None;

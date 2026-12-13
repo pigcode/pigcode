@@ -3814,6 +3814,7 @@ fn round4_desktop_escape_z_order_routine_confirm_update_gen_and_draft_gen() {
     state.open_create_bot_modal();
     let old_create_gen = state.bots.create_draft_gen;
     state.bots.create_draft.submitting = true;
+    state.bots.dismiss_create_bot_modal();
     state.open_create_bot_modal();
     assert!(state.bots.create_draft_gen > old_create_gen);
     state
@@ -7412,4 +7413,52 @@ fn p2_5_bot_chat_header_distinguishes_no_session_starting_fallback_and_completed
         "new native-default turn must NOT attribute previous run's observed model, got: {}",
         d4b.label
     );
+}
+
+#[test]
+fn opening_the_same_assistant_draft_twice_keeps_its_identity_and_submission() {
+    let mut s = DesktopState::default();
+    s.open_bots_page();
+    s.open_create_bot_modal();
+    s.bots.create_draft.name_edit.replace_text("保留名称");
+    s.bots.create_draft.desc_edit.replace_text("保留职责");
+    s.bots.create_draft.avatar_emoji = Some("⚡".into());
+    let gen_before = s.bots.create_draft_gen;
+    let request = s.bots.create_draft.request_id;
+    for submitting in [false, true] {
+        s.bots.create_draft.submitting = submitting;
+        s.open_create_bot_modal();
+        assert_eq!(s.bots.create_draft.name_edit.text, "保留名称");
+        assert_eq!(s.bots.create_draft.desc_edit.text, "保留职责");
+        assert_eq!(s.bots.create_draft.avatar_emoji.as_deref(), Some("⚡"));
+        assert_eq!(s.bots.create_draft.submitting, submitting);
+        assert_eq!(s.bots.create_draft.request_id, request);
+        assert_eq!(s.bots.create_draft_gen, gen_before);
+    }
+    s.bots.dismiss_create_bot_modal();
+    s.open_create_bot_modal();
+    assert_ne!(s.bots.create_draft.request_id, request);
+    assert!(s.bots.create_draft.name_edit.text.is_empty());
+}
+
+#[test]
+fn new_assistant_without_models_keeps_the_fix_in_view_in_small_windows() {
+    let mut s = DesktopState::new_live();
+    s.open_bots_page();
+    s.open_create_bot_modal();
+    s.appearance.ui_font_size = 18;
+    let mut rt = Runtime::new(s, view, (960., 620.), Env::default());
+    for _ in 0..4 {
+        rt.frame(0.1);
+    }
+    rt.settle_all();
+    rt.frame(0.);
+    let (submit, _) = rt.presented("bot-create-submit-btn").unwrap();
+    let (settings, _) = rt.presented("bot-create-agent-settings-btn").unwrap();
+    assert!(
+        (submit[1] - settings[1]).abs() < 2.0,
+        "fix should stay beside submit: {submit:?} {settings:?}"
+    );
+    assert!(settings[1] + settings[3] < 620. && settings[0] + settings[2] < submit[0]);
+    assert!(rt.find("bots-empty-create-btn").is_none());
 }
