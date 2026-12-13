@@ -437,6 +437,7 @@ pub enum BridgeCommand {
     },
     UsageSummary {
         host_id: HostId,
+        request_id: u64,
         params: UsageSummaryParams,
     },
     AgentDefaultsGet {
@@ -1002,6 +1003,7 @@ pub enum BridgeEvent {
     },
     UsageSummaryLoaded {
         host_id: HostId,
+        request_id: u64,
         result: Result<UsageSummaryResult, String>,
     },
     AgentDefaultsLoaded {
@@ -3164,34 +3166,41 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 result: Err(err),
             }),
         },
-        BridgeCommand::UsageSummary { host_id, params } => {
-            match resolve_rpc_target(ctx, &host_id) {
-                Ok(target) => {
-                    let emitter = ctx.emitter.clone();
-                    drop(tokio::spawn(async move {
-                        let result = match &target {
-                            RpcTarget::Local(_) => {
-                                target
-                                    .call_typed::<_, UsageSummaryResult>(
-                                        desktop_only::USAGE_SUMMARY,
-                                        Some(&params),
-                                    )
-                                    .await
-                            }
-                            RpcTarget::Remote(remote) => remote
-                                .usage_summary(&params)
+        BridgeCommand::UsageSummary {
+            host_id,
+            request_id,
+            params,
+        } => match resolve_rpc_target(ctx, &host_id) {
+            Ok(target) => {
+                let emitter = ctx.emitter.clone();
+                drop(tokio::spawn(async move {
+                    let result = match &target {
+                        RpcTarget::Local(_) => {
+                            target
+                                .call_typed::<_, UsageSummaryResult>(
+                                    desktop_only::USAGE_SUMMARY,
+                                    Some(&params),
+                                )
                                 .await
-                                .map_err(|e| e.to_string()),
-                        };
-                        emitter.send(BridgeEvent::UsageSummaryLoaded { host_id, result });
-                    }));
-                }
-                Err(err) => ctx.emitter.send(BridgeEvent::UsageSummaryLoaded {
-                    host_id,
-                    result: Err(err),
-                }),
+                        }
+                        RpcTarget::Remote(remote) => remote
+                            .usage_summary(&params)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    };
+                    emitter.send(BridgeEvent::UsageSummaryLoaded {
+                        host_id,
+                        request_id,
+                        result,
+                    });
+                }));
             }
-        }
+            Err(err) => ctx.emitter.send(BridgeEvent::UsageSummaryLoaded {
+                host_id,
+                request_id,
+                result: Err(err),
+            }),
+        },
         BridgeCommand::AgentDefaultsGet { host_id } => match resolve_rpc_target(ctx, &host_id) {
             Ok(target) => {
                 let emitter = ctx.emitter.clone();

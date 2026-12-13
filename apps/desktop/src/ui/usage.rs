@@ -554,7 +554,7 @@ fn build_date_range_popover(state: &DesktopState, t: &PigcodeTheme) -> El {
     // Parse draft start & end dates for range highlight
     let draft_start =
         NaiveDate::parse_from_str(state.usage.start_date_edit.text.trim(), "%Y-%m-%d").ok();
-    let draft_end = if state.usage.custom_live_end {
+    let draft_end = if state.usage.draft_live_end {
         Some(Local::now().date_naive())
     } else {
         NaiveDate::parse_from_str(state.usage.end_date_edit.text.trim(), "%Y-%m-%d").ok()
@@ -652,7 +652,7 @@ fn build_date_range_popover(state: &DesktopState, t: &PigcodeTheme) -> El {
             |s| &mut s.usage.start_time_edit,
         ));
 
-    let end_row = if state.usage.custom_live_end {
+    let end_row = if state.usage.draft_live_end {
         row()
             .w_full()
             .gap(6.0)
@@ -721,12 +721,12 @@ fn build_date_range_popover(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .grow(1.0),
         )
         .child(
-            Switch::new(state.usage.custom_live_end)
+            Switch::new(state.usage.draft_live_end)
                 .flat()
                 .label("结束时间实时至今")
                 .hide_label()
                 .on_toggle(|s: &mut DesktopState| {
-                    s.usage.custom_live_end = !s.usage.custom_live_end;
+                    s.usage.draft_live_end = !s.usage.draft_live_end;
                     s.usage.date_error = None;
                 })
                 .build(&t.kit),
@@ -5430,7 +5430,7 @@ fn active_range_button_label(state: &DesktopState) -> String {
                     || "自定义".to_owned(),
                     |dt| dt.format("%m-%d %H:%M").to_string(),
                 );
-            if state.usage.custom_live_end {
+            if state.usage.custom_end_ms.is_none() {
                 format!("{s_lbl} → 至今")
             } else {
                 let e_lbl = state
@@ -5580,3 +5580,6 @@ fn format_timestamp_full(ms: i64) -> String {
         |dt| dt.format("%Y-%m-%d %H:%M:%S").to_string(),
     )
 }
+
+#[cfg(test)]
+mod tests;

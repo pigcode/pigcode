@@ -2232,8 +2232,12 @@ impl DesktopState {
                     }
                 }
             }
-            BridgeEvent::UsageSummaryLoaded { host_id, result } => {
-                if self.usage_host_id() == host_id {
+            BridgeEvent::UsageSummaryLoaded {
+                host_id,
+                request_id,
+                result,
+            } => {
+                if self.usage.request_id == request_id && self.usage_host_id() == host_id {
                     self.usage.loading = false;
                     self.usage.last_auto_refresh_at = Instant::now();
                     match result {
@@ -11584,6 +11588,18 @@ impl DesktopState {
     /// Classifies an Agent instance into one of the canonical provider buckets used by `usage.summary`.
     #[must_use]
     pub fn provider_kind_for_agent(opt: &AgentInstanceOption) -> &'static str {
+        // Mirror the host's catalog classification. Only legacy hosts without a
+        // driver kind need the name-based fallback below.
+        if let Some(kind) = opt.driver_kind.as_deref() {
+            return match kind {
+                "claudeAgent" => "claude",
+                "codex" => "codex",
+                "opencode" => "opencode",
+                "antigravity" => "antigravity",
+                "cursor" => "cursor",
+                _ => "other",
+            };
+        }
         let aid = opt.agent_id.to_ascii_lowercase();
         let iid = opt.id.to_ascii_lowercase();
         let combined = format!("{aid}:{iid}");
@@ -11595,6 +11611,8 @@ impl DesktopState {
             "opencode"
         } else if combined.contains("antigravity") || combined.contains("gemini") {
             "antigravity"
+        } else if aid == "cursor" {
+            "cursor"
         } else {
             "other"
         }
@@ -11672,8 +11690,11 @@ impl DesktopState {
         let host_id = self.usage_host_id();
         self.settings
             .agent_local_usage_cache
-            .get(&(host_id.0, instance_id.to_owned()))
+            .get(&(host_id.0.clone(), instance_id.to_owned()))
             .or_else(|| {
+                if self.settings.active_host_id != host_id.0 {
+                    return None;
+                }
                 self.settings
                     .agents
                     .iter()
@@ -11700,6 +11721,9 @@ impl DesktopState {
         self.usage.provider_filter = provider_kind;
         self.usage.instance_filter = Some(instance_id);
         self.usage.model_filter = model_id;
+        self.usage.search_edit.replace_text("");
+        self.usage.last_submitted_query.clear();
+        self.usage.pending_search = None;
         self.usage.detail_tab = crate::state::UsageDetailTab::RecentLogs;
         self.usage.selected_log_id = None;
         self.usage.page = 0;
@@ -11726,15 +11750,12 @@ impl DesktopState {
 
     /// Requests aggregated usage metrics from Host (`usage.summary`) for the active filter set.
     pub fn request_usage_summary(&mut self, force_sync: bool) {
+        let host_id = self.usage_host_id();
+        self.usage.bind_host(&host_id);
         let query_trimmed = self.usage.last_submitted_query.trim();
         let query_opt = (!query_trimmed.is_empty()).then(|| query_trimmed.to_owned());
         let (start_ms, end_ms) = if self.usage.range == UsageRange::Custom {
-            let end = if self.usage.custom_live_end {
-                Some(crate::state::now_unix_ms())
-            } else {
-                self.usage.custom_end_ms
-            };
-            (self.usage.custom_start_ms, end)
+            (self.usage.custom_start_ms, self.usage.custom_end_ms)
         } else {
             (None, None)
         };
@@ -11817,11 +11838,12 @@ impl DesktopState {
             self.usage.summary = Some(summary);
             return;
         }
-        let host_id = self.usage_host_id();
+        self.usage.request_id = self.usage.request_id.wrapping_add(1);
         self.usage.loading = true;
         self.usage.error = None;
         self.send_bridge(BridgeCommand::UsageSummary {
             host_id,
+            request_id: self.usage.request_id,
             params: UsageSummaryParams {
                 range: self.usage.range,
                 start_ms,
@@ -11860,15 +11882,18 @@ impl DesktopState {
         }
         use chrono::{Datelike, Duration as ChronoDuration, Local, TimeZone};
         let now_local = Local::now();
+        let is_custom = self.usage.range == UsageRange::Custom;
+        self.usage.draft_live_end = !is_custom || self.usage.custom_end_ms.is_none();
         let default_start_ms = self
             .usage
             .custom_start_ms
+            .filter(|_| is_custom)
             .or_else(|| self.usage.summary.as_ref().and_then(|s| s.range_start_ms))
             .unwrap_or_else(|| (now_local - ChronoDuration::days(6)).timestamp_millis());
         let default_end_ms = self
             .usage
             .custom_end_ms
-            .or_else(|| self.usage.summary.as_ref().and_then(|s| s.range_end_ms))
+            .filter(|_| is_custom)
             .unwrap_or_else(|| now_local.timestamp_millis());
         let start_dt = Local
             .timestamp_millis_opt(default_start_ms)
@@ -11922,7 +11947,7 @@ impl DesktopState {
             }
             UsageDateField::End => {
                 self.usage.end_date_edit.replace_text(&formatted);
-                self.usage.custom_live_end = false;
+                self.usage.draft_live_end = false;
                 self.usage.date_field = UsageDateField::Start;
             }
         }
@@ -11958,7 +11983,7 @@ impl DesktopState {
             return;
         };
 
-        let end_ms = if self.usage.custom_live_end {
+        let end_ms = if self.usage.draft_live_end {
             crate::state::now_unix_ms()
         } else {
             let Some(e) = parse_local_ms(
@@ -11979,7 +12004,7 @@ impl DesktopState {
         }
 
         self.usage.custom_start_ms = Some(start_ms);
-        self.usage.custom_end_ms = if self.usage.custom_live_end {
+        self.usage.custom_end_ms = if self.usage.draft_live_end {
             None
         } else {
             Some(end_ms)
@@ -12037,7 +12062,7 @@ impl DesktopState {
         let trimmed = q.trim().to_owned();
         self.usage.search_edit.replace_text(&trimmed);
         self.usage.last_submitted_query = trimmed;
-        self.usage.last_search_edit_at = None;
+        self.usage.pending_search = None;
         self.usage.page = 0;
         self.usage.selected_log_id = None;
         self.usage.open_dropdown = None;
@@ -12047,11 +12072,11 @@ impl DesktopState {
     pub fn submit_usage_search(&mut self) {
         let trimmed = self.usage.search_edit.text.trim().to_owned();
         if trimmed == self.usage.last_submitted_query {
-            self.usage.last_search_edit_at = None;
+            self.usage.pending_search = None;
             return;
         }
         self.usage.last_submitted_query = trimmed;
-        self.usage.last_search_edit_at = None;
+        self.usage.pending_search = None;
         self.usage.page = 0;
         self.usage.selected_log_id = None;
         self.request_usage_summary(false);
@@ -12071,7 +12096,7 @@ impl DesktopState {
         self.usage.model_filter = None;
         self.usage.search_edit.replace_text("");
         self.usage.last_submitted_query.clear();
-        self.usage.last_search_edit_at = None;
+        self.usage.pending_search = None;
         self.usage.page = 0;
         self.usage.selected_log_id = None;
         self.usage.open_dropdown = None;
@@ -12158,23 +12183,26 @@ impl DesktopState {
         if self.nav != PrimaryNav::Usage {
             return false;
         }
+        if self.live_mode && self.usage.host_id.as_ref() != Some(&self.usage_host_id()) {
+            self.open_usage_page();
+            return true;
+        }
         let mut changed = false;
 
-        // 1. Debounce live search box edits -> server query.
+        // Wait for a pause after the last edit, not after the first keystroke.
         let current_q = self.usage.search_edit.text.trim();
         if current_q != self.usage.last_submitted_query.as_str() {
-            match self.usage.last_search_edit_at {
-                None => {
-                    self.usage.last_search_edit_at = Some(Instant::now());
+            match &self.usage.pending_search {
+                Some((pending, since)) if pending == current_q => {
+                    if since.elapsed() >= Duration::from_millis(280) {
+                        self.submit_usage_search();
+                        changed = true;
+                    }
                 }
-                Some(t0) if t0.elapsed() >= Duration::from_millis(280) => {
-                    self.submit_usage_search();
-                    changed = true;
-                }
-                _ => {}
+                _ => self.usage.pending_search = Some((current_q.to_owned(), Instant::now())),
             }
-        } else if self.usage.last_search_edit_at.is_some() {
-            self.usage.last_search_edit_at = None;
+        } else if self.usage.pending_search.is_some() {
+            self.usage.pending_search = None;
         }
 
         // 2. Auto-refresh timer while on Usage page (paused while editing custom date popover).

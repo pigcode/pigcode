@@ -217,11 +217,15 @@ pub struct UsageRingDisplay {
 /// UI state backing the dedicated full-width「用量」dashboard (`PrimaryNav::Usage`).
 #[derive(Debug, Clone)]
 pub struct UsageDashboardState {
+    /// Filters, session IDs and summary rows belong to exactly one host.
+    pub host_id: Option<HostId>,
+    pub request_id: u64,
     pub top_tab: UsageTopTab,
     pub range: UsageRange,
     pub custom_start_ms: Option<i64>,
     pub custom_end_ms: Option<i64>,
-    pub custom_live_end: bool,
+    /// Picker draft only. The committed range uses custom_end_ms == None for live.
+    pub draft_live_end: bool,
     pub cal_year: i32,
     pub cal_month: u32,
     pub date_field: UsageDateField,
@@ -235,7 +239,7 @@ pub struct UsageDashboardState {
     pub model_filter: Option<String>,
     pub search_edit: TextEdit,
     pub last_submitted_query: String,
-    pub last_search_edit_at: Option<Instant>,
+    pub pending_search: Option<(String, Instant)>,
     pub sort_by: UsageLogSortBy,
     pub agg_sort_by: UsageAggSortBy,
     pub page: u32,
@@ -262,10 +266,12 @@ impl Default for UsageDashboardState {
         let start = now - ChronoDuration::days(6);
         Self {
             top_tab: UsageTopTab::Quotas,
+            host_id: None,
+            request_id: 0,
             range: UsageRange::Last7Days,
             custom_start_ms: None,
             custom_end_ms: None,
-            custom_live_end: true,
+            draft_live_end: true,
             cal_year: now.year(),
             cal_month: now.month(),
             date_field: UsageDateField::Start,
@@ -279,7 +285,7 @@ impl Default for UsageDashboardState {
             model_filter: None,
             search_edit: TextEdit::new(String::new()),
             last_submitted_query: String::new(),
-            last_search_edit_at: None,
+            pending_search: None,
             sort_by: UsageLogSortBy::TimeDesc,
             agg_sort_by: UsageAggSortBy::Tokens,
             page: 0,
@@ -302,6 +308,29 @@ impl Default for UsageDashboardState {
 }
 
 impl UsageDashboardState {
+    pub fn bind_host(&mut self, host_id: &HostId) {
+        if self.host_id.as_ref() == Some(host_id) {
+            return;
+        }
+        if self.host_id.is_some() {
+            self.provider_filter = None;
+            self.instance_filter = None;
+            self.model_filter = None;
+            self.search_edit.replace_text("");
+            self.last_submitted_query.clear();
+            self.pending_search = None;
+            self.selected_log_id = None;
+            self.selected_quota_instance_id = None;
+            self.selected_quota_window_id = None;
+            self.open_dropdown = None;
+            self.hovered_bucket = None;
+            self.page = 0;
+            self.summary = None;
+            self.error = None;
+        }
+        self.host_id = Some(host_id.clone());
+    }
+
     #[must_use]
     pub fn sample() -> Self {
         Self {
