@@ -16276,6 +16276,7 @@ new file mode 100644
         // If the passive full-host check fails (e.g. transient offline), host is unmarked so
         // re-opening Settings -> Agents retries cleanly.
         live.apply_bridge_event(BridgeEvent::AgentVersionsChecked {
+            force_refresh: false,
             host_id: local_host_id.clone(),
             instance_id: None,
             result: Err("host offline".into()),
@@ -16324,6 +16325,7 @@ new file mode 100644
         versions.insert("claude".into(), outdated_info.clone());
         versions.insert("claude-glm".into(), outdated_info);
         live.apply_bridge_event(BridgeEvent::AgentVersionsChecked {
+            force_refresh: false,
             host_id: local_host_id.clone(),
             instance_id: None,
             result: Ok(AgentVersionCheckResult {

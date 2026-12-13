@@ -1007,6 +1007,7 @@ pub enum BridgeEvent {
         result: Result<AgentAuthLogoutResult, String>,
     },
     AgentVersionsChecked {
+        force_refresh: bool,
         host_id: HostId,
         instance_id: Option<String>,
         result: Result<AgentVersionCheckResult, String>,
@@ -3112,6 +3113,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                             .map_err(|e| e.to_string()),
                     };
                     emitter.send(BridgeEvent::AgentVersionsChecked {
+                        force_refresh,
                         host_id,
                         instance_id,
                         result,
@@ -3119,6 +3121,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 }));
             }
             Err(err) => ctx.emitter.send(BridgeEvent::AgentVersionsChecked {
+                force_refresh,
                 host_id,
                 instance_id,
                 result: Err(err),
@@ -4234,7 +4237,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     Err(err) => {
                         emitter.send(BridgeEvent::RemotePairingFinished {
                             request_id,
-                            result: Err(err.to_string()),
+                            result: Err(connections::connection_message(&err).to_owned()),
                         });
                     }
                 }

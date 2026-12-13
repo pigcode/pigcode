@@ -38,6 +38,30 @@ pub(super) enum InternalMsg {
     },
 }
 
+/// Connection errors may include raw endpoint URLs. Give users a short
+/// action for each class of failure without echoing transport internals.
+pub(super) fn connection_message(error: &pigcode_client::RemoteClientError) -> &'static str {
+    use pigcode_client::RemoteClientError as Failure;
+    use pigcode_protocol::relay::RelayResultStatus as Status;
+    match error {
+        Failure::AllRoutesFailed(_) | Failure::WebSocket(_) | Failure::Closed => {
+            "无法连接，请检查主机和中继是否在线"
+        }
+        Failure::Timeout => "连接超时，请稍后重试",
+        Failure::DeviceRevoked => "授权已撤销，请重新配对",
+        Failure::PairingRejected(_) => "主机未批准配对，请核对后重试",
+        Failure::RelayRejected(Status::Offline) => "主机未连接中继，请检查远端服务",
+        Failure::RelayRejected(Status::Busy) => "中继繁忙，请稍后重试",
+        Failure::RelayRejected(Status::TokenRejected) => "中继令牌已失效，请更新配置后重新配对",
+        Failure::RelayRejected(Status::Incompatible) | Failure::IncompatibleVersion { .. } => {
+            "协议版本不兼容，请检查两端版本"
+        }
+        Failure::RelayUrl(_) => "中继地址无效，请检查连接配置",
+        Failure::Pairing(_) | Failure::Noise(_) => "无法验证主机，请重新获取配对链接",
+        _ => "无法建立连接，请检查两端版本和连接配置",
+    }
+}
+
 impl BridgeContext {
     pub(super) fn reconnect(&mut self, host_id: HostId) {
         let profiles = match &self.profiles {
@@ -67,7 +91,7 @@ impl BridgeContext {
                 Err(err) => InternalMsg::Failed {
                     host_id,
                     attempt,
-                    reason: format!("重连失败：{err}"),
+                    reason: connection_message(&err).to_owned(),
                 },
             };
             drop(tx.send(msg));

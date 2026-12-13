@@ -1976,6 +1976,7 @@ impl DesktopState {
                 }
             }
             BridgeEvent::AgentVersionsChecked {
+                force_refresh,
                 host_id,
                 instance_id,
                 result,
@@ -2076,7 +2077,9 @@ impl DesktopState {
                                     .agent_version_notices
                                     .insert(iid, (true, err.clone()));
                             }
-                            self.show_toast(format!("检查版本失败：{err}"));
+                            if force_refresh {
+                                self.show_toast(format!("检查版本失败：{err}"));
+                            }
                         }
                     }
                 }
@@ -11601,6 +11604,17 @@ impl DesktopState {
 
     /// Checks remote upstream versions for one Agent instance or all instances on the active Host.
     pub fn check_agent_versions(&mut self, instance_id: Option<&str>, force_refresh: bool) {
+        if self.live_mode
+            && self
+                .store
+                .host_slot(&self.settings_target_host_id())
+                .is_some_and(|slot| !slot.online)
+        {
+            if force_refresh {
+                self.show_toast("主机当前离线，重连后可检查版本");
+            }
+            return;
+        }
         if instance_id.is_none() {
             self.settings
                 .agent_version_checked_hosts

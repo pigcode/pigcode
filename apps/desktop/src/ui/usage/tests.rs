@@ -412,6 +412,9 @@ fn offline_background_checks_do_not_send_rpcs_or_displace_action_feedback() {
     });
     s.settings.active_host_id = host.0.clone();
     s.show_toast("输入已保留");
+    s.check_agent_versions(None, false);
+    assert!(!s.settings.agent_version_checking);
+    assert!(!s.settings.agent_version_checked_hosts.contains(&host.0));
     s.check_agent_usage(None, false);
     assert!(rx.try_recv().is_err());
     assert!(!s.settings.agent_usage_checking);
