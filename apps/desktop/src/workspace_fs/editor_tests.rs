@@ -74,6 +74,90 @@ fn ragged_csv_never_multiplies_a_wide_row_by_the_height_of_the_table() {
 
 #[cfg(unix)]
 #[test]
+fn saving_a_hard_link_needs_a_decision_before_detaching_from_its_sibling() {
+    use std::os::unix::fs::MetadataExt;
+    let (root, mut files) = draft();
+    let source = root.path().join("a.txt");
+    let sibling = root.path().join("b.txt");
+    fs::hard_link(&source, &sibling).unwrap();
+    assert!(files.save_draft("a.txt").is_err());
+    assert_eq!(fs::metadata(&source).unwrap().nlink(), 2);
+    assert_eq!(fs::read_to_string(&source).unwrap(), "original\r\n");
+    assert!(files.is_dirty("a.txt"));
+    assert_eq!(files.copy_text_for_file("a.txt").unwrap(), "draft\r\n");
+    let mut state = crate::state::DesktopState::default();
+    state.workbench.files = files;
+    state.workbench.open_file_preview("a.txt", true);
+    let mut rt = rune::Runtime::new(state, crate::view, (960., 620.), rune::Env::default());
+    rt.frame(0.);
+    rt.settle_all();
+    assert!(rt.find("wb-file-save-independent").is_some());
+    rt.click("wb-file-save-independent");
+    rt.settle_all();
+    assert!(rt.find("wb-file-save-error").is_none());
+    assert!(!rt.state.workbench.files.is_dirty("a.txt"));
+    assert_eq!(fs::read_to_string(&source).unwrap(), "draft\r\n");
+    assert_eq!(fs::read_to_string(&sibling).unwrap(), "original\r\n");
+    assert_eq!(fs::metadata(&source).unwrap().nlink(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn confirming_a_hard_link_does_not_replace_a_different_inode_or_a_later_edit() {
+    let (root, mut files) = draft();
+    let source = root.path().join("a.txt");
+    let old = root.path().join("old.txt");
+    let new = root.path().join("new.txt");
+    fs::hard_link(&source, &old).unwrap();
+    assert!(files.save_draft("a.txt").is_err());
+    let confirmation = |files: &WorkspaceFilesState| {
+        files.drafts["a.txt"]
+            .save_error
+            .as_ref()
+            .unwrap()
+            .linked_file
+            .unwrap()
+    };
+    let first = confirmation(&files);
+    fs::remove_file(&source).unwrap();
+    fs::write(&new, "original\r\n").unwrap();
+    fs::hard_link(&new, &source).unwrap();
+    assert!(files.write_draft("a.txt", Some(first)).is_err());
+    let second = confirmation(&files);
+    assert_ne!(first, second);
+    fs::write(&new, "external\r\n").unwrap();
+    assert!(files.write_draft("a.txt", Some(second)).is_err());
+    assert_eq!(fs::read_to_string(&source).unwrap(), "external\r\n");
+    assert_eq!(fs::read_to_string(&old).unwrap(), "original\r\n");
+    assert!(files.is_dirty("a.txt"));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn atomic_save_keeps_user_metadata_on_the_new_file() {
+    let (root, mut files) = draft();
+    let path = root.path().join("a.txt");
+    #[cfg(target_os = "macos")]
+    let name = "com.apple.metadata:_kMDItemUserTags";
+    #[cfg(target_os = "linux")]
+    let name = "user.pigcode-test";
+    let value = br#"<plist version="1.0"><array><string>Review</string></array></plist>"#;
+    if let Err(error) = xattr::set(&path, name, value) {
+        if error.kind() == std::io::ErrorKind::Unsupported {
+            return;
+        }
+        panic!("cannot set test attribute: {error}");
+    }
+    files.save_draft("a.txt").unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "draft\r\n");
+    assert_eq!(
+        xattr::get(&path, name).unwrap().as_deref(),
+        Some(&value[..])
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn atomic_save_keeps_the_target_mode_and_an_internal_symlink_intact() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let root = tempfile::tempdir().unwrap();

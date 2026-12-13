@@ -19,6 +19,7 @@ use rune_kit::StageZoom;
 use rune_kit::syntax::{Highlight, highlight as syntax_highlight, lang_for_path};
 
 mod io;
+pub use io::LinkedFile;
 
 const IGNORED_NAMES: &[&str] = &[
     ".git",
@@ -110,7 +111,7 @@ pub struct FileDraft {
     pub original: String,
     pub dirty: bool,
     pub source: Option<PathBuf>,
-    pub save_error: Option<String>,
+    pub save_error: Option<io::SaveError>,
 }
 
 /// Lives only while a local file tree is visible. Dropping the sender stops
@@ -606,10 +607,28 @@ impl WorkspaceFilesState {
     }
 
     pub fn save_draft(&mut self, rel_path: &str) -> Result<String, String> {
+        self.write_draft(rel_path, None)
+    }
+
+    pub fn write_draft(
+        &mut self,
+        rel_path: &str,
+        detach: Option<LinkedFile>,
+    ) -> Result<String, String> {
         let draft = self.drafts.get_mut(rel_path).ok_or("没有可保存的草稿")?;
-        if let Err(error) = io::save(&self.root, rel_path, draft) {
-            draft.save_error = Some(error.clone());
-            return Err(error);
+        if let Some(file) = detach
+            && draft
+                .save_error
+                .as_ref()
+                .and_then(|issue| issue.linked_file)
+                != Some(file)
+        {
+            return Err("文件已变化，请重新保存".into());
+        }
+        if let Err(error) = io::save(&self.root, rel_path, draft, detach) {
+            let message = error.message.clone();
+            draft.save_error = Some(error);
+            return Err(message);
         }
         draft.original.clone_from(&draft.edit.text);
         draft.dirty = false;

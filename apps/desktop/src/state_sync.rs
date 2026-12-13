@@ -6312,11 +6312,24 @@ impl DesktopState {
     }
 
     pub fn save_file_draft(&mut self, rel_path: &str) -> bool {
+        self.write_file_draft(rel_path, None)
+    }
+
+    pub fn write_file_draft(
+        &mut self,
+        rel_path: &str,
+        detach: Option<crate::workspace_fs::LinkedFile>,
+    ) -> bool {
         if self.nav == PrimaryNav::Bots && self.is_active_bot_thread_archived() {
             self.show_toast("归档话题只能只读查看");
             return false;
         }
-        match self.current_workbench_mut().files.save_draft(rel_path) {
+        let files = &mut self.current_workbench_mut().files;
+        let saved = match detach {
+            Some(link) => files.write_draft(rel_path, Some(link)),
+            None => files.save_draft(rel_path),
+        };
+        match saved {
             Ok(name) => {
                 self.refresh_active_diff();
                 self.show_toast(format!("已保存 {name}"));

@@ -82,6 +82,7 @@ unicode-width = "0.2"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 webpki-roots = "1.0"
+xattr = "1.7"
 zeroize = { version = "1.9", features = ["derive"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 zstd = "0.13"

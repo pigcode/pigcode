@@ -856,30 +856,56 @@ fn build_file_toolbar(
         .instant_changes()
         .children(info_row)
         .child(bar);
-    if let Some(error) = path
-        .and_then(|p| files.drafts.get(p))
-        .and_then(|d| d.save_error.as_deref())
+    if let Some(rel) = path
+        && let Some(error) = files.drafts.get(rel).and_then(|d| d.save_error.as_ref())
     {
-        toolbar = toolbar.child(
-            row()
-                .key("wb-file-save-error")
-                .w_full()
-                .px(12.0)
-                .py(8.0)
-                .gap(8.0)
-                .center_y()
-                .fill(t.warning.alpha(0.10))
-                .child(icon(&icons::FILE, 14.0).color(t.warning))
-                .child(
-                    text(error)
-                        .font(t.ty_caption)
-                        .color(t.text_primary)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .wrap(),
-                ),
-        );
+        let mut warning = row()
+            .key("wb-file-save-error")
+            .w_full()
+            .px(12.0)
+            .py(8.0)
+            .gap(8.0)
+            .center_y()
+            .fill(t.warning.alpha(0.10))
+            .child(icon(&icons::FILE, 14.0).color(t.warning))
+            .child(
+                text(&error.message)
+                    .font(t.ty_caption)
+                    .color(t.text_primary)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .wrap(),
+            );
+        if let Some(link) = error.linked_file {
+            let path = rel.to_owned();
+            warning = warning.child(
+                el().key("wb-file-save-independent")
+                    .role("button")
+                    .label("仅保存此处")
+                    .h(24.0)
+                    .px(8.0)
+                    .radius(5.0)
+                    .center()
+                    .cursor(t.interactive_cursor())
+                    .border(0.5, t.control_border)
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .instant_changes()
+                    .on_press(move |s: &mut DesktopState| {
+                        if s.active_workbench_file_path().as_deref() == Some(&path) {
+                            let _ = s.write_file_draft(&path, Some(link));
+                        }
+                    })
+                    .child(
+                        text("仅保存此处")
+                            .font(t.ty_small)
+                            .color(t.text_primary)
+                            .single_line(),
+                    ),
+            );
+        }
+        toolbar = toolbar.child(warning);
     }
     toolbar
 }
