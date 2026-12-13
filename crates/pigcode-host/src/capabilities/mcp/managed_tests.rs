@@ -289,6 +289,71 @@ fn case_variants_of_a_protected_http_header_resolve_to_one_sealed_value() {
 }
 
 #[test]
+fn migrating_an_unedited_server_preserves_missing_key_declarations() {
+    let dir = TempDir::new().unwrap();
+    let m = manager(&dir);
+    let mut add = request("legacy");
+    add.secret_headers
+        .insert("X-Session".into(), "sealed".into());
+    let legacy = m.upsert(add).unwrap();
+    let other = m.upsert(request("other")).unwrap();
+    let mut state = m.load_state().unwrap();
+    let old = &mut state.servers[0];
+    m.inner
+        .secret_store
+        .delete_slot(old.secret_slot_id.as_ref().unwrap())
+        .unwrap();
+    let McpTransport::Http { headers, .. } = &mut old.transport else {
+        unreachable!()
+    };
+    headers.insert("Authorization".into(), "legacy-fixture".into());
+    m.inner
+        .settings_store
+        .try_update(|d| d.set_typed(KEY_CAPABILITIES_MCP, &state))
+        .unwrap();
+
+    // Unrelated settings remain editable, even if more than one server has
+    // lost its credential file. A later direct edit must still request repair.
+    m.toggle(
+        McpToggleParams {
+            id: other.id,
+            enabled: false,
+            project_id: None,
+        },
+        None,
+    )
+    .unwrap();
+    let migrated = m.load_state().unwrap();
+    let McpTransport::Http {
+        headers,
+        secret_header_keys,
+        ..
+    } = &migrated.servers[0].transport
+    else {
+        unreachable!()
+    };
+    assert!(headers.is_empty());
+    assert!(secret_header_keys.iter().any(|k| k == "X-Session"));
+    assert!(secret_header_keys.iter().any(|k| k == "Authorization"));
+    assert!(
+        !fs::read_to_string(dir.path().join("settings.json"))
+            .unwrap()
+            .contains("legacy-fixture")
+    );
+    let mut edit = request("legacy");
+    edit.id = Some(legacy.id.clone());
+    assert!(
+        matches!(m.upsert(edit.clone()), Err(McpError::InvalidParams(msg)) if msg.contains("X-Session"))
+    );
+    edit.secret_headers
+        .insert("x-session".into(), "recovered".into());
+    m.upsert(edit).unwrap();
+    let effective = compiled_values(&m, &legacy.id);
+    assert_eq!(effective["Authorization"], "legacy-fixture");
+    assert_eq!(effective["x-session"], "recovered");
+}
+
+#[test]
 fn missing_credential_file_requires_replacement_or_explicit_clear() {
     let dir = TempDir::new().unwrap();
     let m = manager(&dir);

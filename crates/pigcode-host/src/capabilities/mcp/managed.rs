@@ -40,6 +40,16 @@ fn same_key(a: &str, b: &str, header: bool) -> bool {
     }
 }
 
+fn missing_keys(transport: &mut McpTransport, available: &Values) -> Vec<String> {
+    let header = !matches!(transport, McpTransport::Stdio { .. });
+    fields(transport)
+        .1
+        .iter()
+        .filter(|name| !available.keys().any(|key| same_key(key, name, header)))
+        .cloned()
+        .collect()
+}
+
 pub(super) fn overlay_values(dest: &mut Values, source: Values, header: bool) {
     for (key, value) in source {
         remove_key(dest, &key, header);
@@ -102,14 +112,12 @@ impl McpManager {
                 let mut previous = old.transport.clone();
                 merged = take_credentials(&mut previous);
                 overlay_values(&mut merged, self.read_slot(old)?, header);
-                let (_, required) = fields(&mut previous);
-                for name in required {
+                for name in missing_keys(&mut previous, &merged) {
                     // A missing file is not the same as an intentional clear.
-                    if !merged.keys().any(|k| same_key(k, name, header))
-                        && !explicit.keys().any(|k| same_key(k.trim(), name, header))
+                    if !explicit.keys().any(|k| same_key(k.trim(), &name, header))
                         && !auto
                             .iter()
-                            .any(|(k, v)| same_key(k, name, header) && !v.is_empty())
+                            .any(|(k, v)| same_key(k, &name, header) && !v.is_empty())
                     {
                         return Err(McpError::InvalidParams(format!(
                             "找不到已保存的密钥「{name}」，请重新输入或明确清空。"
@@ -153,22 +161,26 @@ impl McpManager {
         let mut replaced = HashSet::new();
         let commit = (|| -> Result<(), McpError> {
             for (idx, server) in state.servers.iter_mut().enumerate() {
-                let values = if let Some((_, values)) = edited.take_if(|(i, _)| *i == idx) {
-                    values
-                } else {
-                    let mut legacy = take_credentials(&mut server.transport);
-                    if legacy.is_empty() {
-                        continue;
-                    }
-                    let header = !matches!(server.transport, McpTransport::Stdio { .. });
-                    overlay_values(&mut legacy, self.read_slot(server)?, header);
-                    legacy
-                };
+                let (values, missing) =
+                    if let Some((_, values)) = edited.take_if(|(i, _)| *i == idx) {
+                        (values, Vec::new())
+                    } else {
+                        let mut legacy = take_credentials(&mut server.transport);
+                        if legacy.is_empty() {
+                            continue;
+                        }
+                        let header = !matches!(server.transport, McpTransport::Stdio { .. });
+                        overlay_values(&mut legacy, self.read_slot(server)?, header);
+                        // Migrate what is recoverable without interpreting a missing
+                        // slot on an unrelated server as the user's request to clear it.
+                        let missing = missing_keys(&mut server.transport, &legacy);
+                        (legacy, missing)
+                    };
                 if let Some(old) = server.secret_slot_id.take() {
                     replaced.insert(old);
                 }
                 let (_, keys) = fields(&mut server.transport);
-                *keys = values.keys().cloned().collect();
+                *keys = values.keys().cloned().chain(missing).collect();
                 if !values.is_empty() {
                     // Slot identities do not depend on user-chosen server IDs.
                     let slot = format!("mcp-{}", Uuid::new_v4().simple());
