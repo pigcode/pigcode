@@ -330,6 +330,22 @@ void main() {
           fromJson: HostSummary.fromJson,
           toJson: (v) => v.toJson(),
         );
+        // Older hosts omitted the enabled flag for active instances.
+        final fromOldHost = Map<String, Object?>.of(
+          _asMap(domain['agentInstanceOption']),
+        )..remove('enabled');
+        expect(AgentInstanceOption.fromJson(fromOldHost).enabled, isTrue);
+        expect(
+          AgentInstanceOption.fromJson({
+            ...fromOldHost,
+            'enabled': false,
+          }).enabled,
+          isFalse,
+        );
+        expect(
+          AgentInstanceOption.fromJson(fromOldHost).toJson()['enabled'],
+          isTrue,
+        );
         _expectRoundtrip<AgentInstanceOption>(
           name: 'agentInstanceOption',
           expected: _asMap(domain['agentInstanceOption']),

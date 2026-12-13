@@ -962,31 +962,23 @@ class _SheetDropdownRow<T> extends StatelessWidget {
           const SizedBox(width: 12),
           Expanded(
             flex: 5,
-            child: InputDecorator(
-              decoration: InputDecoration(
-                isDense: true,
-                filled: true,
-                fillColor: c.field,
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 9,
-                ),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(999),
-                  borderSide: BorderSide(color: c.controlBorder, width: 0.5),
-                ),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(999),
-                  borderSide: BorderSide(color: c.controlBorder, width: 0.5),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(999),
-                  borderSide: BorderSide(color: c.focusBorder, width: 0.9),
-                ),
+            // Menus can gain or lose an item while open. A shaped Material
+            // does not request the text-field baseline of an offstage item.
+            child: Material(
+              color: c.field,
+              shape: StadiumBorder(
+                side: BorderSide(color: c.controlBorder, width: 0.5),
               ),
+              clipBehavior: Clip.antiAlias,
               child: DropdownButtonHideUnderline(
                 child: DropdownButton<T>(
                   key: fieldKey,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 9,
+                  ),
+                  borderRadius: BorderRadius.circular(14),
+                  focusColor: c.selected,
                   value: value,
                   isDense: true,
                   isExpanded: true,

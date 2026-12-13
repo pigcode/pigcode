@@ -1065,6 +1065,7 @@
       "agentId": "claude",
       "displayName": "Claude Code",
       "available": true,
+      "enabled": true,
       "models": [
         {
           "id": "claude-sonnet-4-5",
@@ -1176,6 +1177,7 @@
             "agentId": "claude",
             "displayName": "Claude Code",
             "available": true,
+            "enabled": true,
             "models": [],
             "supportedPermissionModes": ["full-access"],
             "supportsPlanMode": true

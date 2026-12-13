@@ -461,8 +461,13 @@ fn protocol_v1_golden_fixture_roundtrips_and_validates_forward_compatibility() {
     }
     let _: DeviceSummary = assert_roundtrip("deviceSummary", &domain["deviceSummary"]);
     let _: HostSummary = assert_roundtrip("hostSummary", &domain["hostSummary"]);
-    let _: AgentInstanceOption =
+    let option: AgentInstanceOption =
         assert_roundtrip("agentInstanceOption", &domain["agentInstanceOption"]);
+    let mut old = domain["agentInstanceOption"].clone();
+    old.as_object_mut().unwrap().remove("enabled");
+    let legacy: AgentInstanceOption = serde_json::from_value(old).unwrap();
+    assert!(option.is_selectable() && legacy.is_selectable());
+    assert_eq!(serde_json::to_value(legacy).unwrap()["enabled"], true);
     let _: WorktreeSummary = assert_roundtrip("worktreeSummary", &domain["worktreeSummary"]);
     let _: CheckpointSummary = assert_roundtrip("checkpointSummary", &domain["checkpointSummary"]);
     let _: CommandReceipt = assert_roundtrip("commandReceipt", &domain["commandReceipt"]);

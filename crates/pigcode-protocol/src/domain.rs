@@ -777,10 +777,6 @@ const fn default_true() -> bool {
     true
 }
 
-const fn is_true(v: &bool) -> bool {
-    *v
-}
-
 const fn is_false(v: &bool) -> bool {
     !*v
 }
@@ -1466,7 +1462,9 @@ pub struct AgentInstanceOption {
     pub agent_id: String,
     pub display_name: String,
     pub available: bool,
-    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    // Older clients defaulted an omitted flag to false. Always emit it on the
+    // wire, but keep interpreting an omitted flag from a v1 host as enabled.
+    #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<AgentInstanceOrigin>,
