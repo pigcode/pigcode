@@ -57,6 +57,31 @@ jobs:
       - name: Verify schema & Dart protocol drift
         run: cargo run -p pigcode-protocol --bin export_schema -- --check
 
+      - name: Exercise all three ACP probe cases together on Windows (10 runs)
+        if: runner.os == 'Windows' && github.event_name == 'pull_request'
+        shell: pwsh
+        run: |
+          $artifacts = cargo test --workspace --locked --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hostTests = @($artifacts | ForEach-Object { ConvertFrom-Json -InputObject $_ } | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.profile.test -and
+            $_.target.name -eq 'pigcode_host' -and $_.executable
+          })
+          if ($hostTests.Count -ne 1) { throw 'Cannot identify the host unit test executable' }
+          $exe = $hostTests[0].executable
+          $cases = @(
+            'agents::acp::probe::tests::probe_succeeds_and_parses_info_capabilities_auth_and_cleans_registry'
+            'agents::acp::probe::tests::probe_captures_and_truncates_stderr_tail_to_4kib_on_crash'
+            'agents::acp::probe::tests::probe_surfaces_jsonrpc_error_response'
+          )
+          for ($i = 1; $i -le 10; $i++) {
+            $result = & $exe --exact --test-threads=3 @cases
+            $status = $LASTEXITCODE
+            Write-Host "ACP parallel round $i"
+            $result | Write-Host
+            if ($status -ne 0 -or -not ($result -match '3 passed; 0 failed; 0 ignored;')) { throw 'ACP probe regression' }
+          }
+
   mobile:
     name: Mobile Dart & Flutter analyze & test
     runs-on: ubuntu-latest
