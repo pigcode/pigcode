@@ -135,3 +135,103 @@ fn truncated_archive_keeps_neither_partial_rows_nor_a_completed_watermark() {
     assert_eq!(rows[0].input_tokens, 123);
     assert_eq!(watermarks.len(), 1);
 }
+
+fn codex_source(dir: &Path) -> UsageSyncTarget {
+    UsageSyncTarget {
+        instance_id: "work".into(),
+        provider: InstanceProviderKind::Codex,
+        config_dir: Some(dir.into()),
+        shadow_home: None,
+        env: BTreeMap::new(),
+        is_default_slot: false,
+    }
+}
+
+#[tokio::test]
+async fn interrupted_cache_upgrade_keeps_the_previous_generation_until_all_archives_read() {
+    let tmp = TempDir::new().unwrap();
+    let storage = StorageHandle::open(tmp.path().join("cache.db")).unwrap();
+    let conn = rusqlite::Connection::open(storage.db_path()).unwrap();
+    conn.execute_batch(
+        "INSERT INTO external_usage_records
+         (record_key,instance_id,provider_kind,model_id,input_tokens,created_at_ms)
+         VALUES ('previous','work','codex','old',200,1);
+         INSERT INTO usage_sync_state (sync_key,last_mtime_ns,last_offset,updated_at_ms)
+         VALUES ('__usage_sync_version__',0,2,1);",
+    )
+    .unwrap();
+    let sessions = tmp.path().join("sessions");
+    fs::create_dir(&sessions).unwrap();
+    let file = sessions.join("broken.jsonl.zst");
+    let record=br#"{"type":"token_usage_record","payload":{"response_id":"new","usage":{"input_tokens":321}}}
+"#;
+    fs::write(&file, b"incomplete").unwrap();
+    let targets = [codex_source(tmp.path())];
+    let throttle = UsageSyncThrottle::new();
+    let roots = UsageSyncRoots::default();
+    let sync = || sync_external_usage_sources(&targets, &roots, &storage, Some(&throttle), false);
+    let read = || {
+        conn.query_row("SELECT record_key FROM external_usage_records", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(sync().await, 0);
+    assert_eq!(read(), "previous");
+    assert_eq!(
+        storage.load_usage_sync_states().await.unwrap()[USAGE_SYNC_VERSION_KEY].1,
+        2
+    );
+    assert!(throttle.recent_sync_ms().is_none());
+    fs::write(&file, zstd::stream::encode_all(&record[..], 1).unwrap()).unwrap();
+    assert!(sync().await > 0);
+    assert_eq!(read(), "codex:work:resp:new");
+    assert_eq!(
+        storage.load_usage_sync_states().await.unwrap()[USAGE_SYNC_VERSION_KEY].1,
+        USAGE_SYNC_SCHEMA_VERSION
+    );
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn incremental_scan_commits_good_files_but_retries_failed_ones() {
+    let tmp = TempDir::new().unwrap();
+    let db = StorageHandle::open(tmp.path().join("cache.db")).unwrap();
+    let roots = UsageSyncRoots::default();
+    let targets = [codex_source(tmp.path())];
+    let throttle = UsageSyncThrottle::new();
+    let sync = |force| sync_external_usage_sources(&targets, &roots, &db, Some(&throttle), force);
+    assert!(sync(false).await > 0);
+    let sessions = tmp.path().join("sessions");
+    fs::create_dir(&sessions).unwrap();
+    let bad = sessions.join("bad.jsonl.zst");
+    fs::write(&bad, b"invalid").unwrap();
+    fs::write(
+        sessions.join("ok.jsonl"),
+        br#"{"type":"token_usage_record","payload":{"response_id":"a","usage":{"input_tokens":20}}}
+"#,
+    )
+    .unwrap();
+    assert_eq!(sync(true).await, 0);
+    assert_eq!(
+        db.summarize_instance_usage("work".into(), 0)
+            .await
+            .unwrap()
+            .total_tokens,
+        20
+    );
+    assert!(throttle.recent_sync_ms().is_none());
+    let record =
+        br#"{"type":"token_usage_record","payload":{"response_id":"b","usage":{"input_tokens":30}}}
+"#;
+    fs::write(bad, zstd::stream::encode_all(&record[..], 1).unwrap()).unwrap();
+    assert!(sync(false).await > 0);
+    assert_eq!(
+        db.summarize_instance_usage("work".into(), 0)
+            .await
+            .unwrap()
+            .total_tokens,
+        50
+    );
+    db.shutdown().await.unwrap();
+}

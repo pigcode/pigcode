@@ -180,8 +180,8 @@ pub async fn sync_external_usage_sources(
     } else {
         None
     };
-    let has_more_backfill = match scan_and_commit(targets, roots, storage).await {
-        Ok(more) => more,
+    let progress = match scan_and_commit(targets, roots, storage).await {
+        Ok(progress) => progress,
         Err(err) => {
             tracing::warn!(error=%err, "usage synchronization failed; keeping the previous cache");
             return 0;
@@ -190,7 +190,7 @@ pub async fn sync_external_usage_sources(
 
     // Drain remaining historical (`> 35d`) Codex `.jsonl.zst` archives in the background without
     // blocking the interactive RPC response.
-    if has_more_backfill
+    if progress.more_archives
         && let Some(t) = throttle
         && let Some(guard) = t.try_claim_backfill()
     {
@@ -203,6 +203,10 @@ pub async fn sync_external_usage_sources(
         }));
     }
 
+    if progress.incomplete {
+        tracing::warn!("some usage sources could not be read; retrying on the next sync");
+        return 0;
+    }
     let synced_at_ms = Utc::now().timestamp_millis();
     if let Some(t) = throttle {
         t.mark_synced(synced_at_ms);
@@ -210,16 +214,35 @@ pub async fn sync_external_usage_sources(
     synced_at_ms
 }
 
+#[derive(Default)]
+struct ScanProgress {
+    more_archives: bool,
+    incomplete: bool,
+}
+
 async fn scan_and_commit(
     targets: &[UsageSyncTarget],
     roots: &UsageSyncRoots,
     storage: &StorageHandle,
-) -> Result<bool, crate::storage::StorageError> {
+) -> Result<ScanProgress, crate::storage::StorageError> {
     // An unreadable watermark is not an empty database: rebuilding on that
     // assumption would delete the previous cache on a transient read error.
     let mut watermarks = storage.load_usage_sync_states().await?;
     let needs_reset =
         watermarks.get(USAGE_SYNC_VERSION_KEY).map(|(_, v)| *v) != Some(USAGE_SYNC_SCHEMA_VERSION);
+    // An existing ledger must survive a failed upgrade. Read old compressed
+    // archives now only on upgrades, retaining background backfill on first use.
+    let upgrading = needs_reset
+        && (!watermarks.is_empty()
+            || storage
+                .run(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM external_usage_records)",
+                        [],
+                        |row| row.get::<_, bool>(0),
+                    )?)
+                })
+                .await?);
     if needs_reset {
         watermarks.clear();
     }
@@ -228,19 +251,26 @@ async fn scan_and_commit(
     let roots_owned = roots.clone();
     let now_ms = Utc::now().timestamp_millis();
 
-    let (records, mut next_watermarks, has_more_backfill) =
-        tokio::task::spawn_blocking(move || {
-            scan_all_targets_blocking(
-                &targets_owned,
-                &roots_owned,
-                &watermarks,
-                now_ms,
-                CODEX_SYNC_BACKFILL_ZST_BUDGET_BYTES,
-            )
-        })
-        .await
-        .map_err(std::io::Error::other)?;
+    let (records, mut next_watermarks, progress) = tokio::task::spawn_blocking(move || {
+        scan_all_targets_blocking(
+            &targets_owned,
+            &roots_owned,
+            &watermarks,
+            now_ms,
+            if upgrading {
+                u64::MAX
+            } else {
+                CODEX_SYNC_BACKFILL_ZST_BUDGET_BYTES
+            },
+        )
+    })
+    .await
+    .map_err(std::io::Error::other)?;
 
+    if upgrading && progress.incomplete {
+        // No version marker or partial data may replace the previous generation.
+        return Ok(progress);
+    }
     if needs_reset {
         next_watermarks.push(UsageSyncWatermark {
             sync_key: USAGE_SYNC_VERSION_KEY.to_owned(),
@@ -256,7 +286,7 @@ async fn scan_and_commit(
             .apply_external_usage_batch(records, next_watermarks)
             .await?;
     }
-    Ok(has_more_backfill)
+    Ok(progress)
 }
 
 async fn run_codex_historical_backfill(
@@ -264,6 +294,10 @@ async fn run_codex_historical_backfill(
     roots: UsageSyncRoots,
     storage: StorageHandle,
 ) {
+    let targets: Vec<_> = targets
+        .into_iter()
+        .filter(|t| t.provider == InstanceProviderKind::Codex)
+        .collect();
     for _ in 0..64 {
         let watermarks = match storage.load_usage_sync_states().await {
             Ok(w) => w,
@@ -273,8 +307,8 @@ async fn run_codex_historical_backfill(
         let r_clone = roots.clone();
         let now_ms = Utc::now().timestamp_millis();
 
-        let Ok((records, next_watermarks, has_more)) = tokio::task::spawn_blocking(move || {
-            scan_codex_only_blocking(
+        let Ok((records, next_watermarks, progress)) = tokio::task::spawn_blocking(move || {
+            scan_all_targets_blocking(
                 &t_clone,
                 &r_clone,
                 &watermarks,
@@ -296,7 +330,7 @@ async fn run_codex_historical_backfill(
             tracing::warn!(%error, "stopping usage backfill after a failed commit");
             break;
         }
-        if !has_more || !progressed {
+        if !progress.more_archives || !progressed {
             break;
         }
         tokio::task::yield_now().await;
@@ -307,55 +341,17 @@ fn canonical_or_self(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn scan_codex_only_blocking(
-    targets: &[UsageSyncTarget],
-    roots: &UsageSyncRoots,
-    watermarks: &HashMap<String, (i64, i64)>,
-    now_ms: i64,
-    older_zst_budget_bytes: u64,
-) -> (Vec<ExternalUsageRecord>, Vec<UsageSyncWatermark>, bool) {
-    let mut ordered: Vec<&UsageSyncTarget> = targets
-        .iter()
-        .filter(|t| t.provider == InstanceProviderKind::Codex)
-        .collect();
-    ordered.sort_by_key(|t| (!t.is_default_slot, t.instance_id.as_str()));
-
-    let mut claimed_dirs: HashSet<PathBuf> = HashSet::new();
-    let mut all_records = Vec::new();
-    let mut all_watermarks = Vec::new();
-    let mut has_more = false;
-
-    for target in ordered {
-        let Some(dir) = resolve_target_data_dir(target, roots) else {
-            continue;
-        };
-        let canonical = canonical_or_self(&dir);
-        if !claimed_dirs.insert(canonical) {
-            continue;
-        }
-        if scan_codex_dir_with_budget(
-            &target.instance_id,
-            &dir,
-            watermarks,
-            now_ms,
-            older_zst_budget_bytes,
-            &mut all_records,
-            &mut all_watermarks,
-        ) {
-            has_more = true;
-        }
-    }
-
-    (all_records, all_watermarks, has_more)
-}
-
 fn scan_all_targets_blocking(
     targets: &[UsageSyncTarget],
     roots: &UsageSyncRoots,
     watermarks: &HashMap<String, (i64, i64)>,
     now_ms: i64,
     older_zst_budget_bytes: u64,
-) -> (Vec<ExternalUsageRecord>, Vec<UsageSyncWatermark>, bool) {
+) -> (
+    Vec<ExternalUsageRecord>,
+    Vec<UsageSyncWatermark>,
+    ScanProgress,
+) {
     // Prioritize default slots first so when multiple instances share the same native CLI data
     // directory, external session logs are attributed deterministically to the default slot once.
     let mut ordered: Vec<&UsageSyncTarget> = targets.iter().collect();
@@ -382,7 +378,7 @@ fn scan_all_targets_blocking(
     let mut claimed_dirs: HashSet<(InstanceProviderKind, PathBuf)> = HashSet::new();
     let mut all_records = Vec::new();
     let mut all_watermarks = Vec::new();
-    let mut has_more_backfill = false;
+    let mut progress = ScanProgress::default();
 
     for target in ordered {
         if target.provider == InstanceProviderKind::Antigravity {
@@ -393,7 +389,7 @@ fn scan_all_targets_blocking(
                 if !claimed_dirs.insert((InstanceProviderKind::Antigravity, canonical)) {
                     continue;
                 }
-                scan_antigravity_conversations_dir_incremental(
+                progress.incomplete |= !scan_antigravity_files(
                     &target.instance_id,
                     &conv_dir,
                     watermarks,
@@ -415,7 +411,7 @@ fn scan_all_targets_blocking(
 
         match target.provider {
             InstanceProviderKind::Claude => {
-                scan_claude_dir_incremental(
+                progress.incomplete |= !scan_claude_files(
                     &target.instance_id,
                     &dir,
                     watermarks,
@@ -431,7 +427,7 @@ fn scan_all_targets_blocking(
                     .map(|s| s.trim())
                     .filter(|s| !s.is_empty());
                 if db_override != Some(":memory:") {
-                    scan_opencode_data_dir_incremental(
+                    progress.incomplete |= !scan_opencode_data_dir_incremental(
                         &target.instance_id,
                         &dir,
                         db_override,
@@ -443,7 +439,7 @@ fn scan_all_targets_blocking(
                 }
             }
             InstanceProviderKind::Codex => {
-                if scan_codex_dir_with_budget(
+                let scan = scan_codex_dir_with_budget(
                     &target.instance_id,
                     &dir,
                     watermarks,
@@ -451,9 +447,9 @@ fn scan_all_targets_blocking(
                     older_zst_budget_bytes,
                     &mut all_records,
                     &mut all_watermarks,
-                ) {
-                    has_more_backfill = true;
-                }
+                );
+                progress.incomplete |= scan.incomplete;
+                progress.more_archives |= scan.more_archives;
             }
             InstanceProviderKind::Antigravity
             | InstanceProviderKind::GrokBuild
@@ -461,7 +457,7 @@ fn scan_all_targets_blocking(
         }
     }
 
-    (all_records, all_watermarks, has_more_backfill)
+    (all_records, all_watermarks, progress)
 }
 
 fn resolve_target_data_dir(target: &UsageSyncTarget, roots: &UsageSyncRoots) -> Option<PathBuf> {
@@ -538,13 +534,27 @@ pub fn scan_claude_dir_incremental(
     out_records: &mut Vec<ExternalUsageRecord>,
     out_watermarks: &mut Vec<UsageSyncWatermark>,
 ) {
-    let projects_dir = claude_dir.join("projects");
-    if !projects_dir.is_dir() {
-        return;
-    }
+    scan_claude_files(
+        instance_id,
+        claude_dir,
+        watermarks,
+        now_ms,
+        out_records,
+        out_watermarks,
+    );
+}
 
+fn scan_claude_files(
+    instance_id: &str,
+    claude_dir: &Path,
+    watermarks: &HashMap<String, (i64, i64)>,
+    now_ms: i64,
+    out_records: &mut Vec<ExternalUsageRecord>,
+    out_watermarks: &mut Vec<UsageSyncWatermark>,
+) -> bool {
+    let projects_dir = claude_dir.join("projects");
     let mut files = Vec::new();
-    collect_jsonl_files(&projects_dir, 0, false, &mut files);
+    let listed = collect_jsonl_files(&projects_dir, 0, false, &mut files);
     files.sort_by_key(|b| std::cmp::Reverse(b.0));
 
     let pending: Vec<(i64, PathBuf, String)> = files
@@ -561,9 +571,10 @@ pub fn scan_claude_dir_incremental(
         })
         .collect();
     if pending.is_empty() {
-        return;
+        return listed;
     }
 
+    let expected = out_watermarks.len() + pending.len();
     let worker_count = pending.len().clamp(1, SCAN_WORKER_THREADS);
     let cursor = AtomicUsize::new(0);
     let results: Vec<(Vec<ExternalUsageRecord>, Vec<UsageSyncWatermark>)> =
@@ -608,6 +619,8 @@ pub fn scan_claude_dir_incremental(
         out_records.extend(recs);
         out_watermarks.extend(wms);
     }
+    // Every complete source, including an empty log, produces one watermark.
+    listed && out_watermarks.len() == expected
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -872,7 +885,8 @@ fn scan_opencode_data_dir_incremental(
     now_ms: i64,
     out_records: &mut Vec<ExternalUsageRecord>,
     out_watermarks: &mut Vec<UsageSyncWatermark>,
-) {
+) -> bool {
+    let mut complete = true;
     let mut db_paths: Vec<PathBuf> = Vec::new();
     if let Some(custom_db) = db_override {
         let candidate = Path::new(custom_db);
@@ -883,12 +897,20 @@ fn scan_opencode_data_dir_incremental(
         };
         if full.is_file() {
             db_paths.push(full);
+        } else if full.try_exists().is_err() {
+            complete = false;
         }
     } else if let Ok(entries) = fs::read_dir(data_dir) {
         let mut names: Vec<String> = entries
-            .flatten()
             .filter_map(|entry| {
-                let ft = entry.file_type().ok()?;
+                let Ok(entry) = entry else {
+                    complete = false;
+                    return None;
+                };
+                let Ok(ft) = entry.file_type() else {
+                    complete = false;
+                    return None;
+                };
                 if !ft.is_file() {
                     return None;
                 }
@@ -904,11 +926,13 @@ fn scan_opencode_data_dir_incremental(
         for name in names {
             db_paths.push(data_dir.join(name));
         }
+    } else if !matches!(data_dir.try_exists(), Ok(false)) {
+        complete = false;
     }
 
     let mut seen_msg_ids: HashSet<String> = HashSet::new();
     for db_path in db_paths {
-        scan_opencode_db_inner(
+        complete &= scan_opencode_db_inner(
             instance_id,
             &db_path,
             watermarks,
@@ -922,7 +946,7 @@ fn scan_opencode_data_dir_incremental(
     // Legacy JSON fallback (`<data_dir>/storage/message/**/*.json`)
     let legacy_dir = data_dir.join("storage").join("message");
     if legacy_dir.is_dir() {
-        scan_opencode_legacy_json_dir(
+        complete &= scan_opencode_legacy_json_dir(
             instance_id,
             &legacy_dir,
             watermarks,
@@ -932,6 +956,7 @@ fn scan_opencode_data_dir_incremental(
             out_watermarks,
         );
     }
+    complete
 }
 
 fn is_opencode_db_filename(name: &str) -> bool {
@@ -1170,9 +1195,9 @@ fn scan_opencode_db_inner(
     seen_msg_ids: &mut HashSet<String>,
     out_records: &mut Vec<ExternalUsageRecord>,
     out_watermarks: &mut Vec<UsageSyncWatermark>,
-) {
+) -> bool {
     let Ok(meta) = fs::metadata(db_path) else {
-        return;
+        return false;
     };
     let mut file_mtime_ns = meta.modified().map(system_time_to_nanos).unwrap_or(0);
 
@@ -1188,24 +1213,20 @@ fn scan_opencode_db_inner(
     if let Some((prev_mtime, _)) = watermarks.get(&db_sync_key)
         && file_mtime_ns <= *prev_mtime
     {
-        return;
+        return true;
     }
 
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let Ok(conn) = rusqlite::Connection::open_with_flags(db_path, flags) else {
-        return;
+        return false;
     };
     drop(conn.busy_timeout(Duration::from_millis(100)));
 
-    let tables: HashSet<String> = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-        .and_then(|mut s| {
-            let rows = s.query_map([], |r| r.get::<_, String>(0))?;
-            Ok(rows.flatten().collect())
-        })
-        .unwrap_or_default();
-
+    let Ok(tables) = read_table_names(&conn) else {
+        return false;
+    };
+    let mut complete = true;
     let mut any_incomplete = false;
 
     // 1. OpenCode v2 (`session_v2` + `session_message`) — primary source in modern OpenCode.
@@ -1261,9 +1282,12 @@ fn scan_opencode_db_inner(
             .and_then(|mut s| {
                 let rows =
                     s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
-                Ok(rows.flatten().collect())
+                rows.collect::<Result<Vec<_>, _>>()
             })
-            .unwrap_or_default()
+            .unwrap_or_else(|_| {
+                complete = false;
+                Vec::new()
+            })
         } else {
             conn.prepare(
                 "SELECT session_id, MAX(time_updated) AS wm
@@ -1274,9 +1298,12 @@ fn scan_opencode_db_inner(
             .and_then(|mut s| {
                 let rows =
                     s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
-                Ok(rows.flatten().collect())
+                rows.collect::<Result<Vec<_>, _>>()
             })
-            .unwrap_or_default()
+            .unwrap_or_else(|_| {
+                complete = false;
+                Vec::new()
+            })
         };
 
         let mut seen_fork_origins: HashSet<String> = HashSet::new();
@@ -1301,11 +1328,17 @@ fn scan_opencode_db_inner(
                         row.get::<_, String>(3)?,
                     ))
                 }) else {
+                    complete = false;
                     continue;
                 };
 
                 let mut session_has_incomplete = false;
-                for (message_id, time_created, seq, data_json) in rows.flatten() {
+                for record in rows {
+                    let Ok((message_id, time_created, seq, data_json)) = record else {
+                        complete = false;
+                        session_has_incomplete = true;
+                        continue;
+                    };
                     if !forks.is_empty() {
                         let origin =
                             resolve_opencode_fork_origin(&forks, &session_id, seq, time_created);
@@ -1344,6 +1377,8 @@ fn scan_opencode_db_inner(
                     });
                 }
             }
+        } else {
+            complete = false;
         }
     }
 
@@ -1361,9 +1396,12 @@ fn scan_opencode_db_inner(
             .and_then(|mut s| {
                 let rows =
                     s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
-                Ok(rows.flatten().collect())
+                rows.collect::<Result<Vec<_>, _>>()
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|_| {
+                complete = false;
+                Vec::new()
+            });
 
         if let Ok(mut msg_stmt) = conn.prepare(
             "SELECT id, time_created, data FROM message WHERE session_id = ?1 ORDER BY time_created",
@@ -1382,11 +1420,13 @@ fn scan_opencode_db_inner(
                         row.get::<_, String>(2)?,
                     ))
                 }) else {
+                    complete=false;
                     continue;
                 };
 
                 let mut session_has_incomplete = false;
-                for (message_id, time_created, data_json) in rows.flatten() {
+                for record in rows {
+                    let Ok((message_id, time_created, data_json))=record else {complete=false;session_has_incomplete=true;continue;};
                     if seen_msg_ids.contains(&message_id) {
                         continue;
                     }
@@ -1421,10 +1461,10 @@ fn scan_opencode_db_inner(
                     });
                 }
             }
-        }
+        } else {complete=false;}
     }
 
-    if !any_incomplete {
+    if complete && !any_incomplete {
         out_watermarks.push(UsageSyncWatermark {
             sync_key: db_sync_key,
             last_mtime_ns: file_mtime_ns,
@@ -1432,6 +1472,13 @@ fn scan_opencode_db_inner(
             updated_at_ms: now_ms,
         });
     }
+    complete
+}
+
+fn read_table_names(conn: &rusqlite::Connection) -> rusqlite::Result<HashSet<String>> {
+    conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect()
 }
 
 fn scan_opencode_legacy_json_dir(
@@ -1442,9 +1489,9 @@ fn scan_opencode_legacy_json_dir(
     seen_msg_ids: &mut HashSet<String>,
     out_records: &mut Vec<ExternalUsageRecord>,
     out_watermarks: &mut Vec<UsageSyncWatermark>,
-) {
+) -> bool {
     let mut files = Vec::new();
-    collect_files_by_predicate(
+    let mut complete = collect_files_by_predicate(
         dir,
         0,
         &|p| {
@@ -1470,6 +1517,7 @@ fn scan_opencode_legacy_json_dir(
             continue;
         }
         let Ok(raw) = fs::read_to_string(&path) else {
+            complete = false;
             continue;
         };
         let fallback_ms = (mtime_ns > 0).then_some(mtime_ns / 1_000_000);
@@ -1508,6 +1556,7 @@ fn scan_opencode_legacy_json_dir(
             OpenCodeParsedMessage::Incomplete => {}
         }
     }
+    complete
 }
 
 /// Scans `<codex_dir>/sessions/**/*.{jsonl,jsonl.zst}` and
@@ -1531,7 +1580,7 @@ pub fn scan_codex_dir_incremental(
     );
 }
 
-/// Returns `true` when older (`> 35d`) compressed `.jsonl.zst` archives remain for background backfill.
+/// Distinguish deferred historical archives from files that failed to decode.
 fn scan_codex_dir_with_budget(
     instance_id: &str,
     codex_dir: &Path,
@@ -1540,18 +1589,14 @@ fn scan_codex_dir_with_budget(
     older_zst_budget_bytes: u64,
     out_records: &mut Vec<ExternalUsageRecord>,
     out_watermarks: &mut Vec<UsageSyncWatermark>,
-) -> bool {
+) -> ScanProgress {
     let mut files = Vec::new();
-    let sessions_dir = codex_dir.join("sessions");
-    if sessions_dir.is_dir() {
-        collect_jsonl_files(&sessions_dir, 0, true, &mut files);
-    }
-    let archived_dir = codex_dir.join("archived_sessions");
-    if archived_dir.is_dir() {
-        collect_jsonl_files(&archived_dir, 0, true, &mut files);
+    let mut progress = ScanProgress::default();
+    for dir in ["sessions", "archived_sessions"] {
+        progress.incomplete |= !collect_jsonl_files(&codex_dir.join(dir), 0, true, &mut files);
     }
     if files.is_empty() {
-        return false;
+        return progress;
     }
 
     // Filter to unsynced / modified files FIRST so previously watermarked sessions never crowd
@@ -1580,14 +1625,13 @@ fn scan_codex_dir_with_budget(
         .saturating_sub(CODEX_RECENT_ZST_WINDOW_MS)
         .saturating_mul(1_000_000);
     let mut older_zst_bytes_used = 0u64;
-    let mut has_more_backfill = false;
     let mut batch: Vec<(i64, bool, PathBuf, String)> = Vec::new();
 
     for (mtime_ns, is_zst, file_size, path, sync_key) in unsynced {
         let is_old_zst = is_zst && mtime_ns < recent_cutoff_ns;
         if is_old_zst && older_zst_budget_bytes < u64::MAX {
             if older_zst_budget_bytes == 0 || older_zst_bytes_used >= older_zst_budget_bytes {
-                has_more_backfill = true;
+                progress.more_archives = true;
                 continue;
             }
             older_zst_bytes_used = older_zst_bytes_used.saturating_add(file_size.max(1));
@@ -1596,6 +1640,7 @@ fn scan_codex_dir_with_budget(
     }
 
     if !batch.is_empty() {
+        let expected = out_watermarks.len() + batch.len();
         let worker_count = batch.len().clamp(1, SCAN_WORKER_THREADS);
         let cursor = AtomicUsize::new(0);
         let results: Vec<(Vec<ExternalUsageRecord>, Vec<UsageSyncWatermark>)> =
@@ -1658,9 +1703,10 @@ fn scan_codex_dir_with_budget(
             out_records.extend(recs);
             out_watermarks.extend(wms);
         }
+        progress.incomplete |= out_watermarks.len() != expected;
     }
 
-    has_more_backfill
+    progress
 }
 
 struct CodexLineFinders {
@@ -2493,17 +2539,42 @@ pub fn scan_antigravity_conversations_dir_incremental(
     out_records: &mut Vec<ExternalUsageRecord>,
     out_watermarks: &mut Vec<UsageSyncWatermark>,
 ) {
-    let Ok(entries) = fs::read_dir(conv_dir) else {
-        return;
+    scan_antigravity_files(
+        instance_id,
+        conv_dir,
+        watermarks,
+        now_ms,
+        out_records,
+        out_watermarks,
+    );
+}
+
+fn scan_antigravity_files(
+    instance_id: &str,
+    conv_dir: &Path,
+    watermarks: &HashMap<String, (i64, i64)>,
+    now_ms: i64,
+    out_records: &mut Vec<ExternalUsageRecord>,
+    out_watermarks: &mut Vec<UsageSyncWatermark>,
+) -> bool {
+    let entries = match fs::read_dir(conv_dir) {
+        Ok(v) => v,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
     };
+    let mut complete = true;
 
     let mut db_files: Vec<(i64, PathBuf, String)> = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) != Some("db") {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
+            complete = false;
             continue;
         };
         if !meta.is_file() {
@@ -2532,19 +2603,17 @@ pub fn scan_antigravity_conversations_dir_incremental(
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
 
-    for (eff_mtime_ns, path, sync_key) in db_files {
+    'files: for (eff_mtime_ns, path, sync_key) in db_files {
         let Ok(conn) = rusqlite::Connection::open_with_flags(&path, flags) else {
+            complete = false;
             continue;
         };
         drop(conn.busy_timeout(Duration::from_millis(100)));
 
-        let tables: HashSet<String> = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-            .and_then(|mut s| {
-                let rows = s.query_map([], |r| r.get::<_, String>(0))?;
-                Ok(rows.flatten().collect())
-            })
-            .unwrap_or_default();
+        let Ok(tables) = read_table_names(&conn) else {
+            complete = false;
+            continue;
+        };
         if !tables.contains("gen_metadata") && !tables.contains("steps") {
             out_watermarks.push(UsageSyncWatermark {
                 sync_key,
@@ -2603,14 +2672,24 @@ pub fn scan_antigravity_conversations_dir_incremental(
             Option<u64>,
         );
         let mut step_records: Vec<AgyStepRecord> = Vec::new();
-        if tables.contains("steps")
-            && let Ok(mut stmt) = conn
+        if tables.contains("steps") {
+            let Ok(mut stmt) = conn
                 .prepare("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx")
-            && let Ok(rows) = stmt.query_map([], |row| {
+            else {
+                complete = false;
+                continue;
+            };
+            let Ok(rows) = stmt.query_map([], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })
-        {
-            for (step_idx, meta_blob) in rows.flatten() {
+            }) else {
+                complete = false;
+                continue;
+            };
+            for record in rows {
+                let Ok((step_idx, meta_blob)) = record else {
+                    complete = false;
+                    continue 'files;
+                };
                 let mut start_ts: Option<i64> = None;
                 let mut first_tok_ts: Option<i64> = None;
                 let mut done_ts: Option<i64> = None;
@@ -2737,13 +2816,23 @@ pub fn scan_antigravity_conversations_dir_incremental(
         }
 
         // 2. Parse `gen_metadata` (primary usage field 4, retry usages field 17, durations 11/12).
-        if tables.contains("gen_metadata")
-            && let Ok(mut stmt) = conn.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx")
-            && let Ok(rows) = stmt.query_map([], |row| {
+        if tables.contains("gen_metadata") {
+            let Ok(mut stmt) = conn.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx")
+            else {
+                complete = false;
+                continue;
+            };
+            let Ok(rows) = stmt.query_map([], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })
-        {
-            for (gm_idx, data_blob) in rows.flatten() {
+            }) else {
+                complete = false;
+                continue;
+            };
+            for record in rows {
+                let Ok((gm_idx, data_blob)) = record else {
+                    complete = false;
+                    continue 'files;
+                };
                 let Some(meta_slice) =
                     pb_decode_fields(&data_blob).into_iter().find_map(|(f, v)| {
                         if f == 1
@@ -3054,6 +3143,7 @@ pub fn scan_antigravity_conversations_dir_incremental(
             updated_at_ms: now_ms,
         });
     }
+    complete
 }
 
 fn merge_agy_candidate(map: &mut HashMap<String, AgyCandidate>, incoming: AgyCandidate) {
@@ -3599,7 +3689,7 @@ fn collect_jsonl_files(
     depth: usize,
     include_zst: bool,
     out: &mut Vec<(SystemTime, PathBuf)>,
-) {
+) -> bool {
     collect_files_by_predicate(
         dir,
         depth,
@@ -3611,7 +3701,7 @@ fn collect_jsonl_files(
             lower.ends_with(".jsonl") || (include_zst && lower.ends_with(".jsonl.zst"))
         },
         out,
-    );
+    )
 }
 
 fn collect_files_by_predicate(
@@ -3619,26 +3709,36 @@ fn collect_files_by_predicate(
     depth: usize,
     predicate: &dyn Fn(&Path) -> bool,
     out: &mut Vec<(SystemTime, PathBuf)>,
-) {
+) -> bool {
     if depth > MAX_WALK_DEPTH {
-        return;
+        return true;
     }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound && depth == 0,
     };
-    for entry in entries.flatten() {
+    let mut complete = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
         let path = entry.path();
-        let Ok(ft) = entry.file_type() else { continue };
+        let Ok(ft) = entry.file_type() else {
+            complete = false;
+            continue;
+        };
         if ft.is_dir() {
-            collect_files_by_predicate(&path, depth + 1, predicate, out);
+            complete &= collect_files_by_predicate(&path, depth + 1, predicate, out);
         } else if ft.is_file() && predicate(&path) {
-            let mtime = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(UNIX_EPOCH);
+            let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) else {
+                complete = false;
+                continue;
+            };
             out.push((mtime, path));
         }
     }
+    complete
 }
 
 fn system_time_to_nanos(t: SystemTime) -> i64 {
