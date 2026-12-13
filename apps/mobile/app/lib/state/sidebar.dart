@@ -237,11 +237,43 @@ int _compareThreads(ThreadSummary a, ThreadSummary b) {
   return a.id.compareTo(b.id);
 }
 
+/// Delta notifications can overtake a slow page, including on the same RPC
+/// session. Keep the last change to each item until both lists are ready.
+final class _SidebarRefresh {
+  final token = RpcCancelToken();
+  final projects = <ProjectId, ProjectSummary?>{};
+  final threads = <ThreadId, ThreadSummary>{};
+}
+
+Future<Map<String, T>> _loadPages<T>(
+  String Function(T item) id,
+  Future<(List<T>, String?)> Function(String? cursor) fetch,
+) async {
+  final result = <String, T>{};
+  final visited = <String>{};
+  String? cursor;
+  while (true) {
+    final (items, next) = await fetch(cursor);
+    for (final item in items) {
+      result.putIfAbsent(id(item), () => item);
+    }
+    if (next == null || next.isEmpty) return result;
+    if (items.isEmpty || !visited.add(next)) {
+      throw const RpcClientException(
+        RpcClientErrorCode.protocolError,
+        '主机返回了无效的分页位置，请刷新重试。',
+      );
+    }
+    cursor = next;
+  }
+}
+
 /// Riverpod notifier loading projects, threads, draft options, and real-time
 /// `project.changed` / `thread.changed` updates for the active Host.
 final class SidebarNotifier extends Notifier<SidebarState> {
   StreamSubscription<HostNotification>? _eventsSub;
   RpcCancelToken? _passiveDraftToken;
+  _SidebarRefresh? _refresh;
   int _boundSessionId = 0;
   int _refreshGeneration = 0;
   bool _disposed = false;
@@ -255,7 +287,6 @@ final class SidebarNotifier extends Notifier<SidebarState> {
         return;
       }
       if (previous?.activeHostId != next.activeHostId) {
-        _refreshGeneration += 1;
         _cancelPassiveDraftFetch();
         unawaited(_detachEvents());
         state = SidebarState(
@@ -269,6 +300,11 @@ final class SidebarNotifier extends Notifier<SidebarState> {
       } else if (!next.isReady && _boundSessionId != 0) {
         _cancelPassiveDraftFetch();
         unawaited(_detachEvents());
+        state = state.copyWith(
+          isLoading: false,
+          isLoadingDraftOptions: false,
+          isCreatingThread: false,
+        );
       }
     });
 
@@ -308,6 +344,9 @@ final class SidebarNotifier extends Notifier<SidebarState> {
   }
 
   Future<void> _detachEvents() async {
+    _refreshGeneration += 1;
+    _refresh?.token.cancel();
+    _refresh = null;
     _boundSessionId = 0;
     final sub = _eventsSub;
     _eventsSub = null;
@@ -356,6 +395,7 @@ final class SidebarNotifier extends Notifier<SidebarState> {
   /// Loads projects (`project.list`) and threads (`thread.list`) from the Host,
   /// and passively hydrates `thread.draftOptions` for instance accent badges.
   Future<void> refresh() async {
+    if (_disposed) return;
     final rpc = ref.read(connectionProvider.notifier).rpcClient;
     final hostId = ref.read(connectionProvider).activeHostId;
     if (rpc == null || hostId == null) {
@@ -363,29 +403,56 @@ final class SidebarNotifier extends Notifier<SidebarState> {
     }
 
     final generation = ++_refreshGeneration;
-    if (!_disposed) {
-      state = state.copyWith(
-        hostId: hostId,
-        isLoading: true,
-        clearErrorMessage: true,
-      );
-    }
+    _refresh?.token.cancel();
+    final refresh = _refresh = _SidebarRefresh();
+    final archived = state.showArchived;
+    state = state.copyWith(
+      hostId: hostId,
+      isLoading: true,
+      clearErrorMessage: true,
+    );
 
     unawaited(_refreshDraftOptionsBestEffort(rpc, generation, hostId: hostId));
 
     try {
-      final results = await Future.wait<Object>(<Future<Object>>[
-        _fetchAllProjects(rpc),
-        _fetchAllThreads(rpc, includeArchived: state.showArchived),
-      ]);
+      final results = await Future.wait<Object>([
+        _loadPages<ProjectSummary>((item) => item.id, (cursor) async {
+          final page = await rpc.projectList(
+            params: ProjectListParams(cursor: cursor, limit: 100),
+            cancelToken: refresh.token,
+          );
+          return (page.projects, page.nextCursor);
+        }),
+        _loadPages<ThreadSummary>((item) => item.id, (cursor) async {
+          final page = await rpc.threadList(
+            params: ThreadListParams(
+              cursor: cursor,
+              limit: 100,
+              includeArchived: archived,
+            ),
+            cancelToken: refresh.token,
+          );
+          return (page.threads, page.nextCursor);
+        }),
+      ], eagerError: true);
       if (_disposed ||
           generation != _refreshGeneration ||
           state.hostId != hostId) {
         return;
       }
-      final projects = results[0] as List<ProjectSummary>;
-      final threads = results[1] as List<ThreadSummary>;
-      threads.sort(_compareThreads);
+      final projectMap = results[0] as Map<ProjectId, ProjectSummary>;
+      for (final entry in refresh.projects.entries) {
+        final updated = entry.value;
+        if (updated == null) {
+          projectMap.remove(entry.key);
+        } else {
+          projectMap[entry.key] = updated;
+        }
+      }
+      final threadMap = results[1] as Map<ThreadId, ThreadSummary>;
+      threadMap.addAll(refresh.threads);
+      final projects = projectMap.values;
+      final threads = threadMap.values.toList()..sort(_compareThreads);
 
       final selectedProjectId =
           state.selectedProjectId != null &&
@@ -416,6 +483,11 @@ final class SidebarNotifier extends Notifier<SidebarState> {
         );
       }
     } catch (err) {
+      if (_disposed ||
+          generation != _refreshGeneration ||
+          state.hostId != hostId) {
+        return;
+      }
       await _handleRpcFailure(err, requestHostId: hostId);
       if (!_disposed &&
           generation == _refreshGeneration &&
@@ -425,46 +497,10 @@ final class SidebarNotifier extends Notifier<SidebarState> {
           errorMessage: describeError(err),
         );
       }
+    } finally {
+      refresh.token.cancel();
+      if (identical(refresh, _refresh)) _refresh = null;
     }
-  }
-
-  Future<List<ProjectSummary>> _fetchAllProjects(PigcodeRpcClient rpc) async {
-    final collected = <ProjectSummary>[];
-    String? cursor;
-    for (var page = 0; page < 10; page++) {
-      final res = await rpc.projectList(
-        params: ProjectListParams(cursor: cursor, limit: 100),
-      );
-      collected.addAll(res.projects);
-      if (res.nextCursor == null || res.nextCursor!.isEmpty) {
-        break;
-      }
-      cursor = res.nextCursor;
-    }
-    return collected;
-  }
-
-  Future<List<ThreadSummary>> _fetchAllThreads(
-    PigcodeRpcClient rpc, {
-    required bool includeArchived,
-  }) async {
-    final collected = <ThreadSummary>[];
-    String? cursor;
-    for (var page = 0; page < 10; page++) {
-      final res = await rpc.threadList(
-        params: ThreadListParams(
-          includeArchived: includeArchived,
-          cursor: cursor,
-          limit: 100,
-        ),
-      );
-      collected.addAll(res.threads);
-      if (res.nextCursor == null || res.nextCursor!.isEmpty) {
-        break;
-      }
-      cursor = res.nextCursor;
-    }
-    return collected;
   }
 
   /// Toggles archived-thread visibility and refreshes threads from the Host.
@@ -699,6 +735,9 @@ final class SidebarNotifier extends Notifier<SidebarState> {
           }
         }
       case ProjectChangedNotification(:final params):
+        _refresh?.projects[params.project.id] = params.removed == true
+            ? null
+            : params.project;
         final next = state.projects
             .where((project) => project.id != params.project.id)
             .toList();
@@ -722,6 +761,8 @@ final class SidebarNotifier extends Notifier<SidebarState> {
   }
 
   void _upsertThread(ThreadSummary thread) {
+    if (state.hostId != null && thread.hostId != state.hostId) return;
+    _refresh?.threads[thread.id] = thread;
     final next = <ThreadSummary>[
       for (final existing in state.threads)
         if (existing.id != thread.id) existing,
