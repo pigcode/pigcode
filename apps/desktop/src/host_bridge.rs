@@ -11,8 +11,8 @@ use std::thread::JoinHandle;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use pigcode_client::{
-    BotRpcExt, CapabilityRpcExt, ClientRpcFuture, HostChannel, HostRpcCaller, HostSlot,
-    OfflineSnapshot, RemoteHostCredentials, RemotePairingUpdate, RemoteRpcSession,
+    CapabilityRpcExt, ClientRpcFuture, HostChannel, HostRpcCaller, HostSlot, OfflineSnapshot,
+    RemoteHostCredentials, RemotePairingUpdate, RemoteRpcSession,
 };
 use pigcode_host::crypto::MasterKey;
 use pigcode_host::rpc::RoleRpcDispatcher;
@@ -70,9 +70,9 @@ use pigcode_protocol::{
     BotRoutineToggleParams, BotRoutineUpsertParams, BotSkillSummary, BotTaskArchiveParams,
     BotTaskCreateParams, BotTaskSummary, BotUpdateParams, CheckpointId, CheckpointSummary,
     CommandId, DelegatedTaskView, DeviceId, DeviceRole, DeviceSummary, HostEvent, HostId,
-    HostSummary, McpProbeSummary, McpServerEntry, PROTOCOL_VERSION, PermissionMode, ProjectId,
-    ProjectSummary, QuestionAnswer, RequestId, RunId, SkillDetail, SkillRef, SkillSummary,
-    SubagentProfile, ThreadId, ThreadSummary, WorktreeId, WorktreeSummary,
+    HostSummary, McpProbeSummary, McpServerEntry, PermissionMode, ProjectId, ProjectSummary,
+    QuestionAnswer, RequestId, RunId, SkillDetail, SkillRef, SkillSummary, SubagentProfile,
+    ThreadId, ThreadSummary, WorktreeId, WorktreeSummary,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -878,6 +878,7 @@ pub enum BridgeEvent {
         worktree: WorktreeSummary,
     },
     ThreadSubscribed {
+        host_id: HostId,
         thread_id: ThreadId,
         snapshot: ThreadSubscribeResult,
     },
@@ -1727,7 +1728,8 @@ async fn run_bridge_actor(
     };
 
     // Hydrate local host immediately.
-    match hydrate_local_host(&ctx.local_rpc, &ctx.local_host_id).await {
+    match hydration::hydrate_host(RpcTarget::Local(ctx.local_rpc.clone()), &ctx.local_host_id).await
+    {
         Ok(hydrated) => {
             ctx.emitter
                 .send(BridgeEvent::HostHydrated(Box::new(hydrated)));
@@ -1758,7 +1760,7 @@ async fn run_bridge_actor(
         Err(err) => {
             warn!(error = %err, "initial local host hydration failed");
             ctx.emitter.send(BridgeEvent::LocalHostError(format!(
-                "本机 Host 初始化水合失败：{err}"
+                "无法加载本机数据：{err}"
             )));
         }
     }
@@ -1808,7 +1810,7 @@ async fn run_bridge_actor(
                             ctx.emitter.clone(),
                             ctx.cmd_tx.clone(),
                         );
-                        match hydrate_remote_host(&session).await {
+                        match hydration::hydrate_host(RpcTarget::Remote(session.clone()), &hid).await {
                             Ok(mut hydrated) => {
                                 if !creds.host_name.trim().is_empty() {
                                     hydrated.slot.summary.name = creds.host_name.clone();
@@ -1963,8 +1965,8 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     }
                     if let Some(root) = root_path {
                         let emitter = ctx.emitter.clone();
-                        drop(tokio::task::spawn_blocking(move || {
-                            let (is_git, branch, _) = inspect_local_git(Path::new(&root));
+                        drop(tokio::spawn(async move {
+                            let (is_git, branch) = hydration::inspect_head(Path::new(&root)).await;
                             emitter.send(BridgeEvent::ProjectGitProbed {
                                 project_id: pid,
                                 is_git,
@@ -2017,8 +2019,8 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     }
                     if is_local && let Some(root) = root_path {
                         let emitter = ctx.emitter.clone();
-                        drop(tokio::task::spawn_blocking(move || {
-                            let (is_git, branch, _) = inspect_local_git(Path::new(&root));
+                        drop(tokio::spawn(async move {
+                            let (is_git, branch) = hydration::inspect_head(Path::new(&root)).await;
                             emitter.send(BridgeEvent::ProjectGitProbed {
                                 project_id: pid,
                                 is_git,
@@ -2131,27 +2133,11 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             .await;
             match sub {
                 Ok(snapshot) => {
-                    let latest_seq = snapshot.latest_seq;
                     ctx.emitter.send(BridgeEvent::ThreadSubscribed {
+                        host_id: host_id.clone(),
                         thread_id: thread_id.clone(),
                         snapshot,
                     });
-                    if latest_seq > 0 {
-                        drop(
-                            dispatch_typed::<_, Value>(
-                                ctx,
-                                &host_id,
-                                shared::THREAD_UPDATE,
-                                Some(&ThreadUpdateParams {
-                                    thread_id: thread_id.clone(),
-                                    pinned: None,
-                                    archived: None,
-                                    read_seq: Some(latest_seq),
-                                }),
-                            )
-                            .await,
-                        );
-                    }
                     if let Ok(cps) = dispatch_typed::<_, CheckpointListResult>(
                         ctx,
                         &host_id,
@@ -2220,6 +2206,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             .await
             {
                 ctx.emitter.send(BridgeEvent::ThreadSubscribed {
+                    host_id,
                     thread_id,
                     snapshot,
                 });
@@ -2310,6 +2297,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     .await
                     {
                         ctx.emitter.send(BridgeEvent::ThreadSubscribed {
+                            host_id,
                             thread_id: tid,
                             snapshot,
                         });
@@ -4592,328 +4580,6 @@ async fn local_call<P: Serialize, R: serde::de::DeserializeOwned>(
     }
 }
 
-async fn hydrate_local_host(
-    rpc: &RoleRpcDispatcher,
-    host_id: &HostId,
-) -> Result<HostHydrationPayload, String> {
-    let started_at = std::time::Instant::now();
-    let (
-        status_res,
-        projects_res,
-        threads_res,
-        draft_res,
-        agent_defaults_res,
-        relay_view_res,
-        pairing_view_res,
-        devices_res,
-        bots_res,
-        bot_items_res,
-        bot_channels_res,
-        bot_pairings_res,
-    ) = tokio::join!(
-        local_call::<Value, HostStatusResult>(rpc, shared::HOST_STATUS, None),
-        local_call::<Value, ProjectListResult>(rpc, shared::PROJECT_LIST, None),
-        local_call::<_, ThreadListResult>(
-            rpc,
-            shared::THREAD_LIST,
-            Some(&ThreadListParams {
-                project_id: None,
-                include_archived: Some(true),
-                cursor: None,
-                limit: Some(200),
-            }),
-        ),
-        local_call::<Value, ThreadDraftOptionsResult>(rpc, shared::THREAD_DRAFT_OPTIONS, None),
-        local_call::<Value, AgentDefaultsGetResult>(rpc, desktop_only::AGENT_DEFAULTS_GET, None),
-        local_call::<Value, RelayViewResult>(rpc, desktop_only::RELAY_VIEW, None),
-        local_call::<Value, PairingViewResult>(rpc, desktop_only::PAIRING_VIEW, None),
-        local_call::<Value, DevicesListResult>(rpc, desktop_only::DEVICES_LIST, None),
-        local_call::<_, BotListResult>(
-            rpc,
-            shared::BOT_LIST,
-            Some(&BotListParams {
-                include_archived: false,
-            }),
-        ),
-        local_call::<_, pigcode_protocol::BotItemListResult>(
-            rpc,
-            shared::BOT_ITEM_LIST,
-            Some(&BotItemListParams {
-                bot_id: None,
-                only_needs_you: false,
-                include_closed: true,
-            }),
-        ),
-        local_call::<_, pigcode_protocol::BotChannelListResult>(
-            rpc,
-            shared::BOT_CHANNEL_LIST,
-            Some(&BotChannelListParams {}),
-        ),
-        local_call::<_, BotConnectorPairingListResult>(
-            rpc,
-            shared::BOT_CONNECTOR_PAIRING_LIST,
-            Some(&BotConnectorPairingListParams {
-                bot_id: None,
-                connector_id: None,
-                only_pending: true,
-            }),
-        ),
-    );
-
-    let status = status_res.map_err(|e| format!("stage {}: {e}", shared::HOST_STATUS))?;
-    let projects = projects_res.map_err(|e| format!("stage {}: {e}", shared::PROJECT_LIST))?;
-    let threads = threads_res.map_err(|e| format!("stage {}: {e}", shared::THREAD_LIST))?;
-    let draft = draft_res.unwrap_or(ThreadDraftOptionsResult {
-        instances: Vec::new(),
-        default_instance_id: None,
-        default_model_id: None,
-        fallback_notice: None,
-    });
-    let agent_defaults = agent_defaults_res.map(|r| r.defaults).unwrap_or_default();
-    let relay_view = relay_view_res.ok();
-    let pairing_view = pairing_view_res.ok();
-    let devices = devices_res.map(|d| d.devices).unwrap_or_default();
-    let bots = bots_res.ok();
-    let bot_items = bot_items_res.map(|r| r.items).ok();
-    let bot_channels = bot_channels_res.map(|r| r.channels).ok();
-    let bot_pairings = bot_pairings_res.map(|r| r.requests).ok();
-    let rpc_elapsed = started_at.elapsed();
-    if rpc_elapsed >= std::time::Duration::from_secs(2) {
-        warn!(
-            elapsed_ms = rpc_elapsed.as_millis() as u64,
-            agent_count = draft.instances.len(),
-            project_count = projects.projects.len(),
-            "local host hydration RPC batch completed slowly"
-        );
-    }
-
-    let host_status = HostM3Status::from_status_result(&status);
-    let summary = HostSummary {
-        id: host_id.clone(),
-        name: status.host_name.clone(),
-        is_local: true,
-        protocol_version: status.protocol_version,
-    };
-    let slot = HostSlot {
-        summary,
-        online: true,
-        channel: HostChannel::LocalKernel,
-        runtime: status.runtime,
-        active_runs: status.active_runs,
-        pending_requests: status.pending_requests,
-        agents: draft.instances.clone(),
-        default_instance_id: draft.default_instance_id.clone(),
-        relay_view: relay_view.clone(),
-        pairing_view: pairing_view.clone(),
-        devices: devices.clone(),
-        last_error: None,
-    };
-
-    let mut worktrees = HashMap::new();
-    let mut project_git_info = HashMap::new();
-    for proj in &projects.projects {
-        let wts = local_call::<_, WorktreeListResult>(
-            rpc,
-            desktop_only::WORKTREE_LIST,
-            Some(&WorktreeListParams {
-                project_id: proj.id.clone(),
-            }),
-        )
-        .await
-        .map(|r| r.worktrees)
-        .unwrap_or_default();
-        let has_wts = !wts.is_empty();
-        worktrees.insert(proj.id.clone(), wts);
-        let (is_git, branch) = if let Some(root) = proj.root_path.clone() {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(3),
-                tokio::task::spawn_blocking(move || {
-                    let (is_git, branch, _) = inspect_local_git(Path::new(&root));
-                    (is_git, branch)
-                }),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or((false, None))
-        } else {
-            (false, None)
-        };
-        project_git_info.insert(proj.id.clone(), (is_git || has_wts, branch));
-    }
-
-    Ok(HostHydrationPayload {
-        slot,
-        projects: projects.projects,
-        threads: threads.threads,
-        worktrees,
-        project_git_info,
-        agents: draft.instances,
-        default_instance_id: draft.default_instance_id,
-        default_model_id: draft.default_model_id,
-        fallback_notice: draft.fallback_notice,
-        agent_defaults,
-        relay_view,
-        pairing_view,
-        devices,
-        host_status,
-        bots,
-        bot_items,
-        bot_channels,
-        bot_pairings,
-    })
-}
-
-async fn hydrate_remote_host(session: &RemoteRpcSession) -> Result<HostHydrationPayload, String> {
-    let welcome = session.welcome();
-    let status: HostStatusResult = session
-        .call_typed::<Value, _>(shared::HOST_STATUS, None)
-        .await
-        .map_err(|e| e.to_string())?;
-    let projects: ProjectListResult = session
-        .call_typed::<Value, _>(shared::PROJECT_LIST, None)
-        .await
-        .map_err(|e| e.to_string())?;
-    let threads: ThreadListResult = session
-        .call_typed(
-            shared::THREAD_LIST,
-            Some(&ThreadListParams {
-                project_id: None,
-                include_archived: Some(true),
-                cursor: None,
-                limit: Some(200),
-            }),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    let draft: ThreadDraftOptionsResult = session
-        .call_typed::<Value, _>(shared::THREAD_DRAFT_OPTIONS, None)
-        .await
-        .unwrap_or(ThreadDraftOptionsResult {
-            instances: Vec::new(),
-            default_instance_id: None,
-            default_model_id: None,
-            fallback_notice: None,
-        });
-    let agent_defaults = session
-        .agent_defaults_get()
-        .await
-        .map(|r| r.defaults)
-        .unwrap_or_default();
-    let relay_view = session
-        .call_typed::<Value, RelayViewResult>(desktop_only::RELAY_VIEW, None)
-        .await
-        .ok();
-    let pairing_view = session
-        .call_typed::<Value, PairingViewResult>(desktop_only::PAIRING_VIEW, None)
-        .await
-        .ok();
-    let devices = session
-        .call_typed::<Value, DevicesListResult>(desktop_only::DEVICES_LIST, None)
-        .await
-        .map(|d| d.devices)
-        .unwrap_or_default();
-    let bots = session
-        .bot_list(&BotListParams {
-            include_archived: false,
-        })
-        .await
-        .ok();
-    let bot_items = session
-        .bot_item_list(&BotItemListParams {
-            bot_id: None,
-            only_needs_you: false,
-            include_closed: true,
-        })
-        .await
-        .map(|r| r.items)
-        .ok();
-    let bot_channels = session
-        .bot_channel_list(&BotChannelListParams {})
-        .await
-        .map(|r| r.channels)
-        .ok();
-    let bot_pairings = session
-        .bot_connector_pairing_list(&BotConnectorPairingListParams {
-            bot_id: None,
-            connector_id: None,
-            only_pending: true,
-        })
-        .await
-        .map(|r| r.requests)
-        .ok();
-
-    let host_status = HostM3Status::from_status_result(&status);
-    let channel = match welcome.channel {
-        TransportChannel::Lan => HostChannel::LanDirect,
-        TransportChannel::Relay => HostChannel::Relay,
-    };
-    let summary = HostSummary {
-        id: welcome.host_id.clone(),
-        name: status.host_name.clone(),
-        is_local: false,
-        protocol_version: PROTOCOL_VERSION,
-    };
-    let slot = HostSlot {
-        summary,
-        online: true,
-        channel,
-        runtime: status.runtime,
-        active_runs: status.active_runs,
-        pending_requests: status.pending_requests,
-        agents: draft.instances.clone(),
-        default_instance_id: draft.default_instance_id.clone(),
-        relay_view: relay_view.clone(),
-        pairing_view: pairing_view.clone(),
-        devices: devices.clone(),
-        last_error: None,
-    };
-
-    let mut worktrees = HashMap::new();
-    let mut project_git_info = HashMap::new();
-    for proj in &projects.projects {
-        let wts = session
-            .call_typed::<_, WorktreeListResult>(
-                desktop_only::WORKTREE_LIST,
-                Some(&WorktreeListParams {
-                    project_id: proj.id.clone(),
-                }),
-            )
-            .await
-            .map(|r| r.worktrees)
-            .unwrap_or_default();
-        let has_wt_thread = threads
-            .threads
-            .iter()
-            .any(|th| th.project_id == proj.id && th.worktree_id.is_some());
-        if !wts.is_empty() || has_wt_thread {
-            project_git_info.insert(proj.id.clone(), (true, None));
-        }
-        worktrees.insert(proj.id.clone(), wts);
-    }
-
-    Ok(HostHydrationPayload {
-        slot,
-        projects: projects.projects,
-        threads: threads.threads,
-        worktrees,
-        project_git_info,
-        agents: draft.instances,
-        default_instance_id: draft.default_instance_id,
-        default_model_id: draft.default_model_id,
-        fallback_notice: draft.fallback_notice,
-        agent_defaults,
-        relay_view,
-        pairing_view,
-        devices,
-        host_status,
-        bots,
-        bot_items,
-        bot_channels,
-        bot_pairings,
-    })
-}
-
 fn spawn_agent_list_refresh(ctx: &BridgeContext, host_id: &HostId, notify_toast: bool) {
     if let Ok(target) = resolve_rpc_target(ctx, host_id) {
         let emitter = ctx.emitter.clone();
@@ -5460,3 +5126,4 @@ fn switch_or_create_git_branch(dir: &Path, raw_branch: &str, create: bool) -> Re
 }
 
 mod agent_setup;
+mod hydration;

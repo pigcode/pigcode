@@ -135,6 +135,7 @@ impl DesktopState {
         self.settings.active_pairing = None;
         self.settings.remote_pairing_banner = None;
         self.restored_initial_thread = false;
+        self.pending_read_receipts.clear();
     }
 
     /// Pushes Rune's runtime `(sans, mono)` slot families whenever `appearance.code_font` changes
@@ -208,6 +209,7 @@ impl DesktopState {
         if self.poll_host_bridge() {
             changed = true;
         }
+        changed |= self.flush_visible_read_receipts();
         if self.expire_toast_if_needed() {
             changed = true;
         }
@@ -589,6 +591,20 @@ impl DesktopState {
                 self.send_bridge(BridgeCommand::SaveOfflineSnapshot(snap));
             }
             BridgeEvent::HostEvent { host_id, event } => {
+                // Stream deltas and context gauges only mutate the timeline.
+                // Avoid rebuilding every project, thread, agent and setting per token.
+                if let HostEvent::ThreadDelta { thread_id, .. }
+                | HostEvent::ThreadContextUsageUpdated { thread_id, .. } = &event
+                {
+                    if self
+                        .store
+                        .thread(thread_id)
+                        .is_none_or(|thread| thread.host_id == host_id)
+                    {
+                        self.store.apply_event_for_host(&host_id, event);
+                    }
+                    return;
+                }
                 if let HostEvent::ThreadEvent { event } = &event
                     && let Some(timeline) = self.store.timeline(&event.thread_id)
                 {
@@ -1053,14 +1069,7 @@ impl DesktopState {
                     self.ensure_thread_attachments_loaded(&tid);
                 }
                 if let Some((hid, tid, seq)) = should_mark_read {
-                    self.store.mark_thread_read(&tid, seq);
-                    self.send_bridge(BridgeCommand::ThreadUpdate {
-                        host_id: hid,
-                        thread_id: tid,
-                        pinned: None,
-                        archived: None,
-                        read_seq: Some(seq),
-                    });
+                    self.queue_read_receipt(hid, tid, seq);
                 }
                 self.sync_from_store();
                 if let Some((hid, parent_tid)) = refresh_subagents_parent {
@@ -1215,10 +1224,13 @@ impl DesktopState {
                 self.show_toast(format!("已创建并切换到 Worktree「{label}」"));
             }
             BridgeEvent::ThreadSubscribed {
+                host_id,
                 thread_id,
                 snapshot,
             } => {
+                let latest = snapshot.latest_seq;
                 self.store.apply_thread_subscribe(&thread_id, snapshot);
+                self.queue_read_receipt(host_id, thread_id.clone(), latest);
                 self.sync_from_store();
                 self.fetch_missing_turn_checkpoint_diffs(&thread_id);
                 self.ensure_thread_attachments_loaded(&thread_id);
@@ -2956,7 +2968,7 @@ impl DesktopState {
         self.sync_approval_deny_feedback_target();
 
         // 1. Hosts (local first, then remotes alphabetically).
-        let mut slots: Vec<_> = self.store.host_slots().cloned().collect();
+        let mut slots: Vec<_> = self.store.host_slots().collect();
         slots.sort_by(|a, b| {
             b.summary
                 .is_local
@@ -3006,6 +3018,12 @@ impl DesktopState {
         }
 
         // 2. Projects (local host projects first, then remote projects by name).
+        let projects_with_worktree_threads: HashSet<_> = self
+            .store
+            .threads()
+            .filter(|thread| thread.worktree_id.is_some())
+            .map(|thread| &thread.project_id)
+            .collect();
         let mut projects: Vec<ProjectUiItem> = self
             .store
             .projects()
@@ -3018,10 +3036,7 @@ impl DesktopState {
                     .unwrap_or_default();
                 let probed = self.project_git_info.get(&p.id.0);
                 let has_worktrees = !self.store.worktrees_for_project(&p.id).is_empty();
-                let has_wt_thread = self
-                    .store
-                    .threads()
-                    .any(|th| th.project_id == p.id && th.worktree_id.is_some());
+                let has_wt_thread = projects_with_worktree_threads.contains(&p.id);
                 let is_git = probed.is_some_and(|(g, _)| *g)
                     || p.is_git.unwrap_or(false)
                     || has_worktrees

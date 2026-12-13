@@ -6527,6 +6527,7 @@ pub struct DesktopState {
     pub local_html_previews: HashMap<PathBuf, crate::local_html_preview::LocalHtmlPreviewServer>,
     pub pending_restore_thread_id: Option<String>,
     pub restored_initial_thread: bool,
+    pub(crate) pending_read_receipts: HashMap<(HostId, ThreadId), u64>,
     // Workbench + bottom terminal drawer
     pub workbench: WorkbenchState,
     pub bot_workbench: Option<BotWorkbench>,
@@ -7066,6 +7067,7 @@ impl Default for DesktopState {
             local_html_previews: HashMap::new(),
             pending_restore_thread_id: None,
             restored_initial_thread: false,
+            pending_read_receipts: HashMap::new(),
             workbench,
             bot_workbench: None,
             bot_workbenches: HashMap::new(),
@@ -7331,6 +7333,7 @@ impl DesktopState {
             local_html_previews: HashMap::new(),
             pending_restore_thread_id: None,
             restored_initial_thread: false,
+            pending_read_receipts: HashMap::new(),
             workbench: WorkbenchState::empty_live(),
             bot_workbench: None,
             bot_workbenches: HashMap::new(),
@@ -8097,6 +8100,8 @@ impl DesktopState {
     }
 
     pub fn toggle_thread_unread(&mut self, thread_id: &str) {
+        self.pending_read_receipts
+            .retain(|(_, id), _| id.0 != thread_id);
         let mut next_read_seq = None;
         if let Some(th) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             th.unread = !th.unread;
@@ -8112,6 +8117,7 @@ impl DesktopState {
     }
 
     pub fn mark_all_threads_read(&mut self) {
+        self.pending_read_receipts.clear();
         let ids: Vec<String> = self
             .threads
             .iter()
@@ -10111,6 +10117,7 @@ mod agent_setup;
 mod claude_compaction;
 mod pairing;
 mod project_agents;
+mod read_receipts;
 pub(crate) use claude_compaction::ClaudeCompactionDraft;
 
 impl McpEditorDraft {
