@@ -245,8 +245,8 @@ class SidebarPage extends ConsumerWidget {
     if (activeHost.revoked ||
         connection.linkStatus == SecureLinkStatus.revoked) {
       return Center(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 28),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 20),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
@@ -296,8 +296,8 @@ class SidebarPage extends ConsumerWidget {
         sidebar.threads.isEmpty) {
       final isConnecting = connection.linkStatus == SecureLinkStatus.connecting;
       return Center(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 28),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 20),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
@@ -649,8 +649,8 @@ class _QuietFilterPill extends StatelessWidget {
         onTap: onTap,
         borderRadius: BorderRadius.circular(999),
         child: Container(
-          height: 28,
-          padding: const EdgeInsets.symmetric(horizontal: 11),
+          constraints: const BoxConstraints(minHeight: 30),
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4),
           alignment: Alignment.center,
           decoration: BoxDecoration(
             color: selected ? c.selected : Colors.transparent,

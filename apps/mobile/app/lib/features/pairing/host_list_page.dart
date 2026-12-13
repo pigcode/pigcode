@@ -138,10 +138,17 @@ class HostListPage extends ConsumerWidget {
                 else ...<Widget>[
                   PigcodeSectionHeader(
                     title: '已配对主机（${profiles.hosts.length}）',
-                    trailing: Text(
-                      '点按切换连接',
-                      style: TextStyle(fontSize: 11.5, color: c.textMuted),
-                    ),
+                    trailing:
+                        MediaQuery.textScalerOf(context).scale(13) * 15 >
+                            MediaQuery.sizeOf(context).width - 32
+                        ? null
+                        : Text(
+                            '点按切换连接',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: c.textMuted,
+                            ),
+                          ),
                   ),
                   for (var i = 0; i < profiles.hosts.length; i++) ...<Widget>[
                     if (i > 0) const PigcodeHairline(indent: 34, endIndent: 16),

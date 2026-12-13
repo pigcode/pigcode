@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pigcode_mobile/app/app_shell.dart';
 import 'package:pigcode_mobile/core/agent_accent_badge.dart';
 import 'package:pigcode_mobile/features/sidebar/sidebar_page.dart';
 import 'package:pigcode_mobile/state/providers.dart';
@@ -79,6 +80,99 @@ void main() {
       await tester.tap(find.text('前往主机'));
       await tester.pumpAndSettle();
       expect(opened, isTrue);
+    });
+
+    testWidgets('辅助大字下底部导航、筛选和会话表单都能完整显示', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(375, 667);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final key = await testHostKeyPair(seedByte: 82);
+      final id = await key.fingerprintHex();
+      final rpc = FakeRpcTransport();
+      rpc.onRequest = (req, t) {
+        final response = switch (req.method) {
+          RpcMethods.hostStatus => HostStatusResult(
+            hostId: id,
+            hostName: '测试主机',
+            protocolVersion: 1,
+            runtime: 'test',
+            activeRuns: 0,
+            pendingRequests: 0,
+          ).toJson(),
+          RpcMethods.projectList => ProjectListResult(
+            projects: [buildTestProject(id: 'p1', name: '小型记账本')],
+          ).toJson(),
+          RpcMethods.threadList => const ThreadListResult(
+            threads: <ThreadSummary>[],
+          ).toJson(),
+          RpcMethods.threadDraftOptions => buildTestDraftOptions().toJson(),
+          _ => <String, Object?>{},
+        };
+        t.respondSuccess(req.id, response);
+      };
+      final container = ProviderContainer(
+        overrides: [
+          secureStoreProvider.overrideWithValue(InMemorySecureStore()),
+          connectionDriverFactoryProvider.overrideWithValue(
+            FakeHostConnectionDriverFactory(
+              driverBuilder: (_) => FakeHostConnectionDriver(transport: rpc),
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      await container
+          .read(hostProfilesProvider.notifier)
+          .savePairedHost(
+            hostId: id,
+            hostName: '测试主机',
+            hostPublicKey: key.publicKeyBase64Url,
+            relayUrl: 'wss://relay.example.com/ws/v1/connect',
+            relayToken: 'test',
+          );
+      await container.read(connectionProvider.notifier).connectToHost(id);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(
+                context,
+              ).copyWith(textScaler: const TextScaler.linear(2.8)),
+              child: child!,
+            ),
+            home: const AppShell(autoBootstrap: false),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      final nav = find.byKey(const ValueKey<String>('nav-threads-tab'));
+      expect(tester.getSize(nav).height, greaterThan(60));
+      final pill = find.byKey(const ValueKey<String>('sidebar-filter-pinned'));
+      expect(tester.getSize(pill).height, greaterThan(40));
+      await tester.tap(pill);
+      await tester.pumpAndSettle();
+      expect(container.read(sidebarProvider).pinnedOnly, isTrue);
+      await tester.tap(find.byTooltip('新建会话'));
+      await tester.pumpAndSettle();
+      final project = find.byKey(
+        const ValueKey<String>('new-thread-project-dropdown'),
+      );
+      expect(tester.takeException(), isNull);
+      expect(
+        tester.getRect(project).top,
+        greaterThan(tester.getRect(find.text('所属项目')).bottom),
+      );
+      expect(tester.getSize(project).width, greaterThan(300));
+      final submit = find.byKey(
+        const ValueKey<String>('new-thread-submit-button'),
+      );
+      await tester.ensureVisible(submit);
+      await tester.pumpAndSettle();
+      expect(tester.getSize(submit).height, greaterThan(44));
+      expect(tester.takeException(), isNull);
     });
 
     testWidgets(

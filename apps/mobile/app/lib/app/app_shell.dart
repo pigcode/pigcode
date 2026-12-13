@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' show max;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -564,7 +565,11 @@ class _HairlineBottomBar extends StatelessWidget {
       child: SafeArea(
         top: false,
         child: SizedBox(
-          height: 54,
+          // Room for the icon, gap and padding plus one scaled label line.
+          height: max(
+            54,
+            36 + MediaQuery.textScalerOf(context).scale(11) * 1.2,
+          ),
           child: Row(
             children: <Widget>[
               Expanded(
@@ -644,7 +649,6 @@ class _BottomBarDestination extends StatelessWidget {
     return Semantics(
       selected: selected,
       button: true,
-      label: label,
       child: InkWell(
         onTap: onTap,
         splashColor: Colors.transparent,
@@ -664,6 +668,7 @@ class _BottomBarDestination extends StatelessWidget {
                       constraints: const BoxConstraints(
                         minWidth: 16,
                         minHeight: 16,
+                        maxHeight: 20,
                       ),
                       padding: const EdgeInsets.symmetric(horizontal: 4),
                       alignment: Alignment.center,
@@ -671,13 +676,16 @@ class _BottomBarDestination extends StatelessWidget {
                         color: badgeColor ?? c.primaryBg,
                         borderRadius: BorderRadius.circular(999),
                       ),
-                      child: Text(
-                        badgeCount > 99 ? '99+' : '$badgeCount',
-                        style: TextStyle(
-                          fontSize: 10,
-                          height: 1.1,
-                          fontWeight: FontWeight.w600,
-                          color: badgeFg ?? c.primaryFg,
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          badgeCount > 99 ? '99+' : '$badgeCount',
+                          style: TextStyle(
+                            fontSize: 10,
+                            height: 1.1,
+                            fontWeight: FontWeight.w600,
+                            color: badgeFg ?? c.primaryFg,
+                          ),
                         ),
                       ),
                     ),
@@ -691,13 +699,16 @@ class _BottomBarDestination extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 3),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 11,
-                height: 1.2,
-                fontWeight: selected ? FontWeight.w500 : FontWeight.w400,
-                color: fg,
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                label,
+                style: TextStyle(
+                  fontSize: 11,
+                  height: 1.2,
+                  fontWeight: selected ? FontWeight.w500 : FontWeight.w400,
+                  color: fg,
+                ),
               ),
             ),
           ],

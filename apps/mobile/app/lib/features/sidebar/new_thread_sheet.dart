@@ -776,7 +776,10 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
                       ),
                       const PigcodeHairline(),
                       const SizedBox(height: 14),
-                      Row(
+                      Wrap(
+                        alignment: WrapAlignment.spaceBetween,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 8,
                         children: <Widget>[
                           Text(
                             '首条消息',
@@ -786,7 +789,6 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
                               color: c.textSecondary,
                             ),
                           ),
-                          const Spacer(),
                           TextButton.icon(
                             key: const ValueKey<String>(
                               'new-thread-attach-image-button',
@@ -884,8 +886,8 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
                         ),
                       ),
                       const SizedBox(height: 16),
-                      SizedBox(
-                        height: 44,
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 44),
                         child: FilledButton(
                           key: const ValueKey<String>(
                             'new-thread-submit-button',
@@ -909,6 +911,7 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
                                 )
                               : const Text(
                                   '创建并开始运行',
+                                  textAlign: TextAlign.center,
                                   style: TextStyle(
                                     fontSize: 14,
                                     fontWeight: FontWeight.w500,
@@ -951,78 +954,78 @@ class _SheetDropdownRow<T> extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = PigcodeColors.of(context);
+    final heading = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        Text(
+          label,
+          style: TextStyle(
+            fontSize: 14,
+            fontWeight: FontWeight.w500,
+            color: c.textPrimary,
+          ),
+        ),
+        if (subtitle != null && subtitle!.isNotEmpty) ...<Widget>[
+          const SizedBox(height: 2),
+          Text(subtitle!, style: TextStyle(fontSize: 11.5, color: c.textMuted)),
+        ],
+      ],
+    );
+    // A shaped Material avoids requesting the text-field baseline from
+    // offstage menu items when project-specific options change.
+    final dropdown = Material(
+      color: c.field,
+      shape: StadiumBorder(
+        side: BorderSide(color: c.controlBorder, width: 0.5),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<T>(
+          key: fieldKey,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+          borderRadius: BorderRadius.circular(14),
+          focusColor: c.selected,
+          value: value,
+          hint: hint == null
+              ? null
+              : Text(hint!, overflow: TextOverflow.ellipsis),
+          isDense: true,
+          isExpanded: true,
+          dropdownColor: c.elevated,
+          icon: Icon(
+            Icons.keyboard_arrow_down_rounded,
+            size: 18,
+            color: c.textMuted,
+          ),
+          style: TextStyle(
+            fontSize: 13.5,
+            fontWeight: FontWeight.w400,
+            color: c.textPrimary,
+          ),
+          items: items,
+          onChanged: onChanged,
+        ),
+      ),
+    );
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 10),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: <Widget>[
-          Expanded(
-            flex: 4,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Text(
-                  label,
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w500,
-                    color: c.textPrimary,
-                  ),
-                ),
-                if (subtitle != null && subtitle!.isNotEmpty) ...<Widget>[
-                  const SizedBox(height: 2),
-                  Text(
-                    subtitle!,
-                    style: TextStyle(fontSize: 11.5, color: c.textMuted),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            flex: 5,
-            // Menus can gain or lose an item while open. A shaped Material
-            // does not request the text-field baseline of an offstage item.
-            child: Material(
-              color: c.field,
-              shape: StadiumBorder(
-                side: BorderSide(color: c.controlBorder, width: 0.5),
-              ),
-              clipBehavior: Clip.antiAlias,
-              child: DropdownButtonHideUnderline(
-                child: DropdownButton<T>(
-                  key: fieldKey,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 9,
-                  ),
-                  borderRadius: BorderRadius.circular(14),
-                  focusColor: c.selected,
-                  value: value,
-                  hint: hint == null
-                      ? null
-                      : Text(hint!, overflow: TextOverflow.ellipsis),
-                  isDense: true,
-                  isExpanded: true,
-                  dropdownColor: c.elevated,
-                  icon: Icon(
-                    Icons.keyboard_arrow_down_rounded,
-                    size: 18,
-                    color: c.textMuted,
-                  ),
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w400,
-                    color: c.textPrimary,
-                  ),
-                  items: items,
-                  onChanged: onChanged,
-                ),
-              ),
-            ),
-          ),
-        ],
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final labelSize = MediaQuery.textScalerOf(context).scale(14);
+          if (constraints.maxWidth < labelSize * 20) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [heading, const SizedBox(height: 8), dropdown],
+            );
+          }
+          return Row(
+            children: [
+              Expanded(flex: 4, child: heading),
+              const SizedBox(width: 12),
+              Expanded(flex: 5, child: dropdown),
+            ],
+          );
+        },
       ),
     );
   }
