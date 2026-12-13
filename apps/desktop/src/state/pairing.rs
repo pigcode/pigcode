@@ -601,9 +601,12 @@ mod tests {
             relay_url: None,
             relay_token: None,
             lan_addresses: vec!["ws://127.0.0.1:39871/ws".into()],
-            host_key: "A".repeat(43),
+            host_key: pigcode_protocol::noise::StaticKeypair::generate()
+                .unwrap()
+                .public
+                .to_base64url(),
             host_name: "test".into(),
-            secret: "B".repeat(43),
+            secret: pigcode_protocol::pairing::generate_pairing_secret().to_string(),
             expires_at: chrono::Utc::now().timestamp_millis() + 180_000,
         };
         s.settings
@@ -650,5 +653,56 @@ mod tests {
         );
         assert_eq!(s.settings.remote_pair_name_input.text, "新主机");
         assert!(s.settings.remote_pairing_banner.is_none());
+    }
+
+    #[test]
+    fn desktop_invitation_preview_validates_transport_before_sending_and_hides_url_credentials() {
+        use crate::state_sync::parse_pair_link_preview;
+        use pigcode_protocol::pairing::{
+            DESKTOP_PAIR_TYPE, DesktopPairPayload, PAIRING_PAYLOAD_VERSION,
+        };
+        let mut payload = DesktopPairPayload {
+            kind: DESKTOP_PAIR_TYPE.into(),
+            version: PAIRING_PAYLOAD_VERSION,
+            host_name: "测试机器".into(),
+            host_key: pigcode_protocol::noise::StaticKeypair::generate()
+                .unwrap()
+                .public
+                .to_base64url(),
+            secret: pigcode_protocol::pairing::generate_pairing_secret().to_string(),
+            expires_at: chrono::Utc::now().timestamp_millis() + 180_000,
+            relay_url: Some("ws://127.0.0.1:18765/ws/v1/connect".into()),
+            relay_token: Some("test".into()),
+            lan_addresses: vec![],
+        };
+        let preview =
+            |p: &DesktopPairPayload| parse_pair_link_preview(&p.to_uri().unwrap()).unwrap();
+        if cfg!(debug_assertions) {
+            let info = preview(&payload).unwrap();
+            assert!(info.needs_loopback_opt_in && info.debug_relay);
+            assert_eq!(info.endpoint_summary, "127.0.0.1:18765");
+            let (mut s, mut rx) = live();
+            s.settings
+                .remote_pair_input
+                .replace_text(payload.to_uri().unwrap());
+            s.start_remote_host_pairing();
+            assert!(s.settings.remote_pairing_request.is_none());
+            assert!(rx.try_recv().is_err());
+        } else {
+            assert!(preview(&payload).is_err());
+        }
+        for url in [
+            "ws://relay.example.org",
+            "wss://secret:private@relay.example.org",
+            "wss://relay.example.org?token=private",
+        ] {
+            payload.relay_url = Some(url.into());
+            let error = preview(&payload).unwrap_err();
+            assert!(!error.contains("private"));
+        }
+        payload.relay_url = Some("wss://relay.example.org".into());
+        assert!(!preview(&payload).unwrap().needs_loopback_opt_in);
+        payload.relay_token = None;
+        assert!(preview(&payload).is_err());
     }
 }

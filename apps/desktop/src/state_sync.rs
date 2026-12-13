@@ -6929,9 +6929,9 @@ impl DesktopState {
                     ));
                     return;
                 }
-                if info.loopback_only && !self.settings.remote_pair_allow_loopback {
+                if info.needs_loopback_opt_in && !self.settings.remote_pair_allow_loopback {
                     self.settings.remote_pairing_banner = Some(RemotePairingBanner::Failed(
-                        "此链接仅指向本机回环地址，请开启下方 SSH 隧道选项或在远程主机使用局域网/中继地址重新生成".into(),
+                        "请确认本机回环地址的用途，或在远程主机重新生成访问链接".into(),
                     ));
                     return;
                 }
@@ -16529,7 +16529,8 @@ pub struct ParsedPairLink {
     pub endpoint_summary: String,
     pub has_lan: bool,
     pub has_relay: bool,
-    pub loopback_only: bool,
+    pub needs_loopback_opt_in: bool,
+    pub debug_relay: bool,
     pub expired: bool,
 }
 
@@ -16547,19 +16548,35 @@ pub fn parse_pair_link_preview(raw: &str) -> Option<Result<ParsedPairLink, Strin
             ));
         }
     };
+    // Validate the invitation before showing a destination or asking the
+    // user to connect. Never render credentials or raw transport errors.
+    if let Err(err) = payload.validate(None, cfg!(debug_assertions)) {
+        use pigcode_protocol::pairing::PairingError;
+        return Some(Err(match err {
+            PairingError::RelayUrl(_) => "中继地址无效，请使用 wss:// 地址重新生成访问链接",
+            PairingError::InvalidLanAddress(_) => "局域网地址无效，请在对端重新生成访问链接",
+            PairingError::NoTransportEndpoint => "此链接未提供局域网或中继地址",
+            PairingError::InvalidPayloadType { .. } => {
+                "请使用桌面端访问链接，手机配对码无法添加远程主机"
+            }
+            _ => "访问链接不完整或版本不兼容，请在对端重新生成",
+        }
+        .into()));
+    }
     let has_lan = !payload.lan_addresses.is_empty();
-    let relay_host = payload
-        .relay_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let relay_host = payload.relay_url.as_deref();
     let has_relay = relay_host.is_some();
-    let loopback_only = !has_relay
-        && has_lan
-        && payload
-            .lan_addresses
-            .iter()
-            .all(|addr| is_loopback_endpoint(addr));
+    // Only the debug transport accepts a plain loopback relay, and only
+    // after a separate opt-in. A public relay is still required to use TLS.
+    let debug_relay = relay_host
+        .is_some_and(|address| pigcode_protocol::normalize_relay_url(address, false).is_err());
+    let needs_loopback_opt_in = debug_relay
+        || (!has_relay
+            && has_lan
+            && payload
+                .lan_addresses
+                .iter()
+                .all(|addr| is_loopback_endpoint(addr)));
 
     let mut parts: Vec<String> = Vec::new();
     if let Some(first_lan) = payload.lan_addresses.first() {
@@ -16575,40 +16592,33 @@ pub fn parse_pair_link_preview(raw: &str) -> Option<Result<ParsedPairLink, Strin
     };
 
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let expired = payload.expires_at > 0 && payload.expires_at <= now_ms;
+    let expired = payload.expires_at <= now_ms;
 
     Some(Ok(ParsedPairLink {
         host_name: payload.host_name,
         endpoint_summary,
         has_lan,
         has_relay,
-        loopback_only,
+        needs_loopback_opt_in,
+        debug_relay,
         expired,
     }))
 }
 
 fn display_endpoint(raw: &str) -> String {
-    let stripped = raw
-        .trim()
-        .strip_prefix("wss://")
-        .or_else(|| raw.trim().strip_prefix("ws://"))
-        .or_else(|| raw.trim().strip_prefix("https://"))
-        .or_else(|| raw.trim().strip_prefix("http://"))
-        .unwrap_or(raw.trim());
-    stripped
-        .trim_end_matches("/ws")
-        .trim_end_matches('/')
-        .to_owned()
+    let Ok(url) = url::Url::parse(raw.trim()) else {
+        return "无效地址".to_owned();
+    };
+    url[url::Position::BeforeHost..url::Position::AfterPort].to_owned()
 }
 
 fn is_loopback_endpoint(raw: &str) -> bool {
-    let ep = display_endpoint(raw).to_ascii_lowercase();
-    let host = if let Some(rest) = ep.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        ep.split(':').next().unwrap_or("")
-    };
-    host == "localhost" || host == "::1" || host == "0.0.0.0" || host.starts_with("127.")
+    url::Url::parse(raw).is_ok_and(|url| match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        None => false,
+    })
 }
 
 /// Human-readable Chinese label for [`PermissionMode`].

@@ -2568,16 +2568,17 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
     );
 
     let parsed_ok = parsed.as_ref().and_then(|r| r.as_ref().ok());
-    let loopback_blocked =
-        parsed_ok.is_some_and(|p| p.loopback_only && !state.settings.remote_pair_allow_loopback);
-    let tunnel_override =
-        parsed_ok.is_some_and(|p| p.loopback_only && state.settings.remote_pair_allow_loopback);
+    let loopback_blocked = parsed_ok
+        .is_some_and(|p| p.needs_loopback_opt_in && !state.settings.remote_pair_allow_loopback);
+    let tunnel_override = parsed_ok
+        .is_some_and(|p| p.needs_loopback_opt_in && state.settings.remote_pair_allow_loopback);
     let can_submit = !busy
         && parsed_ok.is_some_and(|p| {
-            !p.expired && (!p.loopback_only || state.settings.remote_pair_allow_loopback)
+            !p.expired && (!p.needs_loopback_opt_in || state.settings.remote_pair_allow_loopback)
         });
 
     let header = row()
+        .key("add-host-header")
         .w_full()
         .gap(12.0)
         .items_start()
@@ -2633,6 +2634,7 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
         .build(&t.kit);
 
     let mut link_field = col()
+        .key("add-host-link-field")
         .w_full()
         .gap(6.0)
         .child(
@@ -2671,7 +2673,7 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
     match &parsed {
         Some(Ok(info)) => {
             let mut badges = row().gap(6.0).center_y();
-            if info.loopback_only {
+            if info.needs_loopback_opt_in {
                 badges = badges.child(
                     el().px(7.0)
                         .py(1.5)
@@ -2751,7 +2753,7 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
                 );
             }
 
-            if info.loopback_only {
+            if info.needs_loopback_opt_in {
                 let allow_now = state.settings.remote_pair_allow_loopback;
                 link_field = link_field
                     .child(
@@ -2777,7 +2779,11 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
                                     .color(if loopback_blocked { t.danger } else { t.warning }),
                             )
                             .child(
-                                text("127.0.0.1 / localhost 仅在本机有效；请在远程电脑使用局域网或中继地址生成链接，或开启下方 SSH 隧道选项。")
+                                text(if info.debug_relay {
+                                    "这是调试用的本机中继。请确认服务由你启动，跨网络连接请改用 wss:// 中继。"
+                                }else{
+                                    "此地址仅在本机有效。请使用可达的局域网或中继地址，或确认已建立 SSH 隧道。"
+                                })
                                     .font(t.ty_small)
                                     .color(t.text_secondary)
                                     .wrap(),
@@ -2795,12 +2801,12 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
                                     .grow(1.0)
                                     .gap(1.0)
                                     .child(
-                                        text("我通过 SSH 隧道访问此地址")
+                                        text(if info.debug_relay { "使用本机测试中继" } else { "我通过 SSH 隧道访问此地址" })
                                             .font(t.ty_caption)
                                             .color(t.text_primary),
                                     )
                                     .child(
-                                        text("使用期间请保持本地端口转发隧道处于连接状态")
+                                        text(if info.debug_relay { "仅调试版本支持，修改链接后需重新确认" } else { "使用期间请保持端口转发隧道连接" })
                                             .font(t.ty_small)
                                             .color(t.text_muted),
                                     ),
@@ -2808,7 +2814,7 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
                             .child(
                                 Switch::new(allow_now)
                                     .flat()
-                                    .label("允许通过 SSH 隧道连接本机回环地址")
+                                    .label(if info.debug_relay { "允许使用本机测试中继" } else { "允许通过 SSH 隧道连接本机回环地址" })
                                     .hide_label()
                                     .on_toggle(|s: &mut DesktopState| {
                                         if s.settings.remote_pairing_request.is_none() {
@@ -2833,6 +2839,7 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
         .unwrap_or_else(|| "例如：Linux 开发机".into());
 
     let name_field = col()
+        .key("add-host-name-field")
         .w_full()
         .gap(6.0)
         .child(
@@ -2866,24 +2873,26 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
         );
 
     let mut content = col()
+        .key("add-host-fields")
         .w_full()
         .padding(20.0)
         .gap(16.0)
         .child(header)
-        .child(hairline(t.hairline).w_full())
+        .child(hairline(t.hairline).key("add-host-top-divider").w_full())
         .child(link_field)
         .child(name_field);
 
     if let Some(banner) = &state.settings.remote_pairing_banner {
         let status_box = match banner {
             RemotePairingBanner::Connecting => el()
+                .key("add-host-connecting")
                 .w_full()
                 .px(12.0)
                 .py(10.0)
                 .radius(10.0)
                 .fill(t.field_bg)
                 .child(
-                    text("正在通过局域网 / 盲转中继建立 Noise IK 加密握手…")
+                    text("正在与主机建立加密连接…")
                         .font(t.ty_caption)
                         .color(t.text_secondary),
                 ),
@@ -2935,6 +2944,7 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
     }
 
     let headless_tip = row()
+        .key("add-host-cli-tip")
         .w_full()
         .gap(6.0)
         .center_y()
@@ -2963,7 +2973,7 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
         "等待确认"
     } else if busy {
         "连接中…"
-    } else if tunnel_override {
+    } else if tunnel_override && parsed_ok.is_some_and(|p| !p.debug_relay) {
         "通过隧道添加"
     } else {
         "添加主机"
@@ -2990,6 +3000,7 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
     }
 
     let footer = row()
+        .key("add-host-footer")
         .w_full()
         .pt(4.0)
         .gap(10.0)
@@ -3013,7 +3024,7 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
 
     content = content
         .child(headless_tip)
-        .child(hairline(t.hairline).w_full())
+        .child(hairline(t.hairline).key("add-host-bottom-divider").w_full())
         .child(footer);
 
     mount_settings_modal(

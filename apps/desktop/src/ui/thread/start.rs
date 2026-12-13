@@ -117,6 +117,7 @@ pub(super) fn shortcuts(state: &DesktopState, t: &PigcodeTheme) -> El {
         .items_center();
     for group in options.chunks(if compact { 2 } else { 4 }) {
         let mut line = row()
+            .key(format!("new-thread-shortcuts-{}", group[0].0))
             .w_full()
             .min_w(0.)
             .gap(8.)

@@ -6324,9 +6324,12 @@ mod tests {
             relay_url: None,
             relay_token: None,
             lan_addresses: vec!["ws://127.0.0.1:39871/ws".into()],
-            host_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            host_key: pigcode_protocol::noise::StaticKeypair::generate()
+                .unwrap()
+                .public
+                .to_base64url(),
             host_name: "gpu-box".into(),
-            secret: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into(),
+            secret: pigcode_protocol::pairing::generate_pairing_secret().to_string(),
             expires_at: future_exp,
         };
         let loopback_uri = loopback_payload.to_uri().expect("encode loopback uri");
