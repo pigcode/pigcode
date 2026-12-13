@@ -623,7 +623,9 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
       throw FormatException(sizeError);
     }
     final rpc = ref.read(connectionProvider.notifier).rpcClient;
-    if (rpc == null) {
+    final generation = _openGeneration;
+    final threadId = state.threadId;
+    if (rpc == null || threadId == null) {
       throw StateError('当前未连接到主机，无法上传图片。');
     }
     final result = await rpc.attachmentUpload(
@@ -631,9 +633,18 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
         dataBase64: base64Encode(bytes),
         fileName: fileName,
         mimeType: mimeType,
-        threadId: state.threadId,
+        threadId: threadId,
       ),
     );
+    if (_disposed ||
+        generation != _openGeneration ||
+        state.threadId != threadId ||
+        !identical(ref.read(connectionProvider.notifier).rpcClient, rpc)) {
+      throw const RpcClientException(
+        RpcClientErrorCode.cancelled,
+        '会话已切换，请重新上传。',
+      );
+    }
     seedAttachmentBytes(result.attachment.id, bytes);
     return result.attachment;
   }

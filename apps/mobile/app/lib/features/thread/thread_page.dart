@@ -14,6 +14,7 @@ import '../approval/approval_card.dart';
 import '../approval/question_card.dart';
 import '../terminal/terminal_page.dart';
 import 'attachment_widgets.dart';
+import 'composer_images.dart';
 import 'timeline_items.dart';
 
 /// Thread conversation view featuring `SelectionArea` native text selection,
@@ -47,15 +48,15 @@ class ThreadPage extends ConsumerStatefulWidget {
   ConsumerState<ThreadPage> createState() => _ThreadPageState();
 }
 
-class _ThreadPageState extends ConsumerState<ThreadPage> {
+class _ThreadPageState extends ConsumerState<ThreadPage>
+    with ComposerImages<ThreadPage> {
+  @override
+  ThreadId? get imageThreadId => widget.threadId;
+
   late final TextEditingController _composerController;
   late final FocusNode _composerFocusNode;
   late final ScrollController _scrollController;
   late final ThreadNotifier _threadNotifier;
-  final List<StagedImageAttachment> _stagedAttachments =
-      <StagedImageAttachment>[];
-  String? _attachmentError;
-  int _nextAttachmentSeq = 0;
   bool _composerFocused = false;
   ThreadSummary? _summaryBeforeRestore;
 
@@ -94,130 +95,22 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
     super.dispose();
   }
 
-  Future<void> _pickAttachments() async {
-    final remaining = mobileMaxComposerAttachments - _stagedAttachments.length;
-    if (remaining <= 0) {
-      setState(() {
-        _attachmentError = '单条消息最多附加 $mobileMaxComposerAttachments 张图片。';
-      });
-      return;
-    }
-    final source = await showImageSourceSheet(context);
-    if (source == null || !mounted) {
-      return;
-    }
-    final picker = ref.read(imageAttachmentPickerProvider);
-    List<PickedImageAttachment> picked;
-    try {
-      picked = await picker.pickImages(source: source, maxRemaining: remaining);
-    } catch (err) {
-      if (mounted) {
-        setState(() {
-          _attachmentError = '选择图片失败：${describeError(err)}';
-        });
-      }
-      return;
-    }
-    if (!mounted || picked.isEmpty) {
-      return;
-    }
-
-    setState(() {
-      _attachmentError = null;
-    });
-
-    for (final item in picked.take(remaining)) {
-      final sizeError = validateMobileImageSize(item.bytes.length);
-      if (sizeError != null) {
-        setState(() {
-          _attachmentError = sizeError;
-        });
-        continue;
-      }
-      final localId = 'att-${++_nextAttachmentSeq}';
-      setState(() {
-        _stagedAttachments.add(
-          StagedImageAttachment(
-            localId: localId,
-            fileName: item.fileName,
-            previewBytes: item.bytes,
-            isUploading: true,
-          ),
-        );
-      });
-      unawaited(_uploadStagedAttachment(localId, item));
-    }
-  }
-
-  Future<void> _uploadStagedAttachment(
-    String localId,
-    PickedImageAttachment item,
-  ) async {
-    try {
-      final uploaded = await _threadNotifier.uploadAttachment(
-        bytes: item.bytes,
-        fileName: item.fileName,
-        mimeType: item.mimeType,
-      );
-      if (!mounted) {
-        return;
-      }
-      final idx = _stagedAttachments.indexWhere((e) => e.localId == localId);
-      if (idx == -1) {
-        return;
-      }
-      setState(() {
-        _stagedAttachments[idx] = _stagedAttachments[idx].copyWith(
-          attachment: uploaded,
-          isUploading: false,
-          clearError: true,
-        );
-      });
-    } catch (err) {
-      if (!mounted) {
-        return;
-      }
-      final idx = _stagedAttachments.indexWhere((e) => e.localId == localId);
-      final msg = describeError(err);
-      setState(() {
-        _attachmentError = msg;
-        if (idx != -1) {
-          _stagedAttachments[idx] = _stagedAttachments[idx].copyWith(
-            isUploading: false,
-            errorMessage: msg,
-          );
-        }
-      });
-    }
-  }
-
-  void _removeStagedAttachment(String localId) {
-    setState(() {
-      _stagedAttachments.removeWhere((item) => item.localId == localId);
-      if (_stagedAttachments.every((item) => item.errorMessage == null)) {
-        _attachmentError = null;
-      }
-    });
-  }
-
   Future<void> _send() async {
     final text = _composerController.text.trim();
-    final hasUploading = _stagedAttachments.any((item) => item.isUploading);
-    final uploadedIds = _stagedAttachments
-        .where((item) => item.attachment != null)
-        .map((item) => item.attachment!.id)
-        .toList(growable: false);
-    if (hasUploading || (text.isEmpty && uploadedIds.isEmpty)) {
-      return;
-    }
+    final uploadedIds = readyImageIds;
+    if (uploadedIds == null || (text.isEmpty && uploadedIds.isEmpty)) return;
+    final session = ref.read(connectionProvider).rpcSessionId;
     final result = await _threadNotifier.sendMessage(
       text,
       attachmentIds: uploadedIds,
     );
-    if (result != null && mounted) {
+    if (result != null &&
+        mounted &&
+        targetReady &&
+        session == ref.read(connectionProvider).rpcSessionId) {
       _composerController.clear();
-      _stagedAttachments.clear();
-      _attachmentError = null;
+      stagedImages.clear();
+      imageError = null;
       setState(() {});
     }
   }
@@ -229,6 +122,7 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
     final threadState = ref.watch(threadProvider);
     final sidebarState = ref.watch(sidebarProvider);
     final connection = ref.watch(connectionProvider);
+    watchImageConnection();
     final approvalState = ref.watch(approvalProvider);
     final shouldWatchBots =
         widget.initialBotTask != null || ref.exists(botsProvider);
@@ -261,6 +155,7 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
         !identical(summary, _summaryBeforeRestore);
     final isArchived = isBotTaskArchived || isSummaryArchived;
     final canCompose =
+        connection.activeHostId == composerHost &&
         threadState.threadId == widget.threadId &&
         threadState.isSubscribed &&
         (summary != null || botTask != null) &&
@@ -887,18 +782,16 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
   }) {
     final c = PigcodeColors.of(context);
     final hasText = _composerController.text.trim().isNotEmpty;
-    final hasUploading = _stagedAttachments.any((item) => item.isUploading);
-    final hasReadyAttachments = _stagedAttachments.any(
-      (item) => item.attachment != null,
-    );
+    final imageIds = readyImageIds;
+    final hasReadyAttachments = imageIds?.isNotEmpty == true;
     final canAttach =
         isConnected &&
         !threadState.isSending &&
-        _stagedAttachments.length < mobileMaxComposerAttachments;
+        stagedImages.length < mobileMaxComposerAttachments;
     final canSend =
         isConnected &&
         !threadState.isSending &&
-        !hasUploading &&
+        imageIds != null &&
         (hasText || hasReadyAttachments);
     final showStop = threadState.isRunActive;
     final showSend = !showStop || hasText || hasReadyAttachments;
@@ -909,16 +802,17 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          if (_attachmentError != null)
+          if (imageError != null)
             _InlineAlertStrip(
-              message: _attachmentError!,
+              message: imageError!,
               isError: true,
-              onClose: () => setState(() => _attachmentError = null),
+              onClose: () => setState(() => imageError = null),
             ),
-          if (_stagedAttachments.isNotEmpty)
+          if (stagedImages.isNotEmpty)
             StagedAttachmentStrip(
-              attachments: _stagedAttachments,
-              onRemove: _removeStagedAttachment,
+              attachments: stagedImages,
+              onRemove: threadState.isSending ? null : removeImage,
+              onRetry: targetReady ? retryImage : null,
             ),
           Container(
             constraints: inputLimits,
@@ -950,7 +844,7 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
                       loading: false,
                       icon: Icons.add_photo_alternate_outlined,
                       iconSize: 20,
-                      onTap: () => unawaited(_pickAttachments()),
+                      onTap: () => unawaited(pickImages()),
                     ),
                   ),
                   const SizedBox(width: 4),

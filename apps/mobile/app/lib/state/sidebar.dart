@@ -661,7 +661,9 @@ final class SidebarNotifier extends Notifier<SidebarState> {
     List<AttachmentId> attachmentIds = const <AttachmentId>[],
   }) async {
     final trimmed = text.trim();
-    if (trimmed.isEmpty && attachmentIds.isEmpty) {
+    if (_disposed ||
+        state.isCreatingThread ||
+        (trimmed.isEmpty && attachmentIds.isEmpty)) {
       return null;
     }
     final rpc = ref.read(connectionProvider.notifier).rpcClient;
@@ -671,9 +673,11 @@ final class SidebarNotifier extends Notifier<SidebarState> {
       return null;
     }
 
-    if (!_disposed) {
-      state = state.copyWith(isCreatingThread: true, clearErrorMessage: true);
-    }
+    bool current() =>
+        !_disposed &&
+        state.hostId == requestHostId &&
+        identical(ref.read(connectionProvider.notifier).rpcClient, rpc);
+    state = state.copyWith(isCreatingThread: true, clearErrorMessage: true);
     try {
       final commandId = ref.read(uuidGeneratorProvider)();
       final result = await rpc.threadCreate(
@@ -689,15 +693,14 @@ final class SidebarNotifier extends Notifier<SidebarState> {
           text: trimmed,
         ),
       );
-      if (_disposed || state.hostId != requestHostId) {
-        return result;
-      }
+      if (!current()) return null;
       _upsertThread(result.thread);
       state = state.copyWith(isCreatingThread: false);
       return result;
     } catch (err) {
+      if (!current()) return null;
       await _handleRpcFailure(err, requestHostId: requestHostId);
-      if (!_disposed && state.hostId == requestHostId) {
+      if (current()) {
         state = state.copyWith(
           isCreatingThread: false,
           errorMessage: describeError(err),

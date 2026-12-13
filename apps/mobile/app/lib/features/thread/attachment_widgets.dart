@@ -137,11 +137,13 @@ class StagedAttachmentStrip extends StatelessWidget {
     super.key,
     required this.attachments,
     required this.onRemove,
+    required this.onRetry,
     this.padding = const EdgeInsets.fromLTRB(14, 6, 14, 2),
   });
 
   final List<StagedImageAttachment> attachments;
-  final void Function(String localId) onRemove;
+  final void Function(String localId)? onRemove;
+  final void Function(String localId)? onRetry;
   final EdgeInsetsGeometry padding;
 
   @override
@@ -160,95 +162,119 @@ class StagedAttachmentStrip extends StatelessWidget {
         separatorBuilder: (_, _) => const SizedBox(width: 8),
         itemBuilder: (context, index) {
           final item = attachments[index];
-          return Stack(
-            clipBehavior: Clip.none,
-            children: <Widget>[
-              Container(
-                key: ValueKey<String>('staged-attachment-${item.localId}'),
-                width: 60,
-                height: 60,
-                decoration: BoxDecoration(
-                  color: c.field,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: item.errorMessage != null
-                        ? c.dangerBorder
-                        : c.hairline,
-                    width: 0.5,
-                  ),
-                ),
-                clipBehavior: Clip.antiAlias,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: <Widget>[
-                    Image.memory(
-                      item.previewBytes,
-                      fit: BoxFit.cover,
-                      errorBuilder: (_, _, _) => Center(
-                        child: Icon(
-                          Icons.image_outlined,
-                          size: 22,
-                          color: c.textMuted,
-                        ),
+          return SizedBox(
+            width: 70,
+            child: Stack(
+              children: <Widget>[
+                Align(
+                  alignment: Alignment.bottomLeft,
+                  child: Container(
+                    key: ValueKey<String>('staged-attachment-${item.localId}'),
+                    width: 60,
+                    height: 60,
+                    decoration: BoxDecoration(
+                      color: c.field,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: item.errorMessage != null
+                            ? c.dangerBorder
+                            : c.hairline,
+                        width: 0.5,
                       ),
                     ),
-                    if (item.isUploading)
-                      ColoredBox(
-                        color: Colors.black.withValues(alpha: 0.42),
-                        child: const Center(
-                          child: SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Colors.white,
+                    clipBehavior: Clip.antiAlias,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: <Widget>[
+                        Image.memory(
+                          item.previewBytes,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, _, _) => Center(
+                            child: Icon(
+                              Icons.image_outlined,
+                              size: 22,
+                              color: c.textMuted,
                             ),
                           ),
                         ),
-                      )
-                    else if (item.errorMessage != null)
-                      ColoredBox(
-                        color: Colors.black.withValues(alpha: 0.5),
-                        child: Center(
-                          child: Icon(
-                            Icons.error_outline_rounded,
-                            size: 20,
-                            color: c.danger,
+                        if (item.isUploading)
+                          ColoredBox(
+                            color: Colors.black.withValues(alpha: 0.42),
+                            child: const Center(
+                              child: SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ),
+                          )
+                        else if (item.errorMessage != null)
+                          Semantics(
+                            label: '重试上传 ${item.fileName}',
+                            button: true,
+                            child: GestureDetector(
+                              key: ValueKey<String>(
+                                'staged-attachment-retry-${item.localId}',
+                              ),
+                              onTap: onRetry == null
+                                  ? null
+                                  : () => onRetry!(item.localId),
+                              child: const ColoredBox(
+                                color: Colors.black54,
+                                child: Center(
+                                  child: Icon(
+                                    Icons.refresh_rounded,
+                                    size: 24,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ),
+                            ),
                           ),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-              Positioned(
-                top: -5,
-                right: -5,
-                child: Semantics(
-                  button: true,
-                  label: '移除图片 ${item.fileName}',
-                  child: GestureDetector(
-                    key: ValueKey<String>(
-                      'staged-attachment-remove-${item.localId}',
-                    ),
-                    onTap: () => onRemove(item.localId),
-                    child: Container(
-                      width: 20,
-                      height: 20,
-                      decoration: BoxDecoration(
-                        color: c.primaryBg,
-                        shape: BoxShape.circle,
-                        border: Border.all(color: c.canvas, width: 1.5),
-                      ),
-                      child: Icon(
-                        Icons.close_rounded,
-                        size: 12,
-                        color: c.primaryFg,
-                      ),
+                      ],
                     ),
                   ),
                 ),
-              ),
-            ],
+                if (onRemove != null)
+                  Positioned(
+                    top: 0,
+                    right: 0,
+                    child: Semantics(
+                      button: true,
+                      label: '移除图片 ${item.fileName}',
+                      child: GestureDetector(
+                        key: ValueKey<String>(
+                          'staged-attachment-remove-${item.localId}',
+                        ),
+                        onTap: () => onRemove!(item.localId),
+                        behavior: HitTestBehavior.opaque,
+                        child: SizedBox.square(
+                          dimension: 30,
+                          child: Center(
+                            child: Container(
+                              width: 20,
+                              height: 20,
+                              decoration: BoxDecoration(
+                                color: c.primaryBg,
+                                shape: BoxShape.circle,
+                                border: Border.all(color: c.canvas, width: 1.5),
+                              ),
+                              child: Icon(
+                                Icons.close_rounded,
+                                size: 12,
+                                color: c.primaryFg,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
           );
         },
       ),

@@ -10,6 +10,7 @@ import '../../core/formatters.dart';
 import '../../core/image_attachment_picker.dart';
 import '../../state/providers.dart';
 import '../thread/attachment_widgets.dart';
+import '../thread/composer_images.dart';
 
 /// Flat hairline modal bottom sheet to create a new Thread (`thread.create`)
 /// with Project, Agent instance, Model, PermissionMode, PlanMode, and prompt.
@@ -22,14 +23,17 @@ class NewThreadSheet extends ConsumerStatefulWidget {
   ConsumerState<NewThreadSheet> createState() => _NewThreadSheetState();
 }
 
-class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
+class _NewThreadSheetState extends ConsumerState<NewThreadSheet>
+    with ComposerImages<NewThreadSheet> {
+  @override
+  ThreadId? get imageThreadId => null;
+
   final TextEditingController _promptController = TextEditingController();
   ProjectId? _selectedProjectId;
   String? _selectedInstanceId;
   String? _selectedModelId;
   String? _selectedEffort;
   ThreadDraftOptionsResult? _projectDraftOptions;
-  late final HostId? _openingHost;
   HostId? _draftHostId;
   int? _draftSession;
   int? _appliedRevision;
@@ -38,17 +42,12 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
   bool _pickedInstance = false;
   bool _needsNewSelection = false;
   final Map<String, String?> _modelEffortPrefs = <String, String?>{};
-  final List<StagedImageAttachment> _stagedAttachments =
-      <StagedImageAttachment>[];
-  String? _attachmentError;
-  int _nextAttachmentSeq = 0;
   PermissionMode _permissionMode = PermissionMode.fullAccess;
   bool _planMode = false;
 
   @override
   void initState() {
     super.initState();
-    _openingHost = ref.read(connectionProvider).activeHostId;
     final sidebar = ref.read(sidebarProvider);
     final projects = sidebar.activeProjects;
     _selectedProjectId =
@@ -62,7 +61,7 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
     if (!mounted) return;
     final request = ++_draftRequest;
     final connection = ref.read(connectionProvider);
-    if (connection.activeHostId != _openingHost || !connection.isReady) {
+    if (connection.activeHostId != composerHost || !connection.isReady) {
       setState(() => _loadingOptions = false);
       return;
     }
@@ -76,7 +75,7 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
       return;
     }
     final current = ref.read(connectionProvider);
-    if (current.activeHostId != _openingHost ||
+    if (current.activeHostId != composerHost ||
         current.rpcSessionId != connection.rpcSessionId) {
       return;
     }
@@ -90,8 +89,7 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
       // unavailable until a later, successful response for this project.
       if (loaded == null) return;
       final hasContent =
-          _promptController.text.trim().isNotEmpty ||
-          _stagedAttachments.isNotEmpty;
+          _promptController.text.trim().isNotEmpty || stagedImages.isNotEmpty;
       final keepAccount =
           _selectedInstanceId != null && (_pickedInstance || hasContent);
       final unavailable = _currentInstance(loaded) == null;
@@ -109,9 +107,9 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
   ThreadDraftOptionsResult? _draftOptionsFor(SidebarState sidebar) {
     final connection = ref.read(connectionProvider);
     if (!connection.isReady ||
-        _openingHost != connection.activeHostId ||
-        sidebar.hostId != _openingHost ||
-        _draftHostId != _openingHost ||
+        composerHost != connection.activeHostId ||
+        sidebar.hostId != composerHost ||
+        _draftHostId != composerHost ||
         _draftSession != connection.rpcSessionId ||
         _appliedRevision != sidebar.agentRevision) {
       return null;
@@ -298,132 +296,19 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
     return null;
   }
 
-  Future<void> _pickAttachments() async {
-    final remaining = mobileMaxComposerAttachments - _stagedAttachments.length;
-    if (remaining <= 0) {
-      setState(() {
-        _attachmentError = '单条消息最多附加 $mobileMaxComposerAttachments 张图片。';
-      });
-      return;
-    }
-    final source = await showImageSourceSheet(context);
-    if (source == null || !mounted) {
-      return;
-    }
-    final picker = ref.read(imageAttachmentPickerProvider);
-    List<PickedImageAttachment> picked;
-    try {
-      picked = await picker.pickImages(source: source, maxRemaining: remaining);
-    } catch (err) {
-      if (mounted) {
-        setState(() {
-          _attachmentError = '选择图片失败：${describeError(err)}';
-        });
-      }
-      return;
-    }
-    if (!mounted || picked.isEmpty) {
-      return;
-    }
-
-    setState(() {
-      _attachmentError = null;
-    });
-
-    for (final item in picked.take(remaining)) {
-      final sizeError = validateMobileImageSize(item.bytes.length);
-      if (sizeError != null) {
-        setState(() {
-          _attachmentError = sizeError;
-        });
-        continue;
-      }
-      final localId = 'new-att-${++_nextAttachmentSeq}';
-      setState(() {
-        _stagedAttachments.add(
-          StagedImageAttachment(
-            localId: localId,
-            fileName: item.fileName,
-            previewBytes: item.bytes,
-            isUploading: true,
-          ),
-        );
-      });
-      unawaited(_uploadStagedAttachment(localId, item));
-    }
-  }
-
-  Future<void> _uploadStagedAttachment(
-    String localId,
-    PickedImageAttachment item,
-  ) async {
-    try {
-      final uploaded = await ref
-          .read(sidebarProvider.notifier)
-          .uploadAttachment(
-            bytes: item.bytes,
-            fileName: item.fileName,
-            mimeType: item.mimeType,
-          );
-      if (!mounted) {
-        return;
-      }
-      ref
-          .read(threadProvider.notifier)
-          .seedAttachmentBytes(uploaded.id, item.bytes);
-      final idx = _stagedAttachments.indexWhere((e) => e.localId == localId);
-      if (idx == -1) {
-        return;
-      }
-      setState(() {
-        _stagedAttachments[idx] = _stagedAttachments[idx].copyWith(
-          attachment: uploaded,
-          isUploading: false,
-          clearError: true,
-        );
-      });
-    } catch (err) {
-      if (!mounted) {
-        return;
-      }
-      final idx = _stagedAttachments.indexWhere((e) => e.localId == localId);
-      final msg = describeError(err);
-      setState(() {
-        _attachmentError = msg;
-        if (idx != -1) {
-          _stagedAttachments[idx] = _stagedAttachments[idx].copyWith(
-            isUploading: false,
-            errorMessage: msg,
-          );
-        }
-      });
-    }
-  }
-
-  void _removeStagedAttachment(String localId) {
-    setState(() {
-      _stagedAttachments.removeWhere((item) => item.localId == localId);
-      if (_stagedAttachments.every((item) => item.errorMessage == null)) {
-        _attachmentError = null;
-      }
-    });
-  }
-
   Future<void> _submit() async {
     final projectId = _selectedProjectId;
     final instanceId = _selectedInstanceId;
     final text = _promptController.text.trim();
-    final hasUploading = _stagedAttachments.any((item) => item.isUploading);
-    final uploadedIds = _stagedAttachments
-        .where((item) => item.attachment != null)
-        .map((item) => item.attachment!.id)
-        .toList(growable: false);
+    final uploadedIds = readyImageIds;
     if (projectId == null ||
         instanceId == null ||
-        hasUploading ||
-        (text.isEmpty && uploadedIds.isEmpty)) {
+        uploadedIds == null ||
+        (text.isEmpty && uploadedIds.isEmpty) ||
+        ref.read(sidebarProvider).isCreatingThread) {
       return;
     }
+    final session = ref.read(connectionProvider).rpcSessionId;
     final sidebar = ref.read(sidebarProvider);
     final currentInstance = _currentInstance(_draftOptionsFor(sidebar));
     if (currentInstance == null ||
@@ -443,7 +328,12 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
           text: text,
           attachmentIds: uploadedIds,
         );
-    if (result != null && mounted) {
+    if (result != null &&
+        mounted &&
+        targetReady &&
+        session == ref.read(connectionProvider).rpcSessionId &&
+        result.thread.hostId == composerHost &&
+        ModalRoute.of(context)?.isCurrent == true) {
       Navigator.of(context).pop<ThreadCreateResult>(result);
     }
   }
@@ -451,6 +341,7 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
   @override
   Widget build(BuildContext context) {
     final c = PigcodeColors.of(context);
+    watchImageConnection();
     ref.listen(sidebarProvider.select((s) => s.agentRevision), (before, after) {
       unawaited(Future<void>.microtask(_loadProjectDraftOptions));
     });
@@ -463,7 +354,12 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
       },
     );
     final sidebar = ref.watch(sidebarProvider);
-    final projects = sidebar.activeProjects;
+    final sameHost =
+        ref.watch(connectionProvider.select((s) => s.activeHostId)) ==
+        composerHost;
+    final projects = sameHost
+        ? sidebar.activeProjects
+        : const <ProjectSummary>[];
     final options = _draftOptionsFor(sidebar);
     final instances =
         options?.instances.where(_isSelectable).toList() ??
@@ -483,14 +379,12 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
             PermissionMode.approvalRequired,
           ];
 
-    final hasUploading = _stagedAttachments.any((item) => item.isUploading);
-    final hasReadyAttachments = _stagedAttachments.any(
-      (item) => item.attachment != null,
-    );
+    final imageIds = readyImageIds;
+    final hasReadyAttachments = imageIds?.isNotEmpty == true;
     final canSubmit =
         !sidebar.isCreatingThread &&
-        !hasUploading &&
-        _selectedProjectId != null &&
+        imageIds != null &&
+        projects.any((p) => p.id == _selectedProjectId) &&
         currentInstance != null &&
         (_promptController.text.trim().isNotEmpty || hasReadyAttachments);
 
@@ -605,7 +499,9 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
                             children: [
                               Expanded(
                                 child: Text(
-                                  _loadingOptions
+                                  !sameHost
+                                      ? '主机已切换。请返回原主机继续这份草稿。'
+                                      : _loadingOptions
                                       ? '正在读取项目可用的 Agent…'
                                       : options == null
                                       ? '未能读取此项目的 Agent'
@@ -616,7 +512,7 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
                                   ),
                                 ),
                               ),
-                              if (!_loadingOptions)
+                              if (!_loadingOptions && sameHost)
                                 TextButton(
                                   onPressed: _loadProjectDraftOptions,
                                   child: const Text('刷新'),
@@ -803,38 +699,43 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
                               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                             ),
                             onPressed:
-                                _stagedAttachments.length >=
-                                    mobileMaxComposerAttachments
+                                !targetReady ||
+                                    sidebar.isCreatingThread ||
+                                    stagedImages.length >=
+                                        mobileMaxComposerAttachments
                                 ? null
-                                : () => unawaited(_pickAttachments()),
+                                : () => unawaited(pickImages()),
                             icon: const Icon(
                               Icons.add_photo_alternate_outlined,
                               size: 16,
                             ),
                             label: Text(
-                              _stagedAttachments.isEmpty
+                              stagedImages.isEmpty
                                   ? '添加图片'
-                                  : '图片（${_stagedAttachments.length}/$mobileMaxComposerAttachments）',
+                                  : '图片（${stagedImages.length}/$mobileMaxComposerAttachments）',
                               style: const TextStyle(fontSize: 12.5),
                             ),
                           ),
                         ],
                       ),
-                      if (_attachmentError != null) ...<Widget>[
+                      if (imageError != null) ...<Widget>[
                         const SizedBox(height: 6),
                         Text(
-                          _attachmentError!,
+                          imageError!,
                           key: const ValueKey<String>(
                             'new-thread-attachment-error',
                           ),
                           style: TextStyle(fontSize: 12, color: c.danger),
                         ),
                       ],
-                      if (_stagedAttachments.isNotEmpty) ...<Widget>[
+                      if (stagedImages.isNotEmpty) ...<Widget>[
                         const SizedBox(height: 6),
                         StagedAttachmentStrip(
-                          attachments: _stagedAttachments,
-                          onRemove: _removeStagedAttachment,
+                          attachments: stagedImages,
+                          onRemove: sidebar.isCreatingThread
+                              ? null
+                              : removeImage,
+                          onRetry: targetReady ? retryImage : null,
                           padding: const EdgeInsets.symmetric(vertical: 4),
                         ),
                       ],
@@ -842,6 +743,7 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
                       TextField(
                         key: const ValueKey<String>('new-thread-prompt-input'),
                         controller: _promptController,
+                        readOnly: sidebar.isCreatingThread,
                         minLines: 2,
                         maxLines: 5,
                         onChanged: (_) => setState(() {}),

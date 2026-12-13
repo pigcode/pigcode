@@ -29,6 +29,8 @@ final class StagedImageAttachment {
     required this.fileName,
     required this.previewBytes,
     this.attachment,
+    this.mimeType,
+    this.sessionId,
     this.isUploading = false,
     this.errorMessage,
   });
@@ -37,6 +39,8 @@ final class StagedImageAttachment {
   final String fileName;
   final Uint8List previewBytes;
   final ImageAttachmentRef? attachment;
+  final String? mimeType;
+  final int? sessionId;
   final bool isUploading;
   final String? errorMessage;
 
@@ -50,6 +54,8 @@ final class StagedImageAttachment {
   }) {
     return StagedImageAttachment(
       localId: localId,
+      mimeType: mimeType,
+      sessionId: sessionId,
       fileName: fileName,
       previewBytes: previewBytes,
       attachment: attachment ?? this.attachment,
