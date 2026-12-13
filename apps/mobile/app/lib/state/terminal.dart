@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
@@ -126,9 +125,8 @@ final class TerminalNotifier extends Notifier<RemoteTerminalState> {
   StreamSubscription<HostNotification>? _eventsSub;
   PigcodeRpcClient? _boundRpc;
   Object? _activeOwner;
-  int _boundSessionId = 0;
   int _openGeneration = 0;
-  bool _openingInFlight = false;
+  Future<void>? _pendingPaste;
   final List<TerminalOutputNotification> _earlyOutputBuffer =
       <TerminalOutputNotification>[];
   final List<TerminalExitNotification> _earlyExitBuffer =
@@ -162,20 +160,17 @@ final class TerminalNotifier extends Notifier<RemoteTerminalState> {
         return;
       }
       if (previous?.activeHostId != next.activeHostId) {
-        _openGeneration += 1;
         unawaited(_closeRemoteBestEffort(state.sessionId, _boundRpc));
-        unawaited(_detachEvents());
-        _earlyOutputBuffer.clear();
-        _earlyExitBuffer.clear();
+        _releaseSession();
+        _activeOwner = null;
+        clearScreen();
         state = const RemoteTerminalState();
         return;
       }
-      if (!next.isReady &&
+      if ((!next.isReady || previous?.rpcSessionId != next.rpcSessionId) &&
           (state.status == RemoteTerminalStatus.running ||
               state.status == RemoteTerminalStatus.opening)) {
-        _openGeneration += 1;
-        _openingInFlight = false;
-        unawaited(_detachEvents());
+        _releaseSession();
         _terminal.write('\r\n[主机连接已断开]\r\n');
         state = state.copyWith(
           status: RemoteTerminalStatus.disconnected,
@@ -189,35 +184,22 @@ final class TerminalNotifier extends Notifier<RemoteTerminalState> {
     ref.onDispose(() {
       _disposed = true;
       unawaited(_closeRemoteBestEffort(state.sessionId, _boundRpc));
-      unawaited(_detachEvents());
+      _releaseSession();
     });
 
     return const RemoteTerminalState();
   }
 
-  void _ensureEventSubscription(PigcodeRpcClient rpc, int rpcSessionId) {
-    if (identical(_boundRpc, rpc) && _boundSessionId == rpcSessionId) {
-      return;
-    }
-    _boundRpc = rpc;
-    _boundSessionId = rpcSessionId;
-    unawaited(_eventsSub?.cancel());
-    _eventsSub = rpc.events.listen((notification) {
-      if (_disposed || _boundSessionId != rpcSessionId) {
-        return;
-      }
-      _handleNotification(notification);
-    });
-  }
-
-  Future<void> _detachEvents() async {
-    _boundSessionId = 0;
+  // Retire the subscription before awaiting any RPC. A late close or open
+  // must never touch the next page's subscription or early notifications.
+  void _releaseSession() {
+    _openGeneration += 1;
     _boundRpc = null;
-    final sub = _eventsSub;
+    _pendingPaste = null;
+    unawaited(_eventsSub?.cancel());
     _eventsSub = null;
-    if (sub != null) {
-      await sub.cancel();
-    }
+    _earlyOutputBuffer.clear();
+    _earlyExitBuffer.clear();
   }
 
   Future<void> _closeRemoteBestEffort(
@@ -254,10 +236,16 @@ final class TerminalNotifier extends Notifier<RemoteTerminalState> {
     int? rows,
     Object? owner,
   }) async {
+    if (_disposed) return;
+    final previousSessionId = state.sessionId;
+    final previousRpc = _boundRpc;
+    _releaseSession();
+    final generation = _openGeneration;
     _activeOwner = owner;
     final connection = ref.read(connectionProvider);
     final rpc = ref.read(connectionProvider.notifier).rpcClient;
-    if (!connection.isReady || rpc == null) {
+    if (!connection.isReady || rpc == null || rpc.isClosed) {
+      unawaited(_closeRemoteBestEffort(previousSessionId, previousRpc));
       state = state.copyWith(
         status: RemoteTerminalStatus.disconnected,
         projectId: projectId,
@@ -269,22 +257,12 @@ final class TerminalNotifier extends Notifier<RemoteTerminalState> {
       return;
     }
 
-    final previousSessionId = state.sessionId;
-    if (previousSessionId != null) {
-      await _closeRemoteBestEffort(previousSessionId, _boundRpc ?? rpc);
-    }
-
     final clamped = clampDimensions(
       cols ?? (_terminal.viewWidth > 0 ? _terminal.viewWidth : state.cols),
       rows ?? (_terminal.viewHeight > 0 ? _terminal.viewHeight : state.rows),
     );
 
-    final generation = ++_openGeneration;
-    _earlyOutputBuffer.clear();
-    _earlyExitBuffer.clear();
-    _openingInFlight = true;
     clearScreen();
-    _ensureEventSubscription(rpc, connection.rpcSessionId);
 
     state = RemoteTerminalState(
       status: RemoteTerminalStatus.opening,
@@ -294,20 +272,31 @@ final class TerminalNotifier extends Notifier<RemoteTerminalState> {
       rows: clamped.rows,
     );
 
+    if (previousSessionId != null) {
+      await _closeRemoteBestEffort(previousSessionId, previousRpc);
+    }
+    if (_disposed || generation != _openGeneration) return;
+    _boundRpc = rpc;
+    _eventsSub = rpc.events.listen((notification) {
+      if (!_disposed && generation == _openGeneration) {
+        _handleNotification(notification);
+      }
+    });
     try {
       final result = await rpc.terminalOpen(
         TerminalOpenParams(
           projectId: projectId,
           worktreeId: worktreeId,
-          cols: clamped.cols,
-          rows: clamped.rows,
+          cols: state.cols,
+          rows: state.rows,
         ),
       );
       if (_disposed || generation != _openGeneration) {
         unawaited(_closeRemoteBestEffort(result.sessionId, rpc));
         return;
       }
-      _openingInFlight = false;
+      final latestCols = state.cols;
+      final latestRows = state.rows;
       state = state.copyWith(
         status: RemoteTerminalStatus.running,
         sessionId: result.sessionId,
@@ -340,13 +329,14 @@ final class TerminalNotifier extends Notifier<RemoteTerminalState> {
           _applyExit(exit);
         }
       }
+      if (generation == _openGeneration && state.isActive) {
+        await resize(cols: latestCols, rows: latestRows);
+      }
     } catch (err) {
-      _openingInFlight = false;
-      _earlyOutputBuffer.clear();
-      _earlyExitBuffer.clear();
       if (_disposed || generation != _openGeneration) {
         return;
       }
+      _releaseSession();
       state = state.copyWith(
         status: RemoteTerminalStatus.error,
         clearSessionId: true,
@@ -386,11 +376,12 @@ final class TerminalNotifier extends Notifier<RemoteTerminalState> {
   /// Sends a raw control or text sequence directly via `terminal.write` without
   /// re-applying sticky `CTRL` (also disarms `CTRL` if armed).
   Future<void> writeRaw(String data) async {
+    if (_disposed) return;
     if (state.ctrlArmed) {
       state = state.copyWith(ctrlArmed: false);
     }
     final sessionId = state.sessionId;
-    final rpc = _boundRpc ?? ref.read(connectionProvider.notifier).rpcClient;
+    final rpc = _boundRpc;
     if (data.isEmpty ||
         sessionId == null ||
         rpc == null ||
@@ -398,16 +389,32 @@ final class TerminalNotifier extends Notifier<RemoteTerminalState> {
       return;
     }
 
-    for (final chunk in _chunkUtf8(data, maxWriteChunkBytes)) {
-      try {
+    final generation = _openGeneration;
+    // Short key presses can use the ordered transport directly. Only queue
+    // behind a multi-part paste, so typing never lands between its chunks.
+    final previous = _pendingPaste;
+    final barrier = previous != null || data.length > maxWriteChunkBytes ~/ 3
+        ? Completer<void>()
+        : null;
+    if (barrier != null) _pendingPaste = barrier.future;
+    try {
+      if (previous != null) await previous;
+      for (final chunk in _chunkUtf8(data, maxWriteChunkBytes)) {
+        if (_disposed || generation != _openGeneration || !state.isActive) {
+          return;
+        }
         await rpc.terminalWrite(
           TerminalWriteParams(sessionId: sessionId, data: chunk),
         );
-      } catch (err) {
-        if (!_disposed && state.sessionId == sessionId) {
-          state = state.copyWith(errorMessage: describeError(err));
-        }
-        return;
+      }
+    } catch (err) {
+      if (!_disposed && generation == _openGeneration && state.isActive) {
+        state = state.copyWith(errorMessage: describeError(err));
+      }
+    } finally {
+      if (barrier != null) {
+        if (identical(_pendingPaste, barrier.future)) _pendingPaste = null;
+        barrier.complete();
       }
     }
   }
@@ -427,16 +434,15 @@ final class TerminalNotifier extends Notifier<RemoteTerminalState> {
       return;
     }
     try {
-      final result = await rpc.terminalResize(
+      // The locally clamped layout is authoritative. An older RPC response
+      // can arrive after a newer layout or even a replacement PTY.
+      await rpc.terminalResize(
         TerminalResizeParams(
           sessionId: sessionId,
           cols: clamped.cols,
           rows: clamped.rows,
         ),
       );
-      if (!_disposed && state.sessionId == sessionId) {
-        state = state.copyWith(cols: result.cols, rows: result.rows);
-      }
     } catch (_) {
       // Ignore transient resize errors if session is closing/exiting.
     }
@@ -474,28 +480,23 @@ final class TerminalNotifier extends Notifier<RemoteTerminalState> {
 
   /// Closes the active remote PTY session cleanly via `terminal.close`.
   Future<void> closeSession() async {
+    if (_disposed) return;
     _activeOwner = null;
-    _openGeneration += 1;
-    _openingInFlight = false;
-    _earlyOutputBuffer.clear();
-    _earlyExitBuffer.clear();
     final sessionId = state.sessionId;
-    final rpc = _boundRpc ?? ref.read(connectionProvider.notifier).rpcClient;
-    if (!_disposed) {
-      state = state.copyWith(
-        status: RemoteTerminalStatus.idle,
-        clearSessionId: true,
-        ctrlArmed: false,
-      );
-    }
+    final rpc = _boundRpc;
+    _releaseSession();
+    state = state.copyWith(
+      status: RemoteTerminalStatus.idle,
+      clearSessionId: true,
+      ctrlArmed: false,
+    );
     await _closeRemoteBestEffort(sessionId, rpc);
-    await _detachEvents();
   }
 
   void _handleNotification(HostNotification notification) {
     switch (notification) {
       case TerminalOutputHostNotification(:final params):
-        if (_openingInFlight && state.sessionId == null) {
+        if (state.status == RemoteTerminalStatus.opening) {
           _earlyOutputBuffer.add(params);
           return;
         }
@@ -503,7 +504,7 @@ final class TerminalNotifier extends Notifier<RemoteTerminalState> {
           _applyOutput(params);
         }
       case TerminalExitHostNotification(:final params):
-        if (_openingInFlight && state.sessionId == null) {
+        if (state.status == RemoteTerminalStatus.opening) {
           _earlyExitBuffer.add(params);
           return;
         }
@@ -541,26 +542,31 @@ final class TerminalNotifier extends Notifier<RemoteTerminalState> {
   }
 
   static Iterable<String> _chunkUtf8(String text, int maxBytes) sync* {
-    if (utf8.encode(text).length <= maxBytes) {
+    // A UTF-16 code unit needs at most three UTF-8 bytes. Count Unicode
+    // scalars for longer pastes without allocating one byte array per rune.
+    if (text.length <= maxBytes ~/ 3) {
       yield text;
       return;
     }
-    final buffer = StringBuffer();
+    var start = 0;
+    var end = 0;
     var currentBytes = 0;
     for (final rune in text.runes) {
-      final char = String.fromCharCode(rune);
-      final charBytes = utf8.encode(char).length;
-      if (currentBytes + charBytes > maxBytes && buffer.isNotEmpty) {
-        yield buffer.toString();
-        buffer.clear();
+      final charBytes = switch (rune) {
+        <= 0x7f => 1,
+        <= 0x7ff => 2,
+        <= 0xffff => 3,
+        _ => 4,
+      };
+      if (currentBytes + charBytes > maxBytes) {
+        yield text.substring(start, end);
+        start = end;
         currentBytes = 0;
       }
-      buffer.write(char);
+      end += rune > 0xffff ? 2 : 1;
       currentBytes += charBytes;
     }
-    if (buffer.isNotEmpty) {
-      yield buffer.toString();
-    }
+    if (end > start) yield text.substring(start, end);
   }
 }
 
