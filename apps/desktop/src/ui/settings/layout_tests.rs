@@ -252,10 +252,13 @@ fn mcp_probe_replies_follow_the_latest_request_and_saved_configuration() {
     s.settings.mcp_servers = vec![server.clone()];
     let mut start = |s: &mut DesktopState| {
         s.probe_mcp_server(&id);
-        let BridgeCommand::McpProbe { request_id, .. } = rx.try_recv().unwrap() else {
-            panic!("expected probe");
-        };
-        request_id
+        loop {
+            match rx.try_recv().unwrap() {
+                BridgeCommand::McpProbe { request_id, .. } => break request_id,
+                BridgeCommand::McpUpsert { .. } => continue,
+                _ => panic!("expected probe"),
+            }
+        }
     };
     let reply = |request_id| BridgeEvent::McpProbed {
         host_id: host_id.clone(),
@@ -265,6 +268,13 @@ fn mcp_probe_replies_follow_the_latest_request_and_saved_configuration() {
     };
     let stale = start(&mut s);
     let latest = start(&mut s);
+    s.apply_bridge_event(BridgeEvent::McpUpserted {
+        host_id: host_id.clone(),
+        server: server.clone(),
+        request_id: uuid::Uuid::new_v4(),
+        probe_after_save: true,
+        list_project_id: Some(ProjectId("old-project".into())),
+    });
     s.apply_bridge_event(reply(stale));
     assert_eq!(s.settings.mcp_pending_probes.get(&id), Some(&latest));
     assert!(s.settings.mcp_servers[0].last_probe.is_none());
@@ -273,10 +283,13 @@ fn mcp_probe_replies_follow_the_latest_request_and_saved_configuration() {
     assert_eq!(s.settings.mcp_servers[0].last_probe.as_ref(), Some(&probe));
 
     let old = start(&mut s);
+    s.open_mcp_edit_modal(&id);
+    s.save_mcp_editor(false);
+    let save = s.settings.mcp_editor.pending_request.unwrap();
     s.apply_bridge_event(BridgeEvent::McpUpserted {
         host_id: host_id.clone(),
         server: server.clone(),
-        request_id: uuid::Uuid::new_v4(),
+        request_id: save,
         probe_after_save: false,
         list_project_id: None,
     });

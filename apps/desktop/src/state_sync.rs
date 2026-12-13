@@ -2444,24 +2444,29 @@ impl DesktopState {
                 list_project_id,
             } => {
                 if self.settings.active_host_id == host_id.0 {
-                    self.settings.mcp_pending_probes.remove(&server.id);
-                    if probe_after_save
-                        && list_project_id.as_ref().map(|p| p.0.as_str())
-                            == self.settings.mcp_project_id.as_deref()
+                    let owns_editor = self.settings.mcp_editor.pending_request == Some(request_id);
+                    let pending = self.settings.mcp_pending_probes.get(&server.id).copied();
+                    // Editing invalidates old probes when submitted. A newer manual
+                    // probe (possibly for a different project) now owns its row.
+                    if list_project_id.as_ref().map(|p| p.0.as_str())
+                        == self.settings.mcp_project_id.as_deref()
+                        && (pending == Some(request_id) || (pending.is_none() && owns_editor))
                     {
-                        self.settings
-                            .mcp_pending_probes
-                            .insert(server.id.clone(), request_id);
+                        if probe_after_save {
+                            self.settings
+                                .mcp_pending_probes
+                                .insert(server.id.clone(), request_id);
+                        }
+                        if let Some(entry) = self
+                            .settings
+                            .mcp_servers
+                            .iter_mut()
+                            .find(|s| s.id == server.id)
+                        {
+                            entry.last_probe = None;
+                        }
                     }
-                    if let Some(entry) = self
-                        .settings
-                        .mcp_servers
-                        .iter_mut()
-                        .find(|s| s.id == server.id)
-                    {
-                        entry.last_probe = None;
-                    }
-                    if self.settings.mcp_editor.pending_request == Some(request_id) {
+                    if owns_editor {
                         self.close_mcp_modal();
                     }
                     self.settings.mcp_expanded_ids.insert(server.id.clone());

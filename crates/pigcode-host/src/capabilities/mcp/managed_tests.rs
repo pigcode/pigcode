@@ -69,6 +69,10 @@ async fn a_project_probe_never_falls_back_to_an_unrelated_working_directory() {
         Err(McpError::InvalidParams(_))
     ));
     let missing = dir.path().join("absent");
+    assert!(matches!(
+        m.probe(&saved.id, None, None, None).await,
+        Err(McpError::InvalidParams(_))
+    ));
     let result = m
         .probe(&saved.id, Some(&project), Some(&missing), None)
         .await

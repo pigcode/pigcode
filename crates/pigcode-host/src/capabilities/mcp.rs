@@ -778,10 +778,15 @@ impl McpManager {
                 cwd,
                 env,
             } => {
+                let dir = match (project_root, cwd.as_deref()) {
+                    (Some(root), Some(configured)) => Some(root.join(configured)),
+                    (None, Some(configured)) => Some(PathBuf::from(configured)),
+                    (_, None) => project_root.map(Path::to_path_buf),
+                };
                 probe_stdio_mcp(
                     command,
                     args,
-                    cwd.as_deref().map(Path::new).or(project_root),
+                    dir.as_deref(),
                     env,
                     self.inner.effective_path.as_ref(),
                     process_tree,
@@ -996,12 +1001,16 @@ impl McpManager {
                 .unwrap_or_else(|p| p.into_inner());
             let state = self.load_state()?;
             if let Some(stored) = state.servers.iter().find(|s| s.id == id) {
-                if let McpServerScope::Project { project_id: owner } = &stored.scope
-                    && project_id.is_some_and(|selected| selected != owner)
-                {
-                    return Err(McpError::InvalidParams(
-                        "请在服务器所属项目中测试连接。".into(),
-                    ));
+                if let McpServerScope::Project { project_id: owner } = &stored.scope {
+                    let needs_root = matches!(&stored.transport, McpTransport::Stdio {cwd, ..}
+                        if cwd.as_deref().is_none_or(|dir| !Path::new(dir).is_absolute()));
+                    if project_id.is_some_and(|selected| selected != owner)
+                        || (needs_root && (project_id.is_none() || project_root.is_none()))
+                    {
+                        return Err(McpError::InvalidParams(
+                            "请在服务器所属项目中测试连接。".into(),
+                        ));
+                    }
                 }
                 return self.unseal_managed(stored);
             }
