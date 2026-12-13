@@ -304,11 +304,7 @@ fn topic_row(task: &BotTaskSummary, state: &DesktopState, t: &PigcodeTheme) -> E
         )
         .child(
             text(task.title.clone())
-                .font(if selected || task.unread {
-                    t.ty_ui_medium
-                } else {
-                    t.ty_ui
-                })
+                .font(t.ty_ui)
                 .color(if archived && !selected {
                     t.text_secondary
                 } else {

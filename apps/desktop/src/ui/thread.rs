@@ -1115,7 +1115,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                             .px(10.0)
                             .radius(11.0)
                             .center()
-                            .cursor(Cursor::Pointer)
+                            .cursor(t.interactive_cursor())
                             .fill(t.content_bg)
                             .border(0.5, t.control_border)
                             .hover(t.hover)

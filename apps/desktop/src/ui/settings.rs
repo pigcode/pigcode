@@ -1743,7 +1743,7 @@ fn mount_hsv_color_picker_popover(
         .label("选择色相")
         .pin(Some(0.0), Some(SV_H), Some(0.0), Some(0.0))
         .hit()
-        .cursor(Cursor::Pointer)
+        .cursor(t.interactive_cursor())
         .on_drag(move |s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| {
             if matches!(d.phase, Phase::Down | Phase::Move | Phase::Up) {
                 let next_h = ((d.x / d.w.max(1.0)).clamp(0.0, 1.0)) * 360.0;
