@@ -28,7 +28,14 @@ enum Amounts {
 
 pub(super) fn table(state: &DesktopState, t: &PigcodeTheme, layout: UsageLayout) -> El {
     let Some(summary) = &state.usage.summary else {
-        return build_table_empty("正在汇总用量…", t);
+        return build_table_empty(
+            if state.usage.error.is_some() {
+                "无法汇总用量，请刷新重试"
+            } else {
+                "正在汇总用量…"
+            },
+            t,
+        );
     };
     let by_model = state.usage.detail_tab == UsageDetailTab::ByModel;
     let mut rows: Vec<Breakdown<'_>> = if by_model {

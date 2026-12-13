@@ -1679,17 +1679,6 @@ pub(crate) async fn agent_usage_check(inner: &DesktopRpcInner, params: Option<Va
     })
 }
 
-fn provider_kind_wire_slug(kind: InstanceProviderKind) -> &'static str {
-    match kind {
-        InstanceProviderKind::Claude => "claude",
-        InstanceProviderKind::Codex => "codex",
-        InstanceProviderKind::OpenCode => "opencode",
-        InstanceProviderKind::Antigravity => "antigravity",
-        InstanceProviderKind::GrokBuild => "cursor",
-        InstanceProviderKind::Other => "other",
-    }
-}
-
 /// `usage.summary` — incrementally synchronizes external CLI session logs (Claude `.jsonl`,
 /// OpenCode `opencode.db`, Codex `sessions/**/*.jsonl`) into SQLite cache and returns merged
 /// KPIs, time-series buckets, per-instance & per-model breakdowns, and recent invocation logs.
@@ -1712,7 +1701,7 @@ pub(crate) async fn usage_summary(inner: &DesktopRpcInner, params: Option<Value>
         instance_metas.push(UsageInstanceMeta {
             instance_id: opt.id.clone(),
             display_name: opt.display_name.clone(),
-            provider_kind: provider_kind_wire_slug(probe_target.provider).to_owned(),
+            provider_kind: probe_target.provider.usage_slug().to_owned(),
             accent_color: opt.accent_color.clone(),
         });
         sync_targets.push(UsageSyncTarget {

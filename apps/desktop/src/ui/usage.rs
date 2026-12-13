@@ -241,7 +241,11 @@ fn build_header(
 
     let source_count = active_brand_list(state, &agents).len();
     let subtitle = if let Some(ref err) = state.usage.error {
-        err.clone()
+        if state.usage.summary.is_some() {
+            format!("{host_label} · 刷新失败，显示上次结果 · {err}")
+        } else {
+            format!("{host_label} · {err}")
+        }
     } else if source_count > 0 {
         format!("{host_label} · {synced_caption} · {source_count} 个数据源")
     } else {
@@ -359,7 +363,7 @@ fn build_header(
         }
     }
 
-    let refresh_busy = state.usage.loading || state.settings.agent_usage_checking;
+    let refresh_busy = state.usage.loading || state.usage_quotas_pending();
     let refresh_btn = instant_interactive(
         row()
             .key("usage-refresh-btn")
@@ -634,7 +638,7 @@ fn build_date_range_popover(state: &DesktopState, t: &PigcodeTheme) -> El {
     // Parse draft start & end dates for range highlight
     let draft_start =
         NaiveDate::parse_from_str(state.usage.start_date_edit.text.trim(), "%Y-%m-%d").ok();
-    let draft_end = if state.usage.draft_live_end {
+    let draft_end = if state.usage.custom_live_end {
         Some(Local::now().date_naive())
     } else {
         NaiveDate::parse_from_str(state.usage.end_date_edit.text.trim(), "%Y-%m-%d").ok()
@@ -734,7 +738,7 @@ fn build_date_range_popover(state: &DesktopState, t: &PigcodeTheme) -> El {
             |s| &mut s.usage.start_time_edit,
         ));
 
-    let end_row = if state.usage.draft_live_end {
+    let end_row = if state.usage.custom_live_end {
         row()
             .w_full()
             .gap(6.0)
@@ -803,12 +807,12 @@ fn build_date_range_popover(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .grow(1.0),
         )
         .child(
-            Switch::new(state.usage.draft_live_end)
+            Switch::new(state.usage.custom_live_end)
                 .flat()
                 .label("结束时间实时至今")
                 .hide_label()
                 .on_toggle(|s: &mut DesktopState| {
-                    s.usage.draft_live_end = !s.usage.draft_live_end;
+                    s.usage.custom_live_end = !s.usage.custom_live_end;
                     s.usage.date_error = None;
                 })
                 .build(&t.kit),
@@ -2233,7 +2237,14 @@ fn build_agg_sort_dropdown(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
 fn build_recent_logs_table(state: &DesktopState, t: &PigcodeTheme, layout: UsageLayout) -> El {
     let compact = layout.width < 850.0 * layout.scale;
     let Some(summary) = state.usage.summary.as_ref() else {
-        return build_table_empty("正在加载请求明细…", t);
+        return build_table_empty(
+            if state.usage.error.is_some() {
+                "无法获取请求明细，请刷新重试"
+            } else {
+                "正在加载请求明细…"
+            },
+            t,
+        );
     };
     if summary.recent_logs.is_empty() {
         return build_table_empty("当前筛选条件下暂无匹配请求", t);
@@ -3527,7 +3538,7 @@ fn build_quota_account_rail(
     let inner_surface = if t.dark { t.elevated_bg } else { t.content_bg };
     let track_color = t.text_muted.alpha(if t.dark { 0.22 } else { 0.14 });
 
-    let latest_caption = if state.settings.agent_usage_checking {
+    let latest_caption = if state.usage_quotas_pending() {
         "正在刷新…".to_owned()
     } else if let Some(latest_ms) = agents
         .iter()

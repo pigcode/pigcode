@@ -217,15 +217,12 @@ pub struct UsageRingDisplay {
 /// UI state backing the dedicated full-width「用量」dashboard (`PrimaryNav::Usage`).
 #[derive(Debug, Clone)]
 pub struct UsageDashboardState {
-    /// Filters, session IDs and summary rows belong to exactly one host.
-    pub host_id: Option<HostId>,
-    pub request_id: u64,
     pub top_tab: UsageTopTab,
     pub range: UsageRange,
     pub custom_start_ms: Option<i64>,
     pub custom_end_ms: Option<i64>,
     /// Picker draft only. The committed range uses custom_end_ms == None for live.
-    pub draft_live_end: bool,
+    pub custom_live_end: bool,
     pub cal_year: i32,
     pub cal_month: u32,
     pub date_field: UsageDateField,
@@ -239,7 +236,7 @@ pub struct UsageDashboardState {
     pub model_filter: Option<String>,
     pub search_edit: TextEdit,
     pub last_submitted_query: String,
-    pub pending_search: Option<(String, Instant)>,
+    pub last_search_edit_at: Option<Instant>,
     pub sort_by: UsageLogSortBy,
     pub agg_sort_by: UsageAggSortBy,
     pub page: u32,
@@ -257,6 +254,12 @@ pub struct UsageDashboardState {
     pub loading: bool,
     pub error: Option<String>,
     pub summary: Option<UsageSummaryResult>,
+    /// Filters, session IDs and summary rows belong to exactly one host.
+    pub host_id: Option<HostId>,
+    pub request_id: u64,
+    pub query: Option<pigcode_protocol::methods::UsageSummaryParams>,
+    pub pending_search: String,
+    pub pending_quota_hosts: HashSet<HostId>,
 }
 
 impl Default for UsageDashboardState {
@@ -266,12 +269,10 @@ impl Default for UsageDashboardState {
         let start = now - ChronoDuration::days(6);
         Self {
             top_tab: UsageTopTab::Quotas,
-            host_id: None,
-            request_id: 0,
             range: UsageRange::Last7Days,
             custom_start_ms: None,
             custom_end_ms: None,
-            draft_live_end: true,
+            custom_live_end: true,
             cal_year: now.year(),
             cal_month: now.month(),
             date_field: UsageDateField::Start,
@@ -285,7 +286,7 @@ impl Default for UsageDashboardState {
             model_filter: None,
             search_edit: TextEdit::new(String::new()),
             last_submitted_query: String::new(),
-            pending_search: None,
+            last_search_edit_at: None,
             sort_by: UsageLogSortBy::TimeDesc,
             agg_sort_by: UsageAggSortBy::Tokens,
             page: 0,
@@ -303,11 +304,24 @@ impl Default for UsageDashboardState {
             loading: false,
             error: None,
             summary: None,
+            host_id: None,
+            request_id: 0,
+            query: None,
+            pending_search: String::new(),
+            pending_quota_hosts: HashSet::new(),
         }
     }
 }
 
 impl UsageDashboardState {
+    #[must_use]
+    pub fn sample() -> Self {
+        Self {
+            summary: Some(sample_usage_summary(UsageRange::Last7Days)),
+            ..Self::default()
+        }
+    }
+
     pub fn bind_host(&mut self, host_id: &HostId) {
         if self.host_id.as_ref() == Some(host_id) {
             return;
@@ -316,27 +330,25 @@ impl UsageDashboardState {
             self.provider_filter = None;
             self.instance_filter = None;
             self.model_filter = None;
-            self.search_edit.replace_text("");
-            self.last_submitted_query.clear();
-            self.pending_search = None;
+            self.clear_search();
             self.selected_log_id = None;
             self.selected_quota_instance_id = None;
             self.selected_quota_window_id = None;
             self.open_dropdown = None;
             self.hovered_bucket = None;
             self.page = 0;
+            self.query = None;
             self.summary = None;
             self.error = None;
         }
         self.host_id = Some(host_id.clone());
     }
 
-    #[must_use]
-    pub fn sample() -> Self {
-        Self {
-            summary: Some(sample_usage_summary(UsageRange::Last7Days)),
-            ..Self::default()
-        }
+    pub fn clear_search(&mut self) {
+        self.search_edit.replace_text("");
+        self.last_submitted_query.clear();
+        self.last_search_edit_at = None;
+        self.pending_search.clear();
     }
 }
 

@@ -312,16 +312,10 @@ impl DesktopState {
         if self.live_mode
             && let Some(last_at) = self.last_usage_warmup_at
             && last_at.elapsed() >= Duration::from_secs(180)
-            && !self.settings.agent_usage_checking
             && self.local_host_id.is_some()
         {
             self.last_usage_warmup_at = Some(Instant::now());
-            let host_id = self.usage_host_id();
-            self.send_bridge(BridgeCommand::AgentUsageCheck {
-                host_id,
-                instance_id: None,
-                force_refresh: false,
-            });
+            self.request_host_quotas(self.usage_host_id(), false);
         }
         changed
     }
@@ -2174,12 +2168,15 @@ impl DesktopState {
                     }
                     Err(_) => {}
                 }
-                if let Some(iid) = &instance_id {
-                    self.settings.agent_usage_checking_ids.remove(iid);
-                } else {
-                    self.settings.agent_usage_checking = false;
+                if instance_id.is_none() {
+                    self.usage.pending_quota_hosts.remove(&host_id);
                 }
                 if self.settings.active_host_id == host_id.0 {
+                    if let Some(iid) = &instance_id {
+                        self.settings.agent_usage_checking_ids.remove(iid);
+                    } else {
+                        self.settings.agent_usage_checking = false;
+                    }
                     match result {
                         Ok(res) => {
                             let mut single_probe_error: Option<String> = None;
@@ -2243,6 +2240,9 @@ impl DesktopState {
                     match result {
                         Ok(summary) => {
                             self.usage.page = summary.page;
+                            if let Some(query) = &mut self.usage.query {
+                                query.page = summary.page;
+                            }
                             if let Some(ref sel) = self.usage.selected_log_id
                                 && !summary.recent_logs.iter().any(|l| l.id == *sel)
                             {
@@ -7486,7 +7486,10 @@ impl DesktopState {
         self.settings.agent_version_notices.clear();
         self.settings.agent_version_picker_open = false;
         self.settings.agent_version_target_input.replace_text("");
-        self.settings.agent_usage_checking = false;
+        self.settings.agent_usage_checking = self
+            .usage
+            .pending_quota_hosts
+            .contains(&self.settings_target_host_id());
         self.settings.agent_usage_checking_ids.clear();
         self.settings.agent_usage_errors.clear();
         let first_proj = self.settings_host_projects().first().map(|p| p.id.clone());
@@ -11435,18 +11438,35 @@ impl DesktopState {
             self.settings
                 .agent_usage_checking_ids
                 .insert(iid.to_owned());
+            self.send_bridge(BridgeCommand::AgentUsageCheck {
+                host_id: self.settings_target_host_id(),
+                instance_id: Some(iid.to_owned()),
+                force_refresh,
+            });
         } else {
-            if self.settings.agent_usage_checking {
-                return;
-            }
+            self.request_host_quotas(self.settings_target_host_id(), force_refresh);
+        }
+    }
+
+    fn request_host_quotas(&mut self, host_id: HostId, force_refresh: bool) -> bool {
+        if self.settings.active_host_id == host_id.0 {
             self.settings.agent_usage_checking = true;
         }
-        let host_id = self.settings_target_host_id();
+        if !self.usage.pending_quota_hosts.insert(host_id.clone()) {
+            return false;
+        }
         self.send_bridge(BridgeCommand::AgentUsageCheck {
             host_id,
-            instance_id: instance_id.map(ToOwned::to_owned),
+            instance_id: None,
             force_refresh,
         });
+        true
+    }
+
+    pub fn usage_quotas_pending(&self) -> bool {
+        self.usage
+            .pending_quota_hosts
+            .contains(&self.usage_host_id())
     }
 
     /// Computes a quiet quota-exhaustion warning banner for the active Composer's selected Agent
@@ -11591,14 +11611,8 @@ impl DesktopState {
         // Mirror the host's catalog classification. Only legacy hosts without a
         // driver kind need the name-based fallback below.
         if let Some(kind) = opt.driver_kind.as_deref() {
-            return match kind {
-                "claudeAgent" => "claude",
-                "codex" => "codex",
-                "opencode" => "opencode",
-                "antigravity" => "antigravity",
-                "cursor" => "cursor",
-                _ => "other",
-            };
+            return pigcode_host::capabilities::instance_auth::provider_for_driver(kind)
+                .usage_slug();
         }
         let aid = opt.agent_id.to_ascii_lowercase();
         let iid = opt.id.to_ascii_lowercase();
@@ -11636,15 +11650,7 @@ impl DesktopState {
         self.composer_context_popover_open = false;
         self.request_usage_summary(false);
         if self.live_mode {
-            let host_id = self.usage_host_id();
-            if !self.settings.agent_usage_checking {
-                self.settings.agent_usage_checking = true;
-                self.send_bridge(BridgeCommand::AgentUsageCheck {
-                    host_id,
-                    instance_id: None,
-                    force_refresh: false,
-                });
-            }
+            self.request_host_quotas(self.usage_host_id(), false);
         }
     }
 
@@ -11656,14 +11662,8 @@ impl DesktopState {
         self.usage.top_tab = tab;
         self.usage.open_dropdown = None;
         self.usage.hovered_bucket = None;
-        if tab == UsageTopTab::Quotas && self.live_mode && !self.settings.agent_usage_checking {
-            let host_id = self.usage_host_id();
-            self.settings.agent_usage_checking = true;
-            self.send_bridge(BridgeCommand::AgentUsageCheck {
-                host_id,
-                instance_id: None,
-                force_refresh: false,
-            });
+        if tab == UsageTopTab::Quotas && self.live_mode {
+            self.request_host_quotas(self.usage_host_id(), false);
         }
     }
 
@@ -11721,9 +11721,7 @@ impl DesktopState {
         self.usage.provider_filter = provider_kind;
         self.usage.instance_filter = Some(instance_id);
         self.usage.model_filter = model_id;
-        self.usage.search_edit.replace_text("");
-        self.usage.last_submitted_query.clear();
-        self.usage.pending_search = None;
+        self.usage.clear_search();
         self.usage.detail_tab = crate::state::UsageDetailTab::RecentLogs;
         self.usage.selected_log_id = None;
         self.usage.page = 0;
@@ -11736,13 +11734,7 @@ impl DesktopState {
         self.usage.last_auto_refresh_at = Instant::now();
         self.request_usage_summary(true);
         if self.live_mode {
-            let host_id = self.usage_host_id();
-            self.settings.agent_usage_checking = true;
-            self.send_bridge(BridgeCommand::AgentUsageCheck {
-                host_id,
-                instance_id: None,
-                force_refresh: true,
-            });
+            self.request_host_quotas(self.usage_host_id(), true);
         } else {
             self.show_toast("已刷新用量与剩余额度");
         }
@@ -11838,25 +11830,33 @@ impl DesktopState {
             self.usage.summary = Some(summary);
             return;
         }
+        let mut params = UsageSummaryParams {
+            range: self.usage.range,
+            start_ms,
+            end_ms,
+            provider_kind: self.usage.provider_filter.clone(),
+            instance_id: self.usage.instance_filter.clone(),
+            model_id: self.usage.model_filter.clone(),
+            query: query_opt,
+            sort_by: self.usage.sort_by,
+            page: self.usage.page,
+            page_size: self.usage.page_size,
+            force_sync: false,
+        };
+        // Refreshing the same data may keep its last good result. Never
+        // display the previous totals with new filter or time-range labels.
+        if self.usage.query.as_ref() != Some(&params) {
+            self.usage.summary = None;
+            self.usage.query = Some(params.clone());
+        }
+        params.force_sync = force_sync;
         self.usage.request_id = self.usage.request_id.wrapping_add(1);
         self.usage.loading = true;
         self.usage.error = None;
         self.send_bridge(BridgeCommand::UsageSummary {
             host_id,
             request_id: self.usage.request_id,
-            params: UsageSummaryParams {
-                range: self.usage.range,
-                start_ms,
-                end_ms,
-                provider_kind: self.usage.provider_filter.clone(),
-                instance_id: self.usage.instance_filter.clone(),
-                model_id: self.usage.model_filter.clone(),
-                query: query_opt,
-                sort_by: self.usage.sort_by,
-                page: self.usage.page,
-                page_size: self.usage.page_size,
-                force_sync,
-            },
+            params,
         });
     }
 
@@ -11883,7 +11883,7 @@ impl DesktopState {
         use chrono::{Datelike, Duration as ChronoDuration, Local, TimeZone};
         let now_local = Local::now();
         let is_custom = self.usage.range == UsageRange::Custom;
-        self.usage.draft_live_end = !is_custom || self.usage.custom_end_ms.is_none();
+        self.usage.custom_live_end = !is_custom || self.usage.custom_end_ms.is_none();
         let default_start_ms = self
             .usage
             .custom_start_ms
@@ -11943,7 +11943,7 @@ impl DesktopState {
             }
             UsageDateField::End => {
                 self.usage.end_date_edit.replace_text(&formatted);
-                self.usage.draft_live_end = false;
+                self.usage.custom_live_end = false;
                 self.usage.date_field = UsageDateField::Start;
             }
         }
@@ -11979,7 +11979,7 @@ impl DesktopState {
             return;
         };
 
-        let end_ms = if self.usage.draft_live_end {
+        let end_ms = if self.usage.custom_live_end {
             crate::state::now_unix_ms()
         } else {
             let Some(e) = parse_local_ms(
@@ -12005,7 +12005,7 @@ impl DesktopState {
         }
 
         self.usage.custom_start_ms = Some(start_ms);
-        self.usage.custom_end_ms = if self.usage.draft_live_end {
+        self.usage.custom_end_ms = if self.usage.custom_live_end {
             None
         } else {
             Some(end_ms)
@@ -12063,7 +12063,7 @@ impl DesktopState {
         let trimmed = q.trim().to_owned();
         self.usage.search_edit.replace_text(&trimmed);
         self.usage.last_submitted_query = trimmed;
-        self.usage.pending_search = None;
+        self.usage.last_search_edit_at = None;
         self.usage.page = 0;
         self.usage.selected_log_id = None;
         self.usage.open_dropdown = None;
@@ -12073,11 +12073,11 @@ impl DesktopState {
     pub fn submit_usage_search(&mut self) {
         let trimmed = self.usage.search_edit.text.trim().to_owned();
         if trimmed == self.usage.last_submitted_query {
-            self.usage.pending_search = None;
+            self.usage.last_search_edit_at = None;
             return;
         }
         self.usage.last_submitted_query = trimmed;
-        self.usage.pending_search = None;
+        self.usage.last_search_edit_at = None;
         self.usage.page = 0;
         self.usage.selected_log_id = None;
         self.request_usage_summary(false);
@@ -12095,9 +12095,7 @@ impl DesktopState {
         self.usage.provider_filter = None;
         self.usage.instance_filter = None;
         self.usage.model_filter = None;
-        self.usage.search_edit.replace_text("");
-        self.usage.last_submitted_query.clear();
-        self.usage.pending_search = None;
+        self.usage.clear_search();
         self.usage.page = 0;
         self.usage.selected_log_id = None;
         self.usage.open_dropdown = None;
@@ -12193,17 +12191,19 @@ impl DesktopState {
         // Wait for a pause after the last edit, not after the first keystroke.
         let current_q = self.usage.search_edit.text.trim();
         if current_q != self.usage.last_submitted_query.as_str() {
-            match &self.usage.pending_search {
-                Some((pending, since)) if pending == current_q => {
-                    if since.elapsed() >= Duration::from_millis(280) {
-                        self.submit_usage_search();
-                        changed = true;
-                    }
-                }
-                _ => self.usage.pending_search = Some((current_q.to_owned(), Instant::now())),
+            if self.usage.pending_search != current_q || self.usage.last_search_edit_at.is_none() {
+                current_q.clone_into(&mut self.usage.pending_search);
+                self.usage.last_search_edit_at = Some(Instant::now());
+            } else if self
+                .usage
+                .last_search_edit_at
+                .is_some_and(|since| since.elapsed() >= Duration::from_millis(280))
+            {
+                self.submit_usage_search();
+                changed = true;
             }
-        } else if self.usage.pending_search.is_some() {
-            self.usage.pending_search = None;
+        } else {
+            self.usage.last_search_edit_at = None;
         }
 
         // 2. Auto-refresh timer while on Usage page (paused while editing custom date popover).
@@ -12221,16 +12221,7 @@ impl DesktopState {
                     changed = true;
                 }
                 UsageTopTab::Quotas => {
-                    if !self.settings.agent_usage_checking {
-                        let host_id = self.usage_host_id();
-                        self.settings.agent_usage_checking = true;
-                        self.send_bridge(BridgeCommand::AgentUsageCheck {
-                            host_id,
-                            instance_id: None,
-                            force_refresh: false,
-                        });
-                        changed = true;
-                    }
+                    changed |= self.request_host_quotas(self.usage_host_id(), false);
                 }
             }
         }

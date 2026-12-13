@@ -188,6 +188,15 @@ impl InstanceProviderKind {
             Self::Other => "custom",
         }
     }
+
+    /// Provider filter used by usage.summary on both sides of the desktop bridge.
+    #[must_use]
+    pub const fn usage_slug(self) -> &'static str {
+        match self {
+            Self::Other => "other",
+            _ => self.dir_slug(),
+        }
+    }
 }
 
 /// Configurable native CLI home directories and optional binary overrides (for deterministic tests).
@@ -2738,7 +2747,9 @@ async fn consume_antigravity_login_stream<R: AsyncRead + Unpin>(
     tail
 }
 
-pub(crate) fn provider_for_driver(kind: &str) -> InstanceProviderKind {
+/// Resolve the account family of an explicit catalog driver.
+#[must_use]
+pub fn provider_for_driver(kind: &str) -> InstanceProviderKind {
     match kind {
         "claudeAgent" => InstanceProviderKind::Claude,
         "codex" => InstanceProviderKind::Codex,
