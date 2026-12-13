@@ -2,7 +2,7 @@
 //! supporting Desktop pairing (`device.pair`) and persistent authenticated JSON-RPC 2.0 sessions.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -48,8 +48,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
-use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
-use tokio::time::timeout;
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::time::{Instant, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use tracing::debug;
@@ -62,7 +62,56 @@ const ACP_REGISTRY_INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_HANDSHAKE_CONTROL_BYTES: usize = 32 * 1024;
 
 type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-type PendingRpcMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, RpcError>>>>>;
+type RpcReply = oneshot::Sender<Result<Value, RpcError>>;
+
+#[derive(Default)]
+struct PendingCalls(Mutex<HashMap<String, RpcReply>>);
+
+impl PendingCalls {
+    // Only hold this lock for a map operation. Removing from Drop makes
+    // cancellation safe even when a caller drops its future mid-request.
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, RpcReply>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn register<'a>(&'a self, id: &'a str, reply: RpcReply) -> PendingCall<'a> {
+        self.lock().insert(id.to_owned(), reply);
+        PendingCall { calls: self, id }
+    }
+
+    fn finish(&self, id: &str, result: Result<Value, RpcError>) {
+        let reply = self.lock().remove(id);
+        if let Some(reply) = reply {
+            drop(reply.send(result));
+        }
+    }
+}
+
+struct PendingCall<'a> {
+    calls: &'a PendingCalls,
+    id: &'a str,
+}
+
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) {
+        self.calls.lock().remove(self.id);
+    }
+}
+
+struct QueuedRequest {
+    id: String,
+    frames: Vec<Vec<u8>>,
+    started: Instant,
+    timeout: Duration,
+}
+
+impl QueuedRequest {
+    fn is_live(&self, pending: &PendingCalls) -> bool {
+        self.started.elapsed() < self.timeout && pending.lock().contains_key(&self.id)
+    }
+}
 
 /// Serializable credentials for reconnecting to a previously paired remote Pigcode Host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,7 +185,7 @@ pub enum RemoteClientError {
     IncompatibleVersion { min: u32, max: u32 },
     #[error("unexpected handshake control frame: {0}")]
     UnexpectedControlFrame(&'static str),
-    #[error("handshake timed out")]
+    #[error("remote operation timed out")]
     Timeout,
     #[error("remote session closed")]
     Closed,
@@ -154,8 +203,8 @@ pub enum RemoteTerminalEvent {
 #[derive(Clone)]
 pub struct RemoteRpcSession {
     welcome: RemoteSessionWelcome,
-    outbound_tx: mpsc::Sender<RpcMessage>,
-    pending: PendingRpcMap,
+    outbound_tx: mpsc::Sender<QueuedRequest>,
+    pending: Arc<PendingCalls>,
     events_tx: broadcast::Sender<HostEvent>,
     terminal_events_tx: broadcast::Sender<RemoteTerminalEvent>,
     disconnected_tx: watch::Sender<bool>,
@@ -198,7 +247,7 @@ impl RemoteRpcSession {
     /// Returns `true` if the session is still open.
     #[must_use]
     pub fn is_connected(&self) -> bool {
-        !*self.disconnected_tx.borrow()
+        !*self.shutdown_tx.borrow() && !*self.disconnected_tx.borrow()
     }
 
     /// Closes the remote session cleanly.
@@ -253,37 +302,45 @@ impl RemoteRpcSession {
         if !self.is_connected() {
             return Err(RemoteClientError::Closed);
         }
-        let id = format!("rpc-{}", Uuid::new_v4().simple());
-        let request = RpcRequest::new(id.clone(), method.to_owned(), params);
-        let (reply_tx, reply_rx) = oneshot::channel();
-        {
-            let mut guard = self.pending.lock().await;
-            guard.insert(id.clone(), reply_tx);
-        }
-        if self
-            .outbound_tx
-            .send(RpcMessage::Request(request))
-            .await
-            .is_err()
-        {
-            let mut guard = self.pending.lock().await;
-            let _ = guard.remove(&id);
-            return Err(RemoteClientError::Closed);
-        }
-
-        let waited = timeout(rpc_timeout, reply_rx).await;
-        match waited {
-            Ok(Ok(Ok(value))) => Ok(value),
-            Ok(Ok(Err(err))) => Err(RemoteClientError::Rpc {
-                code: err.code,
-                message: err.message,
-            }),
-            Ok(Err(_)) => Err(RemoteClientError::Closed),
-            Err(_) => {
-                let mut guard = self.pending.lock().await;
-                let _ = guard.remove(&id);
-                Err(RemoteClientError::Timeout)
+        let started = Instant::now();
+        let mut shutdown = self.shutdown_tx.subscribe();
+        let call = async {
+            // Backpressure is part of the caller's timeout. Do not retain
+            // reply senders for requests that have not acquired a queue slot.
+            let permit = self
+                .outbound_tx
+                .reserve()
+                .await
+                .map_err(|_| RemoteClientError::Closed)?;
+            let id = format!("rpc-{}", Uuid::new_v4().simple());
+            let request = RpcRequest::new(id.clone(), method.to_owned(), params);
+            let frames = encode_json_for_role(&request, DeviceRole::Desktop)?;
+            if started.elapsed() >= rpc_timeout {
+                return Err(RemoteClientError::Timeout);
             }
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let _pending = self.pending.register(&id, reply_tx);
+            if !self.is_connected() {
+                return Err(RemoteClientError::Closed);
+            }
+            permit.send(QueuedRequest {
+                id: id.clone(),
+                frames,
+                started,
+                timeout: rpc_timeout,
+            });
+            reply_rx
+                .await
+                .map_err(|_| RemoteClientError::Closed)?
+                .map_err(|err| RemoteClientError::Rpc {
+                    code: err.code,
+                    message: err.message,
+                })
+        };
+        tokio::select! {
+            biased;
+            _ = wait_true(&mut shutdown) => Err(RemoteClientError::Closed),
+            result = timeout(rpc_timeout, call) => result.unwrap_or(Err(RemoteClientError::Timeout)),
         }
     }
 
@@ -915,8 +972,8 @@ fn spawn_ready_session(
     mut transport: NoiseTransport,
     welcome: RemoteSessionWelcome,
 ) -> RemoteRpcSession {
-    let (outbound_tx, mut outbound_rx) = mpsc::channel::<RpcMessage>(256);
-    let pending: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<QueuedRequest>(256);
+    let pending = Arc::new(PendingCalls::default());
     let (events_tx, _) = broadcast::channel::<HostEvent>(512);
     let (terminal_events_tx, _) = broadcast::channel::<RemoteTerminalEvent>(256);
     let (disconnected_tx, _) = watch::channel(false);
@@ -933,30 +990,30 @@ fn spawn_ready_session(
 
         loop {
             tokio::select! {
-                biased;
                 _ = wait_true(&mut shutdown_rx) => {
-                    drop(ws_sink.send(Message::Close(None)).await);
+                    drop(timeout(Duration::from_millis(500), ws_sink.send(Message::Close(None))).await);
                     break;
                 }
                 maybe_out = outbound_rx.recv() => {
                     let Some(msg) = maybe_out else {
                         break;
                     };
-                    let Ok(frames) = encode_json_for_role(&msg, DeviceRole::Desktop) else {
+                    // A cancelled or timed-out command must not start later
+                    // when the queue unblocks. Once encryption begins, finish
+                    // all fragments in order or discard the entire transport.
+                    if !msg.is_live(&pending_bg) {
                         continue;
-                    };
-                    let mut send_failed = false;
-                    for frame in frames {
-                        let Ok(ct) = transport.encrypt(&frame) else {
-                            send_failed = true;
-                            break;
-                        };
-                        if ws_sink.send(Message::Binary(ct.into())).await.is_err() {
-                            send_failed = true;
-                            break;
-                        }
                     }
-                    if send_failed {
+                    let send = async {
+                        for frame in msg.frames {
+                            let Ok(ct) = transport.encrypt(&frame) else { return false };
+                            if ws_sink.send(Message::Binary(ct.into())).await.is_err() {
+                                return false;
+                            }
+                        }
+                        true
+                    };
+                    if !send_or_shutdown(send, &mut shutdown_rx).await {
                         break;
                     }
                 }
@@ -984,24 +1041,8 @@ fn spawn_ready_session(
                                 continue;
                             };
                             match rpc_msg {
-                                RpcMessage::Success(ok) => {
-                                    let tx = {
-                                        let mut guard = pending_bg.lock().await;
-                                        guard.remove(&ok.id)
-                                    };
-                                    if let Some(tx) = tx {
-                                        drop(tx.send(Ok(ok.result)));
-                                    }
-                                }
-                                RpcMessage::Failure(fail) => {
-                                    let tx = {
-                                        let mut guard = pending_bg.lock().await;
-                                        guard.remove(&fail.id)
-                                    };
-                                    if let Some(tx) = tx {
-                                        drop(tx.send(Err(fail.error)));
-                                    }
-                                }
+                                RpcMessage::Success(ok) => pending_bg.finish(&ok.id, Ok(ok.result)),
+                                RpcMessage::Failure(fail) => pending_bg.finish(&fail.id, Err(fail.error)),
                                 RpcMessage::Notification(notif) => {
                                     match notif.method.as_str() {
                                         pigcode_protocol::methods::notifications::TERMINAL_OUTPUT => {
@@ -1026,11 +1067,17 @@ fn spawn_ready_session(
                             if let Ok(RelayControlFrame::Ping) = serde_json::from_str(&txt)
                                 && let Ok(pong) = serde_json::to_string(&RelayControlFrame::Pong)
                             {
-                                drop(ws_sink.send(Message::Text(pong.into())).await);
+                                let send = async { ws_sink.send(Message::Text(pong.into())).await.is_ok() };
+                                if !send_or_shutdown(send, &mut shutdown_rx).await {
+                                    break;
+                                }
                             }
                         }
                         Message::Ping(payload) => {
-                            drop(ws_sink.send(Message::Pong(payload)).await);
+                            let send = async { ws_sink.send(Message::Pong(payload)).await.is_ok() };
+                            if !send_or_shutdown(send, &mut shutdown_rx).await {
+                                break;
+                            }
                         }
                         Message::Close(_) => break,
                         Message::Pong(_) | Message::Frame(_) => {}
@@ -1040,8 +1087,8 @@ fn spawn_ready_session(
         }
 
         let _prev = disconnected_bg.send_replace(true);
-        let mut guard = pending_bg.lock().await;
-        guard.clear();
+        outbound_rx.close();
+        pending_bg.lock().clear();
     });
 
     RemoteRpcSession {
@@ -1052,6 +1099,17 @@ fn spawn_ready_session(
         terminal_events_tx,
         disconnected_tx,
         shutdown_tx,
+    }
+}
+
+async fn send_or_shutdown(
+    send: impl std::future::Future<Output = bool>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = wait_true(shutdown) => false,
+        sent = timeout(DEFAULT_RPC_TIMEOUT, send) => sent.unwrap_or(false),
     }
 }
 
@@ -1457,3 +1515,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod request_tests;
