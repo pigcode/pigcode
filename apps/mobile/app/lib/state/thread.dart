@@ -828,7 +828,8 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
           return;
         }
         _applyThreadDelta(params);
-      case ProjectChangedNotification() ||
+      case CapabilitiesChangedNotification() ||
+          ProjectChangedNotification() ||
           RequestPendingNotification() ||
           RequestResolvedNotification() ||
           TerminalOutputHostNotification() ||

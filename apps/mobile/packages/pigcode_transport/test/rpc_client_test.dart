@@ -631,7 +631,10 @@ void main() {
         );
         expect(
           (await client.attachmentRead(
-            const AttachmentReadParams(attachmentId: 'att-1', threadId: 'thr-1'),
+            const AttachmentReadParams(
+              attachmentId: 'att-1',
+              threadId: 'thr-1',
+            ),
           )).dataBase64,
           equals('iVBORw0KGgo='),
         );
@@ -659,7 +662,11 @@ void main() {
         );
         expect(
           (await client.terminalResize(
-            const TerminalResizeParams(sessionId: 'term-1', cols: 120, rows: 40),
+            const TerminalResizeParams(
+              sessionId: 'term-1',
+              cols: 120,
+              rows: 40,
+            ),
           )).cols,
           equals(120),
         );
@@ -670,7 +677,7 @@ void main() {
           isTrue,
         );
 
-        // Verify all 8 typed HostNotifications + unknown future notification + malformed frame tolerance.
+        // Verify all 9 typed HostNotifications + unknown future notification + malformed frame tolerance.
         final receivedEvents = <HostNotification>[];
         final protocolErrors = <Object>[];
         final eventSub = client.events.listen(receivedEvents.add);
@@ -746,6 +753,15 @@ void main() {
             ),
           )
           ..deliverMessage(
+            RpcNotification(
+              method: RpcNotifications.capabilitiesChanged,
+              params: const CapabilitiesChangedParams(
+                kind: CapabilityChangeKind.agents,
+                projectId: 'scope',
+              ).toJson(),
+            ),
+          )
+          ..deliverMessage(
             const RpcNotification(
               method: 'future.telemetry',
               params: <String, Object?>{'cpu': 42},
@@ -755,7 +771,7 @@ void main() {
 
         await Future<void>.delayed(const Duration(milliseconds: 10));
 
-        expect(receivedEvents, hasLength(9));
+        expect(receivedEvents, hasLength(10));
         expect(receivedEvents[0], isA<ProjectChangedNotification>());
         expect(receivedEvents[1], isA<ThreadChangedNotification>());
         expect(receivedEvents[2], isA<ThreadEventNotification>());
@@ -764,7 +780,14 @@ void main() {
         expect(receivedEvents[5], isA<RequestResolvedNotification>());
         expect(receivedEvents[6], isA<TerminalOutputHostNotification>());
         expect(receivedEvents[7], isA<TerminalExitHostNotification>());
-        expect(receivedEvents[8], isA<UnknownHostNotification>());
+        expect(receivedEvents[8], isA<CapabilitiesChangedNotification>());
+        expect(
+          (receivedEvents[8] as CapabilitiesChangedNotification)
+              .params
+              .projectId,
+          'scope',
+        );
+        expect(receivedEvents[9], isA<UnknownHostNotification>());
         expect(protocolErrors, hasLength(1));
       },
     );

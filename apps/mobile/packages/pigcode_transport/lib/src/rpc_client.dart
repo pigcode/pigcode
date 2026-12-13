@@ -110,6 +110,9 @@ sealed class HostNotification {
     }
 
     return switch (notification.method) {
+      RpcNotifications.capabilitiesChanged => CapabilitiesChangedNotification(
+        CapabilitiesChangedParams.fromJson(requireMap()),
+      ),
       RpcNotifications.projectChanged => ProjectChangedNotification(
         ProjectChangedParams.fromJson(requireMap()),
       ),
@@ -137,6 +140,15 @@ sealed class HostNotification {
       _ => UnknownHostNotification(method: notification.method, params: params),
     };
   }
+}
+
+final class CapabilitiesChangedNotification extends HostNotification {
+  const CapabilitiesChangedNotification(this.params);
+
+  final CapabilitiesChangedParams params;
+
+  @override
+  String get method => RpcNotifications.capabilitiesChanged;
 }
 
 final class ProjectChangedNotification extends HostNotification {

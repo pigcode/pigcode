@@ -684,7 +684,8 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
           default:
             break;
         }
-      case ProjectChangedNotification() ||
+      case CapabilitiesChangedNotification() ||
+          ProjectChangedNotification() ||
           ThreadChangedNotification() ||
           ThreadDeltaNotification() ||
           TerminalOutputHostNotification() ||

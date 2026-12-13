@@ -721,6 +721,7 @@ class _ProjectSection extends StatelessWidget {
           for (var i = 0; i < group.threads.length; i++) ...<Widget>[
             if (i > 0) const PigcodeHairline(indent: 34, endIndent: 16),
             _ThreadRow(
+              choices: sidebar.draftOptions?.instances ?? const [],
               thread: group.threads[i],
               instance: sidebar.findAgentInstance(
                 group.threads[i].defaultInstanceId,
@@ -754,6 +755,7 @@ class _ThreadRow extends StatelessWidget {
     required this.thread,
     required this.instance,
     required this.showInstanceBadge,
+    required this.choices,
     required this.pendingCount,
     required this.now,
     required this.onTap,
@@ -764,6 +766,7 @@ class _ThreadRow extends StatelessWidget {
   final ThreadSummary thread;
   final AgentInstanceOption? instance;
   final bool showInstanceBadge;
+  final List<AgentInstanceOption> choices;
   final int pendingCount;
   final DateTime now;
   final VoidCallback onTap;
@@ -782,6 +785,7 @@ class _ThreadRow extends StatelessWidget {
     final dotHollow = !hasPending && threadStatusDotHollow(thread.status);
     final timeLabel = formatRelativeTimestamp(thread.updatedAt, now: now);
     final agentLabel = resolveInstanceDisplayLabel(
+      choices: choices,
       instance: instance,
       fallbackAgentId: thread.defaultAgentId,
     );

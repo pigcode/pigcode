@@ -275,6 +275,7 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
     );
     final instanceLabel = resolveInstanceDisplayLabel(
       instance: threadInstance,
+      choices: sidebarState.draftOptions?.instances ?? const [],
       fallbackAgentId: summary?.defaultAgentId,
     );
     final instanceAccentColor = parseHexAccentColor(

@@ -29,9 +29,14 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
   String? _selectedModelId;
   String? _selectedEffort;
   ThreadDraftOptionsResult? _projectDraftOptions;
+  late final HostId? _openingHost;
   HostId? _draftHostId;
+  int? _draftSession;
+  int? _appliedRevision;
+  bool _loadingOptions = true;
   int _draftRequest = 0;
   bool _pickedInstance = false;
+  bool _needsNewSelection = false;
   final Map<String, String?> _modelEffortPrefs = <String, String?>{};
   final List<StagedImageAttachment> _stagedAttachments =
       <StagedImageAttachment>[];
@@ -43,45 +48,82 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
   @override
   void initState() {
     super.initState();
+    _openingHost = ref.read(connectionProvider).activeHostId;
     final sidebar = ref.read(sidebarProvider);
     final projects = sidebar.activeProjects;
     _selectedProjectId =
         widget.initialProjectId ??
         (projects.isNotEmpty ? projects.first.id : null);
-    _applyDraftOptionsDefaults(sidebar.draftOptions);
 
     unawaited(Future<void>.microtask(_loadProjectDraftOptions));
   }
 
   Future<void> _loadProjectDraftOptions() async {
+    if (!mounted) return;
     final request = ++_draftRequest;
-    final requestedHost = ref.read(connectionProvider).activeHostId;
+    final connection = ref.read(connectionProvider);
+    if (connection.activeHostId != _openingHost || !connection.isReady) {
+      setState(() => _loadingOptions = false);
+      return;
+    }
+    final revision = ref.read(sidebarProvider).agentRevision;
+    final project = _selectedProjectId;
+    if (!_loadingOptions) setState(() => _loadingOptions = true);
     final loaded = await ref
         .read(sidebarProvider.notifier)
-        .loadDraftOptions(projectId: _selectedProjectId);
-    if (!mounted || request != _draftRequest || loaded == null) {
+        .loadDraftOptions(projectId: project);
+    if (!mounted || request != _draftRequest || project != _selectedProjectId) {
+      return;
+    }
+    final current = ref.read(connectionProvider);
+    if (current.activeHostId != _openingHost ||
+        current.rpcSessionId != connection.rpcSessionId) {
       return;
     }
     setState(() {
+      _loadingOptions = false;
       _projectDraftOptions = loaded;
-      _draftHostId = requestedHost;
-      if (!_pickedInstance) {
-        _selectedInstanceId = null;
-        _selectedModelId = loaded.defaultModelId;
+      _draftHostId = connection.activeHostId;
+      _draftSession = connection.rpcSessionId;
+      _appliedRevision = revision;
+      if (loaded != null &&
+          _pickedInstance &&
+          _currentInstance(loaded) == null) {
+        _needsNewSelection = true;
       }
-      _applyDraftOptionsDefaults(loaded);
+      if (!_pickedInstance || _currentInstance(loaded) == null) {
+        _pickedInstance = false;
+        _selectedInstanceId = null;
+        _selectedModelId = loaded?.defaultModelId;
+        _selectedEffort = null;
+      }
+      if (!_needsNewSelection) _applyDraftOptionsDefaults(loaded);
     });
   }
 
   ThreadDraftOptionsResult? _draftOptionsFor(SidebarState sidebar) {
-    final activeHost = ref.read(connectionProvider).activeHostId;
-    if (sidebar.hostId != activeHost) {
+    final connection = ref.read(connectionProvider);
+    if (!connection.isReady ||
+        _openingHost != connection.activeHostId ||
+        sidebar.hostId != _openingHost ||
+        _draftHostId != _openingHost ||
+        _draftSession != connection.rpcSessionId ||
+        _appliedRevision != sidebar.agentRevision) {
       return null;
     }
-    return _draftHostId == activeHost
-        ? _projectDraftOptions ?? sidebar.draftOptions
-        : sidebar.draftOptions;
+    return _projectDraftOptions;
   }
+
+  List<AgentModelOption> _visibleModels(AgentInstanceOption? instance) =>
+      instance == null
+      ? const []
+      : instance.models
+            .where(
+              (m) =>
+                  !instance.hiddenModels.contains(m.id) &&
+                  m.id.toLowerCase() != 'default',
+            )
+            .toList(growable: false);
 
   static bool _isSelectable(AgentInstanceOption instance) =>
       instance.enabled &&
@@ -149,18 +191,19 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
   }
 
   AgentModelOption? _currentModel(AgentInstanceOption? instance) {
-    if (instance == null || instance.models.isEmpty) {
+    final visible = _visibleModels(instance);
+    if (instance == null || visible.isEmpty) {
       return null;
     }
     final targetId = _selectedModelId ?? instance.defaultModelId;
     if (targetId != null) {
-      for (final model in instance.models) {
+      for (final model in visible) {
         if (model.id == targetId) {
           return model;
         }
       }
     }
-    return instance.models.first;
+    return visible.first;
   }
 
   void _saveEffortPref(AgentInstanceOption? instance) {
@@ -204,11 +247,18 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
   }
 
   void _syncFieldsForInstance(AgentInstanceOption instance) {
-    if (instance.models.isEmpty) {
-      _selectedModelId = instance.defaultModelId;
-    } else if (_selectedModelId == null ||
-        !instance.models.any((m) => m.id == _selectedModelId)) {
-      _selectedModelId = instance.defaultModelId ?? instance.models.first.id;
+    final visible = _visibleModels(instance);
+    final preferred = instance.defaultModelId;
+    if (visible.isEmpty) {
+      _selectedModelId =
+          instance.hiddenModels.contains(preferred) ||
+              preferred?.toLowerCase() == 'default'
+          ? null
+          : preferred;
+    } else if (!visible.any((m) => m.id == _selectedModelId)) {
+      _selectedModelId = visible.any((m) => m.id == preferred)
+          ? preferred
+          : visible.first.id;
     }
     _reconcileEffortForModel(instance);
 
@@ -388,6 +438,17 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
   @override
   Widget build(BuildContext context) {
     final c = PigcodeColors.of(context);
+    ref.listen(sidebarProvider.select((s) => s.agentRevision), (before, after) {
+      unawaited(Future<void>.microtask(_loadProjectDraftOptions));
+    });
+    ref.listen(
+      connectionProvider.select(
+        (s) => (s.activeHostId, s.rpcSessionId, s.isReady),
+      ),
+      (before, after) {
+        unawaited(Future<void>.microtask(_loadProjectDraftOptions));
+      },
+    );
     final sidebar = ref.watch(sidebarProvider);
     final projects = sidebar.activeProjects;
     final options = _draftOptionsFor(sidebar);
@@ -395,7 +456,7 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
         options?.instances.where(_isSelectable).toList() ??
         const <AgentInstanceOption>[];
     final currentInstance = _currentInstance(options);
-    final models = currentInstance?.models ?? const <AgentModelOption>[];
+    final models = _visibleModels(currentInstance);
     final currentModel = _currentModel(currentInstance);
     final efforts = currentModel?.efforts ?? const <ModelEffortOption>[];
     final permissionChoices =
@@ -472,7 +533,7 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
                 ),
               ),
               const PigcodeHairline(),
-              if (sidebar.isLoadingDraftOptions && options == null)
+              if (_loadingOptions && _draftRequest <= 1 && options == null)
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 40),
                   child: Center(
@@ -514,6 +575,7 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
                         onChanged: (value) {
                           setState(() {
                             _selectedProjectId = value;
+                            _needsNewSelection = false;
                             _projectDraftOptions = null;
                             _pickedInstance = false;
                             _selectedInstanceId = null;
@@ -523,55 +585,90 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
                         },
                       ),
                       const PigcodeHairline(),
-                      _SheetDropdownRow<String>(
-                        label: 'Agent 实例',
-                        fieldKey: const ValueKey<String>(
-                          'new-thread-instance-dropdown',
-                        ),
-                        value: instances.any((i) => i.id == _selectedInstanceId)
-                            ? _selectedInstanceId
-                            : null,
-                        items: instances
-                            .map(
-                              (inst) => DropdownMenuItem<String>(
-                                value: inst.id,
-                                child: Row(
-                                  children: <Widget>[
-                                    AgentAccentBadge.fromInstance(
-                                      inst,
-                                      size: 18,
-                                      dotSize: 5.5,
-                                      ringColor: c.elevated,
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Expanded(
-                                      child: Text(
-                                        inst.available
-                                            ? inst.displayName
-                                            : '${inst.displayName}（暂不可用）',
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                  ],
+                      if (instances.isEmpty)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  _loadingOptions
+                                      ? '正在读取项目可用的 Agent…'
+                                      : options == null
+                                      ? '未能读取此项目的 Agent'
+                                      : '此项目暂无可用 Agent',
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    color: c.textSecondary,
+                                  ),
                                 ),
                               ),
-                            )
-                            .toList(growable: false),
-                        onChanged: (value) {
-                          if (value == null) {
-                            return;
-                          }
-                          final matched = instances.firstWhere(
-                            (i) => i.id == value,
-                          );
-                          setState(() {
-                            _saveEffortPref(currentInstance);
-                            _pickedInstance = true;
-                            _selectedInstanceId = value;
-                            _syncFieldsForInstance(matched);
-                          });
-                        },
-                      ),
+                              if (!_loadingOptions)
+                                TextButton(
+                                  onPressed: _loadProjectDraftOptions,
+                                  child: const Text('刷新'),
+                                ),
+                            ],
+                          ),
+                        )
+                      else
+                        _SheetDropdownRow<String>(
+                          label: 'Agent 实例',
+                          subtitle: _needsNewSelection ? '原实例已不可用，请重新选择' : null,
+                          fieldKey: const ValueKey<String>(
+                            'new-thread-instance-dropdown',
+                          ),
+                          value:
+                              instances.any((i) => i.id == _selectedInstanceId)
+                              ? _selectedInstanceId
+                              : null,
+                          items: instances
+                              .map(
+                                (inst) => DropdownMenuItem<String>(
+                                  value: inst.id,
+                                  child: Row(
+                                    children: <Widget>[
+                                      AgentAccentBadge.fromInstance(
+                                        inst,
+                                        size: 18,
+                                        dotSize: 5.5,
+                                        ringColor: c.elevated,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Expanded(
+                                        child: Text(
+                                          resolveInstanceDisplayLabel(
+                                            instance: inst,
+                                            choices: instances,
+                                          ),
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              )
+                              .toList(growable: false),
+                          onChanged: (value) {
+                            if (value == null) {
+                              return;
+                            }
+                            final matched = instances.firstWhere(
+                              (i) => i.id == value,
+                            );
+                            setState(() {
+                              _saveEffortPref(currentInstance);
+                              _pickedInstance = true;
+                              if (_selectedInstanceId != value) {
+                                _selectedModelId = null;
+                                _selectedEffort = null;
+                              }
+                              _needsNewSelection = false;
+                              _selectedInstanceId = value;
+                              _syncFieldsForInstance(matched);
+                            });
+                          },
+                        ),
                       if (models.isNotEmpty) ...<Widget>[
                         const PigcodeHairline(),
                         _SheetDropdownRow<String>(
@@ -651,7 +748,7 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
                       ),
                       const PigcodeHairline(),
                       _PlanModeFlatRow(
-                        enabled: currentInstance?.supportsPlanMode != false,
+                        enabled: currentInstance?.supportsPlanMode == true,
                         value: _planMode,
                         onChanged: (value) {
                           setState(() {

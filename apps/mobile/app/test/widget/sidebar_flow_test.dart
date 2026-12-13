@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pigcode_mobile/core/agent_accent_badge.dart';
 import 'package:pigcode_mobile/features/sidebar/sidebar_page.dart';
 import 'package:pigcode_mobile/state/providers.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
@@ -10,6 +11,46 @@ import '../helpers/test_fixtures.dart';
 
 void main() {
   group('Sidebar & New Thread widget flows', () {
+    test('主机的类型决定实例图标，兼容旧版和未知类型', () {
+      for (final entry in const {
+        'codex': 'X',
+        'claudeAgent': 'C',
+        'cursor': 'G',
+        'opencode': 'O',
+        'antigravity': 'A',
+        'muse': 'M',
+        'pi': 'P',
+        'fx': 'F',
+        'kiro': 'K',
+      }.entries) {
+        expect(
+          resolveAgentEmblem(
+            driverKind: entry.key,
+            agentId: 'acp',
+            presetId: 'opencode-acp',
+            displayName: '研发',
+          ),
+          entry.value,
+        );
+      }
+      expect(resolveAgentEmblem(agentId: 'cursor'), 'R');
+      expect(
+        resolveAgentEmblem(
+          driverKind: 'future',
+          agentId: 'acp',
+          displayName: '\u{1f40b}研究',
+        ),
+        '\u{1f40b}',
+      );
+      expect(
+        resolveAgentEmblem(
+          driverKind: 'acpRegistry',
+          agentId: 'acp',
+          displayName: '开发',
+        ),
+        '开',
+      );
+    });
     testWidgets('手机横屏大字号时可以滚动到主机入口', (tester) async {
       var opened = false;
       tester.view.devicePixelRatio = 1;
@@ -69,6 +110,7 @@ void main() {
             updatedAt: '2026-11-29T08:00:00Z',
           ),
         ];
+        var liveDraft = buildTestDraftOptions();
         ThreadCreateParams? createdParams;
         ProjectId? draftProjectId;
 
@@ -145,7 +187,7 @@ void main() {
                   params,
                 ).projectId;
               }
-              t.respondSuccess(req.id, buildTestDraftOptions().toJson());
+              t.respondSuccess(req.id, liveDraft.toJson());
             case RpcMethods.threadCreate:
               createdParams = ThreadCreateParams.fromJson(
                 req.params! as Map<String, Object?>,
@@ -253,6 +295,104 @@ void main() {
         );
         await tester.pumpAndSettle();
 
+        Future<void> changeAgents(ThreadDraftOptionsResult draft) async {
+          liveDraft = draft;
+          transport.deliverNotification(
+            RpcNotifications.capabilitiesChanged,
+            const CapabilitiesChangedParams(
+              kind: CapabilityChangeKind.agents,
+              projectId: 'proj-1',
+            ).toJson(),
+          );
+          await tester.pump();
+          await tester.pumpAndSettle();
+        }
+
+        await changeAgents(
+          const ThreadDraftOptionsResult(
+            defaultInstanceId: 'opencode_2',
+            defaultModelId: 'selected',
+            instances: [
+              AgentInstanceOption(
+                id: 'opencode',
+                driverKind: 'opencode',
+                agentId: 'opencode',
+                displayName: '研发',
+                enabled: true,
+                available: true,
+              ),
+              AgentInstanceOption(
+                id: 'opencode_2',
+                driverKind: 'opencode',
+                agentId: 'opencode',
+                displayName: '研发',
+                enabled: true,
+                available: true,
+                hiddenModels: ['private'],
+                models: [
+                  AgentModelOption(id: 'private', displayName: '隐藏模型'),
+                  AgentModelOption(id: 'selected', displayName: '项目模型'),
+                ],
+              ),
+              AgentInstanceOption(
+                id: 'off',
+                agentId: 'codex',
+                displayName: '已停用',
+                enabled: false,
+                available: true,
+              ),
+              AgentInstanceOption(
+                id: 'unavailable',
+                agentId: 'future',
+                displayName: '缺少驱动',
+                enabled: true,
+                available: false,
+              ),
+            ],
+          ),
+        );
+        final instancePicker = tester.widget<DropdownButton<String>>(
+          find.byKey(const ValueKey<String>('new-thread-instance-dropdown')),
+        );
+        expect(instancePicker.value, 'opencode_2');
+        expect(instancePicker.items!.map((i) => i.value), [
+          'opencode',
+          'opencode_2',
+        ]);
+        expect(find.text('研发 · opencode_2'), findsOneWidget);
+        final modelPicker = tester.widget<DropdownButton<String>>(
+          find.byKey(const ValueKey<String>('new-thread-model-dropdown')),
+        );
+        expect(modelPicker.items!.map((i) => i.value), ['selected']);
+        expect(modelPicker.value, 'selected');
+        await tester.tap(
+          find.byKey(const ValueKey<String>('new-thread-instance-dropdown')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('研发 · opencode').last);
+        await tester.pumpAndSettle();
+        await changeAgents(const ThreadDraftOptionsResult(instances: []));
+        expect(find.text('此项目暂无可用 Agent'), findsOneWidget);
+        expect(
+          tester
+              .widget<FilledButton>(
+                find.byKey(const ValueKey<String>('new-thread-submit-button')),
+              )
+              .onPressed,
+          isNull,
+        );
+        await changeAgents(buildTestDraftOptions());
+        expect(find.text('原实例已不可用，请重新选择'), findsOneWidget);
+        final refreshedPicker = tester.widget<DropdownButton<String>>(
+          find.byKey(const ValueKey<String>('new-thread-instance-dropdown')),
+        );
+        expect(refreshedPicker.value, isNull);
+        await tester.tap(
+          find.byKey(const ValueKey<String>('new-thread-instance-dropdown')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Claude Code').last);
+        await tester.pumpAndSettle();
         await tester.tap(
           find.byKey(const ValueKey<String>('new-thread-plan-mode-switch')),
         );

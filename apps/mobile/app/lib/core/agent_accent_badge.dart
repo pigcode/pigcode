@@ -38,10 +38,26 @@ Color? parseHexAccentColor(String? raw) {
 
 /// Resolves a crisp single-character typographic emblem for an Agent instance.
 String resolveAgentEmblem({
+  String? driverKind,
   String? presetId,
   String? agentId,
   String? displayName,
 }) {
+  final kind = driverKind?.trim();
+  if (kind != null && kind.isNotEmpty) {
+    return switch (kind) {
+      'codex' => 'X',
+      'claudeAgent' => 'C',
+      'cursor' => 'G',
+      'opencode' => 'O',
+      'antigravity' => 'A',
+      'muse' => 'M',
+      'pi' => 'P',
+      'fx' => 'F',
+      'kiro' => 'K',
+      _ => _initial(displayName, agentId),
+    };
+  }
   final key = (presetId?.trim().isNotEmpty == true ? presetId : agentId)
       ?.trim()
       .toLowerCase();
@@ -65,22 +81,31 @@ String resolveAgentEmblem({
       return 'R';
     }
   }
+  return _initial(displayName, agentId);
+}
+
+String _initial(String? displayName, String? agentId) {
   final fallback = (displayName?.trim().isNotEmpty == true
       ? displayName!.trim()
       : (agentId?.trim() ?? ''));
   if (fallback.isEmpty) {
     return 'A';
   }
-  return fallback.substring(0, 1).toUpperCase();
+  return fallback.characters.first.toUpperCase();
 }
 
 /// Resolves the concise display label for a thread's Agent instance.
 String resolveInstanceDisplayLabel({
   AgentInstanceOption? instance,
   String? fallbackAgentId,
+  Iterable<AgentInstanceOption> choices = const [],
 }) {
   if (instance != null && instance.displayName.trim().isNotEmpty) {
-    return instance.displayName.trim();
+    final name = instance.displayName.trim();
+    final duplicate = choices.any(
+      (entry) => entry.id != instance.id && entry.displayName.trim() == name,
+    );
+    return duplicate ? '$name · ${instance.id}' : name;
   }
   return formatAgentDisplayName(fallbackAgentId);
 }
@@ -92,6 +117,7 @@ String resolveInstanceDisplayLabel({
 class AgentAccentBadge extends StatelessWidget {
   const AgentAccentBadge({
     super.key,
+    this.driverKind,
     this.agentId,
     this.presetId,
     this.displayName,
@@ -110,6 +136,7 @@ class AgentAccentBadge extends StatelessWidget {
   }) {
     return AgentAccentBadge(
       key: key,
+      driverKind: instance.driverKind,
       agentId: instance.agentId,
       presetId: instance.presetId,
       displayName: instance.displayName,
@@ -120,6 +147,7 @@ class AgentAccentBadge extends StatelessWidget {
     );
   }
 
+  final String? driverKind;
   final String? agentId;
   final String? presetId;
   final String? displayName;
@@ -133,6 +161,7 @@ class AgentAccentBadge extends StatelessWidget {
     final c = PigcodeColors.of(context);
     final parsedAccent = parseHexAccentColor(accentColor);
     final emblem = resolveAgentEmblem(
+      driverKind: driverKind,
       presetId: presetId,
       agentId: agentId,
       displayName: displayName,

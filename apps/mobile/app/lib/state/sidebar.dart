@@ -34,6 +34,7 @@ final class SidebarState {
     this.projects = const <ProjectSummary>[],
     this.threads = const <ThreadSummary>[],
     this.draftOptions,
+    this.agentRevision = 0,
     this.isLoading = false,
     this.isLoadingDraftOptions = false,
     this.isCreatingThread = false,
@@ -47,6 +48,7 @@ final class SidebarState {
   final List<ProjectSummary> projects;
   final List<ThreadSummary> threads;
   final ThreadDraftOptionsResult? draftOptions;
+  final int agentRevision;
   final bool isLoading;
   final bool isLoadingDraftOptions;
   final bool isCreatingThread;
@@ -188,6 +190,7 @@ final class SidebarState {
     List<ProjectSummary>? projects,
     List<ThreadSummary>? threads,
     ThreadDraftOptionsResult? draftOptions,
+    int? agentRevision,
     bool clearDraftOptions = false,
     bool? isLoading,
     bool? isLoadingDraftOptions,
@@ -203,6 +206,7 @@ final class SidebarState {
       hostId: clearHostId ? null : (hostId ?? this.hostId),
       projects: projects ?? this.projects,
       threads: threads ?? this.threads,
+      agentRevision: agentRevision ?? this.agentRevision,
       draftOptions: clearDraftOptions
           ? null
           : (draftOptions ?? this.draftOptions),
@@ -330,6 +334,7 @@ final class SidebarNotifier extends Notifier<SidebarState> {
     try {
       final options = await rpc.threadDraftOptions(cancelToken: cancelToken);
       if (_disposed ||
+          !identical(_passiveDraftToken, cancelToken) ||
           generation != _refreshGeneration ||
           state.hostId != hostId) {
         return;
@@ -678,6 +683,21 @@ final class SidebarNotifier extends Notifier<SidebarState> {
       return;
     }
     switch (notification) {
+      case CapabilitiesChangedNotification(:final params):
+        if (params.kind == CapabilityChangeKind.agents) {
+          final host = state.hostId;
+          final rpc = ref.read(connectionProvider.notifier).rpcClient;
+          state = state.copyWith(agentRevision: state.agentRevision + 1);
+          if (params.projectId == null && host != null && rpc != null) {
+            unawaited(
+              _refreshDraftOptionsBestEffort(
+                rpc,
+                _refreshGeneration,
+                hostId: host,
+              ),
+            );
+          }
+        }
       case ProjectChangedNotification(:final params):
         final next = state.projects
             .where((project) => project.id != params.project.id)
