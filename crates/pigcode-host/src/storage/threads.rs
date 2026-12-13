@@ -366,16 +366,10 @@ pub(crate) fn list_threads_conn(
         sql.push_str(" AND t.archived_at IS NULL");
     }
     if let Some(cur) = cursor {
-        let pinned_int = bool_to_i64(cur.pinned);
-        sql.push_str(
-            " AND (t.pinned < ? \
-             OR (t.pinned = ? AND t.updated_at < ?) \
-             OR (t.pinned = ? AND t.updated_at = ? AND t.id < ?))",
-        );
-        param_values.push(rusqlite::types::Value::Integer(pinned_int));
-        param_values.push(rusqlite::types::Value::Integer(pinned_int));
-        param_values.push(rusqlite::types::Value::Text(cur.updated_at.clone()));
-        param_values.push(rusqlite::types::Value::Integer(pinned_int));
+        // All three sort keys are non-null and descending. A row-value
+        // comparison lets SQLite seek into either list index, even on deep pages.
+        sql.push_str(" AND (t.pinned, t.updated_at, t.id) < (?, ?, ?)");
+        param_values.push(rusqlite::types::Value::Integer(bool_to_i64(cur.pinned)));
         param_values.push(rusqlite::types::Value::Text(cur.updated_at));
         param_values.push(rusqlite::types::Value::Text(cur.id));
     }
@@ -383,7 +377,7 @@ pub(crate) fn list_threads_conn(
     sql.push_str(" ORDER BY t.pinned DESC, t.updated_at DESC, t.id DESC LIMIT ?");
     param_values.push(rusqlite::types::Value::Integer(fetch_limit));
 
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare_cached(&sql)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(param_values))?;
     let mut records = Vec::with_capacity(limit + 1);
     while let Some(row) = rows.next()? {

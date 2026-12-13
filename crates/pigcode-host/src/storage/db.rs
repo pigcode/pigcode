@@ -75,7 +75,25 @@ pub const BUILTIN_ADDITIVE_SCHEMA_HOOKS: &[AdditiveSchemaHook] = &[
         name: "thread_observed_model",
         apply: ensure_thread_observed_model_columns,
     },
+    AdditiveSchemaHook {
+        name: "sidebar_list_indexes",
+        apply: ensure_sidebar_list_indexes,
+    },
 ];
+
+/// Must follow the Bot hook, which adds thread_kind and is_bot_home to v1.
+/// Both archived and active lists can seek directly to the last row of a page.
+fn ensure_sidebar_list_indexes(conn: &mut Connection) -> Result<(), StorageError> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_threads_list_order
+           ON threads(pinned DESC, updated_at DESC, id DESC) WHERE thread_kind = 'user';
+         CREATE INDEX IF NOT EXISTS idx_threads_project_order
+           ON threads(project_id, pinned DESC, updated_at DESC, id DESC) WHERE thread_kind = 'user';
+         CREATE INDEX IF NOT EXISTS idx_projects_list_order
+           ON projects(created_at DESC, id DESC) WHERE is_bot_home = 0;",
+    )?;
+    Ok(())
+}
 
 fn ensure_thread_observed_model_columns(conn: &mut Connection) -> Result<(), StorageError> {
     let _ = ensure_columns_exist(

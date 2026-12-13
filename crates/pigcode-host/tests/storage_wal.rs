@@ -2162,3 +2162,106 @@ async fn full_crud_coverage_projects_threads_handoffs_requests_and_checkpoints()
 
     storage.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn sidebar_pagination_preserves_ties_visibility_and_git_hints_on_existing_v1() {
+    let root = TempDir::new().unwrap();
+    let db_path = root.path().join("sidebar.db");
+    let project = root.path().join("repo");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    StorageHandle::open(&db_path)
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+    // Emulate a v1 profile before the additive list indexes. Timestamps
+    // intentionally collide across both cursor boundaries and pinned groups.
+    {
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "DROP INDEX IF EXISTS idx_threads_list_order;
+             DROP INDEX IF EXISTS idx_threads_project_order;
+             DROP INDEX IF EXISTS idx_projects_list_order;
+             INSERT INTO projects(id,root_path,name,created_at,archived_at,is_bot_home)
+             VALUES ('p3','/archived','old','2026-10-01','2026-11-01',0),
+                    ('p2','/unavailable','second','2026-10-01',NULL,0),
+                    ('p4','/hidden','hidden','2026-10-03',NULL,1);",
+        )
+        .unwrap();
+        db.execute("INSERT INTO projects(id,root_path,name,created_at) VALUES ('p1',?1,'first','2026-10-01')",[project.to_str().unwrap()]).unwrap();
+        for (i, project_id, pinned, kind, archived) in [
+            (1, "p1", true, "user", None),
+            (2, "p1", true, "user", None),
+            (3, "p2", false, "user", None),
+            (4, "p1", false, "user", None),
+            (5, "p1", false, "user", Some("2026-10-03")),
+            (6, "p1", true, "bot-side-task", None),
+        ] {
+            db.execute(
+                "INSERT INTO threads (id,project_id,title,default_agent_id,permission_mode,pinned,created_at,updated_at,archived_at,thread_kind)
+                 VALUES (?1,?2,'shared','agent','full-access',?3,'2026-10-01','2026-10-02',?4,?5)",
+                rusqlite::params![format!("t{i}"),project_id,pinned,archived,kind],
+            ).unwrap();
+        }
+    }
+    let storage = StorageHandle::open(&db_path).unwrap();
+    for (project, include_archived, expected) in [
+        (None, true, vec!["t2", "t1", "t5", "t4", "t3"]),
+        (None, false, vec!["t2", "t1", "t4", "t3"]),
+        (Some("p1"), true, vec!["t2", "t1", "t5", "t4"]),
+        (Some("p1"), false, vec!["t2", "t1", "t4"]),
+    ] {
+        let mut cursor = None;
+        let mut ids = Vec::new();
+        loop {
+            let page = storage
+                .list_threads(ThreadListQuery {
+                    project_id: project.map(|id| ProjectId(id.into())),
+                    include_archived,
+                    cursor,
+                    limit: Some(1),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(page.threads.len(), 1);
+            ids.push(page.threads[0].id.0.clone());
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+            assert!(ids.len() < expected.len());
+        }
+        assert_eq!(ids, expected);
+    }
+    for (include_archived, expected) in [(true, vec!["p3", "p2", "p1"]), (false, vec!["p2", "p1"])]
+    {
+        let mut cursor = None;
+        for id in expected {
+            let page = storage
+                .list_projects(ProjectListQuery {
+                    include_archived,
+                    cursor,
+                    limit: Some(1),
+                })
+                .await
+                .unwrap();
+            assert_eq!(page.projects.len(), 1);
+            assert_eq!(page.projects[0].id.0, id);
+            if id == "p1" {
+                assert_eq!(page.projects[0].is_git, Some(true));
+            }
+            cursor = page.next_cursor;
+        }
+        assert!(cursor.is_none());
+    }
+    let db = open_read_only(&db_path).unwrap();
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(db.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_threads_list_order','idx_threads_project_order','idx_projects_list_order')",[],|row| row.get::<_,i64>(0)).unwrap(),3);
+    drop(db);
+    storage.shutdown().await.unwrap();
+}

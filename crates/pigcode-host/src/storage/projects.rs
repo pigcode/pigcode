@@ -58,12 +58,16 @@ fn detect_project_is_git(root_path: &str) -> Option<bool> {
 }
 
 fn row_to_project(row: &Row<'_>) -> rusqlite::Result<ProjectSummary> {
-    let root_path: String = row.get(1)?;
-    let is_git = detect_project_is_git(&root_path);
+    let mut project = project_columns(row)?;
+    project.is_git = project.root_path.as_deref().and_then(detect_project_is_git);
+    Ok(project)
+}
+
+fn project_columns(row: &Row<'_>) -> rusqlite::Result<ProjectSummary> {
     Ok(ProjectSummary {
         id: ProjectId(row.get(0)?),
-        root_path: Some(root_path),
-        is_git,
+        root_path: Some(row.get(1)?),
+        is_git: None,
         name: row.get(2)?,
         created_at: row.get(3)?,
         archived_at: row.get(4)?,
@@ -153,68 +157,26 @@ pub(crate) fn list_projects_conn(
         .map(decode_cursor::<ProjectCursor>)
         .transpose()?;
 
-    let mut rows_out = Vec::with_capacity(limit + 1);
-    match (query.include_archived, cursor) {
-        (true, None) => {
-            let mut stmt = conn.prepare(
-                "SELECT id, root_path, name, created_at, archived_at
-                 FROM projects
-                 WHERE is_bot_home = 0
-                 ORDER BY created_at DESC, id DESC
-                 LIMIT ?1",
-            )?;
-            let iter = stmt.query_map(params![fetch_limit], row_to_project)?;
-            for item in iter {
-                rows_out.push(item?);
-            }
-        }
-        (false, None) => {
-            let mut stmt = conn.prepare(
-                "SELECT id, root_path, name, created_at, archived_at
-                 FROM projects
-                 WHERE is_bot_home = 0
-                   AND archived_at IS NULL
-                 ORDER BY created_at DESC, id DESC
-                 LIMIT ?1",
-            )?;
-            let iter = stmt.query_map(params![fetch_limit], row_to_project)?;
-            for item in iter {
-                rows_out.push(item?);
-            }
-        }
-        (true, Some(cur)) => {
-            let mut stmt = conn.prepare(
-                "SELECT id, root_path, name, created_at, archived_at
-                 FROM projects
-                 WHERE is_bot_home = 0
-                   AND (created_at < ?1 OR (created_at = ?1 AND id < ?2))
-                 ORDER BY created_at DESC, id DESC
-                 LIMIT ?3",
-            )?;
-            let iter =
-                stmt.query_map(params![cur.created_at, cur.id, fetch_limit], row_to_project)?;
-            for item in iter {
-                rows_out.push(item?);
-            }
-        }
-        (false, Some(cur)) => {
-            let mut stmt = conn.prepare(
-                "SELECT id, root_path, name, created_at, archived_at
-                 FROM projects
-                 WHERE is_bot_home = 0
-                   AND archived_at IS NULL
-                   AND (created_at < ?1 OR (created_at = ?1 AND id < ?2))
-                 ORDER BY created_at DESC, id DESC
-                 LIMIT ?3",
-            )?;
-            let iter =
-                stmt.query_map(params![cur.created_at, cur.id, fetch_limit], row_to_project)?;
-            for item in iter {
-                rows_out.push(item?);
-            }
-        }
+    let mut sql = String::from(
+        "SELECT id, root_path, name, created_at, archived_at FROM projects WHERE is_bot_home = 0",
+    );
+    if !query.include_archived {
+        sql.push_str(" AND archived_at IS NULL");
     }
+    let mut values = Vec::<rusqlite::types::Value>::with_capacity(3);
+    if let Some(cur) = cursor {
+        sql.push_str(" AND (created_at, id) < (?, ?)");
+        values.push(cur.created_at.into());
+        values.push(cur.id.into());
+    }
+    sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ?");
+    values.push(fetch_limit.into());
 
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut rows_out = Vec::with_capacity(limit + 1);
+    for row in stmt.query_map(rusqlite::params_from_iter(values), project_columns)? {
+        rows_out.push(row?);
+    }
     let has_more = rows_out.len() > limit;
     if has_more {
         rows_out.truncate(limit);
@@ -326,7 +288,22 @@ impl StorageHandle {
         &self,
         query: ProjectListQuery,
     ) -> Result<ProjectPage, StorageError> {
-        self.run(move |conn| list_projects_conn(conn, query)).await
+        let mut page = self
+            .run(move |conn| list_projects_conn(conn, query))
+            .await?;
+        if page.projects.is_empty() {
+            return Ok(page);
+        }
+        // An unavailable volume can block a metadata read for seconds. The
+        // single database actor must remain free to ingest events and approvals.
+        tokio::task::spawn_blocking(move || {
+            for project in &mut page.projects {
+                project.is_git = project.root_path.as_deref().and_then(detect_project_is_git);
+            }
+            page
+        })
+        .await
+        .map_err(|error| StorageError::Io(std::io::Error::other(error)))
     }
 
     /// Renames an existing project.
