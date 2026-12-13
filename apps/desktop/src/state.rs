@@ -18,9 +18,7 @@ use std::time::{Duration, Instant};
 use pigcode_client::ClientStore;
 use pigcode_host::{HostConfig, HostRuntime};
 use pigcode_protocol::domain::DefaultAgentSlot;
-use pigcode_protocol::methods::{
-    PairingStartResult, PairingViewResult, RelayViewResult, UsageSummaryResult,
-};
+use pigcode_protocol::methods::{RelayViewResult, UsageSummaryResult};
 use pigcode_protocol::{
     AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
     AcpRegistryEntry, AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, AgentConfigSummary,
@@ -2976,13 +2974,6 @@ impl Default for NewInstanceDraft {
     }
 }
 
-/// Active host-side pairing invitation started via `pairing.start`.
-#[derive(Debug, Clone)]
-pub struct ActivePairingState {
-    pub started: PairingStartResult,
-    pub view: Option<PairingViewResult>,
-}
-
 /// Outbound desktop-to-remote-host pairing status shown in Settings -> Remote Hosts.
 #[derive(Debug, Clone)]
 pub enum RemotePairingBanner {
@@ -3479,8 +3470,11 @@ pub struct SettingsState {
     pub default_host_menu_open: bool,
     pub config_host_menu_open: bool,
     pub share_editing_name: bool,
-    pub active_pairing: Option<ActivePairingState>,
-    pub confirm_code_edit: TextEdit,
+    pub(crate) active_pairing: Option<pairing::ActivePairingState>,
+    pub pairing_pending: Option<uuid::Uuid>,
+    pub sharing_target: Option<HostId>,
+    pub share_name_edit: TextEdit,
+    pub(crate) pending_revoke: Option<pairing::RevokeTarget>,
     pub devices: Vec<DeviceSummary>,
     pub host_m3_status: HashMap<String, HostM3Status>,
     pub restore_last_thread: bool,
@@ -4760,7 +4754,10 @@ impl SettingsState {
             config_host_menu_open: false,
             share_editing_name: false,
             active_pairing: None,
-            confirm_code_edit: TextEdit::new(""),
+            pairing_pending: None,
+            sharing_target: None,
+            share_name_edit: TextEdit::new(""),
+            pending_revoke: None,
             devices: Vec::new(),
             host_m3_status: HashMap::new(),
             restore_last_thread: true,
@@ -6530,7 +6527,6 @@ pub struct DesktopState {
     pub local_html_previews: HashMap<PathBuf, crate::local_html_preview::LocalHtmlPreviewServer>,
     pub pending_restore_thread_id: Option<String>,
     pub restored_initial_thread: bool,
-    pub pairing_poll_counter: u32,
     // Workbench + bottom terminal drawer
     pub workbench: WorkbenchState,
     pub bot_workbench: Option<BotWorkbench>,
@@ -7070,7 +7066,6 @@ impl Default for DesktopState {
             local_html_previews: HashMap::new(),
             pending_restore_thread_id: None,
             restored_initial_thread: false,
-            pairing_poll_counter: 0,
             workbench,
             bot_workbench: None,
             bot_workbenches: HashMap::new(),
@@ -7336,7 +7331,6 @@ impl DesktopState {
             local_html_previews: HashMap::new(),
             pending_restore_thread_id: None,
             restored_initial_thread: false,
-            pairing_poll_counter: 0,
             workbench: WorkbenchState::empty_live(),
             bot_workbench: None,
             bot_workbenches: HashMap::new(),
@@ -8142,6 +8136,7 @@ impl DesktopState {
         self.bots.clear_confirmations();
         self.sidebar_open = true;
         self.settings.section = section;
+        self.settings.pending_revoke = None;
         self.settings.config_host_menu_open = false;
         self.settings.search_edit = TextEdit::new("");
         self.settings.agent_version_picker_open = false;
@@ -10114,6 +10109,7 @@ index 3a90f12..c409e2a 100644
 
 mod agent_setup;
 mod claude_compaction;
+mod pairing;
 mod project_agents;
 pub(crate) use claude_compaction::ClaudeCompactionDraft;
 

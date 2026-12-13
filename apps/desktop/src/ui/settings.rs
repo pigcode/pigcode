@@ -10,7 +10,6 @@ use pigcode_protocol::{
     AgentInstanceOption, AgentModelSelection, DevicePlatform, DeviceRole, DeviceSummary,
     PermissionMode,
 };
-use qrcode::QrCode;
 use rune::{
     Anim, Color, Cursor, Curve, Drag, Easing, El, Icon, Phase, ScrollSpec, Transition, Tx, col, el,
     hairline, icon, row, text,
@@ -53,6 +52,12 @@ pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         SettingsSection::Daemon => build_daemon_section(state, t),
     };
 
+    if let Some(target) = &state.settings.pending_revoke {
+        let host_name = state
+            .host_meta(&target.host_id.0)
+            .map_or(target.host_id.0.as_str(), |h| &h.name);
+        mount_revoke_confirmation(&target.name, host_name, t, layer);
+    }
     let is_agent_page = section == SettingsSection::Agents;
     let content = col()
         .key("settings-content-column")
@@ -1948,12 +1953,19 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         .child(text("添加主机").font(t.ty_caption).color(t.primary_fg));
 
     // ---- Group 1: 本机共享 (Orca `RuntimeShareComputerSection`) ----
-    let active_pairing = state.settings.active_pairing.as_ref();
+    let local_host = state.local_sharing_host();
+    let active_pairing = state
+        .settings
+        .active_pairing
+        .as_ref()
+        .filter(|p| Some(&p.host_id) == local_host.as_ref() && p.remaining_seconds() > 0);
     let incoming_code = active_pairing
         .and_then(|p| p.view.as_ref())
         .and_then(|v| v.verification_code.as_deref());
     let paired_count = if state.live_mode {
-        state.settings.devices.len()
+        local_host
+            .as_ref()
+            .map_or(0, |id| state.devices_on(id).len())
     } else {
         2
     };
@@ -1973,7 +1985,13 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         None,
         false,
         t,
-        |s| s.open_share_computer_dialog(false),
+        |s| {
+            let mobile = s.settings.active_pairing.as_ref().is_some_and(|p| {
+                Some(&p.host_id) == s.local_sharing_host().as_ref()
+                    && p.started.role == DeviceRole::Mobile
+            });
+            s.open_local_share_dialog(mobile);
+        },
     );
 
     let share_group = settings_group_section(
@@ -2269,7 +2287,9 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         .key("settings-hosts-list");
 
     // ---- Mount active Orca-style modal dialog on `layer` ----
-    if let Some(dialog) = &state.settings.remote_host_dialog {
+    if let Some(dialog) = &state.settings.remote_host_dialog
+        && state.settings.pending_revoke.is_none()
+    {
         match dialog {
             RemoteHostDialog::AddServer => mount_add_remote_host_modal(state, t, layer),
             RemoteHostDialog::ShareComputer => mount_share_computer_modal(state, t, layer),
@@ -3001,38 +3021,51 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
 /// revocation list, and inline `对外显示名称 · 修改`.
 fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
     let cursor = t.interactive_cursor();
-    let active_pairing = state.settings.active_pairing.as_ref();
-    let qr_payload = active_pairing.map(|p| {
-        p.started
-            .pairing_uri
-            .as_deref()
-            .unwrap_or(p.started.payload_json.as_str())
-    });
-    let qr_card = match qr_payload {
-        Some(data) => build_real_qr_matrix(data, t),
-        None => build_monochrome_qr_preview(t),
+    let active_pairing = state.current_invitation();
+    let pending = state.settings.pairing_pending.is_some();
+    let mobile = state.settings.pairing_role_mobile;
+    let target = state.sharing_host();
+    let host = state.host_meta(&target.0);
+    let local = host.is_none_or(|h| h.is_local);
+    let host_name = host.map_or("本机", |h| h.name.as_str());
+    let devices = state.devices_on(&target);
+    let relay_configured = state.sharing_relay().is_some_and(|r| r.configured);
+    let relay_connected = state.sharing_relay().is_some_and(|r| r.connected);
+    let incoming = active_pairing.and_then(|p| p.view.as_ref());
+    let incoming_code = incoming.and_then(|v| v.verification_code.as_deref());
+    let incoming_device = incoming.and_then(|v| v.device_name.as_deref());
+    let qr_card = if let Some(pixels) = active_pairing.and_then(|p| p.qr.as_ref()) {
+        el().key("real-pairing-qr")
+            .size(184.0, 184.0)
+            .radius(10.0)
+            .fill(Color::WHITE)
+            .clip_rounded(10.0)
+            .pixels_fit(pixels, rune::SurfaceFit::Fit)
+    } else if state.live_mode {
+        el().key("pairing-device-preview")
+            .size(104.0, 104.0)
+            .radius(18.0)
+            .center()
+            .fill(t.field_bg)
+            .child(
+                icon(
+                    if mobile {
+                        &icons::SMARTPHONE
+                    } else {
+                        &icons::LAPTOP
+                    },
+                    38.0,
+                )
+                .color(t.text_secondary),
+            )
+    } else {
+        build_monochrome_qr_preview(t)
     };
-    let incoming_code = active_pairing
-        .and_then(|p| p.view.as_ref())
-        .and_then(|v| v.verification_code.as_deref());
-    let incoming_device = active_pairing
-        .and_then(|p| p.view.as_ref())
-        .and_then(|v| v.device_name.as_deref());
-    let copy_value = active_pairing
-        .map(|p| {
-            p.started
-                .pairing_uri
-                .clone()
-                .unwrap_or_else(|| p.started.payload_json.clone())
-        })
-        .unwrap_or_else(|| "482916".into());
-
-    let local_host_name = state
-        .hosts
-        .iter()
-        .find(|h| h.is_local)
-        .map(|h| h.name.clone())
-        .unwrap_or_else(|| "本机".into());
+    let title = if local {
+        "共享此电脑".to_owned()
+    } else {
+        format!("共享主机「{host_name}」")
+    };
 
     let header = row()
         .w_full()
@@ -3042,9 +3075,14 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             col()
                 .grow(1.0)
                 .gap(4.0)
-                .child(text("共享此电脑").font(t.ty_heading).color(t.text_primary))
                 .child(
-                    text("拥有访问链接的设备经你核对验证码后即可访问本机，授权可随时吊销")
+                    text(title)
+                        .font(t.ty_heading)
+                        .color(t.text_primary)
+                        .truncate(),
+                )
+                .child(
+                    text("请在两台设备上核对确认码，确认一致后再授权。")
                         .font(t.ty_caption)
                         .color(t.text_muted)
                         .wrap(),
@@ -3053,7 +3091,7 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         .child(instant_interactive(
             el().key("share-host-modal-close")
                 .role("button")
-                .label("关闭共享此电脑弹窗")
+                .label("关闭共享设置")
                 .cursor(cursor)
                 .size(26.0, 26.0)
                 .radius(6.0)
@@ -3069,34 +3107,18 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         &[("另一台桌面端", false), ("手机端", true)],
         state.settings.pairing_role_mobile,
         t,
-        |s, mobile| {
-            s.settings.pairing_role_mobile = mobile;
-            if s.live_mode && s.settings.active_pairing.is_some() {
-                let role = if mobile {
-                    DeviceRole::Mobile
-                } else {
-                    DeviceRole::Desktop
-                };
-                s.start_pairing(role);
-            }
-        },
+        DesktopState::select_pairing_role,
     );
 
-    let lan_status = state
-        .local_lan_addr
-        .as_deref()
-        .map(|a| format!("局域网 {a}"))
-        .unwrap_or_else(|| "局域网监听就绪".into());
-    let relay_configured = state
-        .settings
-        .relay_view
-        .as_ref()
-        .is_some_and(|r| r.configured);
-    let relay_connected = state
-        .settings
-        .relay_view
-        .as_ref()
-        .is_some_and(|r| r.connected);
+    let lan_status = if local {
+        state
+            .local_lan_addr
+            .as_deref()
+            .map(|a| format!("局域网 {a}"))
+            .unwrap_or_else(|| "未开启局域网监听".into())
+    } else {
+        format!("远程主机 · {host_name}")
+    };
     let relay_label = if relay_connected {
         "盲转中继已连接"
     } else if relay_configured {
@@ -3120,16 +3142,13 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 .grow(1.0)
                 .truncate(),
         );
-    if !relay_configured {
+    if !relay_configured && !mobile {
         channel_bar = channel_bar.child(quiet_text_btn(
             "share-go-relay-btn",
-            "配置中继 →",
+            "配置中继",
             t.text_primary,
             t,
-            |s| {
-                s.close_remote_host_dialog(true);
-                s.open_settings(SettingsSection::Daemon);
-            },
+            DesktopState::open_sharing_relay_settings,
         ));
     }
 
@@ -3138,61 +3157,94 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         right_col = right_col
             .child(text("一次性配对码").font(t.ty_caption).color(t.text_muted))
             .child(text("482 916").font(t.ty_greeting).color(t.text_primary));
-    } else if let Some(code) = incoming_code {
-        let dev_label = incoming_device.unwrap_or("新设备");
-        right_col = right_col
-            .child(
-                text(format!("设备「{dev_label}」请求连接 · 请核对 6 位验证码"))
-                    .font(t.ty_caption)
-                    .color(t.warning),
-            )
-            .child(
-                text(format_six_digit_code(code))
-                    .font(t.ty_greeting)
-                    .color(t.text_primary),
-            )
-            .child(
-                row()
-                    .gap(8.0)
-                    .child(pill_primary_btn(
-                        "pairing-confirm-btn",
-                        "确认配对",
-                        t,
-                        |s| {
-                            s.confirm_pairing();
-                        },
+    } else if let Some(invite) = active_pairing {
+        let seconds = invite.remaining_seconds();
+        let session = invite.started.session_id.clone();
+        if let Some(code) = incoming_code {
+            let submitted = code.to_owned();
+            right_col = right_col
+                .child(
+                    text(format!(
+                        "请核对「{}」上的确认码",
+                        incoming_device.unwrap_or("新设备")
                     ))
-                    .child(pill_secondary_btn(
-                        "pairing-cancel-btn",
-                        "拒绝",
-                        None,
-                        false,
-                        t,
-                        |s| s.cancel_pairing(),
-                    )),
-            );
-    } else if active_pairing.is_some() {
-        right_col = right_col
-            .child(
-                text("一次性访问链接已生成")
+                    .font(t.ty_caption)
+                    .color(t.text_secondary)
+                    .wrap(),
+                )
+                .child(
+                    text(format_six_digit_code(code))
+                        .font(t.ty_greeting)
+                        .color(t.text_primary),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .flex_wrap()
+                        .child(pill_primary_btn(
+                            "pairing-confirm-btn",
+                            "确认配对",
+                            t,
+                            move |s| s.confirm_pairing(&session, &submitted),
+                        ))
+                        .child(pill_secondary_btn(
+                            "pairing-cancel-btn",
+                            "拒绝",
+                            None,
+                            false,
+                            t,
+                            DesktopState::cancel_pairing,
+                        )),
+                );
+        } else {
+            right_col = right_col
+                .child(
+                    text(if mobile {
+                        "等待手机连接"
+                    } else {
+                        "等待另一台电脑连接"
+                    })
                     .font(t.ty_ui_medium)
                     .color(t.text_primary),
-            )
-            .child(
-                text("在另一台电脑打开「添加主机」粘贴此链接，或使用 Pigcode 手机端扫描左侧二维码（有效期 3 分钟）。")
+                )
+                .child(
+                    text(if mobile && invite.qr.is_some() {
+                        "在手机端打开「配对主机」，扫描左侧二维码或粘贴配对 JSON。"
+                    } else if mobile {
+                        "二维码内容过长，请在手机端粘贴配对 JSON。"
+                    } else {
+                        "在另一台电脑的「添加主机」中粘贴访问链接。"
+                    })
                     .font(t.ty_caption)
                     .color(t.text_muted)
                     .wrap(),
-            );
-    } else if state.live_mode && state.settings.pairing_role_mobile && !relay_configured {
+                );
+        }
+        right_col = right_col.child(
+            text(format!(
+                "邀请将在 {}:{:02} 后失效",
+                seconds / 60,
+                seconds % 60
+            ))
+            .key("pairing-countdown")
+            .font(t.ty_caption)
+            .color(t.text_secondary),
+        );
+    } else if pending {
+        right_col = right_col.child(
+            text("正在生成配对邀请…")
+                .font(t.ty_ui_medium)
+                .color(t.text_secondary),
+        );
+    } else if mobile && !relay_configured {
         right_col = right_col
             .child(
-                text("首次手机端配对需先配置盲转中继")
+                text("先配置中继，再配对手机")
                     .font(t.ty_ui_medium)
-                    .color(t.warning),
+                    .color(t.text_primary),
             )
             .child(
-                text("请先在「守护进程、中继与识别色」填写中继地址并测试连通性；配置完成后即可生成手机配对二维码，配对后支持局域网直连或中继访问。")
+                text("填写中继地址和访问令牌，测试通过后即可生成配对二维码。")
                     .font(t.ty_caption)
                     .color(t.text_muted)
                     .wrap(),
@@ -3200,91 +3252,100 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
     } else {
         right_col = right_col
             .child(
-                text("尚未生成访问链接")
-                    .font(t.ty_ui_medium)
-                    .color(t.text_primary),
+                text(if mobile {
+                    "用手机扫码配对"
+                } else {
+                    "连接另一台电脑"
+                })
+                .font(t.ty_ui_medium)
+                .color(t.text_primary),
             )
             .child(
-                text("点击下方按钮生成有效期 3 分钟的一次性配对链接与二维码。")
+                text("生成一次性邀请后，请在 3 分钟内完成配对。")
                     .font(t.ty_caption)
                     .color(t.text_muted)
                     .wrap(),
             );
     }
 
-    let mobile_missing_relay =
-        state.live_mode && state.settings.pairing_role_mobile && !relay_configured;
-    let mut action_row = row().gap(8.0).center_y().child(
-        el().key("pairing-copy-code")
-            .role("button")
-            .cursor(cursor)
-            .h(32.0)
-            .px(14.0)
-            .radius(16.0)
-            .center()
-            .fill(t.primary_bg)
-            .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
-                if mobile_missing_relay {
-                    s.close_remote_host_dialog(true);
-                    s.open_settings(SettingsSection::Daemon);
-                } else if s.live_mode && s.settings.active_pairing.is_none() {
-                    let role = if s.settings.pairing_role_mobile {
-                        DeviceRole::Mobile
-                    } else {
-                        DeviceRole::Desktop
-                    };
-                    s.start_pairing(role);
-                } else {
-                    tx.copy(&copy_value);
-                    s.show_toast("已复制访问链接");
-                }
-            })
-            .child(
-                text(if mobile_missing_relay {
-                    "前往配置中继 →"
-                } else if state.live_mode && active_pairing.is_none() {
-                    "生成访问链接"
-                } else if state.live_mode {
-                    "复制访问链接"
-                } else {
-                    "复制配对码"
-                })
-                .font(t.ty_caption)
-                .color(t.primary_fg),
-            ),
-    );
-    if !state.live_mode || active_pairing.is_some() {
-        action_row = action_row.child(pill_secondary_btn(
-            "pairing-refresh-code",
-            "重新生成",
-            Some(&icons::REFRESH),
-            false,
-            t,
-            |s| {
-                let role = if s.settings.pairing_role_mobile {
-                    DeviceRole::Mobile
-                } else {
-                    DeviceRole::Desktop
-                };
-                s.start_pairing(role);
-            },
-        ));
+    if !pending && incoming_code.is_none() {
+        let missing_relay = state.live_mode && mobile && !relay_configured;
+        let session = active_pairing.map(|p| p.started.session_id.clone());
+        let label = match (state.live_mode, missing_relay, session.is_some(), mobile) {
+            (false, ..) => "复制配对码",
+            (_, true, ..) => "前往配置中继",
+            (_, _, true, true) => "复制配对 JSON",
+            (_, _, true, false) => "复制访问链接",
+            (_, _, false, true) => "生成配对码",
+            _ => "生成访问链接",
+        };
+        let mut action_row =
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(instant_interactive(
+                    el().key("pairing-copy-code")
+                        .role("button")
+                        .label(label)
+                        .cursor(cursor)
+                        .h(32.0)
+                        .px(14.0)
+                        .radius(16.0)
+                        .center()
+                        .fill(t.primary_bg)
+                        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                            if !s.live_mode {
+                                tx.copy("482916");
+                            } else if missing_relay {
+                                s.open_sharing_relay_settings();
+                            } else if let Some(session_id) = &session {
+                                if let Some(invite) = s
+                                    .current_invitation()
+                                    .filter(|p| &p.started.session_id == session_id)
+                                {
+                                    tx.copy(invite.payload());
+                                    s.show_toast(if mobile {
+                                        "已复制配对 JSON"
+                                    } else {
+                                        "已复制访问链接"
+                                    });
+                                } else {
+                                    s.show_toast("邀请已失效，请重新生成");
+                                }
+                            } else {
+                                s.start_pairing();
+                            }
+                        })
+                        .child(text(label).font(t.ty_caption).color(t.primary_fg)),
+                ));
+        if !state.live_mode || active_pairing.is_some() {
+            action_row = action_row.child(pill_secondary_btn(
+                "pairing-refresh-code",
+                "重新生成",
+                Some(&icons::REFRESH),
+                false,
+                t,
+                DesktopState::start_pairing,
+            ));
+        }
+        if state.live_mode && active_pairing.is_some() {
+            action_row = action_row.child(quiet_text_btn(
+                "pairing-stop-btn",
+                "结束邀请",
+                t.text_secondary,
+                t,
+                DesktopState::cancel_pairing,
+            ));
+        }
+        right_col = right_col.child(action_row);
     }
-    if state.live_mode && active_pairing.is_some() && incoming_code.is_none() {
-        action_row = action_row.child(quiet_text_btn(
-            "pairing-stop-btn",
-            "结束邀请",
-            t.text_muted,
-            t,
-            |s| s.cancel_pairing(),
-        ));
-    }
-    right_col = right_col.child(action_row);
 
     // Compact paired devices list inside Share modal (Orca `Active links / RuntimeAccessGrantList`).
     let mut grants_body = col().w_full();
     if state.live_mode {
-        if state.settings.devices.is_empty() {
+        if devices.is_empty() {
             grants_body = grants_body.child(
                 el().w_full().px(16.0).py(12.0).child(
                     text("暂无已配对的外部设备")
@@ -3293,7 +3354,7 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 ),
             );
         } else {
-            for (idx, dev) in state.settings.devices.iter().enumerate() {
+            for (idx, dev) in devices.iter().enumerate() {
                 if idx > 0 {
                     grants_body = grants_body.child(hairline(t.hairline).w_full());
                 }
@@ -3339,15 +3400,14 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             .child(settings_field_input(
                 Some(180.0),
                 16.0,
-                &state.settings.host_name_edit,
-                "本机对外显示名称",
+                &state.settings.share_name_edit,
+                "主机对外显示名称",
                 "主机显示名称",
                 t,
-                |s| &mut s.settings.host_name_edit,
+                |s| &mut s.settings.share_name_edit,
             ))
             .child(pill_primary_btn("share-save-host-name", "保存", t, |s| {
-                s.save_host_name();
-                s.settings.share_editing_name = false;
+                s.save_sharing_name();
             }))
     } else {
         row()
@@ -3355,7 +3415,7 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             .gap(6.0)
             .center_y()
             .child(
-                text(format!("对外显示名称：{local_host_name}"))
+                text(format!("对外显示名称：{host_name}"))
                     .font(t.ty_caption)
                     .color(t.text_muted)
                     .truncate(),
@@ -3393,9 +3453,9 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 )
                 .child(
                     text(if state.settings.pairing_role_mobile {
-                        "手机端仅拥有受限权限：查看会话、发送消息与审批工具调用（需配置中继）"
+                        "手机端可查看会话、发送消息和处理审批，配对时需要中继。"
                     } else {
-                        "远程桌面拥有完整控制权限：文件浏览、终端、Worktree 与守护进程管理"
+                        "另一台桌面端将获得完整控制权限，包括文件、终端和主机设置。"
                     })
                     .font(t.ty_caption)
                     .color(t.text_muted)
@@ -3528,11 +3588,17 @@ fn format_apns_environments(envs: &[RelayApnsEnvironment]) -> String {
 }
 
 fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
-    let lan_desc = state
-        .local_lan_addr
-        .as_deref()
-        .map(|a| format!("局域网监听中：{a}"))
-        .unwrap_or_else(|| "与手机端处于同一局域网时跳过中继直接建立加密连接".into());
+    let host = state.host_meta(&state.settings.active_host_id);
+    let remote = host.is_some_and(|h| !h.is_local);
+    let lan_desc = if remote {
+        "请在远程主机上查看局域网监听地址".into()
+    } else {
+        state
+            .local_lan_addr
+            .as_deref()
+            .map(|a| format!("局域网监听中：{a}"))
+            .unwrap_or_else(|| "在同一局域网时，手机可直接连接主机".into())
+    };
     let relay_desc = match &state.settings.relay_view {
         Some(rv) if rv.configured && rv.connected => {
             format!("已连接中继：{}", rv.relay_url.as_deref().unwrap_or(""))
@@ -3543,10 +3609,10 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
                 rv.relay_url.as_deref().unwrap_or("")
             )
         }
-        _ => "未配置中继；前往「守护进程、中继与识别色」填写中继地址后可外网访问".into(),
+        _ => "在「守护进程与中继」中配置中继，即可跨网络连接".into(),
     };
 
-    let lan_active = state.local_lan_addr.is_some() || !state.live_mode;
+    let lan_active = !remote && (state.local_lan_addr.is_some() || !state.live_mode);
     let relay_connected = state
         .settings
         .relay_view
@@ -3565,7 +3631,7 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
             format_apns_environments(&host_m3.apns_environments)
         )
     } else {
-        "当前中继未开启 APNs；在中继服务端配置 Apple 推送密钥后自动生效".into()
+        "在中继服务端配置 Apple 推送密钥后即可启用".into()
     };
     let remote_term_desc = if host_m3.remote_terminal_enabled {
         "已就绪（按项目目录隔离），手机端可安全打开受限交互式终端"
@@ -3584,7 +3650,13 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
                 } else {
                     t.text_muted.alpha(0.55)
                 }),
-                if lan_active { "运行中" } else { "已关闭" },
+                if remote {
+                    "远程主机"
+                } else if lan_active {
+                    "运行中"
+                } else {
+                    "已关闭"
+                },
                 if lan_active { t.success } else { t.text_muted },
                 t,
             ),
@@ -3756,7 +3828,7 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
                             .color(t.text_primary),
                     )
                     .child(
-                        text("前往远程主机页生成一次性二维码，授权手机端或另一台桌面端访问")
+                        text("生成一次性二维码，在手机端扫码并核对确认码")
                             .font(t.ty_caption)
                             .color(t.text_muted),
                     ),
@@ -3774,8 +3846,15 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         .gap(22.0)
         .child(section_header(
             "手机端",
-            "查看连接通道与已配对的手机端和远程桌面设备",
-            None,
+            "查看连接通道，管理已配对的手机和桌面设备",
+            host.map(|h| {
+                text(h.name.clone())
+                    .font(t.ty_caption)
+                    .color(t.text_secondary)
+                    .max_w(180.0)
+                    .truncate()
+                    .help(h.name.clone())
+            }),
             t,
         ))
         .child(channel_group)
@@ -4737,6 +4816,7 @@ fn paired_device_row(
     t: &PigcodeTheme,
 ) -> El {
     let revoke_id = device_id.clone();
+    let revoke_name = name.clone();
     let mut name_row = row()
         .gap(6.0)
         .center_y()
@@ -4772,41 +4852,65 @@ fn paired_device_row(
             "吊销",
             t.danger,
             t,
-            move |s| s.revoke_device(&revoke_id),
+            move |s| s.request_device_revoke(&revoke_id, &revoke_name),
         ))
 }
 
-/// Renders a real scannable monochrome QR code from `payload` using the `qrcode` crate.
-fn build_real_qr_matrix(payload: &str, t: &PigcodeTheme) -> El {
-    let Ok(code) = QrCode::new(payload.as_bytes()) else {
-        return build_monochrome_qr_preview(t);
-    };
-    let width = code.width();
-    let colors = code.to_colors();
-    let target_px = 148.0_f32;
-    let cell = (target_px / (width.max(1) as f32)).clamp(2.0, 6.0);
-    let dark_fill = crate::ui::theme::hex_rgb(0x14, 0x14, 0x14);
-
-    let mut grid = col()
-        .key("real-pairing-qr")
-        .padding(8.0)
-        .radius(10.0)
-        .fill(Color::WHITE)
-        .border(0.5, t.hairline);
-
-    for r in 0..width {
-        let mut r_el = row();
-        for c in 0..width {
-            let is_dark = matches!(colors[r * width + c], qrcode::Color::Dark);
-            r_el = r_el.child(el().size(cell, cell).fill(if is_dark {
-                dark_fill
-            } else {
-                Color::WHITE
-            }));
-        }
-        grid = grid.child(r_el);
-    }
-    grid
+fn mount_revoke_confirmation(name: &str, host_name: &str, t: &PigcodeTheme, layer: &mut Vec<El>) {
+    let body = col()
+        .w_full()
+        .padding(22.0)
+        .gap(12.0)
+        .child(
+            text("吊销设备授权？")
+                .font(t.ty_heading)
+                .color(t.text_primary),
+        )
+        .child(
+            text(format!(
+                "「{name}」将断开与「{host_name}」的连接。再次访问这台主机需要重新配对。"
+            ))
+            .font(t.ty_ui)
+            .color(t.text_secondary)
+            .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .pt(6.0)
+                .justify_end()
+                .gap(8.0)
+                .child(pill_secondary_btn(
+                    "revoke-device-cancel",
+                    "取消",
+                    None,
+                    false,
+                    t,
+                    |s| s.settings.pending_revoke = None,
+                ))
+                .child(instant_interactive(
+                    el().key("revoke-device-confirm")
+                        .role("button")
+                        .label("确认吊销")
+                        .cursor(t.interactive_cursor())
+                        .h(32.0)
+                        .px(14.0)
+                        .radius(16.0)
+                        .center()
+                        .fill(t.danger)
+                        .on_press(DesktopState::confirm_device_revoke)
+                        .child(text("吊销授权").font(t.ty_caption).color(Color::WHITE)),
+                )),
+        );
+    mount_settings_modal(
+        "revoke-device-dialog",
+        412.0,
+        true,
+        |s| s.settings.pending_revoke = None,
+        body,
+        t,
+        layer,
+    );
 }
 
 fn build_monochrome_qr_preview(t: &PigcodeTheme) -> El {
@@ -4846,7 +4950,7 @@ fn build_monochrome_qr_preview(t: &PigcodeTheme) -> El {
 
 fn format_six_digit_code(code: &str) -> String {
     let digits: String = code.chars().filter(|c| !c.is_whitespace()).collect();
-    if digits.len() == 6 {
+    if digits.len() == 6 && digits.is_ascii() {
         format!("{} {}", &digits[..3], &digits[3..])
     } else {
         code.to_owned()

@@ -552,20 +552,22 @@ pub enum BridgeCommand {
         host_id: HostId,
     },
     PairingStart {
+        request_id: Uuid,
         host_id: HostId,
         role: DeviceRole,
     },
     PairingView {
+        session_id: String,
         host_id: HostId,
     },
     PairingConfirm {
         host_id: HostId,
-        session_id: Option<String>,
+        session_id: String,
         verification_code: String,
     },
     PairingCancel {
         host_id: HostId,
-        session_id: Option<String>,
+        session_id: String,
     },
     DeviceRevoke {
         host_id: HostId,
@@ -1103,19 +1105,26 @@ pub enum BridgeEvent {
         view: RelayViewResult,
         toast: Option<String>,
     },
+    PairingStartFailed {
+        request_id: Uuid,
+        error: String,
+    },
     PairingStarted {
+        request_id: Uuid,
         host_id: HostId,
         started: PairingStartResult,
         view: Option<PairingViewResult>,
     },
     PairingViewUpdated {
+        session_id: String,
         host_id: HostId,
         view: PairingViewResult,
     },
     PairingConfirmed {
+        session_id: String,
         host_id: HostId,
         result: PairingConfirmResult,
-        devices: Vec<DeviceSummary>,
+        devices: Option<Vec<DeviceSummary>>,
     },
     DevicesUpdated {
         host_id: HostId,
@@ -4042,7 +4051,11 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     .send(BridgeEvent::Error(format!("清除中继失败: {err}"))),
             }
         }
-        BridgeCommand::PairingStart { host_id, role } => {
+        BridgeCommand::PairingStart {
+            host_id,
+            role,
+            request_id,
+        } => {
             let res: Result<PairingStartResult, String> = dispatch_typed(
                 ctx,
                 &host_id,
@@ -4064,17 +4077,22 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     .await
                     .ok();
                     ctx.emitter.send(BridgeEvent::PairingStarted {
+                        request_id,
                         host_id,
                         started,
                         view,
                     });
                 }
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("开启配对失败: {err}"))),
+                Err(err) => ctx.emitter.send(BridgeEvent::PairingStartFailed {
+                    request_id,
+                    error: err,
+                }),
             }
         }
-        BridgeCommand::PairingView { host_id } => {
+        BridgeCommand::PairingView {
+            host_id,
+            session_id,
+        } => {
             if let Ok(view) = dispatch_typed::<Value, PairingViewResult>(
                 ctx,
                 &host_id,
@@ -4083,8 +4101,11 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             )
             .await
             {
-                ctx.emitter
-                    .send(BridgeEvent::PairingViewUpdated { host_id, view });
+                ctx.emitter.send(BridgeEvent::PairingViewUpdated {
+                    host_id,
+                    session_id,
+                    view,
+                });
             }
         }
         BridgeCommand::PairingConfirm {
@@ -4097,7 +4118,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 &host_id,
                 desktop_only::PAIRING_CONFIRM,
                 Some(&PairingConfirmParams {
-                    session_id,
+                    session_id: Some(session_id.clone()),
                     verification_code,
                 }),
             )
@@ -4111,9 +4132,10 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                         None,
                     )
                     .await
-                    .map(|d| d.devices)
-                    .unwrap_or_default();
+                    .ok()
+                    .map(|d| d.devices);
                     ctx.emitter.send(BridgeEvent::PairingConfirmed {
+                        session_id,
                         host_id,
                         result,
                         devices,
@@ -4128,25 +4150,17 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             host_id,
             session_id,
         } => {
-            drop(
-                dispatch_typed::<_, Value>(
-                    ctx,
-                    &host_id,
-                    desktop_only::PAIRING_CANCEL,
-                    Some(&PairingCancelParams { session_id }),
-                )
-                .await,
-            );
-            if let Ok(view) = dispatch_typed::<Value, PairingViewResult>(
+            if let Err(error) = dispatch_typed::<_, Value>(
                 ctx,
                 &host_id,
-                desktop_only::PAIRING_VIEW,
-                None,
+                desktop_only::PAIRING_CANCEL,
+                Some(&PairingCancelParams {
+                    session_id: Some(session_id),
+                }),
             )
             .await
             {
-                ctx.emitter
-                    .send(BridgeEvent::PairingViewUpdated { host_id, view });
+                tracing::debug!(%error, "pairing invitation already ended or unavailable");
             }
         }
         BridgeCommand::DeviceRevoke { host_id, device_id } => {

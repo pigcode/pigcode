@@ -440,11 +440,11 @@ fn settings_host_switch_keeps_same_host_drafts_and_resets_secrets_on_fallback() 
     assert_eq!(s.settings.relay_url_edit.text, "https://b.test");
     assert!(s.settings.relay_token_edit.text.is_empty());
     s.settings.relay_token_edit.replace_text("b-test-secret");
-    s.settings.confirm_code_edit.replace_text("test");
+    s.settings.share_name_edit.replace_text("test");
     s.store.remove_host(&HostId("b".into()));
     s.sync_from_store();
     assert_eq!(s.settings.active_host_id, "a");
     assert_eq!(s.settings.relay_url_edit.text, "https://a.test");
     assert!(s.settings.relay_token_edit.text.is_empty());
-    assert!(s.settings.confirm_code_edit.text.is_empty());
+    assert!(s.settings.share_name_edit.text.is_empty());
 }

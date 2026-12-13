@@ -23,11 +23,11 @@ use pigcode_protocol::{
     AgentInstanceOption, AgentInstanceOrigin, AgentModelOption, AgentModelSelection,
     AgentVersionStatus, ApprovalDecision as ProtoApprovalDecision, BotChannelId, BotId, BotItemId,
     BotItemStatus, CapabilityChangeKind, CheckpointId, CheckpointPhase as ProtoCheckpointPhase,
-    CheckpointSummary, DESKTOP_MAX_IMAGE_BYTES, DeviceRole, HostEvent, HostId, McpProbeSummary,
-    McpServerEntry, McpServerScope, McpServerSource, McpToolSummary, McpTransport,
-    PendingRequestKind, PermissionMode, ProjectId, QuestionAnswer, RunId, SkillDetail, SkillRef,
-    SkillScope, SkillSource, SkillSummary, SubagentProfile, ThreadEventPayload, ThreadId,
-    ThreadStatus, UsageLogSortBy, UsageRange, WorktreeId, WorktreeStatus,
+    CheckpointSummary, DESKTOP_MAX_IMAGE_BYTES, HostEvent, HostId, McpProbeSummary, McpServerEntry,
+    McpServerScope, McpServerSource, McpToolSummary, McpTransport, PendingRequestKind,
+    PermissionMode, ProjectId, QuestionAnswer, RunId, SkillDetail, SkillRef, SkillScope,
+    SkillSource, SkillSummary, SubagentProfile, ThreadEventPayload, ThreadId, ThreadStatus,
+    UsageLogSortBy, UsageRange, WorktreeId, WorktreeStatus,
 };
 use rune::{ClipboardContent, FileHandle, Image, ImageCache, Key, KeyEvent, Tx};
 
@@ -42,11 +42,11 @@ use crate::host_bridge::{
     format_relative_timestamp, open_external_https_url,
 };
 use crate::state::{
-    AGENT_ACCENT_PALETTE, ActivePairingState, AddAgentMoreSourceTab, AddAgentWizardState,
-    AddAgentWizardStep, AgentAuthFlowUiState, AgentConfigItem, AgentDetailDraft, AgentModelItem,
-    AntigravityAuthMode, AppUpdatePhase, AppearanceFontSizeField, AppearanceHexField,
-    CLAUDE_GATEWAY_PRESETS, CheckpointItem, CheckpointPhase, ClaudeAuthMode, CodexAuthMode,
-    CodexCreateAuthMode, CustomAcpDraft, DesktopState, HomeView, HostUiMeta, ImageLightboxState,
+    AGENT_ACCENT_PALETTE, AddAgentMoreSourceTab, AddAgentWizardState, AddAgentWizardStep,
+    AgentAuthFlowUiState, AgentConfigItem, AgentDetailDraft, AgentModelItem, AntigravityAuthMode,
+    AppUpdatePhase, AppearanceFontSizeField, AppearanceHexField, CLAUDE_GATEWAY_PRESETS,
+    CheckpointItem, CheckpointPhase, ClaudeAuthMode, CodexAuthMode, CodexCreateAuthMode,
+    CustomAcpDraft, DesktopState, HomeView, HostUiMeta, ImageLightboxState,
     LocalPreviewProbeStatus, McpEditorDraft, McpImportDraft, McpModal, McpTransportChoice,
     MultiInstanceProvider, NewInstanceDraft, OnboardingStep, OptimisticUserMessage,
     PendingCapabilityEnablePrompt, PrimaryNav, ProjectUiItem, QueuedFollowUp, RemoteHostDialog,
@@ -292,21 +292,6 @@ impl DesktopState {
         }
         if self.poll_usage_dashboard() {
             changed = true;
-        }
-        // Poll pairing.view periodically while a live pairing invitation is visible in Settings.
-        if self.live_mode
-            && self.nav == PrimaryNav::Settings
-            && matches!(
-                self.settings.section,
-                SettingsSection::RemoteHosts | SettingsSection::Mobile
-            )
-            && self.settings.active_pairing.is_some()
-        {
-            self.pairing_poll_counter = self.pairing_poll_counter.wrapping_add(1);
-            if self.pairing_poll_counter.is_multiple_of(45) {
-                let host_id = self.settings_target_host_id();
-                self.send_bridge(BridgeCommand::PairingView { host_id });
-            }
         }
         // Gentle background quota refresh every 3 minutes so the rail ring stays current.
         if self.live_mode
@@ -2634,47 +2619,59 @@ impl DesktopState {
             }
             BridgeEvent::PairingStarted {
                 host_id,
+                request_id,
                 started,
                 view,
             } => {
-                if let Some(slot) = self.store.host_slot_mut(&host_id) {
-                    slot.pairing_view.clone_from(&view);
-                }
-                if self.settings.active_host_id == host_id.0 {
-                    self.settings.active_pairing = Some(ActivePairingState { started, view });
-                    self.settings.confirm_code_edit.replace_text("");
-                }
-                self.show_toast("配对会话已开启（3 分钟内有效）");
+                self.pairing_started(host_id, request_id, started, view);
             }
-            BridgeEvent::PairingViewUpdated { host_id, view } => {
-                if let Some(slot) = self.store.host_slot_mut(&host_id) {
-                    slot.pairing_view = Some(view.clone());
+            BridgeEvent::PairingStartFailed { request_id, error } => {
+                if self.settings.pairing_pending == Some(request_id) {
+                    self.settings.pairing_pending = None;
+                    self.show_toast(format!("无法生成配对邀请：{error}"));
                 }
-                if self.settings.active_host_id == host_id.0 {
-                    if !view.active {
-                        self.settings.active_pairing = None;
-                    } else if let Some(active) = &mut self.settings.active_pairing {
-                        active.view = Some(view);
-                    }
-                }
+            }
+            BridgeEvent::PairingViewUpdated {
+                host_id,
+                session_id,
+                view,
+            } => {
+                self.update_pairing_view(&host_id, &session_id, view);
             }
             BridgeEvent::PairingConfirmed {
                 host_id,
+                session_id,
                 result,
                 devices,
             } => {
                 if let Some(slot) = self.store.host_slot_mut(&host_id) {
-                    slot.devices = devices;
-                    slot.pairing_view = None;
+                    if let Some(devices) = devices {
+                        slot.devices = devices;
+                    } else if let Some(device) = &result.device {
+                        slot.devices.retain(|d| d.device_id != device.device_id);
+                        slot.devices.push(device.clone());
+                    }
+                    if slot
+                        .pairing_view
+                        .as_ref()
+                        .and_then(|v| v.session_id.as_ref())
+                        == Some(&session_id)
+                    {
+                        slot.pairing_view = None;
+                    }
                 }
-                if self.settings.active_host_id == host_id.0 {
+                if self
+                    .settings
+                    .active_pairing
+                    .as_ref()
+                    .is_some_and(|a| a.host_id == host_id && a.started.session_id == session_id)
+                {
                     self.settings.active_pairing = None;
-                    self.settings.confirm_code_edit.replace_text("");
                 }
                 self.sync_from_store();
                 if result.approved {
                     let dev_name = result.device.as_ref().map_or("新设备", |d| d.name.as_str());
-                    self.show_toast(format!("已确认并配对设备「{dev_name}」"));
+                    self.show_toast(format!("已配对设备「{dev_name}」"));
                 }
             }
             BridgeEvent::DevicesUpdated { host_id, devices } => {
@@ -6639,73 +6636,6 @@ impl DesktopState {
         self.send_bridge(BridgeCommand::RelayClear { host_id });
     }
 
-    pub fn start_pairing(&mut self, role: DeviceRole) {
-        if !self.live_mode {
-            self.show_toast("配对码有效期已刷新为 5 分钟");
-            return;
-        }
-        let host_id = self.settings_target_host_id();
-        self.send_bridge(BridgeCommand::PairingStart { host_id, role });
-    }
-
-    pub fn confirm_pairing(&mut self) {
-        let code = self.settings.confirm_code_edit.text.trim().to_owned();
-        let fallback_code = self
-            .settings
-            .active_pairing
-            .as_ref()
-            .and_then(|p| p.view.as_ref())
-            .and_then(|v| v.verification_code.clone());
-        let final_code = if code.is_empty() {
-            fallback_code.unwrap_or_default()
-        } else {
-            code
-        };
-        if final_code.is_empty() {
-            self.show_toast("请输入 6 位确认码");
-            return;
-        }
-        let session_id = self
-            .settings
-            .active_pairing
-            .as_ref()
-            .map(|p| p.started.session_id.clone());
-        let host_id = self.settings_target_host_id();
-        self.send_bridge(BridgeCommand::PairingConfirm {
-            host_id,
-            session_id,
-            verification_code: final_code,
-        });
-    }
-
-    pub fn cancel_pairing(&mut self) {
-        let session_id = self
-            .settings
-            .active_pairing
-            .take()
-            .map(|p| p.started.session_id);
-        if !self.live_mode {
-            return;
-        }
-        let host_id = self.settings_target_host_id();
-        self.send_bridge(BridgeCommand::PairingCancel {
-            host_id,
-            session_id,
-        });
-    }
-
-    pub fn revoke_device(&mut self, device_id: &str) {
-        if !self.live_mode {
-            self.show_toast(format!("已吊销设备 {device_id}"));
-            return;
-        }
-        let host_id = self.settings_target_host_id();
-        self.send_bridge(BridgeCommand::DeviceRevoke {
-            host_id,
-            device_id: pigcode_protocol::DeviceId(device_id.to_owned()),
-        });
-    }
-
     pub fn open_add_remote_host_dialog(&mut self, tx: Option<&mut rune::Tx>) {
         self.open_settings(SettingsSection::RemoteHosts);
         self.settings.default_host_menu_open = false;
@@ -6720,9 +6650,27 @@ impl DesktopState {
     }
 
     pub fn open_share_computer_dialog(&mut self, mobile_role: bool) {
+        self.open_sharing_dialog_for(self.settings_target_host_id(), mobile_role);
+    }
+
+    pub fn open_local_share_dialog(&mut self, mobile_role: bool) {
+        if let Some(local) = self.local_sharing_host() {
+            self.open_sharing_dialog_for(local, mobile_role);
+        } else {
+            self.show_toast("本机尚未就绪，请稍后重试");
+        }
+    }
+
+    fn open_sharing_dialog_for(&mut self, target: HostId, mobile_role: bool) {
         self.open_settings(SettingsSection::RemoteHosts);
         self.settings.default_host_menu_open = false;
-        self.settings.pairing_role_mobile = mobile_role;
+        let name = self
+            .host_meta(&target.0)
+            .map(|h| h.name.clone())
+            .unwrap_or_default();
+        self.settings.share_name_edit.replace_text(name);
+        self.settings.sharing_target = Some(target);
+        self.select_pairing_role(mobile_role);
         self.settings.share_editing_name = false;
         self.settings.remote_host_dialog = Some(RemoteHostDialog::ShareComputer);
     }
@@ -6758,6 +6706,10 @@ impl DesktopState {
         }
         self.settings.remote_host_dialog = None;
         self.settings.share_editing_name = false;
+        self.settings.sharing_target = None;
+        self.settings.pairing_pending = None;
+        self.settings.pending_revoke = None;
+        self.settings.share_name_edit.clear();
         self.settings.remote_pair_input.replace_text("");
         self.settings.remote_pair_name_input.replace_text("");
         self.settings.remote_pair_allow_loopback = false;
@@ -7580,8 +7532,7 @@ impl DesktopState {
         self.settings.relay_view = None;
         self.settings.relay_enabled = false;
         self.settings.devices.clear();
-        self.settings.confirm_code_edit.clear();
-        self.settings.remote_host_dialog = None;
+        self.close_remote_host_dialog(true);
         self.settings.agent_binary_edit.clear();
         self.settings.mcp_loading = false;
         self.settings.mcp_error = None;
@@ -7594,7 +7545,7 @@ impl DesktopState {
         self.settings.custom_acp = Default::default();
         self.settings.active_host_id = host_id;
         self.settings.host_name_edit.replace_text(&host_name);
-        self.settings.active_pairing = None;
+        self.cancel_pairing();
         self.settings.mcp_project_menu_open = false;
         self.settings.skills_project_menu_open = false;
         self.close_mcp_modal();
@@ -15984,7 +15935,8 @@ impl DesktopState {
         {
             return st.clone();
         }
-        if let Some(local_id) = &self.local_host_id
+        if self.settings.active_host_id == "local"
+            && let Some(local_id) = &self.local_host_id
             && let Some(st) = self.settings.host_m3_status.get(&local_id.0)
         {
             return st.clone();

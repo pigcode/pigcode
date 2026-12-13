@@ -4043,6 +4043,7 @@ fn main() {
     spec.poll = Some(|s: &mut DesktopState, now, tx| {
         s.workbench.browser_pane.set_scale_factor(tx.scale());
         let mut changed = s.poll_runtime();
+        changed |= s.poll_pairing(tx);
         let (ghost_status, telemetry_changed) = s.poll_cua_visual_telemetry_with_change();
         changed |= telemetry_changed;
         match ghost_status {
