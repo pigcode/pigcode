@@ -943,6 +943,15 @@ pub trait AgentAdapter: Send + Sync {
         ALL_PERMISSION_MODES.to_vec()
     }
 
+    /// First-party ACP clients can expose fewer modes than the generic transport.
+    fn instance_modes(
+        &self,
+        _config: &AgentLaunchConfig,
+        _version: Option<&str>,
+    ) -> Vec<PermissionMode> {
+        self.execution_modes()
+    }
+
     /// Key identifying whether two runs can reuse the same native session continuation.
     fn continuation_key(&self, config: &AgentLaunchConfig) -> String {
         match config.instance_id.as_deref() {

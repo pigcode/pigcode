@@ -49,6 +49,14 @@ impl<T: Clone> ModelCache<T> {
         cfg: &AgentLaunchConfig,
         load: impl Future<Output = Result<T, AgentError>>,
     ) -> Result<T, AgentError> {
+        self.probe_for(cfg, FRESH, load).await
+    }
+    pub async fn probe_for(
+        &self,
+        cfg: &AgentLaunchConfig,
+        fresh: Duration,
+        load: impl Future<Output = Result<T, AgentError>>,
+    ) -> Result<T, AgentError> {
         let key = fingerprint(cfg);
         let slot = {
             let mut entries = self
@@ -61,7 +69,7 @@ impl<T: Clone> ModelCache<T> {
                 }
                 slot.result
                     .get()
-                    .is_some_and(|(at, _)| at.elapsed() < if *k == key { FRESH } else { KEEP })
+                    .is_some_and(|(at, _)| at.elapsed() < if *k == key { fresh } else { KEEP })
             });
             Arc::clone(entries.entry(key).or_insert_with(|| {
                 Arc::new(Slot {

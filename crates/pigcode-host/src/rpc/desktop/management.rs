@@ -217,7 +217,12 @@ impl AgentInstanceResolver for DesktopDelegationResolver {
                 let adapter = registry.get(&resolved.agent_id);
                 let (display_name, supported_permission_modes) = adapter
                     .as_ref()
-                    .map(|a| (a.display_name().to_owned(), a.execution_modes()))
+                    .map(|a| {
+                        (
+                            a.display_name().to_owned(),
+                            a.instance_modes(&resolved.launch_config, None),
+                        )
+                    })
                     .unwrap_or_else(|| {
                         (
                             resolved.instance_id.clone(),
@@ -3437,6 +3442,14 @@ async fn build_probed_stored_option_inner(
             )
             .await
         };
+    option.supported_permission_modes =
+        adapter.instance_modes(launch_cfg, detection.version.as_deref());
+    if matches!(
+        stored.extra.get("driverKind").and_then(Value::as_str),
+        Some("kiro" | "fx")
+    ) {
+        option.supports_plan_mode = false;
+    }
     let is_isolated = stored.config_dir.is_some() || stored.shadow_home.is_some();
     let refined_inspection = resolved_auth.map(|auth| {
         inner.deps.instance_auth.refine_inspection_with_probe(

@@ -4,6 +4,8 @@
 //! `session/prompt`, `session/cancel` (5s fallback process-tree kill), and `session/close` (3s
 //! timeout) (RFC 02 §5.3).
 
+mod provider_options;
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -604,6 +606,7 @@ impl SessionRouter {
 
 /// Parameters for establishing a live [`AcpSession`].
 pub struct EstablishSessionParams<'a> {
+    pub provider: Option<String>,
     pub agent_id: &'a str,
     pub continuation_key: String,
     pub model_config_fingerprint: String,
@@ -623,6 +626,7 @@ pub struct EstablishSessionParams<'a> {
 
 /// Live resident ACP session wrapping a single stdio JSON-RPC 2.0 subprocess.
 pub struct AcpSession {
+    provider: Option<String>,
     pub session_id: String,
     pub native_session_id: String,
     pub continuation_key: String,
@@ -1024,6 +1028,7 @@ impl AcpSession {
                 .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "agy" | "antigravity"));
 
         let session = Self {
+            provider: params.provider,
             session_id,
             native_session_id,
             continuation_key: params.continuation_key,
@@ -1046,9 +1051,16 @@ impl AcpSession {
         };
 
         // 5. Apply initial locked policy (`session/set_config_option` -> fallback `set_mode`/`set_model`).
-        session.apply_policy(&params.policy, Some(deadline)).await?;
+        if let Err(error) = session.apply_policy(&params.policy, Some(deadline)).await {
+            session.force_terminate().await;
+            return Err(error);
+        }
 
         Ok(session)
+    }
+
+    pub(super) fn matches_launch(&self, fingerprint: &str, kind: Option<&str>) -> bool {
+        self.router.model_config_fingerprint == fingerprint && self.provider.as_deref() == kind
     }
 
     /// Returns `true` if the underlying stdio connection is still live.
@@ -1080,6 +1092,9 @@ impl AcpSession {
         policy: &ExecutionPolicySnapshot,
         deadline: Option<Instant>,
     ) -> Result<(), AgentError> {
+        if let Some(provider) = self.provider.as_deref() {
+            return self.apply_provider_policy(provider, policy, deadline).await;
+        }
         let (prev_policy, config_options, available_modes, available_models) = {
             let guard = self
                 .router
@@ -1675,10 +1690,11 @@ impl AcpSession {
                             }
                             InboundEvent::Request(req) => {
                                 perm_tasks.retain(|h| !h.is_finished());
+                                let (req,policy)=provider_options::approval_scope(self.provider.as_deref(),req,active_policy.clone());
                                 let task = spawn_turn_request_task(
                                     self.connection.clone(),
                                     req,
-                                    active_policy.clone(),
+                                    policy,
                                     Arc::clone(&approved_mode_switches),
                                     Arc::clone(&self.grants),
                                     Arc::clone(&request.interactions),
@@ -1911,10 +1927,11 @@ impl AcpSession {
                             }
                             InboundEvent::Request(req) => {
                                 perm_tasks.retain(|h| !h.is_finished());
+                                let (req,policy)=provider_options::approval_scope(self.provider.as_deref(),req,active_policy.clone());
                                 let task = spawn_turn_request_task(
                                     self.connection.clone(),
                                     req,
-                                    active_policy.clone(),
+                                    policy,
                                     Arc::clone(&approved_mode_switches),
                                     Arc::clone(&self.grants),
                                     Arc::clone(&request.interactions),

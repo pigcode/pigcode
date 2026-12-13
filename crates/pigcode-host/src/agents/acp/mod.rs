@@ -111,6 +111,7 @@ pub struct AcpAdapter {
     config: AcpAdapterConfig,
     sessions: Arc<Mutex<HashMap<String, Arc<AcpSession>>>>,
     metadata_cache: AcpMetadataCache,
+    fx: Arc<super::model_cache::ModelCache<builtin::FxSnapshot>>,
     extension_registry: Arc<AcpExtensionRegistry>,
 }
 
@@ -145,6 +146,7 @@ impl AcpAdapter {
             config,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             metadata_cache: AcpMetadataCache::new(),
+            fx: Arc::default(),
             extension_registry: Arc::new(AcpExtensionRegistry::new()),
         }
     }
@@ -287,6 +289,27 @@ impl AgentAdapter for AcpAdapter {
         true
     }
 
+    fn instance_modes(
+        &self,
+        config: &AgentLaunchConfig,
+        version: Option<&str>,
+    ) -> Vec<pigcode_protocol::PermissionMode> {
+        use pigcode_protocol::PermissionMode::*;
+        match builtin::kind(config) {
+            Some("kiro") => vec![ApprovalRequired, FullAccess],
+            Some("fx") => {
+                let mut modes = vec![ApprovalRequired, Auto];
+                if version.is_some_and(|v| {
+                    crate::capabilities::compare_semver(v, "0.0.14").is_some_and(|o| !o.is_lt())
+                }) {
+                    modes.push(FullAccess);
+                }
+                modes
+            }
+            _ => self.execution_modes(),
+        }
+    }
+
     fn continuation_key(&self, config: &AgentLaunchConfig) -> String {
         if let Some(instance_id) = config
             .instance_id
@@ -330,7 +353,7 @@ impl AgentAdapter for AcpAdapter {
     ) -> BoxFuture<'a, Result<AgentDetection, AgentError>> {
         let timeout = self.config.timeouts.version_probe;
         Box::pin(async move {
-            Ok(builtin::status(config, detect_acp_agent(config, timeout).await).await)
+            Ok(builtin::status(self, config, detect_acp_agent(config, timeout).await).await)
         })
     }
 
@@ -340,6 +363,9 @@ impl AgentAdapter for AcpAdapter {
     ) -> BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>> {
         let key = self.continuation_key(config);
         Box::pin(async move {
+            if builtin::kind(config) == Some("fx") {
+                return Ok(self.fx_snapshot(config).await?.models);
+            }
             let custom = AcpCustomConfig::from_extra(&config.extra)?;
             let Ok(launch) = resolve_acp_launch(config) else {
                 return Ok(custom.models);
@@ -403,6 +429,7 @@ impl AgentAdapter for AcpAdapter {
     }
 
     fn invalidate_model_cache(&self, config: Option<&AgentLaunchConfig>) {
+        self.fx.invalidate(config);
         match config {
             Some(cfg) => {
                 let key = self.continuation_key(cfg);
@@ -468,7 +495,11 @@ impl AgentAdapter for AcpAdapter {
             {
                 let capabilities_match = existing.capabilities_fingerprint
                     == request.capabilities_fingerprint
-                    && existing.mcp_endpoint == request.mcp_endpoint;
+                    && existing.mcp_endpoint == request.mcp_endpoint
+                    && existing.matches_launch(
+                        &model_config_fingerprint,
+                        builtin::kind(&request.launch_config),
+                    );
                 if !capabilities_match {
                     let _ = self.remove_session(&existing.session_id);
                     existing.close().await;
@@ -502,6 +533,7 @@ impl AgentAdapter for AcpAdapter {
 
             // 2. Establish a fresh subprocess and run `initialize` -> `session/{new,resume,load,fork}`.
             let session = AcpSession::establish(session::EstablishSessionParams {
+                provider: builtin::kind(&request.launch_config).map(str::to_owned),
                 agent_id: self.id(),
                 continuation_key,
                 model_config_fingerprint,

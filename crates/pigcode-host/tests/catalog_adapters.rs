@@ -934,7 +934,10 @@ async fn real_kiro_and_fx_do_not_report_ready_without_a_login() {
             assert!(models.is_empty());
             assert!(init.ok && init.agent_name.as_deref() == Some("Kiro CLI Agent"));
         } else {
-            assert!(models.iter().any(|m| m.id.contains('/')));
+            assert!(
+                models.is_empty(),
+                "a signed-out gateway must not advertise its public listing as usable"
+            );
             assert!(
                 !init.ok
                     && init
@@ -943,4 +946,60 @@ async fn real_kiro_and_fx_do_not_report_ready_without_a_login() {
             );
         }
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fx_groups_signed_in_backends_without_touching_the_default_provider() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let fx = tmp.path().join("fx");
+    let log = tmp.path().join("calls");
+    std::fs::write(
+        tmp.path().join("settings.json"),
+        r#"{"providers":{"work":{},"bad:id":{}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &fx,
+        r#"#!/bin/sh
+[ -n "$FX_HOME" ] && printf '%s %s %s\n' "$1" "$FX_PROVIDER" "$FX_MODEL" >> "$FX_HOME/calls"
+case "$1" in
+  --version) echo 'fx 0.0.20' ;;
+  status) case "$FX_PROVIDER" in
+    google|work) echo '{"auth":"api-key"}' ;;
+    *) echo '{"auth":"missing","model":"free"}' ;;
+  esac ;;
+  models) echo '{"models":[{"id":"chat","name":"Chat","efforts":["low","high"]}],"ids":["chat"]}' ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fx, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let acp = pigcode_host::agents::acp::AcpAdapter::new();
+    let cfg = AgentLaunchConfig {
+        instance_id: Some("workbench".into()),
+        profile_dir: Some(tmp.path().to_owned()),
+        env: [("FX_HOME".into(), tmp.path().to_string_lossy().into_owned())].into(),
+        binary_path: Some(fx),
+        launch_args: vec!["acp".into()],
+        extra: json!({"driverKind":"fx"}),
+        ..Default::default()
+    };
+    let (status, models) = tokio::join!(acp.detect(&cfg), acp.passive_models(&cfg));
+    assert!(status.unwrap().auth.unwrap().logged_in);
+    let models = models.unwrap();
+    assert_eq!(
+        models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["google:chat", "work:chat"]
+    );
+    assert_eq!(models[0].efforts.len(), 2);
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(log.contains("models google default") && log.contains("models work default"));
+    assert!(!log.contains("models gateway") && !log.contains("bad:id"));
+    assert!(
+        !log.lines()
+            .any(|l| l.starts_with("provider ") || l.starts_with("acp "))
+    );
 }

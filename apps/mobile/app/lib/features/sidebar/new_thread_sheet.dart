@@ -125,6 +125,14 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
             )
             .toList(growable: false);
 
+  String _modelTitle(AgentModelOption model, AgentInstanceOption? instance) {
+    if (instance?.driverKind != 'fx' || !model.id.contains(':')) {
+      return model.displayName;
+    }
+    final backend = model.id.split(':').first;
+    return '${model.displayName} · $backend';
+  }
+
   static bool _isSelectable(AgentInstanceOption instance) =>
       instance.enabled &&
       instance.available &&
@@ -684,7 +692,7 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
                                 (model) => DropdownMenuItem<String>(
                                   value: model.id,
                                   child: Text(
-                                    model.displayName,
+                                    _modelTitle(model, currentInstance),
                                     overflow: TextOverflow.ellipsis,
                                   ),
                                 ),

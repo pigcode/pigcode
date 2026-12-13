@@ -301,6 +301,11 @@ pub(crate) async fn handle_thread_draft_options(
                     .get("driverKind")
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned);
+                option.supported_permission_modes =
+                    adapter.instance_modes(&cfg.launch_config, detection.version.as_deref());
+                if matches!(option.driver_kind.as_deref(), Some("kiro" | "fx")) {
+                    option.supports_plan_mode = false;
+                }
                 option.preset_id = cfg.preset_id;
                 option.custom_models = cfg.custom_models;
                 option.hidden_models = cfg.hidden_models;

@@ -373,8 +373,10 @@ fn build_master_agent_row(
         );
         let state_word = if is_verified_ready {
             "已就绪"
+        } else if !agent.models.is_empty() {
+            "已获取模型"
         } else {
-            "暂无法验证"
+            "已安装"
         };
         let dot = if is_verified_ready {
             t.success
@@ -784,6 +786,8 @@ fn build_agent_detail_pane(
     // Section 1: Per-Instance Auth & Sign-In (`认证与登录` for Antigravity, Claude, Codex)
     if let Some(auth_section) = build_agent_auth_section(state, agent, t, cursor) {
         page = page.child(auth_section);
+    } else if let Some(login) = add::cli_account(agent, t) {
+        page = page.child(login);
     }
 
     // Section 2: Appearance & Identity (display name + 6-color accent dots)
@@ -2335,7 +2339,7 @@ fn build_agent_version_section(
                 TextInput::new(&state.settings.agent_version_target_input)
                     .plain()
                     .label("目标版本号")
-                    .placeholder("如 2.1.330")
+                    .placeholder("输入版本号")
                     .text_style(t.ty_caption)
                     .height(26.0)
                     .width(None)
@@ -2538,7 +2542,12 @@ fn build_agent_models_section(
     if agent.models.is_empty() {
         let probing = state.settings.agent_probing_ids.contains(&agent.id);
         let iid_probe = agent.id.clone();
-        let probe_btn = if probing {
+        let probe_btn = if matches!(
+            agent.auth_state,
+            Some(AgentAuthState::Unauthenticated | AgentAuthState::NeedsReauth)
+        ) {
+            el()
+        } else if probing {
             text("探测中…").font(t.ty_caption).color(t.text_muted)
         } else {
             pill_secondary_btn(
@@ -2559,13 +2568,22 @@ fn build_agent_models_section(
                 .gap(12.0)
                 .center_y()
                 .child(
-                    text("尚未发现内置模型，默认将跟随 CLI 默认模型；你也可以主动探测或添加自定义模型 ID")
-                        .font(t.ty_caption)
-                        .color(t.text_muted)
-                        .wrap()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0),
+                    text(
+                        if matches!(
+                            agent.auth_state,
+                            Some(AgentAuthState::Unauthenticated | AgentAuthState::NeedsReauth)
+                        ) {
+                            "请先登录，再重新扫描可用模型。"
+                        } else {
+                            "尚未获取模型。可主动探测或添加自定义模型 ID。"
+                        },
+                    )
+                    .font(t.ty_caption)
+                    .color(t.text_muted)
+                    .wrap()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
                 )
                 .child(probe_btn),
         );
@@ -2658,9 +2676,24 @@ fn build_agent_models_section(
             );
         }
 
+        let mut previous = None;
         for (idx, m) in filtered.into_iter().enumerate() {
             if idx > 0 {
                 group = group.child(hairline(t.hairline).w_full());
+            }
+            if agent.driver_kind.as_deref() == Some("fx")
+                && let Some(group_label) = crate::ui::model_picker::fx_backend_label(&m.id)
+                && previous != Some(group_label)
+            {
+                previous = Some(group_label);
+                group = group.child(
+                    row()
+                        .w_full()
+                        .px(16.)
+                        .pt(11.)
+                        .pb(3.)
+                        .child(text(group_label).font(t.ty_caption).color(t.text_secondary)),
+                );
             }
             let is_hidden = !m.enabled;
             let is_fav = state.is_favorite_model(&agent.id, &m.id);
@@ -3031,32 +3064,35 @@ fn build_agent_launch_section(
         MultiInstanceProvider::config_dir_hint,
     );
 
-    let mut group = col().w_full().child(settings_flat_row(
-        if is_acp {
-            "启动命令"
-        } else {
-            "可执行路径"
-        },
-        if is_acp {
-            "ACP 可执行文件名或绝对路径（如 opencode、agy）"
-        } else {
-            "留空时由主机自动查找可执行文件"
-        },
-        settings_field_input(
-            Some(260.0),
-            8.0,
-            &draft.command_edit,
-            "可执行路径",
+    let mut group = col()
+        .key(format!("agent-launch-config-{}", agent.id))
+        .w_full()
+        .child(settings_flat_row(
             if is_acp {
-                "例如 opencode 或 /usr/local/bin/my-agent"
+                "启动命令"
             } else {
-                provider.map_or("自动查找", MultiInstanceProvider::binary_placeholder)
+                "可执行路径"
             },
+            if is_acp {
+                "ACP 可执行文件名或绝对路径（如 opencode、agy）"
+            } else {
+                "留空时由主机自动查找可执行文件"
+            },
+            settings_field_input(
+                Some(260.0),
+                8.0,
+                &draft.command_edit,
+                "可执行路径",
+                if is_acp {
+                    "例如 opencode 或 /usr/local/bin/my-agent"
+                } else {
+                    provider.map_or("自动查找", MultiInstanceProvider::binary_placeholder)
+                },
+                t,
+                |s| &mut s.settings.agent_detail.command_edit,
+            ),
             t,
-            |s| &mut s.settings.agent_detail.command_edit,
-        ),
-        t,
-    ));
+        ));
     if agent.agent_id == "opencode" {
         group = group
             .child(hairline(t.hairline).w_full())

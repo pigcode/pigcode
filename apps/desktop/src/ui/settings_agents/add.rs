@@ -1008,3 +1008,103 @@ pub(super) fn removal_summary(
         );
     settings_group_card(content, t)
 }
+
+pub(super) fn cli_account(agent: &AgentConfigItem, t: &PigcodeTheme) -> Option<El> {
+    if !agent.enabled || !agent.installed {
+        return None;
+    }
+    let has_secret = |name: &str| {
+        agent
+            .config_summary
+            .as_ref()
+            .is_some_and(|cfg| cfg.secret_env_keys.iter().any(|s| s == name))
+    };
+    let (title, help, command) = match agent.driver_kind.as_deref()? {
+        "kiro" if has_secret("KIRO_API_KEY") => (
+            "实例密钥",
+            "已单独保存 KIRO_API_KEY，可在启动与环境中更换。",
+            None,
+        ),
+        "kiro" => (
+            "Kiro CLI",
+            "在所选主机执行 kiro-cli login，登录后重新扫描。也可为此实例配置 KIRO_API_KEY。",
+            Some("kiro-cli login"),
+        ),
+        "fx" => (
+            "共享主机登录",
+            "在所选主机执行 fx login。Google、Codex、Grok 可用 fx login 加后端名称分别登录。",
+            Some("fx login"),
+        ),
+        "pi" => (
+            "Pi 账号",
+            "在所选主机运行 pi 并输入 /login。使用独立目录时，请选择相同的 PI_CODING_AGENT_DIR。",
+            None,
+        ),
+        "muse" if has_secret("META_API_KEY") => (
+            "实例密钥",
+            "已单独保存 META_API_KEY，优先使用此实例的密钥。",
+            None,
+        ),
+        "muse" => (
+            "Muse Code 登录",
+            "在所选主机执行 muse login。此程序不提供登录状态查询，也可配置实例密钥 META_API_KEY。",
+            Some("muse login"),
+        ),
+        "opencode"
+            if agent
+                .config_summary
+                .as_ref()
+                .is_some_and(|s| s.server_url.is_some()) =>
+        {
+            (
+                "外部服务",
+                "服务账号由外部主机管理。Pigcode 只连接服务，不会启动、升级或关闭它。",
+                None,
+            )
+        }
+        "opencode" => (
+            "本地服务",
+            "主机按需启动 OpenCode。模型和登录沿用所选主机的 OpenCode 配置。",
+            None,
+        ),
+        _ => return None,
+    };
+    let action = if let Some(command) =
+        command.filter(|_| agent.auth_state != Some(AgentAuthState::Authenticated))
+    {
+        instant_interactive(
+            row()
+                .key("agent-copy-login-command")
+                .role("button")
+                .label(format!("复制登录命令 {command}"))
+                .help(command)
+                .center_y()
+                .h(28.)
+                .px(12.)
+                .gap(6.)
+                .radius(14.)
+                .cursor(t.interactive_cursor())
+                .fill(t.settings_control_bg)
+                .border(0.5, t.control_border)
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                    tx.copy(command);
+                    s.show_toast("已复制登录命令");
+                })
+                .child(icon(&icons::COPY, 12.).color(t.text_secondary))
+                .child(text("复制命令").font(t.ty_caption).color(t.text_primary)),
+        )
+    } else {
+        el()
+    };
+    Some(
+        settings_group_section(
+            "账号与连接",
+            None,
+            settings_flat_row(title, help, action, t),
+            t,
+        )
+        .key("agent-cli-account"),
+    )
+}

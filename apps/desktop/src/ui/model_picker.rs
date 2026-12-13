@@ -704,9 +704,17 @@ pub(super) fn mount_model_picker(
                 .gap(8.0)
                 .px(16.0)
                 .child(
-                    text("当前主机暂无可用 Agent")
-                        .font(t.ty_caption)
-                        .color(t.text_muted),
+                    text(
+                        if target == ModelPickerTarget::Conversation
+                            && state.selected_project_id.is_some()
+                        {
+                            "当前项目暂无可用 Agent"
+                        } else {
+                            "当前主机暂无可用 Agent"
+                        },
+                    )
+                    .font(t.ty_caption)
+                    .color(t.text_muted),
                 )
                 .child(
                     el().key("model-picker-open-settings")
@@ -751,7 +759,25 @@ pub(super) fn mount_model_picker(
                 .child(text(empty_msg).font(t.ty_caption).color(t.text_muted)),
         );
     } else {
+        let grouped = options
+            .iter()
+            .any(|a| a.id == active_tab && a.driver_kind.as_deref() == Some("fx"));
+        let mut last_group = String::new();
         for (idx, item) in rows.into_iter().enumerate() {
+            if grouped
+                && let Some(group) = item.model_id.as_deref().and_then(fx_backend_label)
+                && group != last_group
+            {
+                last_group = group.to_owned();
+                list_col = list_col.child(
+                    row()
+                        .w_full()
+                        .px(10.)
+                        .pt(10.)
+                        .pb(3.)
+                        .child(text(group.to_owned()).font(t.ty_small).color(t.text_muted)),
+                );
+            }
             let is_current = if target == ModelPickerTarget::AssistantBackup {
                 state.selected_bot_detail().is_some_and(|detail| {
                     detail.backup_models.iter().any(|backup| {
@@ -1381,6 +1407,17 @@ fn mount_permission_submenu(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         Placement::TopEnd,
         6.0,
     ));
+}
+
+pub(super) fn fx_backend_label(id: &str) -> Option<&str> {
+    let (provider, _) = id.split_once(':')?;
+    Some(match provider {
+        "gateway" => "Vercel AI Gateway",
+        "google" => "Google",
+        "codex" => "Codex 订阅",
+        "grok" => "Grok 订阅",
+        _ => provider,
+    })
 }
 
 fn instance_label(options: &[AgentInstanceOption], agent: &AgentInstanceOption) -> String {
@@ -2045,9 +2082,13 @@ fn mount_schedule_model_picker_popover(
                 .gap(8.0)
                 .px(16.0)
                 .child(
-                    text("当前主机暂无可用 Agent")
-                        .font(t.ty_caption)
-                        .color(t.text_muted),
+                    text(if state.home_schedules.form.project_id.is_some() {
+                        "当前项目暂无可用 Agent"
+                    } else {
+                        "当前主机暂无可用 Agent"
+                    })
+                    .font(t.ty_caption)
+                    .color(t.text_muted),
                 )
                 .child(instant_interactive(
                     el().key("schedule-model-picker-open-settings")
@@ -2092,7 +2133,25 @@ fn mount_schedule_model_picker_popover(
                 .child(text(empty_msg).font(t.ty_caption).color(t.text_muted)),
         );
     } else {
+        let grouped = options
+            .iter()
+            .any(|a| a.id == active_tab && a.driver_kind.as_deref() == Some("fx"));
+        let mut last_group = String::new();
         for (idx, item) in rows.into_iter().enumerate() {
+            if grouped
+                && let Some(group) = item.model_id.as_deref().and_then(fx_backend_label)
+                && group != last_group
+            {
+                last_group = group.to_owned();
+                list_col = list_col.child(
+                    row()
+                        .w_full()
+                        .px(10.)
+                        .pt(10.)
+                        .pb(3.)
+                        .child(text(group.to_owned()).font(t.ty_small).color(t.text_muted)),
+                );
+            }
             let is_current = effective_iid == Some(item.instance_id.as_str())
                 && match item.model_id.as_deref() {
                     Some(mid) => effective_mid == Some(mid),

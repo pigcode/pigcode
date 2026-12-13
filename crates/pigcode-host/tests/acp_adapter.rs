@@ -214,6 +214,27 @@ def handle_authenticate(req_id, params):
     else:
         send_error(req_id, -32000, f"unsupported auth method: {method_id}")
 
+provider_state = {
+    "autopilot":"on", "provider":"gateway", "model":"base",
+    "mode":"ask" if SCENARIO.startswith("fx_") else "agent",
+    "effortLevel":"low","effort":"low"
+}
+
+def builtin_options():
+    def choice(key, allowed):
+        return {"id":key, "name":key, "type":"select", "currentValue":provider_state[key],
+                "options":[{"value":v,"name":v} for v in allowed]}
+    if SCENARIO.startswith("kiro_"):
+        result = [choice("mode",["agent","plan"]),choice("model",["base","sonnet"])]
+        if SCENARIO != "kiro_unsupported":
+            result.append(choice("autopilot",["on","off"]))
+        if provider_state["model"]=="sonnet":
+            result.append(choice("effortLevel",["low","high"]))
+        return result
+    return [choice("mode",["ask","auto","full-access"]),choice("provider",["gateway","google"]),
+            choice("model",["base"] if provider_state["provider"]=="gateway" else ["flash"]),
+            choice("effort",["low","medium","high"])]
+
 def handle_session_new(req_id, params):
     global session_counter
     if SCENARIO in ("auth_required", "auth_required_no_methods") and not authenticated:
@@ -223,6 +244,9 @@ def handle_session_new(req_id, params):
     session_counter += 1
     sid = f"acp_native_{SCENARIO}_{session_counter}"
     result = {"sessionId": sid}
+
+    if SCENARIO.startswith(("kiro_", "fx_")):
+        result["configOptions"]=builtin_options()
 
     if SCENARIO == "modern_config":
         result["configOptions"] = [
@@ -361,6 +385,17 @@ def handle_session_load(req_id, params):
     send_result(req_id, {"sessionId": sid})
 
 def handle_set_config_option(req_id, params):
+    if SCENARIO.startswith(("kiro_", "fx_")):
+        key = params["configId"]
+        value = params["value"]
+        choice = next((x for x in builtin_options() if x["id"]==key),None)
+        if not choice or value not in [item["value"] for item in choice["options"]]:
+            send_error(req_id, -32602, "unavailable choice")
+            return
+        if SCENARIO != "kiro_ignored":
+            provider_state[key]=value
+        send_result(req_id,{"configOptions":builtin_options()})
+        return
     if SCENARIO in ("legacy_config", "flat_variant_effort"):
         send_error(req_id, -32601, "Method not found: session/set_config_option")
         return
@@ -3145,4 +3180,77 @@ async fn acp_effort_policy_ordering_legacy_normalization_and_flat_variant_fallba
         .dispose(&h_flat.session_id)
         .await
         .expect("dispose flat");
+}
+
+#[tokio::test]
+async fn first_party_acp_applies_session_mode_provider_model_and_effort_in_order() {
+    for (scenario, kind, model, expected) in [
+        (
+            "kiro_v3",
+            "kiro",
+            "sonnet",
+            vec![
+                ("autopilot", "off"),
+                ("model", "sonnet"),
+                ("effortLevel", "high"),
+            ],
+        ),
+        (
+            "fx_gateway",
+            "fx",
+            "google:flash",
+            vec![
+                ("mode", "ask"),
+                ("provider", "google"),
+                ("model", "flash"),
+                ("effort", "high"),
+            ],
+        ),
+    ] {
+        let fixture = MockAcpFixture::new();
+        let adapter = AcpAdapter::new();
+        let mut cfg = fixture.launch_config(scenario, &[]);
+        cfg.extra = json!({"driverKind":kind});
+        let mut policy = ExecutionPolicySnapshot::new(PermissionMode::FullAccess, false)
+            .with_model(Some(model.into()))
+            .with_effort(Some("high".into()));
+        policy.enforce_host_approval_hooks = true;
+        let handle = adapter
+            .create_session(make_create_req(&fixture, cfg, None, policy))
+            .await
+            .expect("configured");
+        let messages = fixture.read_logged_messages();
+        let writes: Vec<_> = messages
+            .iter()
+            .filter(|e| e["msg"]["method"] == "session/set_config_option")
+            .map(|e| {
+                let p = &e["msg"]["params"];
+                (
+                    p["configId"].as_str().unwrap(),
+                    p["value"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(writes, expected, "{kind}");
+        adapter.dispose(&handle.session_id).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn kiro_must_not_run_when_supervised_mode_is_missing_or_ignored() {
+    for scenario in ["kiro_unsupported", "kiro_ignored"] {
+        let fixture = MockAcpFixture::new();
+        let adapter = AcpAdapter::new();
+        let mut cfg = fixture.launch_config(scenario, &[]);
+        cfg.extra = json!({"driverKind":"kiro"});
+        let policy = ExecutionPolicySnapshot::new(PermissionMode::ApprovalRequired, false);
+        let result = adapter
+            .create_session(make_create_req(&fixture, cfg, None, policy))
+            .await;
+        assert!(
+            result.is_err(),
+            "cannot continue in autopilot for {scenario}"
+        );
+        assert_eq!(adapter.live_session_count(), 0);
+    }
 }
