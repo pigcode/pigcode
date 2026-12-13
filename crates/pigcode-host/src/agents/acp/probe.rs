@@ -734,6 +734,9 @@ fn failed_probe(latency_ms: u64, error: String, stderr_tail: Option<String>) -> 
 }
 
 #[cfg(test)]
+mod peer;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -742,136 +745,14 @@ mod tests {
 
     use crate::agents::process_tree::query_process_start_time;
 
-    const MOCK_PROBE_PY: &str = r#"
-import json
-import os
-import signal
-import subprocess
-import sys
-import time
-
-for _s in (sys.stdin, sys.stdout, sys.stderr):
-    if hasattr(_s, "reconfigure"):
-        _s.reconfigure(encoding="utf-8")
-
-MODE = os.environ.get("PROBE_MODE", "ok")
-GC_PID_FILE = os.environ.get("PROBE_GC_PID_FILE", "")
-
-def emit(obj):
-    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
-    sys.stdout.flush()
-
-if MODE == "crash_stderr":
-    # Emit > 6 KiB of stderr including multi-byte UTF-8 and a unique trailing marker.
-    sys.stderr.write("PREFIX-" + ("日志填充" * 600) + "\n")
-    sys.stderr.write("FINAL_CRASH_MARKER: invalid api token\n")
-    sys.stderr.flush()
-    sys.exit(2)
-
-for raw in sys.stdin:
-    line = raw.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    req_id = msg.get("id")
-    if msg.get("method") != "initialize":
-        continue
-
-    if MODE == "hang":
-        if GC_PID_FILE:
-            gc = subprocess.Popen(
-                [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            with open(GC_PID_FILE, "w", encoding="utf-8") as f:
-                f.write(str(gc.pid))
-        sys.stderr.write("still booting...\n")
-        sys.stderr.flush()
-        time.sleep(30.0)
-        sys.exit(0)
-
-    if MODE == "rpc_error":
-        sys.stderr.write("auth token missing\n")
-        sys.stderr.flush()
-        emit({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": "Authentication required"}})
-        sys.exit(0)
-
-    # Emit non-JSON banner & unrelated notification prior to the actual initialize response.
-    sys.stdout.write("starting mock acp banner\n")
-    sys.stdout.flush()
-    emit({"jsonrpc": "2.0", "method": "telemetry/boot", "params": {}})
-    sys.stderr.write("mock-acp initialized cleanly\n")
-    sys.stderr.flush()
-    emit({
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "result": {
-            "protocolVersion": 1,
-            "agentInfo": {
-                "name": "Mock ACP Agent",
-                "version": "2.3.4",
-            },
-            "agentCapabilities": {
-                "loadSession": True,
-                "sessionCapabilities": {"resume": {}},
-                "mcpCapabilities": {"http": True, "sse": True},
-                "promptCapabilities": {"image": True},
-            },
-            "authMethods": [
-                {"id": "api-key", "name": "API Key", "description": "Set MOCK_API_KEY"},
-                {"id": "oauth", "name": "Browser OAuth"},
-            ],
-        },
-    })
-    break
-"#;
-
-    fn python_executable() -> PathBuf {
-        static PYTHON: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        PYTHON
-            .get_or_init(|| {
-                for candidate in ["python3", "python"] {
-                    if let Some(found) = resolve_executable(Path::new(candidate), None)
-                        && std::process::Command::new(&found)
-                            .arg("--version")
-                            .output()
-                            .is_ok_and(|out| out.status.success())
-                    {
-                        return found;
-                    }
-                }
-                panic!("python3 or python executable is required to run ACP probe unit tests");
-            })
-            .clone()
-    }
-
-    fn write_mock_script(dir: &Path) -> PathBuf {
-        let path = dir.join("mock_probe_acp.py");
-        fs::write(&path, MOCK_PROBE_PY).expect("write mock probe script");
-        path
-    }
-
     #[tokio::test]
     async fn probe_succeeds_and_parses_info_capabilities_auth_and_cleans_registry() {
         let dir = TempDir::new().expect("tempdir");
         let profile_dir = dir.path().join("profile");
         fs::create_dir_all(&profile_dir).expect("create profile");
-        let script = write_mock_script(dir.path());
-        let python = python_executable();
-
-        let res = probe_acp_command(&AcpProbeCommand {
-            command: python.to_string_lossy().into_owned(),
-            args: vec!["-u".to_owned(), script.to_string_lossy().into_owned()],
-            cwd: Some(dir.path().to_path_buf()),
-            env: BTreeMap::from([("PROBE_MODE".to_owned(), "ok".to_owned())]),
-            env_remove: Vec::new(),
-            effective_path: None,
-            profile_dir: Some(profile_dir.clone()),
-            timeout: Some(Duration::from_secs(20)),
-        })
-        .await;
+        let mut command = peer::command(dir.path(), "ok");
+        command.profile_dir = Some(profile_dir.clone());
+        let res = probe_acp_command(&command).await;
 
         assert!(res.ok, "expected ok probe, got error: {:?}", res.error);
         assert_eq!(res.protocol_version.as_deref(), Some("1"));
@@ -916,27 +797,11 @@ for raw in sys.stdin:
         let dir = TempDir::new().expect("tempdir");
         let profile_dir = dir.path().join("profile");
         fs::create_dir_all(&profile_dir).expect("create profile");
-        let script = write_mock_script(dir.path());
         let gc_pid_file = dir.path().join("gc.pid");
-        let python = python_executable();
-
-        let res = probe_acp_command(&AcpProbeCommand {
-            command: python.to_string_lossy().into_owned(),
-            args: vec![script.to_string_lossy().into_owned()],
-            cwd: Some(dir.path().to_path_buf()),
-            env: BTreeMap::from([
-                ("PROBE_MODE".to_owned(), "hang".to_owned()),
-                (
-                    "PROBE_GC_PID_FILE".to_owned(),
-                    gc_pid_file.to_string_lossy().into_owned(),
-                ),
-            ]),
-            env_remove: Vec::new(),
-            effective_path: None,
-            profile_dir: Some(profile_dir.clone()),
-            timeout: Some(Duration::from_millis(600)),
-        })
-        .await;
+        let mut command = peer::command(dir.path(), "hang");
+        command.profile_dir = Some(profile_dir.clone());
+        command.timeout = Some(Duration::from_millis(600));
+        let res = probe_acp_command(&command).await;
 
         assert!(!res.ok);
         assert!(
@@ -954,42 +819,37 @@ for raw in sys.stdin:
             "timed out probe must be unregistered from process registry"
         );
 
-        if let Ok(raw_pid) = fs::read_to_string(&gc_pid_file)
-            && let Ok(gc_pid) = raw_pid.trim().parse::<u32>()
-        {
-            // Give the OS a brief moment to reap the killed grandchild.
-            for _ in 0..20 {
-                if query_process_start_time(gc_pid).is_none() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+        let gc_pid = fs::read_to_string(&gc_pid_file)
+            .expect("timeout fixture must reach initialize and start its grandchild")
+            .trim()
+            .parse::<u32>()
+            .expect("grandchild PID");
+        // Give the OS a brief moment to reap the killed grandchild.
+        for _ in 0..20 {
+            if query_process_start_time(gc_pid).is_none() {
+                break;
             }
-            assert!(
-                query_process_start_time(gc_pid).is_none(),
-                "stubborn grandchild pid {gc_pid} must be terminated on probe timeout"
-            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        assert!(
+            query_process_start_time(gc_pid).is_none(),
+            "stubborn grandchild pid {gc_pid} must be terminated on probe timeout"
+        );
     }
 
     #[tokio::test]
     async fn probe_captures_and_truncates_stderr_tail_to_4kib_on_crash() {
         let dir = TempDir::new().expect("tempdir");
-        let script = write_mock_script(dir.path());
-        let python = python_executable();
-
-        let res = probe_acp_command(&AcpProbeCommand {
-            command: python.to_string_lossy().into_owned(),
-            args: vec!["-u".to_owned(), script.to_string_lossy().into_owned()],
-            cwd: Some(dir.path().to_path_buf()),
-            env: BTreeMap::from([("PROBE_MODE".to_owned(), "crash_stderr".to_owned())]),
-            env_remove: Vec::new(),
-            effective_path: None,
-            profile_dir: None,
-            timeout: Some(Duration::from_secs(20)),
-        })
-        .await;
+        let res = probe_acp_command(&peer::command(dir.path(), "crash_stderr")).await;
 
         assert!(!res.ok);
+        assert!(
+            !res.error
+                .as_deref()
+                .is_some_and(|e| e.contains("timed out")),
+            "expected the peer to exit before the probe deadline: {:?}",
+            res.error
+        );
         let tail = res.stderr_tail.as_deref().unwrap_or_else(|| {
             panic!(
                 "expected stderr_tail on crash (probe error={:?}, latency_ms={})",
@@ -1007,6 +867,10 @@ for raw in sys.stdin:
             tail.len()
         );
         assert!(
+            !tail.contains('\u{FFFD}'),
+            "invalid UTF-8 boundary in stderr tail"
+        );
+        assert!(
             !tail.contains("PREFIX-"),
             "older stderr prefix should be trimmed when exceeding 4 KiB"
         );
@@ -1015,20 +879,7 @@ for raw in sys.stdin:
     #[tokio::test]
     async fn probe_surfaces_jsonrpc_error_response() {
         let dir = TempDir::new().expect("tempdir");
-        let script = write_mock_script(dir.path());
-        let python = python_executable();
-
-        let res = probe_acp_command(&AcpProbeCommand {
-            command: python.to_string_lossy().into_owned(),
-            args: vec!["-u".to_owned(), script.to_string_lossy().into_owned()],
-            cwd: Some(dir.path().to_path_buf()),
-            env: BTreeMap::from([("PROBE_MODE".to_owned(), "rpc_error".to_owned())]),
-            env_remove: Vec::new(),
-            effective_path: None,
-            profile_dir: None,
-            timeout: Some(Duration::from_secs(20)),
-        })
-        .await;
+        let res = probe_acp_command(&peer::command(dir.path(), "rpc_error")).await;
 
         assert!(!res.ok);
         assert!(
