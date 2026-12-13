@@ -4862,6 +4862,7 @@ pub struct OptimisticUserMessage {
     /// Set once a server-echoed `MessageUser` with `seq > baseline_seq` adopts this bubble's
     /// stable key (`u-local-{id}`) so handoff from optimistic echo to real turn has zero flicker.
     pub matched_seq: Option<u64>,
+    pub run_id: Option<pigcode_protocol::RunId>,
     /// Local Unix timestamp in milliseconds captured on submit for the bubble chevron menu header.
     pub created_at_ms: i64,
 }
@@ -6471,6 +6472,7 @@ pub struct DesktopState {
     pub next_local_send_id: u64,
     /// Optimistic live user messages pending or matched to daemon `MessageUser` echo.
     pub pending_live_sends: Vec<OptimisticUserMessage>,
+    pub(crate) delivery: delivery::DeliveryState,
     /// Last bubble key passed to `tx.launch("composer_input", ...)` (observable for tests/diag).
     pub last_launched_bubble_key: Option<String>,
     /// Open floating action menu anchored to a user message bubble's inside-right chevron.
@@ -7059,6 +7061,7 @@ impl Default for DesktopState {
             pending_scroll_transcript_bottom: false,
             next_local_send_id: 1,
             pending_live_sends: Vec::new(),
+            delivery: delivery::DeliveryState::default(),
             last_launched_bubble_key: None,
             user_message_menu: None,
             force_tooltip_key: None,
@@ -7326,6 +7329,7 @@ impl DesktopState {
             pending_scroll_transcript_bottom: false,
             next_local_send_id: 1,
             pending_live_sends: Vec::new(),
+            delivery: delivery::DeliveryState::default(),
             last_launched_bubble_key: None,
             user_message_menu: None,
             force_tooltip_key: None,
@@ -7699,7 +7703,7 @@ impl DesktopState {
         }
         self.nav = PrimaryNav::Home;
         self.bots.clear_confirmations();
-        self.home_view = HomeView::NewThread;
+        self.switch_home_editor(HomeView::NewThread);
         if !self.composer.has_content() && !self.composer.is_composing() {
             self.project_agents.needs_choice = false;
         }
@@ -7901,7 +7905,7 @@ impl DesktopState {
         self.flush_active_bot_drafts_on_leave();
         self.nav = PrimaryNav::Home;
         self.bots.clear_confirmations();
-        self.home_view = HomeView::Schedules;
+        self.switch_home_editor(HomeView::Schedules);
         self.home_schedules.open_popover = None;
         self.home_schedules.confirm = None;
         if self.home_schedules.mode != HomeSchedulesViewMode::List
@@ -8027,7 +8031,7 @@ impl DesktopState {
         self.flush_active_bot_drafts_on_leave();
         self.nav = PrimaryNav::Home;
         self.bots.clear_confirmations();
-        self.home_view = HomeView::Thread(thread_id.to_owned());
+        self.switch_home_editor(HomeView::Thread(thread_id.to_owned()));
         self.active_thread_tab = "main".into();
         self.sidebar_group_user_folded.clear();
         // Preserve docked `thread_details_open` across thread switches; only dismiss narrow popover.

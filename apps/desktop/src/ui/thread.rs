@@ -506,7 +506,7 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         }
         stage = stage.child(quota_banner);
     }
-    if let Some(mut cap_bar) = build_capability_enable_bar(state, t) {
+    if let Some(mut cap_bar) = draft_action_bar(state, t) {
         if !state.appearance.full_width_page {
             cap_bar = cap_bar.max_w(680.0);
         }
@@ -1346,7 +1346,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         let subagent_capsule = build_composer_subagent_capsule(state, t, layer);
         let follow_up_queue = build_composer_follow_up_queue_strip(state, t);
         let quota_banner = build_composer_quota_banner(state, t);
-        let capability_enable_bar = build_capability_enable_bar(state, t);
+        let capability_enable_bar = draft_action_bar(state, t);
         let pending = pending_card.is_some();
         let mut inner = col()
             .w_full()
@@ -1934,7 +1934,7 @@ fn build_floating_composer_card(state: &DesktopState, t: &PigcodeTheme, layer: &
             .child(el().grow(1.0).shrink().min_w(0.0).child(editor))
             .child(right_cluster)
     };
-    if let Some(cap_bar) = build_capability_enable_bar(state, t) {
+    if let Some(cap_bar) = draft_action_bar(state, t) {
         col().w_full().gap(6.0).child(cap_bar).child(card)
     } else {
         card
@@ -5111,6 +5111,61 @@ fn build_composer_subagent_capsule(
             .center_y()
             .gap(8.0)
             .child(capsule_btn),
+    )
+}
+
+/// Reuse the same compact space in the main, full-screen and new-chat editors.
+fn draft_action_bar(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
+    if state.pending_capability_enable.is_some() {
+        return build_capability_enable_bar(state, t);
+    }
+    let count = state.saved_draft_count();
+    if count == 0 {
+        return None;
+    }
+    let label = if state.composer.has_content() {
+        "切换草稿"
+    } else {
+        "恢复草稿"
+    };
+    Some(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .h(34.0)
+            .px(8.0)
+            .gap(8.0)
+            .center_y()
+            .child(icon(&icons::PENCIL, 13.0).color(t.text_secondary))
+            .child(
+                text(format!("另有 {count} 条未发送的草稿"))
+                    .font(t.ty_caption)
+                    .color(t.text_secondary)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.)
+                    .truncate(),
+            )
+            .child(
+                el().key("composer-recover-draft")
+                    .role("button")
+                    .label(label)
+                    .help("切换时保留当前内容，不会自动发送")
+                    .cursor(t.interactive_cursor())
+                    .px(10.0)
+                    .h(26.0)
+                    .radius(13.0)
+                    .border(0.5, t.control_border)
+                    .center()
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                        s.cycle_home_drafts();
+                        s.composer.edit.focused = true;
+                        tx.focus_when_shown("composer_input", false);
+                    })
+                    .child(text(label).font(t.ty_caption).color(t.text_primary)),
+            ),
     )
 }
 

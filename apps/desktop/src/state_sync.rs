@@ -98,6 +98,7 @@ impl DesktopState {
         self.reset_transcript_follow_bottom();
         self.pending_scroll_transcript_bottom = false;
         self.pending_live_sends.clear();
+        self.clear_home_drafts();
         self.user_message_menu = None;
         self.delegated_tasks_by_thread.clear();
         self.workbench_subagent_drafts.clear();
@@ -1319,7 +1320,9 @@ impl DesktopState {
                     .find(|o| o.id == local_send_id && o.thread_id.is_none())
                 {
                     opt.thread_id = Some(tid.clone());
+                    opt.run_id = Some(result.run_id);
                 }
+                self.bind_created_conversation(local_send_id, &tid);
                 self.sync_from_store();
                 if self.home_view != HomeView::PendingThread(local_send_id) {
                     return;
@@ -2850,7 +2853,18 @@ impl DesktopState {
                     self.sync_from_store();
                 }
             }
-            BridgeEvent::SendAccepted { local_id } => {
+            BridgeEvent::SendAccepted { local_id, run_id } => {
+                if let Some(opt) = self
+                    .pending_live_sends
+                    .iter_mut()
+                    .find(|item| item.id == local_id)
+                {
+                    opt.run_id = Some(run_id);
+                    // An echo or the same text from a second device can precede
+                    // this receipt. Resolve the authoritative run before reuse.
+                    opt.matched_seq = None;
+                    self.reconcile_live_sends();
+                }
                 if let Some(sent) = self.bots.pending_bot_sends.remove(&local_id)
                     && let Some(mut task) = self
                         .store
@@ -2878,21 +2892,8 @@ impl DesktopState {
                     .iter()
                     .position(|o| o.id == local_id)
                     .map(|idx| self.pending_live_sends.remove(idx));
-                if matches!(self.home_view, HomeView::PendingThread(id) if id == local_id) {
-                    self.home_view = HomeView::NewThread;
-                }
-                if let Some(opt) = removed
-                    && !self.composer.has_content()
-                {
-                    if !opt.text.is_empty() || !opt.skill_refs.is_empty() {
-                        self.composer
-                            .restore_message_with_inline_skills(&opt.text, &opt.skill_refs);
-                    }
-                    for draft in opt.attachments {
-                        let _ = self.cache_composer_image_handle(&draft);
-                        self.composer.pending_images.push(draft);
-                    }
-                    self.composer.sync_after_change();
+                if let Some(opt) = removed {
+                    self.restore_unsent(opt);
                 }
                 self.show_toast(error);
             }
@@ -4997,50 +4998,65 @@ impl DesktopState {
         if self.pending_live_sends.is_empty() {
             return;
         }
-        let mut claimed: std::collections::HashSet<(String, u64)> = self
-            .pending_live_sends
-            .iter()
-            .filter_map(|o| Some((o.thread_id.clone()?, o.matched_seq?)))
-            .collect();
+        let mut claimed = std::collections::HashMap::<String, HashSet<u64>>::new();
+        for item in &self.pending_live_sends {
+            if let (Some(tid), Some(seq)) = (&item.thread_id, item.matched_seq) {
+                claimed.entry(tid.clone()).or_default().insert(seq);
+            }
+        }
 
         for opt in &mut self.pending_live_sends {
             if opt.matched_seq.is_some() {
                 continue;
             }
-            let Some(tid) = opt.thread_id.as_deref() else {
+            let Some(tid) = opt.thread_id.as_ref() else {
                 continue;
             };
-            let Some(tl) = self.store.timeline(&ThreadId(tid.to_owned())) else {
+            let Some(tl) = self.store.timeline(&ThreadId(tid.clone())) else {
                 continue;
             };
-            let target_trimmed = opt.text.trim();
-            let target_has_images = !opt.attachments.is_empty();
-            let exact = tl.events.iter().find(|ev| {
-                ev.seq > opt.baseline_seq
-                    && !claimed.contains(&(tid.to_owned(), ev.seq))
-                    && matches!(
-                        &ev.payload,
-                        ThreadEventPayload::MessageUser { text, attachments, .. }
-                            if text.trim() == target_trimmed
-                                && (!target_has_images || !attachments.is_empty())
-                    )
+            let used = claimed.entry(tid.clone()).or_default();
+            let start = tl.events.partition_point(|ev| ev.seq <= opt.baseline_seq);
+            let matched = tl.events[start..].iter().find(|ev| {
+                let ThreadEventPayload::MessageUser {
+                    text,
+                    attachments,
+                    skill_refs,
+                } = &ev.payload
+                else {
+                    return false;
+                };
+                if used.contains(&ev.seq) {
+                    return false;
+                }
+                if let (Some(expected), Some(observed)) = (&opt.run_id, &ev.run_id) {
+                    return expected == observed;
+                }
+                text.trim() == opt.text.trim()
+                    && attachments.len() == opt.attachments.len()
+                    && *skill_refs == opt.skill_refs
             });
-            let fallback = exact.or_else(|| {
-                tl.events.iter().find(|ev| {
-                    ev.seq > opt.baseline_seq
-                        && !claimed.contains(&(tid.to_owned(), ev.seq))
-                        && matches!(&ev.payload, ThreadEventPayload::MessageUser { .. })
-                })
-            });
-            if let Some(ev) = fallback {
+            if let Some(ev) = matched {
                 opt.matched_seq = Some(ev.seq);
-                claimed.insert((tid.to_owned(), ev.seq));
+                used.insert(ev.seq);
             }
         }
-        // Keep history bounded while retaining recent matched IDs so bubble keys stay stable.
+        // Pending requests still need their recovery data even after a burst.
         if self.pending_live_sends.len() > 64 {
-            let drain = self.pending_live_sends.len() - 64;
-            self.pending_live_sends.drain(0..drain);
+            let mut excess = self
+                .pending_live_sends
+                .iter()
+                .filter(|o| o.matched_seq.is_some())
+                .count()
+                .saturating_sub(64);
+            self.pending_live_sends.retain(|o| {
+                if excess > 0 && o.matched_seq.is_some() {
+                    excess -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
         }
     }
 
@@ -5063,6 +5079,13 @@ impl DesktopState {
         tx: &mut Tx,
     ) {
         self.user_message_menu = None;
+        // Live history belongs to the Host timeline. Keep only the most
+        // recent local submission, avoiding an unbounded second image cache.
+        if self.composer.messages.len() > 1 {
+            self.composer
+                .messages
+                .drain(..self.composer.messages.len() - 1);
+        }
         let created_at_ms = chrono::Utc::now().timestamp_millis();
         if let HomeView::Thread(tid) = self.home_view.clone()
             && self.is_thread_running(&tid)
@@ -5125,11 +5148,13 @@ impl DesktopState {
                     skill_refs: skill_refs.clone(),
                     baseline_seq: 0,
                     matched_seq: None,
+                    run_id: None,
                     created_at_ms,
                 });
                 // Enter optimistic thread view immediately in the same input commit so
                 // `u-local-{id}/bubble` mounts NOW and `Tx::launch` flies it directly out of the
                 // centered New-Thread composer (`composer_input`) before `ThreadCreated` arrives.
+                self.track_new_conversation(local_id);
                 self.home_view = HomeView::PendingThread(local_id);
                 self.active_thread_tab = "main".into();
                 self.thread_details_popover_open = false;
@@ -5184,6 +5209,7 @@ impl DesktopState {
                     skill_refs: skill_refs.clone(),
                     baseline_seq,
                     matched_seq: None,
+                    run_id: None,
                     created_at_ms,
                 });
                 let row_key = format!("u-local-{local_id}");
@@ -5394,6 +5420,7 @@ impl DesktopState {
             skill_refs: item.skill_refs.clone(),
             baseline_seq,
             matched_seq: None,
+            run_id: None,
             created_at_ms: chrono::Utc::now().timestamp_millis(),
         });
         if matches!(&self.home_view, HomeView::Thread(active_tid) if active_tid == tid) {

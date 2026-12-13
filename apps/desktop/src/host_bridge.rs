@@ -1169,6 +1169,7 @@ pub enum BridgeEvent {
     },
     SendAccepted {
         local_id: u64,
+        run_id: RunId,
     },
     SendFailed {
         local_id: u64,
@@ -2338,9 +2339,10 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             )
             .await;
             match res {
-                Ok(_started) => {
+                Ok(started) => {
                     ctx.emitter.send(BridgeEvent::SendAccepted {
                         local_id: local_send_id,
+                        run_id: started.run_id,
                     });
                 }
                 Err(err) => {

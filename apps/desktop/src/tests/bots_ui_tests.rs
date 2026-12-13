@@ -6707,7 +6707,10 @@ fn bots_pr6_p1_4_p1_5_p2_4_desktop_regressions() {
         Some(1),
         "P1-4: submitting message B must NOT delete previously failed message A"
     );
-    state.apply_bridge_event(BridgeEvent::SendAccepted { local_id: cmd_b_id });
+    state.apply_bridge_event(BridgeEvent::SendAccepted {
+        local_id: cmd_b_id,
+        run_id: pigcode_protocol::RunId("test-run".into()),
+    });
     assert!(!state.bots.pending_bot_sends.contains_key(&cmd_b_id));
     assert_eq!(
         state.bots.failed_bot_sends.get(&key_v1).map(Vec::len),
@@ -7073,7 +7076,10 @@ fn p1_4_empty_composer_first_failure_preserved_independently_and_stale_retry_id_
     state.send_bot_chat_message();
     let (id_b, text_b, _, _) = take_run_start(&mut rx);
     assert_eq!(text_b, "消息 B 替换发送");
-    state.apply_bridge_event(BridgeEvent::SendAccepted { local_id: id_b });
+    state.apply_bridge_event(BridgeEvent::SendAccepted {
+        local_id: id_b,
+        run_id: pigcode_protocol::RunId("test-run".into()),
+    });
 
     // A MUST still remain independently recoverable with its full payload!
     let list_after_b = state

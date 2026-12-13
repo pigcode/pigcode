@@ -12425,15 +12425,19 @@ new file mode 100644
                 .push_image_bytes("retry.png".into(), Arc::clone(&valid_png))
                 .expect("stage retry image");
             s.composer.pending_images.clear();
+            let HomeView::Thread(active_id) = &s.home_view else {
+                panic!("expected a conversation");
+            };
             s.pending_live_sends
                 .push(crate::state::OptimisticUserMessage {
                     id: 777,
-                    thread_id: Some("th_active".into()),
+                    thread_id: Some(active_id.clone()),
                     text: "失败自动恢复的文案".into(),
                     attachments: vec![draft],
                     skill_refs: Vec::new(),
                     baseline_seq: 1,
                     matched_seq: None,
+                    run_id: None,
                     created_at_ms: 0,
                 });
             s.apply_bridge_event(crate::host_bridge::BridgeEvent::SendFailed {
@@ -12585,6 +12589,7 @@ new file mode 100644
                     skill_refs: Vec::new(),
                     baseline_seq: 1000,
                     matched_seq: None,
+                    run_id: None,
                     created_at_ms: chrono::Utc::now().timestamp_millis(),
                 });
             s.transcript_stick_bottom = false;
@@ -21803,6 +21808,8 @@ new file mode 100644
         //    `undo_user_message` clears stale `pending_mcps`, and cross-host check returns `false`.
         rt.update(|s, _| {
             s.composer.clear_draft();
+            s.track_new_conversation(99);
+            s.home_view = HomeView::PendingThread(99);
             s.pending_live_sends
                 .push(crate::state::OptimisticUserMessage {
                     id: 99,
@@ -21815,6 +21822,7 @@ new file mode 100644
                     }],
                     baseline_seq: 0,
                     matched_seq: None,
+                    run_id: None,
                     created_at_ms: 0,
                 });
             s.apply_bridge_event(crate::host_bridge::BridgeEvent::SendFailed {
