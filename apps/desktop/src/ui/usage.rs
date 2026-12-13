@@ -227,19 +227,17 @@ fn build_header(
         .find(|h| h.id == host_id.0)
         .map_or_else(|| "本机".to_owned(), |h| h.name.clone());
 
-    let synced_caption = state
+    let sync_failed = state
         .usage
         .summary
         .as_ref()
-        .filter(|s| s.synced_at_ms > 0)
-        .map(|s| format!("最近同步：{}", format_relative_ms(s.synced_at_ms)))
-        .unwrap_or_else(|| {
-            if state.usage.loading {
-                "正在同步本地记录（首次升级约需 10–15 秒）…".to_owned()
-            } else {
-                "准备同步本地记录".to_owned()
-            }
-        });
+        .is_some_and(|s| s.synced_at_ms <= 0);
+    let synced_caption = match state.usage.summary.as_ref() {
+        _ if state.usage.loading => "正在同步本地记录…".to_owned(),
+        Some(_) if sync_failed => "同步失败，显示已保存的记录".to_owned(),
+        Some(summary) => format!("最近同步：{}", format_relative_ms(summary.synced_at_ms)),
+        None => "准备同步本地记录".to_owned(),
+    };
 
     let source_count = active_brand_list(state, &agents).len();
     let subtitle = if let Some(ref err) = state.usage.error {
@@ -251,6 +249,8 @@ fn build_header(
     };
     let subtitle_color = if state.usage.error.is_some() {
         t.danger
+    } else if sync_failed && !state.usage.loading {
+        t.warning
     } else {
         t.text_muted
     };

@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -53,7 +54,7 @@ const SCAN_WORKER_THREADS: usize = 4;
 const CODEX_FORK_COPY_MAX_GAP_MS: i64 = 1_000;
 
 /// Target instance metadata passed to [`sync_external_usage_sources`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Hash)]
 pub struct UsageSyncTarget {
     pub instance_id: String,
     pub provider: InstanceProviderKind,
@@ -64,7 +65,7 @@ pub struct UsageSyncTarget {
 }
 
 /// Optional directory overrides for offline deterministic unit tests.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Hash)]
 pub struct UsageSyncRoots {
     pub claude_native_dir: Option<PathBuf>,
     pub codex_native_dir: Option<PathBuf>,
@@ -97,6 +98,9 @@ impl UsageSyncRoots {
 /// desktop Usage page serve straight from SQLite without repeatedly hitting the filesystem.
 #[derive(Debug, Default)]
 pub struct UsageSyncThrottle {
+    // Cover the full read/scan/commit cycle. The key invalidates the TTL
+    // when an instance or one of its data directories changes.
+    scan_scope: tokio::sync::Mutex<Option<u64>>,
     last_synced: Mutex<Option<(Instant, i64)>>,
     backfill_running: Arc<AtomicBool>,
 }
@@ -146,7 +150,8 @@ impl UsageSyncThrottle {
 }
 
 /// Incrementally scans all eligible external CLI usage stores for `targets` and persists
-/// newly discovered records & watermarks into `storage`. Returns `synced_at_ms`.
+/// newly discovered records & watermarks into `storage`. Returns `synced_at_ms`,
+/// or zero if the sync failed and callers must use the previous SQLite cache.
 pub async fn sync_external_usage_sources(
     targets: &[UsageSyncTarget],
     roots: &UsageSyncRoots,
@@ -154,56 +159,34 @@ pub async fn sync_external_usage_sources(
     throttle: Option<&UsageSyncThrottle>,
     force_sync: bool,
 ) -> i64 {
-    if !force_sync
-        && let Some(t) = throttle
-        && let Some(ts) = t.recent_sync_ms()
-    {
-        return ts;
-    }
-
-    let mut watermarks = storage.load_usage_sync_states().await.unwrap_or_default();
-    let needs_reset =
-        watermarks.get(USAGE_SYNC_VERSION_KEY).map(|(_, v)| *v) != Some(USAGE_SYNC_SCHEMA_VERSION);
-    if needs_reset {
-        watermarks.clear();
-    }
-
-    let targets_owned = targets.to_vec();
-    let roots_owned = roots.clone();
-    let now_ms = Utc::now().timestamp_millis();
-
-    let (records, mut next_watermarks, has_more_backfill) =
-        tokio::task::spawn_blocking(move || {
-            scan_all_targets_blocking(
-                &targets_owned,
-                &roots_owned,
-                &watermarks,
-                now_ms,
-                CODEX_SYNC_BACKFILL_ZST_BUDGET_BYTES,
-            )
-        })
-        .await
-        .unwrap_or_default();
-
-    if needs_reset {
-        next_watermarks.push(UsageSyncWatermark {
-            sync_key: USAGE_SYNC_VERSION_KEY.to_owned(),
-            last_mtime_ns: 0,
-            last_offset: USAGE_SYNC_SCHEMA_VERSION,
-            updated_at_ms: now_ms,
-        });
-        drop(
-            storage
-                .replace_external_usage_cache(records, next_watermarks)
-                .await,
-        );
-    } else if !records.is_empty() || !next_watermarks.is_empty() {
-        drop(
-            storage
-                .apply_external_usage_batch(records, next_watermarks)
-                .await,
-        );
-    }
+    // Recheck freshness *after* waiting for any in-flight pass. Only retain a
+    // fingerprint of the inputs, never a second copy of launch environments.
+    let _scan_guard = if let Some(t) = throttle {
+        let mut key = DefaultHasher::new();
+        (storage.db_path(), roots, targets).hash(&mut key);
+        let fingerprint = key.finish();
+        let mut scope = t.scan_scope.lock().await;
+        if !force_sync
+            && *scope == Some(fingerprint)
+            && let Some(ts) = t.recent_sync_ms()
+        {
+            return ts;
+        }
+        *t.last_synced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *scope = Some(fingerprint);
+        Some(scope)
+    } else {
+        None
+    };
+    let has_more_backfill = match scan_and_commit(targets, roots, storage).await {
+        Ok(more) => more,
+        Err(err) => {
+            tracing::warn!(error=%err, "usage synchronization failed; keeping the previous cache");
+            return 0;
+        }
+    };
 
     // Drain remaining historical (`> 35d`) Codex `.jsonl.zst` archives in the background without
     // blocking the interactive RPC response.
@@ -225,6 +208,55 @@ pub async fn sync_external_usage_sources(
         t.mark_synced(synced_at_ms);
     }
     synced_at_ms
+}
+
+async fn scan_and_commit(
+    targets: &[UsageSyncTarget],
+    roots: &UsageSyncRoots,
+    storage: &StorageHandle,
+) -> Result<bool, crate::storage::StorageError> {
+    // An unreadable watermark is not an empty database: rebuilding on that
+    // assumption would delete the previous cache on a transient read error.
+    let mut watermarks = storage.load_usage_sync_states().await?;
+    let needs_reset =
+        watermarks.get(USAGE_SYNC_VERSION_KEY).map(|(_, v)| *v) != Some(USAGE_SYNC_SCHEMA_VERSION);
+    if needs_reset {
+        watermarks.clear();
+    }
+
+    let targets_owned = targets.to_vec();
+    let roots_owned = roots.clone();
+    let now_ms = Utc::now().timestamp_millis();
+
+    let (records, mut next_watermarks, has_more_backfill) =
+        tokio::task::spawn_blocking(move || {
+            scan_all_targets_blocking(
+                &targets_owned,
+                &roots_owned,
+                &watermarks,
+                now_ms,
+                CODEX_SYNC_BACKFILL_ZST_BUDGET_BYTES,
+            )
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+
+    if needs_reset {
+        next_watermarks.push(UsageSyncWatermark {
+            sync_key: USAGE_SYNC_VERSION_KEY.to_owned(),
+            last_mtime_ns: 0,
+            last_offset: USAGE_SYNC_SCHEMA_VERSION,
+            updated_at_ms: now_ms,
+        });
+        storage
+            .replace_external_usage_cache(records, next_watermarks)
+            .await?;
+    } else if !records.is_empty() || !next_watermarks.is_empty() {
+        storage
+            .apply_external_usage_batch(records, next_watermarks)
+            .await?;
+    }
+    Ok(has_more_backfill)
 }
 
 async fn run_codex_historical_backfill(
@@ -256,12 +288,13 @@ async fn run_codex_historical_backfill(
         };
 
         let progressed = !records.is_empty() || !next_watermarks.is_empty();
-        if progressed {
-            drop(
-                storage
-                    .apply_external_usage_batch(records, next_watermarks)
-                    .await,
-            );
+        if progressed
+            && let Err(error) = storage
+                .apply_external_usage_batch(records, next_watermarks)
+                .await
+        {
+            tracing::warn!(%error, "stopping usage backfill after a failed commit");
+            break;
         }
         if !has_more || !progressed {
             break;
@@ -622,7 +655,8 @@ fn scan_single_claude_file(
     loop {
         line_buf.clear();
         let Ok(read_n) = reader.read_until(b'\n', line_buf) else {
-            break;
+            // Do not commit partial messages or mark the source complete.
+            return;
         };
         if read_n == 0 {
             break;
@@ -1589,7 +1623,8 @@ fn scan_codex_dir_with_budget(
                             } else {
                                 Box::new(BufReader::with_capacity(64 * 1024, file))
                             };
-                            parse_codex_stream(
+                            let start = local_records.len();
+                            if parse_codex_stream(
                                 instance_id,
                                 path,
                                 *is_zst,
@@ -1598,7 +1633,14 @@ fn scan_codex_dir_with_budget(
                                 &mut line_buf,
                                 now_ms,
                                 &mut local_records,
-                            );
+                            )
+                            .is_err()
+                            {
+                                // A decoder may yield valid lines before discovering
+                                // a truncated frame. Retry the whole file next pass.
+                                local_records.truncate(start);
+                                continue;
+                            }
                             local_watermarks.push(UsageSyncWatermark {
                                 sync_key: sync_key.clone(),
                                 last_mtime_ns: *mtime_ns,
@@ -1726,7 +1768,7 @@ fn parse_codex_stream(
     line_buf: &mut Vec<u8>,
     now_ms: i64,
     out_records: &mut Vec<ExternalUsageRecord>,
-) {
+) -> std::io::Result<()> {
     let fallback_sid = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -1752,9 +1794,7 @@ fn parse_codex_stream(
 
     loop {
         line_buf.clear();
-        let Ok(read_n) = reader.read_until(b'\n', line_buf) else {
-            break;
-        };
+        let read_n = reader.read_until(b'\n', line_buf)?;
         if read_n == 0 {
             break;
         }
@@ -2061,6 +2101,7 @@ fn parse_codex_stream(
             _ => {}
         }
     }
+    Ok(())
 }
 
 /// Resolves Antigravity `conversations/` directories for a target instance.
@@ -4737,3 +4778,6 @@ mod tests {
         storage.shutdown().await.unwrap();
     }
 }
+
+#[cfg(test)]
+mod recovery_tests;
