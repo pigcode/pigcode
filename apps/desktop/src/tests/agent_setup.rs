@@ -674,9 +674,11 @@ fn unsent_draft_keeps_its_account_and_input_through_host_changes() {
     use pigcode_protocol::{HostId, ProjectId, methods::ThreadDraftOptionsResult};
     use rune::{Key, KeyEvent, Mods, Tx};
     for attachment_only in [false, true] {
-        let mut state = DesktopState::default();
-        state.home_view = HomeView::NewThread;
-        state.selected_project_id = Some("project".into());
+        let mut state = DesktopState {
+            home_view: HomeView::NewThread,
+            selected_project_id: Some("project".into()),
+            ..Default::default()
+        };
         let host = HostId(state.selected_host_id.clone());
         let choices: Vec<_> = state
             .enabled_composer_agent_options()
@@ -743,4 +745,75 @@ fn unsent_draft_keeps_its_account_and_input_through_host_changes() {
         state.select_composer_agent(&choices[1].id, None);
         assert_eq!(state.selected_composer_agent().unwrap().id, choices[1].id);
     }
+}
+
+#[test]
+fn matching_instance_ids_on_different_hosts_do_not_share_effort_or_accept_an_unsent_draft() {
+    use crate::state::HomeView;
+    use pigcode_protocol::HostId;
+    let mut state = DesktopState::default();
+    crate::scene_rfc06v2_model_picker_light(&mut state);
+    state.home_view = HomeView::NewThread;
+    state.composer.clear_draft();
+    let first = state.selected_host_id.clone();
+    let mut second = state
+        .store
+        .host_slot(&HostId(first.clone()))
+        .unwrap()
+        .clone();
+    second.summary.id = HostId("alternate".into());
+    second.default_instance_id = Some("antigravity".into());
+    state.store.upsert_host_slot(second);
+    let mut other = state.host_meta(&first).unwrap().clone();
+    other.id = "alternate".into();
+    other.is_local = false;
+    other.online = true;
+    state.hosts.push(other);
+    let choose =
+        |s: &mut DesktopState| s.select_composer_agent("antigravity", Some("gemini-4-neon".into()));
+    choose(&mut state);
+    state.set_composer_effort(Some("high".into()));
+    assert_eq!(state.effective_selected_effort().as_deref(), Some("high"));
+    state.select_draft_host("alternate");
+    choose(&mut state);
+    assert_eq!(state.effective_selected_effort(), None);
+    state.set_composer_effort(Some("low".into()));
+    state.select_draft_host(&first);
+    choose(&mut state);
+    assert_eq!(state.effective_selected_effort().as_deref(), Some("high"));
+    state.composer.edit.replace_text("只发往当前主机");
+    state.select_draft_host("alternate");
+    assert!(state.selected_composer_agent().is_none());
+    assert_eq!(state.composer.edit.text, "只发往当前主机");
+    choose(&mut state);
+    assert_eq!(state.effective_selected_effort().as_deref(), Some("low"));
+}
+
+#[test]
+fn new_and_legacy_model_favorites_can_be_changed_on_one_host_without_touching_another() {
+    use crate::host_bridge::{BridgeCommand, HostBridge};
+    let (bridge, mut rx) = HostBridge::mock_channel();
+    let mut state = DesktopState::new_live();
+    state.attach_host_bridge(bridge);
+    state.favorite_models.insert("claude/legacy".into());
+    state.selected_host_id = "host-a".into();
+    state.toggle_favorite_model("pi", "provider/model");
+    state.toggle_favorite_model("claude", "legacy");
+    state.selected_host_id = "host-b".into();
+    assert!(!state.is_favorite_model("pi", "provider/model"));
+    assert!(state.is_favorite_model("claude", "legacy"));
+    let mut last = None;
+    while let Ok(cmd) = rx.try_recv() {
+        if let BridgeCommand::SaveUiPrefs(prefs) = cmd {
+            last = Some(prefs);
+        }
+    }
+    let mut restored = DesktopState::new_live();
+    restored.apply_ui_prefs(*last.unwrap());
+    restored.selected_host_id = "host-a".into();
+    assert!(restored.is_favorite_model("pi", "provider/model"));
+    assert!(!restored.is_favorite_model("claude", "legacy"));
+    restored.selected_host_id = "host-b".into();
+    assert!(!restored.is_favorite_model("pi", "provider/model"));
+    assert!(restored.is_favorite_model("claude", "legacy"));
 }

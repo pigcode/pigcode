@@ -6279,9 +6279,9 @@ pub struct DesktopState {
     pub selected_permission_mode: PermissionMode,
     pub selected_plan_mode: bool,
     pub selected_effort: Option<String>,
-    /// Per-`(instance_id, model_id)` reasoning effort memory so switching models restores each
+    /// Per-`(host_id, instance_id, model_id)` reasoning effort memory so switching models restores each
     /// model's own preferred thinking depth cleanly.
-    pub model_effort_prefs: HashMap<(String, String), Option<String>>,
+    pub model_effort_prefs: HashMap<(String, String, String), Option<String>>,
     pub selected_agent_label: String,
     pub project_picker_open: bool,
     pub host_picker_open: bool,
@@ -6292,7 +6292,9 @@ pub struct DesktopState {
     pub model_picker_tab: String,
     pub model_picker_search: TextEdit,
     pub model_picker_permission_open: bool,
+    /// Pre-catalog favorites are the baseline until a host is customized.
     pub favorite_models: HashSet<String>,
+    pub favorite_models_by_host: HashMap<String, std::collections::BTreeSet<String>>,
     pub branch_search_edit: TextEdit,
     pub new_branch_edit: TextEdit,
     pub new_worktree_edit: TextEdit,
@@ -6901,6 +6903,7 @@ impl Default for DesktopState {
             model_picker_tab: "claude".into(),
             model_picker_search: TextEdit::new(""),
             model_picker_permission_open: false,
+            favorite_models_by_host: HashMap::new(),
             favorite_models: HashSet::from([
                 "claude/claude-sonnet-4-5".into(),
                 "codex/gpt-5.3-codex".into(),
@@ -7169,6 +7172,7 @@ impl DesktopState {
             model_picker_tab: String::new(),
             model_picker_search: TextEdit::new(""),
             model_picker_permission_open: false,
+            favorite_models_by_host: HashMap::new(),
             favorite_models: HashSet::new(),
             branch_search_edit: TextEdit::new(""),
             new_branch_edit: TextEdit::new(""),
@@ -8888,18 +8892,35 @@ impl DesktopState {
         self.show_toast(toast_msg);
     }
 
-    pub fn toggle_favorite_model(&mut self, instance_id: &str, model_id: &str) {
+    pub fn toggle_host_favorite_model(&mut self, host: &str, instance_id: &str, model_id: &str) {
         let key = format!("{instance_id}/{model_id}");
-        if !self.favorite_models.remove(&key) {
-            self.favorite_models.insert(key);
+        let favorites = self
+            .favorite_models_by_host
+            .entry(host.to_owned())
+            .or_insert_with(|| self.favorite_models.iter().cloned().collect());
+        if !favorites.remove(&key) {
+            favorites.insert(key);
         }
         self.persist_ui_prefs();
     }
 
     #[must_use]
+    pub fn host_favorite_model(&self, host: &str, instance_id: &str, model_id: &str) -> bool {
+        let key = format!("{instance_id}/{model_id}");
+        self.favorite_models_by_host.get(host).map_or_else(
+            || self.favorite_models.contains(&key),
+            |set| set.contains(&key),
+        )
+    }
+
+    #[cfg(test)]
+    pub fn toggle_favorite_model(&mut self, instance_id: &str, model_id: &str) {
+        self.toggle_host_favorite_model(&self.selected_host_id.clone(), instance_id, model_id);
+    }
+
+    #[cfg(test)]
     pub fn is_favorite_model(&self, instance_id: &str, model_id: &str) -> bool {
-        self.favorite_models
-            .contains(&format!("{instance_id}/{model_id}"))
+        self.host_favorite_model(&self.selected_host_id, instance_id, model_id)
     }
 }
 

@@ -357,7 +357,7 @@ impl DesktopState {
                 self.refresh_migrated_home_schedule_bot_cache();
                 self.load_computer_use_settings_from_disk();
                 self.local_host_error = None;
-                self.selected_host_id = host_id.0.clone();
+                self.switch_draft_host(&host_id.0);
                 if self.settings.active_host_id.is_empty()
                     || self.settings.active_host_id == "local"
                     || self.settings.active_host_id == "host_local"
@@ -3192,9 +3192,9 @@ impl DesktopState {
             if let Some(h) = self.host_meta(&proj.host_id) {
                 self.selected_host_name = h.name.clone();
             }
-        } else if let Some(h) = self.hosts.first() {
-            self.selected_host_id = h.id.clone();
-            self.selected_host_name = h.name.clone();
+        } else if let Some(h) = self.hosts.first().cloned() {
+            self.switch_draft_host(&h.id);
+            self.selected_host_name = h.name;
         }
         self.ensure_selected_agent_valid();
     }
@@ -3302,8 +3302,10 @@ impl DesktopState {
             self.selected_agent_label = format_agent_chip_label(&inst, model_id.as_deref());
             if let (Some(mid), Some(eff)) = (model_id.as_ref(), normalized_effort) {
                 self.selected_effort = Some(eff.clone());
-                self.model_effort_prefs
-                    .insert((inst.id.clone(), mid.clone()), Some(eff));
+                self.model_effort_prefs.insert(
+                    (self.selected_host_id.clone(), inst.id.clone(), mid.clone()),
+                    Some(eff),
+                );
             } else {
                 self.reconcile_selected_effort_for_current_model(true);
             }
@@ -3326,14 +3328,10 @@ impl DesktopState {
         let Some(proj) = self.project_by_id(project_id).cloned() else {
             return;
         };
-        let host_changed = self.selected_host_id != proj.host_id;
+        self.switch_draft_host(&proj.host_id);
         self.pending_capability_enable = None;
         self.selected_project_id = Some(proj.id.clone());
         self.selected_project_name = proj.name;
-        self.selected_host_id = proj.host_id.clone();
-        if host_changed {
-            self.draft_model_explicitly_chosen = false;
-        }
         self.selected_worktree_id = None;
         if let Some(host) = self.host_meta(&proj.host_id) {
             self.selected_host_name = host.name.clone();
@@ -3374,14 +3372,10 @@ impl DesktopState {
             self.show_toast(format!("主机「{}」当前离线", host.name));
             return;
         }
-        let host_changed = self.selected_host_id != host.id;
+        self.switch_draft_host(&host.id);
         self.pending_capability_enable = None;
-        self.selected_host_id = host.id.clone();
         self.selected_host_name = host.name;
         self.host_picker_open = false;
-        if host_changed {
-            self.draft_model_explicitly_chosen = false;
-        }
 
         let current_name = self.selected_project_name.clone();
         let matching_project = self
@@ -3514,7 +3508,8 @@ impl DesktopState {
         let Some(th) = self.store.thread(&ThreadId(thread_id.to_owned())).cloned() else {
             return;
         };
-        self.selected_host_id = th.host_id.0.clone();
+        self.switch_draft_host(&th.host_id.0);
+        self.project_agents.needs_choice = false;
         self.selected_project_id = Some(th.project_id.0.clone());
         self.selected_permission_mode = th.permission_mode;
         self.selected_plan_mode = th.plan_mode;
@@ -3778,7 +3773,11 @@ impl DesktopState {
             self.selected_composer_model(),
         ) && !old_model.efforts.is_empty()
         {
-            let old_key = (old_inst.id.clone(), old_model.id.clone());
+            let old_key = (
+                self.selected_host_id.clone(),
+                old_inst.id.clone(),
+                old_model.id.clone(),
+            );
             let old_eff = self.effective_selected_effort();
             self.model_effort_prefs.insert(old_key, old_eff);
         }
@@ -3816,8 +3815,10 @@ impl DesktopState {
             self.selected_agent_label = format_agent_chip_label(&inst, eff_model.as_deref());
             if let (Some(mid), Some(eff)) = (eff_model.as_ref(), normalized_effort) {
                 self.selected_effort = Some(eff.clone());
-                self.model_effort_prefs
-                    .insert((inst.id.clone(), mid.clone()), Some(eff));
+                self.model_effort_prefs.insert(
+                    (self.selected_host_id.clone(), inst.id.clone(), mid.clone()),
+                    Some(eff),
+                );
                 return;
             }
         }
@@ -3912,7 +3913,8 @@ impl DesktopState {
                 .map(|opt| opt.value.clone())
         });
         self.selected_effort = canonical.clone();
-        self.model_effort_prefs.insert((iid, mid), canonical);
+        self.model_effort_prefs
+            .insert((self.selected_host_id.clone(), iid, mid), canonical);
     }
 
     /// Reconciles `selected_effort` against the currently selected model's `efforts`:
@@ -3932,7 +3934,10 @@ impl DesktopState {
             self.selected_effort = None;
             return;
         }
-        if let Some(saved) = self.model_effort_prefs.get(&(iid, mid)) {
+        if let Some(saved) = self
+            .model_effort_prefs
+            .get(&(self.selected_host_id.clone(), iid, mid))
+        {
             match saved {
                 None => {
                     self.selected_effort = None;
@@ -6816,6 +6821,7 @@ impl DesktopState {
             appearance: Some(self.appearance.clone()),
             thread_details_open: Some(self.thread_details_open),
             favorite_models,
+            favorite_models_by_host: self.favorite_models_by_host.clone(),
             onboarding_completed: Some(self.settings.onboarding_completed),
             auto_check_app_updates: Some(self.settings.auto_check_app_updates),
             usage_ring_instance_id: self.usage_ring_instance_id.clone(),
@@ -6879,6 +6885,7 @@ impl DesktopState {
         if let Some(details_open) = prefs.thread_details_open {
             self.thread_details_open = details_open;
         }
+        self.favorite_models_by_host = prefs.favorite_models_by_host;
         if !prefs.favorite_models.is_empty() {
             self.favorite_models = prefs.favorite_models.into_iter().collect();
         }

@@ -19,6 +19,27 @@ use crate::ui::theme::{PigcodeTheme, hex_rgb, parse_hex_rgb};
 pub const FAVORITES_TAB: &str = "__favorites__";
 const DEFAULT_FAV_MODEL_KEY: &str = "__default__";
 
+/// Old pickers keyed a model-less CLI favorite by display name. Toggle
+/// that same entry when present so its star can actually be removed.
+pub(super) fn favorite_key<'a>(
+    state: &DesktopState,
+    host: &str,
+    id: &str,
+    name: &'a str,
+    model: Option<&'a str>,
+) -> (&'a str, bool) {
+    if let Some(key) = model {
+        return (key, state.host_favorite_model(host, id, key));
+    }
+    if state.host_favorite_model(host, id, name) {
+        return (name, true);
+    }
+    (
+        DEFAULT_FAV_MODEL_KEY,
+        state.host_favorite_model(host, id, DEFAULT_FAV_MODEL_KEY),
+    )
+}
+
 struct PickerRowItem {
     instance_id: String,
     agent_id: String,
@@ -40,6 +61,18 @@ pub(super) enum ModelPickerTarget {
 }
 
 impl ModelPickerTarget {
+    fn host_id(self, state: &DesktopState) -> String {
+        match self {
+            Self::Conversation => state.selected_host_id.clone(),
+            Self::AssistantCreate => state.bot_create_target_host().0,
+            Self::AssistantChat | Self::AssistantDefault | Self::AssistantBackup => state
+                .bots
+                .selected_bot
+                .as_ref()
+                .map(|(h, _)| h.0.clone())
+                .unwrap_or_default(),
+        }
+    }
     fn options(self, state: &DesktopState) -> Vec<AgentInstanceOption> {
         match self {
             Self::Conversation => state.enabled_composer_agent_options(),
@@ -391,7 +424,7 @@ pub fn build_composer_agent_selector(
             inst.display_name.as_str(),
         ),
         None => (
-            state.selected_instance_id.as_deref().unwrap_or("claude"),
+            state.selected_instance_id.as_deref().unwrap_or(""),
             state.selected_instance_id.as_deref(),
             state.selected_agent_label.as_str(),
         ),
@@ -445,16 +478,22 @@ pub fn build_composer_agent_selector(
             tx.focus_when_shown("model-picker-search-input", false);
         }
     })
-    .child(icons::agent_instance_icon(
-        chip_agent_id,
-        chip_instance_id,
-        chip_agent_name,
-        selected_accent_hex,
-        chip_show_badge,
-        15.0,
-        if open { t.selected } else { t.content_bg },
-        t,
-    ));
+    .child(if selected_agent.is_some() {
+        icons::agent_instance_icon(
+            chip_agent_id,
+            chip_instance_id,
+            chip_agent_name,
+            selected_accent_hex,
+            chip_show_badge,
+            15.0,
+            if open { t.selected } else { t.content_bg },
+            t,
+        )
+    } else if state.project_agents.needs_choice {
+        icon(&icons::ALERT_CIRCLE, 15.0).color(t.warning)
+    } else {
+        icon(&icons::CPU, 15.0).color(t.text_secondary)
+    });
     chip = chip.child(
         text(state.selected_agent_label.clone())
             .font(t.ty_caption)
@@ -678,7 +717,8 @@ pub(super) fn mount_model_picker(
         );
     }
 
-    let rows = collect_picker_rows(state, &options, &active_tab, &query);
+    let favorite_host = target.host_id(state);
+    let rows = collect_picker_rows(state, &favorite_host, &options, &active_tab, &query);
     let mut list_col = col()
         .key("model-picker-list")
         .w_full()
@@ -791,13 +831,17 @@ pub(super) fn mount_model_picker(
                     && (item.model_id.is_none() || model == item.model_id)
             };
             let agent_choose = item.agent_id.clone();
-            let fav_model_key = item.model_id.as_deref().unwrap_or(DEFAULT_FAV_MODEL_KEY);
-            let is_fav = state.is_favorite_model(&item.instance_id, fav_model_key)
-                || (item.model_id.is_none()
-                    && state.is_favorite_model(&item.instance_id, &item.instance_name));
+            let (fav_model_key, is_fav) = favorite_key(
+                state,
+                &favorite_host,
+                &item.instance_id,
+                &item.instance_name,
+                item.model_id.as_deref(),
+            );
 
             let iid_choose = item.instance_id.clone();
             let mid_choose = item.model_id.clone();
+            let hid_fav = favorite_host.clone();
             let iid_fav = item.instance_id.clone();
             let mid_fav = fav_model_key.to_owned();
             let row_key = format!(
@@ -854,7 +898,7 @@ pub(super) fn mount_model_picker(
                 .hover(t.hover)
                 .press(t.selected)
                 .on_press(move |s: &mut DesktopState| {
-                    s.toggle_favorite_model(&iid_fav, &mid_fav);
+                    s.toggle_host_favorite_model(&hid_fav, &iid_fav, &mid_fav);
                 })
                 .child(
                     icon(
@@ -1446,6 +1490,7 @@ fn visible_models(inst: &AgentInstanceOption) -> Vec<&pigcode_protocol::AgentMod
 
 fn collect_picker_rows(
     state: &DesktopState,
+    host_id: &str,
     options: &[AgentInstanceOption],
     active_tab: &str,
     query: &str,
@@ -1464,8 +1509,7 @@ fn collect_picker_rows(
             let acct_label = state.resolve_effective_account_label(inst);
             let models = visible_models(inst);
             if models.is_empty() {
-                if (state.is_favorite_model(&inst.id, DEFAULT_FAV_MODEL_KEY)
-                    || state.is_favorite_model(&inst.id, &inst.display_name))
+                if favorite_key(state, host_id, &inst.id, &inst.display_name, None).1
                     && matches_query(
                         &inst.display_name,
                         &inst.id,
@@ -1486,7 +1530,7 @@ fn collect_picker_rows(
                 }
             } else {
                 for model in models {
-                    if state.is_favorite_model(&inst.id, &model.id)
+                    if state.host_favorite_model(host_id, &inst.id, &model.id)
                         && matches_query(
                             &model.display_name,
                             &model.id,
@@ -1654,7 +1698,8 @@ fn select_picker_row_at(target: ModelPickerTarget, state: &mut DesktopState, idx
     let (instance, _) = target.selection(state);
     let active_tab = target.active_tab(state, &options, instance.as_deref());
     let query = target.search(state).text.trim().to_ascii_lowercase();
-    let rows = collect_picker_rows(state, &options, &active_tab, &query);
+    let favorite_host = target.host_id(state);
+    let rows = collect_picker_rows(state, &favorite_host, &options, &active_tab, &query);
     let Some(chosen) = rows.get(idx) else {
         return false;
     };
@@ -2056,7 +2101,7 @@ fn mount_schedule_model_picker_popover(
         ));
     }
 
-    let rows = collect_picker_rows(state, options, &active_tab, &query);
+    let rows = collect_picker_rows(state, host_id, options, &active_tab, &query);
     let mut list_col = col()
         .key("schedule-model-picker-list")
         .w_full()
@@ -2157,12 +2202,16 @@ fn mount_schedule_model_picker_popover(
                     Some(mid) => effective_mid == Some(mid),
                     None => effective_mid.is_none(),
                 };
-            let fav_model_key = item.model_id.as_deref().unwrap_or(DEFAULT_FAV_MODEL_KEY);
-            let is_fav = state.is_favorite_model(&item.instance_id, fav_model_key)
-                || (item.model_id.is_none()
-                    && state.is_favorite_model(&item.instance_id, &item.instance_name));
+            let (fav_model_key, is_fav) = favorite_key(
+                state,
+                host_id,
+                &item.instance_id,
+                &item.instance_name,
+                item.model_id.as_deref(),
+            );
 
             let hid_choose = host_id.to_owned();
+            let hid_fav = host_id.to_owned();
             let iid_choose = item.instance_id.clone();
             let mid_choose = item.model_id.clone();
             let iid_fav = item.instance_id.clone();
@@ -2224,7 +2273,7 @@ fn mount_schedule_model_picker_popover(
                 .hover(t.hover)
                 .press(t.selected)
                 .on_press(move |s: &mut DesktopState| {
-                    s.toggle_favorite_model(&iid_fav, &mid_fav);
+                    s.toggle_host_favorite_model(&hid_fav, &iid_fav, &mid_fav);
                 })
                 .child(
                     icon(
@@ -2644,7 +2693,7 @@ fn select_schedule_picker_row_at(state: &mut DesktopState, idx: usize) -> bool {
         .text
         .trim()
         .to_ascii_lowercase();
-    let rows = collect_picker_rows(state, &options, &active_tab, &query);
+    let rows = collect_picker_rows(state, &host_id, &options, &active_tab, &query);
     let Some(chosen) = rows.get(idx) else {
         return false;
     };
@@ -2655,6 +2704,20 @@ fn select_schedule_picker_row_at(state: &mut DesktopState, idx: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::format_context_window;
+
+    #[test]
+    fn cli_default_favorite_honors_old_names_and_can_be_unstarred() {
+        let mut state = crate::state::DesktopState::new_live();
+        state.favorite_models.insert("mycli/老账号".into());
+        let (old, active) = super::favorite_key(&state, "a", "mycli", "老账号", None);
+        assert!(active);
+        state.toggle_host_favorite_model("a", "mycli", old);
+        let (new, active) = super::favorite_key(&state, "a", "mycli", "老账号", None);
+        assert!(!active);
+        state.toggle_host_favorite_model("a", "mycli", new);
+        assert!(super::favorite_key(&state, "a", "mycli", "重命名", None).1);
+        assert!(super::favorite_key(&state, "b", "mycli", "老账号", None).1);
+    }
 
     #[test]
     fn format_context_window_handles_tokens_and_legacy_k_values() {

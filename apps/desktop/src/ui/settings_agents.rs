@@ -2710,7 +2710,8 @@ fn build_agent_models_section(
                 );
             }
             let is_hidden = !m.enabled;
-            let is_fav = state.is_favorite_model(&agent.id, &m.id);
+            let favorite_host = state.settings_target_host_id();
+            let is_fav = state.host_favorite_model(&favorite_host.0, &agent.id, &m.id);
             let iid_default = agent.id.clone();
             let mid_default = m.id.clone();
             let iid_fav = agent.id.clone();
@@ -2771,7 +2772,7 @@ fn build_agent_models_section(
                     .hover(t.hover)
                     .press(t.selected)
                     .on_press(move |s: &mut DesktopState| {
-                        s.toggle_favorite_model(&iid_fav, &mid_fav);
+                        s.toggle_host_favorite_model(&favorite_host.0, &iid_fav, &mid_fav);
                     })
                     .child(
                         icon(

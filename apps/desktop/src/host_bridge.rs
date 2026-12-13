@@ -116,6 +116,8 @@ pub struct DesktopUiPrefs {
     pub thread_details_open: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub favorite_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub favorite_models_by_host: HashMap<String, std::collections::BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onboarding_completed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -592,6 +592,7 @@ fn collect_subagent_picker_rows(
     active_tab: &str,
     query: &str,
 ) -> Vec<SubagentPickerRowItem> {
+    let host = state.settings_target_host_id();
     let mut out = Vec::new();
     let matches_query = |label: &str, id: &str, agent_name: &str, acct: Option<&str>| {
         query.is_empty()
@@ -601,39 +602,24 @@ fn collect_subagent_picker_rows(
             || acct.is_some_and(|a| a.to_ascii_lowercase().contains(query))
     };
 
-    let push_inst_rows = |inst: &AgentInstanceOption,
-                          only_favorites: bool,
-                          out: &mut Vec<SubagentPickerRowItem>| {
-        let acct_label = state.resolve_effective_account_label(inst);
-        let models = subagent_visible_models(inst);
-        if models.is_empty() {
-            let fav_ok = !only_favorites || state.is_favorite_model(&inst.id, &inst.display_name);
-            if fav_ok
-                && matches_query(
-                    "跟随 CLI 默认",
-                    &inst.id,
-                    &inst.display_name,
-                    acct_label.as_deref(),
-                )
-            {
-                out.push(SubagentPickerRowItem {
-                    instance_id: inst.id.clone(),
-                    agent_id: inst.agent_id.clone(),
-                    instance_name: inst.display_name.clone(),
-                    available: inst.available,
-                    model_id: None,
-                    model_label: "跟随 CLI 默认".into(),
-                    is_default: true,
-                    context_window: None,
-                });
-            }
-        } else {
-            for model in models {
-                let fav_ok = !only_favorites || state.is_favorite_model(&inst.id, &model.id);
+    let push_inst_rows =
+        |inst: &AgentInstanceOption, only_favorites: bool, out: &mut Vec<SubagentPickerRowItem>| {
+            let acct_label = state.resolve_effective_account_label(inst);
+            let models = subagent_visible_models(inst);
+            if models.is_empty() {
+                let fav_ok = !only_favorites
+                    || crate::ui::model_picker::favorite_key(
+                        state,
+                        &host.0,
+                        &inst.id,
+                        &inst.display_name,
+                        None,
+                    )
+                    .1;
                 if fav_ok
                     && matches_query(
-                        &model.display_name,
-                        &model.id,
+                        "跟随 CLI 默认",
+                        &inst.id,
                         &inst.display_name,
                         acct_label.as_deref(),
                     )
@@ -643,15 +629,38 @@ fn collect_subagent_picker_rows(
                         agent_id: inst.agent_id.clone(),
                         instance_name: inst.display_name.clone(),
                         available: inst.available,
-                        model_id: Some(model.id.clone()),
-                        model_label: model.display_name.clone(),
-                        is_default: inst.default_model_id.as_deref() == Some(model.id.as_str()),
-                        context_window: model.context_window,
+                        model_id: None,
+                        model_label: "跟随 CLI 默认".into(),
+                        is_default: true,
+                        context_window: None,
                     });
                 }
+            } else {
+                for model in models {
+                    let fav_ok =
+                        !only_favorites || state.host_favorite_model(&host.0, &inst.id, &model.id);
+                    if fav_ok
+                        && matches_query(
+                            &model.display_name,
+                            &model.id,
+                            &inst.display_name,
+                            acct_label.as_deref(),
+                        )
+                    {
+                        out.push(SubagentPickerRowItem {
+                            instance_id: inst.id.clone(),
+                            agent_id: inst.agent_id.clone(),
+                            instance_name: inst.display_name.clone(),
+                            available: inst.available,
+                            model_id: Some(model.id.clone()),
+                            model_label: model.display_name.clone(),
+                            is_default: inst.default_model_id.as_deref() == Some(model.id.as_str()),
+                            context_window: model.context_window,
+                        });
+                    }
+                }
             }
-        }
-    };
+        };
 
     if !query.is_empty() {
         for inst in options {

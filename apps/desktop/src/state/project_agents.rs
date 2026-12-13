@@ -27,6 +27,30 @@ impl ProjectAgents {
 }
 
 impl DesktopState {
+    pub(crate) fn switch_draft_host(&mut self, host: &str) {
+        if self.selected_host_id == host {
+            return;
+        }
+        if let Some(pending) = self.pending_capability_enable.take()
+            && !self.composer.has_content()
+        {
+            self.composer.restore_draft(pending.draft_snapshot);
+        }
+        self.project_agents.needs_choice = matches!(self.home_view, HomeView::NewThread)
+            && (self.composer.has_content() || self.composer.is_composing());
+        self.selected_host_id = host.to_owned();
+        self.selected_instance_id = None;
+        self.selected_model_id = None;
+        self.selected_effort = None;
+        self.draft_model_explicitly_chosen = false;
+        self.draft_fallback_notice = None;
+        self.selected_agent_label = if self.project_agents.needs_choice {
+            "请重新选择 Agent".into()
+        } else {
+            "Agent".into()
+        };
+    }
+
     pub(crate) fn keep_draft_account(&self) -> bool {
         matches!(self.home_view, HomeView::NewThread)
             && (self.project_agents.needs_choice
