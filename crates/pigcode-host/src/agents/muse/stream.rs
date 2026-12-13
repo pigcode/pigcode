@@ -6,6 +6,34 @@ use pigcode_protocol::{
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+fn record_usage(total: &mut TurnUsageStats, data: &Value) {
+    let usage = &data["usage"];
+    let value = |key: &str| usage[key].as_u64().unwrap_or_default();
+    let input = value("inputTokens");
+    let read = value("cacheReadTokens").max(value("cachedTokens"));
+    let write = value("cacheWriteTokens");
+    let output = value("outputTokens");
+    let reasoning = value("reasoningTokens");
+    total.input_tokens = total.input_tokens.saturating_add(input);
+    total.cached_input_tokens = total.cached_input_tokens.saturating_add(read);
+    total.cache_creation_tokens = total.cache_creation_tokens.saturating_add(write);
+    total.output_tokens = total.output_tokens.saturating_add(output);
+    total.reasoning_tokens = total.reasoning_tokens.saturating_add(reasoning);
+
+    // A turn can contain multiple model calls. Only the most recent request
+    // occupies the context window, including when promptTokens is omitted.
+    if usage["inputTokens"].is_u64() || read > 0 || write > 0 {
+        total.last_input_tokens = Some(input);
+        total.last_cache_read_tokens = Some(read);
+        total.last_cache_creation_tokens = Some(write);
+        total.context_used_tokens = data["promptTokens"].as_u64();
+    } else if let Some(prompt) = data["promptTokens"].as_u64() {
+        total.context_used_tokens = Some(prompt);
+    }
+    total.last_output_tokens = Some(output);
+    total.last_reasoning_tokens = Some(reasoning);
+}
+
 impl Msp {
     pub(super) async fn cancel(&mut self) -> Result<TurnOutcome, AgentError> {
         let _result = timeout(
@@ -143,21 +171,7 @@ impl Msp {
                     })
                     .await?;
                 }
-                "session/tokenUsage" => {
-                    let value = |key: &str| data["usage"][key].as_u64().unwrap_or_default();
-                    usage.input_tokens = usage.input_tokens.saturating_add(value("inputTokens"));
-                    usage.output_tokens = usage.output_tokens.saturating_add(value("outputTokens"));
-                    usage.reasoning_tokens = usage
-                        .reasoning_tokens
-                        .saturating_add(value("reasoningTokens"));
-                    usage.cached_input_tokens = usage
-                        .cached_input_tokens
-                        .saturating_add(value("cacheReadTokens").max(value("cachedTokens")));
-                    usage.cache_creation_tokens = usage
-                        .cache_creation_tokens
-                        .saturating_add(value("cacheWriteTokens"));
-                    usage.context_used_tokens = data["promptTokens"].as_u64();
-                }
+                "session/tokenUsage" => record_usage(&mut usage, data),
                 "approval/requested" | "approval/updated" => {
                     if answered.insert(data["currentRequirementId"].to_string()) {
                         self.approve(data, req).await?;
@@ -171,7 +185,7 @@ impl Msp {
                             final_text: (!result.is_empty()).then_some(result),
                             stop_reason: Some("completed".into()),
                             dispose_after_turn: true,
-                            usage: usage.has_data().then(|| usage.with_split_cache_fallback()),
+                            usage: usage.has_data().then_some(usage),
                         }),
                         "cancelled" => Err(AgentError::Interrupted {
                             reason: "Muse Code 已中断".into(),
@@ -284,5 +298,36 @@ impl Msp {
                 .await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn muse_repeated_usage_preserves_turn_totals_but_only_last_context() {
+        let mut stats = TurnUsageStats::default();
+        record_usage(
+            &mut stats,
+            &json!({"promptTokens": 110, "usage":{
+                "inputTokens":30, "cachedTokens":70, "cacheWriteTokens":2, "outputTokens":9
+            }}),
+        );
+        assert_eq!(stats.effective_context_used(), 110);
+        record_usage(
+            &mut stats,
+            &json!({"usage":{
+                "inputTokens":7, "cacheReadTokens":20, "cacheWriteTokens":3, "outputTokens":5,
+                "reasoningTokens":1
+            }}),
+        );
+        assert_eq!(stats.effective_context_used(), 30);
+        assert_eq!(stats.last_output_tokens, Some(5));
+        assert_eq!(stats.last_reasoning_tokens, Some(1));
+        assert_eq!(stats.input_tokens, 37);
+        assert_eq!(stats.cached_input_tokens, 90);
+        assert_eq!(stats.cache_creation_tokens, 5);
+        assert_eq!(stats.output_tokens, 14);
     }
 }
