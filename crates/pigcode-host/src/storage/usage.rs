@@ -670,20 +670,10 @@ pub(crate) fn summarize_instance_usage_conn(
 
     // model_id -> (total_tokens, turns, cost_sum, has_cost)
     let mut by_model_map: HashMap<String, (u64, u64, f64, bool)> = HashMap::new();
-    let mut run_dedup = scan::RunMatches::default();
-
-    let mut accumulate = |model_id: Option<&str>,
-                          input: u64,
-                          output: u64,
-                          cached: u64,
-                          cache_create: u64,
-                          cost: Option<f64>,
-                          created_at_ms: i64| {
-        let row_tokens = input
-            .saturating_add(output)
-            .saturating_add(cached)
-            .saturating_add(cache_create);
-
+    scan::scan_usage(conn, i64::MIN..i64::MAX, Some(iid), None, |row| {
+        let row_tokens = row.total_tokens();
+        let cost = row.cost_usd;
+        let created_at_ms = row.created_at_ms;
         summary.total_tokens = summary.total_tokens.saturating_add(row_tokens);
         if let Some(c) = cost {
             total_cost_sum += c;
@@ -700,12 +690,15 @@ pub(crate) fn summarize_instance_usage_conn(
         }
 
         if created_at_ms >= day_cutoff {
-            summary.today_input_tokens = summary.today_input_tokens.saturating_add(input);
-            summary.today_output_tokens = summary.today_output_tokens.saturating_add(output);
+            summary.today_input_tokens =
+                summary.today_input_tokens.saturating_add(row.input_tokens);
+            summary.today_output_tokens = summary
+                .today_output_tokens
+                .saturating_add(row.output_tokens);
             summary.today_cached_tokens = summary
                 .today_cached_tokens
-                .saturating_add(cached)
-                .saturating_add(cache_create);
+                .saturating_add(row.cached_input_tokens)
+                .saturating_add(row.cache_creation_tokens);
             summary.today_tokens = summary.today_tokens.saturating_add(row_tokens);
             summary.today_turns = summary.today_turns.saturating_add(1);
             if let Some(c) = cost {
@@ -714,9 +707,9 @@ pub(crate) fn summarize_instance_usage_conn(
             }
         }
 
-        if let Some(model) = model_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if row.model_id != "unknown" {
             let entry = by_model_map
-                .entry(model.to_owned())
+                .entry(row.model_id)
                 .or_insert((0, 0, 0.0, false));
             entry.0 = entry.0.saturating_add(row_tokens);
             entry.1 = entry.1.saturating_add(1);
@@ -725,107 +718,7 @@ pub(crate) fn summarize_instance_usage_conn(
                 entry.3 = true;
             }
         }
-    };
-
-    // 1. Pigcode-native `run_usage` rows for this instance.
-    {
-        let mut stmt = conn.prepare(
-            "SELECT model_id, input_tokens, output_tokens, cached_input_tokens,
-                    cache_creation_tokens, cost_usd, created_at_ms, agent_id
-             FROM run_usage
-             WHERE instance_id = ?1",
-        )?;
-        let rows = stmt.query_map(params![iid], |row| {
-            let model_id: Option<String> = row.get(0)?;
-            let input_tokens: i64 = row.get(1)?;
-            let output_tokens: i64 = row.get(2)?;
-            let cached_tokens: i64 = row.get(3)?;
-            let cache_creation: i64 = row.get(4)?;
-            let cost_usd: Option<f64> = row.get(5)?;
-            let created_at_ms: i64 = row.get(6)?;
-            Ok((
-                model_id,
-                u64::try_from(input_tokens.max(0)).unwrap_or(0),
-                u64::try_from(output_tokens.max(0)).unwrap_or(0),
-                run_cache_reads(
-                    &row.get::<_, String>(7)?,
-                    cached_tokens.max(0) as u64,
-                    cache_creation.max(0) as u64,
-                ),
-                u64::try_from(cache_creation.max(0)).unwrap_or(0),
-                cost_usd.filter(|c| c.is_finite() && *c >= 0.0),
-                created_at_ms,
-            ))
-        })?;
-        for row in rows {
-            let (model_id, input, output, cached, cache_create, cost, created_at_ms) = row?;
-            let total = input
-                .saturating_add(output)
-                .saturating_add(cached)
-                .saturating_add(cache_create);
-            run_dedup.add(
-                model_id.as_deref().unwrap_or("unknown"),
-                total,
-                created_at_ms,
-            );
-            accumulate(
-                model_id.as_deref(),
-                input,
-                output,
-                cached,
-                cache_create,
-                cost,
-                created_at_ms,
-            );
-        }
-    }
-
-    // 2. Synced `external_usage_records` for this instance (deduplicated against `run_usage`).
-    {
-        let mut stmt = conn.prepare(
-            "SELECT model_id, input_tokens, output_tokens, cached_input_tokens,
-                    cache_creation_tokens, cost_usd, created_at_ms
-             FROM external_usage_records
-             WHERE instance_id = ?1",
-        )?;
-        let rows = stmt.query_map(params![iid], |row| {
-            let model_id: String = row.get(0)?;
-            let input_tokens: i64 = row.get(1)?;
-            let output_tokens: i64 = row.get(2)?;
-            let cached_tokens: i64 = row.get(3)?;
-            let cache_creation: i64 = row.get(4)?;
-            let cost_usd: Option<f64> = row.get(5)?;
-            let created_at_ms: i64 = row.get(6)?;
-            Ok((
-                model_id,
-                u64::try_from(input_tokens.max(0)).unwrap_or(0),
-                u64::try_from(output_tokens.max(0)).unwrap_or(0),
-                u64::try_from(cached_tokens.max(0)).unwrap_or(0),
-                u64::try_from(cache_creation.max(0)).unwrap_or(0),
-                cost_usd.filter(|c| c.is_finite() && *c >= 0.0),
-                created_at_ms,
-            ))
-        })?;
-        for row in rows {
-            let (model_id, input, output, cached, cache_create, cost, created_at_ms) = row?;
-            let total = input
-                .saturating_add(output)
-                .saturating_add(cached)
-                .saturating_add(cache_create);
-            if !run_dedup.consume(&model_id, total, created_at_ms) {
-                accumulate(
-                    Some(model_id.as_str()),
-                    input,
-                    output,
-                    cached,
-                    cache_create,
-                    cost,
-                    created_at_ms,
-                );
-            }
-        }
-    }
-
+    })?;
     summary.today_cost_usd = today_has_cost.then(|| round_usd(today_cost_sum));
     summary.week_cost_usd = week_has_cost.then(|| round_usd(week_cost_sum));
     summary.total_cost_usd = total_has_cost.then(|| round_usd(total_cost_sum));
@@ -1003,6 +896,7 @@ pub(crate) fn apply_external_usage_batch_conn(
     Ok(written)
 }
 
+#[derive(Default)]
 struct MergedUsageRow {
     id: String,
     instance_id: String,
@@ -1038,7 +932,12 @@ impl MergedUsageRow {
 fn infer_provider_kind_fallback(instance_id: &str, agent_id: &str) -> String {
     let lower_inst = instance_id.to_ascii_lowercase();
     let lower_agent = agent_id.to_ascii_lowercase();
-    if lower_agent == "claude" || lower_inst.contains("claude") {
+    if matches!(
+        lower_agent.as_str(),
+        "codex" | "claude" | "opencode" | "cursor" | "antigravity"
+    ) {
+        lower_agent
+    } else if lower_inst.contains("claude") {
         "claude".to_owned()
     } else if lower_inst.contains("codex") {
         "codex".to_owned()
@@ -1048,15 +947,6 @@ fn infer_provider_kind_fallback(instance_id: &str, agent_id: &str) -> String {
         "antigravity".to_owned()
     } else {
         "other".to_owned()
-    }
-}
-
-fn normalize_model_for_dedup(raw: &str) -> String {
-    let model = raw.trim().rsplit('/').next().unwrap_or_default();
-    if model.is_empty() {
-        "unknown".to_owned()
-    } else {
-        model.to_ascii_lowercase()
     }
 }
 
@@ -1260,12 +1150,12 @@ pub(crate) fn query_usage_summary_conn(
         .instance_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        .filter(|s| !s.is_empty());
     let model_filter = params
         .model_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        .filter(|s| !s.is_empty());
     let query_filter = params
         .query
         .as_deref()
@@ -1279,47 +1169,53 @@ pub(crate) fn query_usage_summary_conn(
     let mut totals = Totals::default();
     let mut inst_map: HashMap<String, (String, Totals)> = HashMap::new();
     let mut model_map: HashMap<String, Totals> = HashMap::new();
-    scan::scan_usage(conn, min_ts..max_ts, instance_filter, &meta_by_id, |row| {
-        if let Some(ref pf) = provider_filter
-            && !row.provider_kind.eq_ignore_ascii_case(pf)
-        {
-            return;
-        }
-        if row.model_id != "unknown" && !available_models_set.contains(&row.model_id) {
-            available_models_set.insert(row.model_id.clone());
-        }
-        if let Some(mf) = model_filter
-            && row.model_id != mf
-        {
-            return;
-        }
-        if let Some(ref q) = query_filter {
-            let display_name = meta_by_id
-                .get(row.instance_id.as_str())
-                .map(|m| m.display_name.as_str())
-                .unwrap_or(row.instance_id.as_str());
-            let matched = row.model_id.to_ascii_lowercase().contains(q)
-                || row.id.to_ascii_lowercase().contains(q)
-                || row.instance_id.to_ascii_lowercase().contains(q)
-                || display_name.to_ascii_lowercase().contains(q)
-                || row
-                    .session_id
-                    .as_deref()
-                    .is_some_and(|sid| sid.to_ascii_lowercase().contains(q));
-            if !matched {
+    scan::scan_usage(
+        conn,
+        min_ts..max_ts,
+        instance_filter,
+        Some(&meta_by_id),
+        |row| {
+            if let Some(ref pf) = provider_filter
+                && !row.provider_kind.eq_ignore_ascii_case(pf)
+            {
                 return;
             }
-        }
-        totals.add(&row);
-        series.add(&row);
-        inst_map
-            .entry(row.instance_id.clone())
-            .or_insert_with(|| (row.provider_kind.clone(), Totals::default()))
-            .1
-            .add(&row);
-        model_map.entry(row.model_id.clone()).or_default().add(&row);
-        logs.add(row);
-    })?;
+            if row.model_id != "unknown" && !available_models_set.contains(&row.model_id) {
+                available_models_set.insert(row.model_id.clone());
+            }
+            if let Some(mf) = model_filter
+                && row.model_id != mf
+            {
+                return;
+            }
+            if let Some(ref q) = query_filter {
+                let display_name = meta_by_id
+                    .get(row.instance_id.as_str())
+                    .map(|m| m.display_name.as_str())
+                    .unwrap_or(row.instance_id.as_str());
+                let matched = row.model_id.to_ascii_lowercase().contains(q)
+                    || row.id.to_ascii_lowercase().contains(q)
+                    || row.instance_id.to_ascii_lowercase().contains(q)
+                    || display_name.to_ascii_lowercase().contains(q)
+                    || row
+                        .session_id
+                        .as_deref()
+                        .is_some_and(|sid| sid.to_ascii_lowercase().contains(q));
+                if !matched {
+                    return;
+                }
+            }
+            totals.add(&row);
+            series.add(&row);
+            inst_map
+                .entry(row.instance_id.clone())
+                .or_insert_with(|| (row.provider_kind.clone(), Totals::default()))
+                .1
+                .add(&row);
+            model_map.entry(row.model_id.clone()).or_default().add(&row);
+            logs.add(row);
+        },
+    )?;
     if let Some(mf) = model_filter {
         available_models_set.insert(mf.to_owned());
     }

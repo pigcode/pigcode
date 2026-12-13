@@ -303,3 +303,103 @@ fn cli_match_is_one_to_one_and_never_crosses_instances() {
             .total_tokens
     );
 }
+
+#[test]
+fn matching_uses_chronological_order_and_fills_missing_cost_and_performance() {
+    let conn = db();
+    let base = NOW - 300_000;
+    // Opposite insertion and event order. The first CLI request matches either
+    // native row, the second can only match "later".
+    for (key, delta) in [("later", 115_000), ("earlier", 0)] {
+        conn.execute(
+            "INSERT INTO run_usage(run_id, thread_id, instance_id, agent_id,
+                        model_id, input_tokens, output_tokens, created_at_ms)
+               VALUES (?1,'thread','work','codex','openai/sample',20,80,?2)",
+            params![key, base + delta],
+        )
+        .unwrap();
+    }
+    for (key, delta, cost) in [("second", 230_000, 0.5), ("first", 110_000, 0.3)] {
+        conn.execute(
+            "INSERT INTO external_usage_records
+            (record_key,instance_id,provider_kind,model_id,input_tokens,output_tokens,cost_usd,
+             input_cost_usd, latency_ms,first_token_ms,output_tps,created_at_ms)
+            VALUES (?1,'work','codex','sample',20,80,?2,0.02,1000,125,80,?3)",
+            params![key, cost, base + delta],
+        )
+        .unwrap();
+    }
+    let unfiltered = summary(
+        &conn,
+        UsageSummaryParams {
+            range: UsageRange::All,
+            ..Default::default()
+        },
+    );
+    let filtered = summary(
+        &conn,
+        UsageSummaryParams {
+            range: UsageRange::All,
+            instance_id: Some("work".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(unfiltered, filtered);
+    assert_eq!(filtered.total_log_count, 2);
+    assert_eq!(filtered.kpis.estimated_cost_usd, Some(0.8));
+    assert_eq!(filtered.kpis.avg_first_token_ms, Some(125.0));
+    assert_eq!(filtered.kpis.avg_output_tps, Some(80.0));
+    assert_eq!(filtered.recent_logs[0].id, "run:later");
+    assert_eq!(filtered.recent_logs[0].cost_usd, Some(0.5));
+    assert_eq!(filtered.recent_logs[0].input_cost_usd, Some(0.02));
+    assert_eq!(filtered.recent_logs[0].latency_ms, Some(1000));
+    assert_eq!(
+        summarize_instance_usage_conn(&conn, "work", NOW)
+            .unwrap()
+            .total_cost_usd,
+        Some(0.8)
+    );
+
+    conn.execute("UPDATE run_usage SET cost_usd=0.4 WHERE run_id='later'", [])
+        .unwrap();
+    let native = summary(
+        &conn,
+        UsageSummaryParams {
+            range: UsageRange::All,
+            ..Default::default()
+        },
+    );
+    assert_eq!(native.kpis.estimated_cost_usd, Some(0.7));
+    assert_eq!(native.recent_logs[0].input_cost_usd, None);
+    assert_eq!(native.recent_logs[0].latency_ms, Some(1000));
+}
+
+#[test]
+fn explicit_all_is_a_valid_instance_or_model_id_not_an_unset_filter() {
+    let conn = db();
+    conn.execute(
+        "INSERT INTO external_usage_records
+        (record_key,instance_id,provider_kind,model_id,input_tokens,created_at_ms)
+        VALUES ('a','All','codex','sample',17,?1), ('b','work','codex','all',42,?1)",
+        [NOW],
+    )
+    .unwrap();
+    let by_inst = summary(
+        &conn,
+        UsageSummaryParams {
+            range: UsageRange::All,
+            instance_id: Some("All".into()),
+            ..Default::default()
+        },
+    );
+    let by_model = summary(
+        &conn,
+        UsageSummaryParams {
+            range: UsageRange::All,
+            model_id: Some("all".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(by_inst.kpis.total_tokens, 17);
+    assert_eq!(by_model.kpis.total_tokens, 42);
+}
