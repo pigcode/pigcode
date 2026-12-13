@@ -111,6 +111,9 @@ final class _MockHostAndRelayServer {
   List<String> welcomeLanAddresses = const <String>[];
 
   Completer<void>? manualApprovalGate;
+  Completer<void>? peerAdmissionGate;
+  final peerRequested = Completer<void>();
+  final peerClosed = Completer<void>();
   final List<WebSocket> _activeWatchers = <WebSocket>[];
   final List<NoiseFramedSession> _activeHostSessions = <NoiseFramedSession>[];
   RelayHostStatusState watcherState = RelayHostStatusState.online;
@@ -240,6 +243,9 @@ final class _MockHostAndRelayServer {
       },
       onDone: () {
         _activeWatchers.remove(ws);
+        if (peerAdmitted && !peerClosed.isCompleted) {
+          peerClosed.complete();
+        }
         if (!firstCompleter.isCompleted) {
           firstCompleter.completeError(StateError('closed'));
         }
@@ -335,6 +341,8 @@ final class _MockHostAndRelayServer {
 
       case RelayControlFramePeer(:final version, :final token, :final hostId):
         relayPeerConnections += 1;
+        if (!peerRequested.isCompleted) peerRequested.complete();
+        await peerAdmissionGate?.future;
         if (version != RelayConstants.protocolVersion) {
           ws.add(
             jsonEncode(
@@ -868,6 +876,132 @@ void main() {
   group(
     'SecureLink five-stage pairing, 220ms LAN race, fallback, hot switch & lifecycle',
     () {
+      for (final update in [false, true]) {
+        test(
+          'close releases pending ${update ? 'relay update' : 'pairing'} before approval',
+          () async {
+            final server = await _MockHostAndRelayServer.start();
+            addTearDown(server.close);
+            final gate = Completer<void>();
+            server
+              ..approvePairingAutomatically = false
+              ..manualApprovalGate = gate;
+            addTearDown(gate.complete);
+            final link = SecureLink(
+              localKeyPair: await NoiseStaticKeyPair.generate(),
+              relayClient: RelayClient(allowInsecureLoopback: true),
+            );
+            addTearDown(link.close);
+            final payload = MobilePairPayload(
+              relayUrl: server.relayWsUrl,
+              relayToken: server.relayToken,
+              hostKey: server.hostKeyPair.publicKeyBase64Url,
+              hostName: 'Test Host',
+              secret: encodeBase64Url32(Uint8List(32)),
+              expiresAt: DateTime.now().millisecondsSinceEpoch + 60000,
+            );
+            final waiting = link.states.firstWhere(
+              (state) => state.status == SecureLinkStatus.awaitingApproval,
+            );
+            final start = update ? link.updateRelayMobile : link.pairMobile;
+            final attempt = start(
+              payload: payload,
+              deviceName: 'Test phone',
+              platform: DevicePlatform.ios,
+            );
+            final result = expectLater(
+              attempt.timeout(const Duration(seconds: 5)),
+              throwsA(
+                isA<SecureLinkException>().having(
+                  (e) => e.code,
+                  'code',
+                  SecureLinkErrorCode.closed,
+                ),
+              ),
+            );
+            await waiting.timeout(const Duration(seconds: 3));
+            await expectLater(
+              start(
+                payload: payload,
+                deviceName: 'Duplicate',
+                platform: DevicePlatform.ios,
+              ),
+              throwsA(
+                isA<SecureLinkException>().having(
+                  (e) => e.code,
+                  'code',
+                  SecureLinkErrorCode.invalidState,
+                ),
+              ),
+            );
+            expect(server.relayPeerConnections, 1);
+            await link.close('cancelled');
+            // No host response or expiry is needed to release the pairing slot.
+            await server.peerClosed.future.timeout(const Duration(seconds: 2));
+            await result.timeout(const Duration(seconds: 2));
+            expect(link.state.status, SecureLinkStatus.disconnected);
+            expect(link.state.verificationCode, isNull);
+          },
+        );
+      }
+
+      test('late relay admission cannot revive a cancelled pairing', () async {
+        final server = await _MockHostAndRelayServer.start();
+        addTearDown(server.close);
+        final gate = Completer<void>();
+        server.peerAdmissionGate = gate;
+        addTearDown(() {
+          if (!gate.isCompleted) gate.complete();
+        });
+        final link = SecureLink(
+          localKeyPair: await NoiseStaticKeyPair.generate(),
+          relayClient: RelayClient(allowInsecureLoopback: true),
+        );
+        addTearDown(link.close);
+        final attempt = link.pairMobile(
+          payload: MobilePairPayload(
+            relayUrl: server.relayWsUrl,
+            relayToken: server.relayToken,
+            hostKey: server.hostKeyPair.publicKeyBase64Url,
+            hostName: 'Test Host',
+            secret: encodeBase64Url32(Uint8List(32)),
+            expiresAt: DateTime.now().millisecondsSinceEpoch + 60000,
+          ),
+          deviceName: 'Test phone',
+          platform: DevicePlatform.ios,
+        );
+        final result = expectLater(
+          attempt.timeout(const Duration(seconds: 5)),
+          throwsA(
+            isA<SecureLinkException>().having(
+              (e) => e.code,
+              'code',
+              SecureLinkErrorCode.closed,
+            ),
+          ),
+        );
+        await server.peerRequested.future.timeout(const Duration(seconds: 2));
+        await link.close('cancelled');
+        gate.complete();
+        await result;
+        await server.peerClosed.future.timeout(const Duration(seconds: 2));
+        expect(server.lastMsg0Payload, isNull);
+        expect(link.state.status, SecureLinkStatus.disconnected);
+      });
+
+      test('close before listening to relay data always completes', () async {
+        final server = await _MockHostAndRelayServer.start();
+        addTearDown(server.close);
+        final peer = await RelayClient(allowInsecureLoopback: true).connectPeer(
+          relayUrl: server.relayWsUrl,
+          relayToken: server.relayToken,
+          hostId: server.hostId,
+        );
+        await peer.close().timeout(const Duration(seconds: 2));
+        await peer.done.timeout(const Duration(seconds: 2));
+        await server.peerClosed.future.timeout(const Duration(seconds: 2));
+      });
+
       test(
         'five-stage Mobile pairing strictly uses Relay, exposes 6-digit code, and transfers >64KiB RPC',
         () async {

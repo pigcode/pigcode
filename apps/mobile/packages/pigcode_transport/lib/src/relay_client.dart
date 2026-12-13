@@ -450,7 +450,9 @@ final class LanWebSocketChannel implements BinaryFrameChannel {
       // Ignore close errors on already-broken sockets.
     }
     if (!_incoming.isClosed) {
-      await _incoming.close();
+      // A cancelled LAN race can finish before the first listener attaches.
+      // A single-subscription controller would then wait forever for a listener.
+      unawaited(_incoming.close());
     }
     if (!_done.isCompleted) {
       _done.complete();
@@ -587,7 +589,9 @@ final class RelayPeerSession implements BinaryFrameChannel {
       // Ignore close errors on already-terminated sockets.
     }
     if (!_incoming.isClosed) {
-      await _incoming.close();
+      // The caller may have cancelled while waiting for relay admission.
+      // Socket shutdown must not depend on a future listener.
+      unawaited(_incoming.close());
     }
     if (!_done.isCompleted) {
       _done.complete();
@@ -986,7 +990,8 @@ final class RelayClient {
       closed = true;
       await subscription.cancel();
       if (!incoming.isClosed) {
-        await incoming.close();
+        // Admission failed, so no consumer will ever receive this stream.
+        unawaited(incoming.close());
       }
       try {
         await socket.close(

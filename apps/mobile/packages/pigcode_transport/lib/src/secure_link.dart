@@ -816,6 +816,9 @@ final class SecureLink implements RpcTransport {
   SecureLinkState _state = const SecureLinkState.disconnected();
   NoiseFramedSession? _activeSession;
   _AttemptCancelSignal? _activeConnectCancel;
+  // Approval precedes activation. Closing only the active session would leave
+  // a cancelled pairing occupying the host's single invitation until expiry.
+  Future<void> Function()? _cancelPairing;
 
   NoisePublicKey? _hostPublicKey;
   String? _relayUrl;
@@ -947,6 +950,13 @@ final class SecureLink implements RpcTransport {
     }
 
     final hostId = await hostPublicKey.fingerprintHex();
+    _ensureNotClosed();
+    if (_cancelPairing != null) {
+      throw const SecureLinkException(
+        SecureLinkErrorCode.invalidState,
+        'A pairing attempt is already in progress.',
+      );
+    }
     _hostPublicKey = hostPublicKey;
     _relayUrl = payload.relayUrl;
     _relayToken = payload.relayToken;
@@ -960,7 +970,19 @@ final class SecureLink implements RpcTransport {
       ),
     );
 
+    RelayPeerSession? pendingChannel;
     NoiseFramedSession? session;
+    _cancelPairing = () async {
+      final framed = session;
+      if (framed != null) {
+        await framed.close(WebSocketStatus.normalClosure, 'pairing cancelled');
+      } else {
+        await pendingChannel?.close(
+          WebSocketStatus.normalClosure,
+          'pairing cancelled',
+        );
+      }
+    };
     try {
       // Strictly Relay only — Mobile pairing and relay update MUST NEVER use LAN.
       final relayChannel = await relayClient.connectPeer(
@@ -969,6 +991,14 @@ final class SecureLink implements RpcTransport {
         hostId: hostId,
         timeout: handshakeStepTimeout,
       );
+      pendingChannel = relayChannel;
+      if (_closed) {
+        await relayChannel.close(
+          WebSocketStatus.normalClosure,
+          'pairing cancelled',
+        );
+        _ensureNotClosed();
+      }
 
       final NoiseMsg0Payload msg0Payload = isRelayUpdate
           ? NoiseMsg0PayloadDeviceUpdateRelay(
@@ -999,6 +1029,7 @@ final class SecureLink implements RpcTransport {
       );
       session = framedSession;
 
+      _ensureNotClosed();
       _checkMsg1Revocation(msg1Plaintext);
 
       // Stage 2: proof — expose 6-digit code derived from handshake_hash.
@@ -1013,12 +1044,14 @@ final class SecureLink implements RpcTransport {
       );
       onVerificationCode?.call(code);
 
+      _ensureNotClosed();
       await session.sendJson(
         const HandshakeControlFrameDeviceConfirm().toJson(),
       );
       final checkFrame = await session.nextHandshakeControlFrame(
         timeout: handshakeStepTimeout,
       );
+      _ensureNotClosed();
       if (checkFrame is HandshakeControlFrameDeviceRejected) {
         throw SecureLinkException(
           SecureLinkErrorCode.rejected,
@@ -1051,6 +1084,7 @@ final class SecureLink implements RpcTransport {
       final decisionFrame = await session.nextHandshakeControlFrame(
         timeout: approvalTimeout,
       );
+      _ensureNotClosed();
       final HandshakeControlFrameDeviceApproved approval;
       if (decisionFrame is HandshakeControlFrameDeviceApproved) {
         approval = decisionFrame;
@@ -1085,6 +1119,7 @@ final class SecureLink implements RpcTransport {
       final welcome = await _exchangeHelloWelcome(session);
 
       // Stage 5: ready
+      _ensureNotClosed();
       _cachedLanAddresses = List<String>.of(welcome.lanAddresses);
       _activateSession(session, welcome: welcome, approval: approval);
       return welcome;
@@ -1093,7 +1128,10 @@ final class SecureLink implements RpcTransport {
         await session.close();
       }
       _emitTerminalOrDisconnectedError(err);
+      _ensureNotClosed();
       rethrow;
+    } finally {
+      _cancelPairing = null;
     }
   }
 
@@ -1500,6 +1538,7 @@ final class SecureLink implements RpcTransport {
     _activeConnectCancel?.cancel();
     _activeConnectCancel = null;
 
+    await _cancelPairing?.call();
     final session = _activeSession;
     _activeSession = null;
     if (session != null) {
