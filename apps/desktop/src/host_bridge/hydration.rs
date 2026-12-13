@@ -2,10 +2,8 @@
 //! A partial page must never replace a user's offline cache.
 
 use std::collections::HashSet;
-use std::time::Duration;
 
 use futures_util::{StreamExt, stream};
-use pigcode_host::git::{GitCli, GitExecOptions};
 use pigcode_protocol::methods::ProjectListParams;
 
 use super::*;
@@ -90,7 +88,7 @@ async fn load_project(
         target.call_typed::<_, WorktreeListResult>(desktop_only::WORKTREE_LIST, Some(&params)),
         async {
             if is_local && let Some(path) = &project.root_path {
-                return inspect_head(Path::new(path)).await;
+                return super::workspace_git::inspect_head(Path::new(path)).await;
             }
             (false, None)
         }
@@ -100,51 +98,6 @@ async fn load_project(
         trees.map(|r| r.worktrees).unwrap_or_default(),
         git,
     )
-}
-
-/// A startup probe needs the current branch, not the entire branch list.
-/// Use the Host's async Git runner so a timeout also terminates the process.
-pub(super) async fn inspect_head(root: &Path) -> (bool, Option<String>) {
-    let git = GitCli::new();
-    let options = GitExecOptions::new(Duration::from_secs(3)).read_only();
-    let Ok(output) = git
-        .run_raw(
-            Some(root),
-            ["rev-parse", "--is-inside-work-tree", "--abbrev-ref", "HEAD"],
-            &options,
-        )
-        .await
-    else {
-        return (false, None);
-    };
-    let text = output.stdout_string();
-    let mut lines = text.lines();
-    if lines.next() != Some("true") {
-        return (false, None);
-    }
-    let branch = match lines.next() {
-        Some("HEAD") if output.success() => {
-            let sha = git
-                .run_checked(Some(root), ["rev-parse", "--short=7", "HEAD"], &options)
-                .await;
-            Some(sha.map_or_else(
-                |_| "游离 HEAD".into(),
-                |o| format!("游离 HEAD · {}", o.stdout_trimmed()),
-            ))
-        }
-        Some(value) if output.success() && !value.is_empty() => Some(value.to_owned()),
-        _ => git
-            .run_checked(
-                Some(root),
-                ["symbolic-ref", "--quiet", "--short", "HEAD"],
-                &options,
-            )
-            .await
-            .ok()
-            .map(|o| o.stdout_trimmed())
-            .filter(|branch| !branch.is_empty()),
-    };
-    (true, branch)
 }
 
 pub(super) async fn hydrate_host(
@@ -343,43 +296,5 @@ mod tests {
         )
         .await;
         assert_eq!(failed.unwrap_err(), "offline");
-    }
-
-    #[tokio::test]
-    async fn initial_head_probe_handles_plain_unborn_checked_out_and_detached_directories() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        assert_eq!(inspect_head(root).await, (false, None));
-        let cli = GitCli::new();
-        cli.run(Some(root), ["init", "-b", "trunk"]).await.unwrap();
-        assert_eq!(inspect_head(root).await, (true, Some("trunk".into())));
-        cli.run(
-            Some(root),
-            [
-                "-c",
-                "user.email=qa@example.com",
-                "-c",
-                "user.name=QA",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "--allow-empty",
-                "-m",
-                "one",
-            ],
-        )
-        .await
-        .unwrap();
-        assert_eq!(inspect_head(root).await, (true, Some("trunk".into())));
-        cli.run(Some(root), ["checkout", "--detach", "HEAD"])
-            .await
-            .unwrap();
-        assert!(
-            inspect_head(root)
-                .await
-                .1
-                .unwrap()
-                .starts_with("游离 HEAD · ")
-        );
     }
 }

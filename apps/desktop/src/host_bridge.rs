@@ -1915,7 +1915,8 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     if let Some(root) = root_path {
                         let emitter = ctx.emitter.clone();
                         drop(tokio::spawn(async move {
-                            let (is_git, branch) = hydration::inspect_head(Path::new(&root)).await;
+                            let (is_git, branch) =
+                                workspace_git::inspect_head(Path::new(&root)).await;
                             emitter.send(BridgeEvent::ProjectGitProbed {
                                 project_id: pid,
                                 is_git,
@@ -1969,7 +1970,8 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     if is_local && let Some(root) = root_path {
                         let emitter = ctx.emitter.clone();
                         drop(tokio::spawn(async move {
-                            let (is_git, branch) = hydration::inspect_head(Path::new(&root)).await;
+                            let (is_git, branch) =
+                                workspace_git::inspect_head(Path::new(&root)).await;
                             emitter.send(BridgeEvent::ProjectGitProbed {
                                 project_id: pid,
                                 is_git,
@@ -4821,42 +4823,6 @@ pub fn format_relative_timestamp(iso: &str) -> String {
     local_dt.format("%m-%d").to_string()
 }
 
-/// Resolves the current Git branch name for a local directory (best effort, non-panicking).
-#[must_use]
-pub fn detect_git_branch(dir: &Path) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let branch = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if branch.is_empty() {
-        None
-    } else if branch == "HEAD" {
-        // Detached HEAD: show short SHA matching legacy `游离 HEAD · <sha>`.
-        let sha_out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(["rev-parse", "--short=7", "HEAD"])
-            .output()
-            .ok();
-        let short_sha = sha_out
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-            .filter(|s| !s.is_empty());
-        Some(match short_sha {
-            Some(sha) => format!("游离 HEAD · {sha}"),
-            None => "游离 HEAD".into(),
-        })
-    } else {
-        Some(branch)
-    }
-}
-
 /// Refreshes draft and post-checkout views through the same off-UI path.
 fn spawn_workspace_git_refresh(
     ctx: &mut BridgeContext,
@@ -4880,22 +4846,18 @@ fn spawn_workspace_git_refresh(
         if let Some(previous) = previous {
             let _completion = previous.await;
         }
-        let dir = root.clone();
-        let inspected = tokio::task::spawn_blocking(move || {
-            if let Some((branch, create)) = &checkout {
-                switch_or_create_git_branch(&dir, branch, *create)?;
-            }
-            Ok::<_, String>((inspect_local_git(&dir), checkout))
-        })
-        .await;
-        let ((is_git_repo, branch, branches), checkout) =
-            match inspected.unwrap_or_else(|_| Err("无法检查工作区的 Git 状态".into())) {
-                Ok(info) => info,
-                Err(error) => {
-                    emitter.send(BridgeEvent::WorkspaceGitFailed { request_id, error });
-                    return;
-                }
-            };
+        if let Some((branch, create)) = &checkout
+            && let Err(error) = workspace_git::switch_branch(&root, branch, *create).await
+        {
+            emitter.send(BridgeEvent::WorkspaceGitFailed { request_id, error });
+            return;
+        }
+        let (is_git_repo, branch) = workspace_git::inspect_head(&root).await;
+        let branches = if is_git_repo {
+            workspace_git::local_branches(&root, branch.as_deref()).await
+        } else {
+            Vec::new()
+        };
         let diff = if is_git_repo {
             crate::workspace_fs::load_workspace_git_diff(&root).await
         } else {
@@ -4920,75 +4882,9 @@ fn spawn_workspace_git_refresh(
     }));
 }
 
-/// Inspects whether `dir` is a Git repository, its active branch label, and local branches.
-fn inspect_local_git(dir: &Path) -> (bool, Option<String>, Vec<String>) {
-    let check = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output();
-    let is_git = check
-        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true");
-    if !is_git {
-        return (false, None, Vec::new());
-    }
-    let current = detect_git_branch(dir);
-    let mut branches = Vec::new();
-    if let Ok(out) = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["branch", "--format=%(refname:short)"])
-        .output()
-        && out.status.success()
-    {
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                branches.push(trimmed.to_owned());
-            }
-        }
-    }
-    if let Some(cur) = current.as_deref() {
-        branches.sort_by(|a, b| (b == cur).cmp(&(a == cur)).then_with(|| a.cmp(b)));
-    }
-    (true, current, branches)
-}
-
-/// Validates a user-entered Git branch name and executes `git checkout` or `git checkout -b`.
-fn switch_or_create_git_branch(dir: &Path, raw_branch: &str, create: bool) -> Result<(), String> {
-    let branch = raw_branch.trim();
-    if branch.is_empty()
-        || branch.starts_with('-')
-        || branch.contains("..")
-        || branch.contains(char::is_whitespace)
-        || branch.contains('\0')
-    {
-        return Err(format!("分支名不合法：{branch}"));
-    }
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C").arg(dir).arg("checkout");
-    if create {
-        cmd.arg("-b").arg(branch);
-    } else {
-        cmd.arg(branch);
-    }
-    let out = cmd
-        .output()
-        .map_err(|err| format!("无法执行 git checkout：{err}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        Err(if stderr.is_empty() {
-            format!("切换分支「{branch}」失败")
-        } else {
-            format!("切换分支失败：{stderr}")
-        })
-    }
-}
-
 mod agent_setup;
 mod connections;
 mod hydration;
 mod remote_profiles;
 mod terminal;
+mod workspace_git;
