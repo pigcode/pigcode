@@ -184,6 +184,43 @@ fn mcp_save_errors_stay_with_the_original_form_and_retry_only_once() {
 }
 
 #[test]
+fn mcp_delete_needs_explicit_confirmation_and_the_original_host() {
+    use crate::host_bridge::{BridgeCommand, HostBridge};
+    let mut state = DesktopState::default();
+    state.open_settings(SettingsSection::Mcp);
+    let server = state.settings.mcp_servers[0].clone();
+    let id = &server.id;
+    state.request_mcp_delete(id);
+    let mut rt = rendered(state, 960.0);
+    assert!(rt.find("mcp-delete-confirm").is_some());
+    let (x, y) = rt.find("mcp-delete-cancel").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.1);
+    assert!(rt.state.settings.mcp_modal.is_none());
+    assert!(rt.state.settings.mcp_servers.iter().any(|s| &s.id == id));
+
+    let (bridge, mut rx) = HostBridge::mock_channel();
+    let mut live = DesktopState::new_live();
+    live.attach_host_bridge(bridge);
+    live.settings.active_host_id = "original".into();
+    live.settings.mcp_servers = vec![server.clone()];
+    live.request_mcp_delete(id);
+    assert!(rx.try_recv().is_err());
+    live.settings.active_host_id = "different".into();
+    live.confirm_mcp_delete();
+    assert!(rx.try_recv().is_err());
+    live.settings.active_host_id = "original".into();
+    live.request_mcp_delete(id);
+    live.confirm_mcp_delete();
+    live.confirm_mcp_delete();
+    assert!(
+        matches!(rx.try_recv().unwrap(), BridgeCommand::McpDelete {id: deleted, ..} if deleted == *id)
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn mcp_http_header_check_is_case_insensitive() {
     use crate::state::{McpTransportChoice, SecretKvRow};
     let mut s = DesktopState::default();

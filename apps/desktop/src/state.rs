@@ -3076,10 +3076,15 @@ pub enum McpTransportChoice {
 }
 
 /// Active flat modal in Settings -> MCP.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpModal {
     Editor,
     ImportJson,
+    ConfirmDelete {
+        id: String,
+        name: String,
+        host_id: String,
+    },
 }
 
 pub struct McpEditorDraft {

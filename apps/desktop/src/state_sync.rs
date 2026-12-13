@@ -10320,6 +10320,40 @@ impl DesktopState {
         }
     }
 
+    pub fn request_mcp_delete(&mut self, id: &str) {
+        if let Some(server) = self
+            .settings
+            .mcp_servers
+            .iter()
+            .find(|entry| entry.id == id && matches!(entry.source, McpServerSource::Managed {}))
+        {
+            self.settings.mcp_modal = Some(McpModal::ConfirmDelete {
+                id: server.id.clone(),
+                name: server.name.clone(),
+                host_id: self.settings.active_host_id.clone(),
+            });
+        }
+    }
+
+    pub fn confirm_mcp_delete(&mut self) {
+        let Some(McpModal::ConfirmDelete { id, name, host_id }) = self.settings.mcp_modal.clone()
+        else {
+            return;
+        };
+        self.close_mcp_modal();
+        if host_id != self.settings.active_host_id
+            || !self.settings.mcp_servers.iter().any(|entry| {
+                entry.id == id
+                    && entry.name == name
+                    && matches!(entry.source, McpServerSource::Managed {})
+            })
+        {
+            self.show_toast("服务器信息已变化，请刷新列表后重试");
+            return;
+        }
+        self.delete_mcp_server(&id);
+    }
+
     pub fn delete_mcp_server(&mut self, id: &str) {
         self.settings.mcp_pending_probes.remove(id);
         if !self.live_mode {

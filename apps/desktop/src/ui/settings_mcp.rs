@@ -327,9 +327,10 @@ pub fn build_mcp_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     .key("settings-mcp-builtin-group");
 
     // Mount active modal if open.
-    match state.settings.mcp_modal {
+    match state.settings.mcp_modal.as_ref() {
         Some(McpModal::Editor) => mount_mcp_editor_modal(state, &host_projects, t, layer),
         Some(McpModal::ImportJson) => mount_mcp_import_modal(state, &host_projects, t, layer),
+        Some(McpModal::ConfirmDelete { name, .. }) => mount_delete_confirmation(name, t, layer),
         None => {}
     }
 
@@ -562,7 +563,7 @@ fn build_mcp_server_row(
                 "删除",
                 t.danger,
                 t,
-                move |s| s.delete_mcp_server(&del_id),
+                move |s| s.request_mcp_delete(&del_id),
             ));
     } else if !is_builtin {
         let import_id = id.clone();
@@ -794,6 +795,64 @@ fn build_mcp_server_row(
         .child(detail);
 
     col().w_full().child(head).child(detail_wrap)
+}
+
+fn mount_delete_confirmation(name: &str, t: &PigcodeTheme, layer: &mut Vec<El>) {
+    let body = col()
+        .w_full()
+        .padding(20.0)
+        .gap(14.0)
+        .child(
+            text("删除 MCP 服务器？")
+                .font(t.ty_heading)
+                .color(t.text_primary),
+        )
+        .child(
+            text(format!(
+                "将从当前主机删除「{name}」的配置和已保存的密钥。此操作无法撤销。"
+            ))
+            .font(t.ty_caption)
+            .color(t.text_secondary)
+            .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .center_y()
+                .gap(8.0)
+                .pt(6.0)
+                .child(pill_secondary_btn(
+                    "mcp-delete-cancel",
+                    "取消",
+                    None,
+                    false,
+                    t,
+                    DesktopState::close_mcp_modal,
+                ))
+                .child(instant_interactive(
+                    el().key("mcp-delete-confirm")
+                        .role("button")
+                        .label("确认删除 MCP 服务器")
+                        .h(32.0)
+                        .px(14.0)
+                        .radius(16.0)
+                        .center()
+                        .fill(t.danger)
+                        .cursor(t.interactive_cursor())
+                        .on_press(DesktopState::confirm_mcp_delete)
+                        .child(text("确认删除").font(t.ty_caption).color(Color::WHITE)),
+                )),
+        );
+    mount_settings_modal(
+        "mcp-delete-dialog",
+        420.0,
+        true,
+        DesktopState::close_mcp_modal,
+        body,
+        t,
+        layer,
+    );
 }
 
 fn mount_mcp_editor_modal(
