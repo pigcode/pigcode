@@ -429,6 +429,20 @@ pub(super) fn save(
     }
     inner.deps.settings_store.save(doc).map_err(internal)?;
     staged.committed(existing_record.as_ref(), &record);
+    if existing_record.as_ref().is_none_or(|r| {
+        r.binary_path != record.binary_path
+            || r.config_dir != record.config_dir
+            || r.shadow_home != record.shadow_home
+            || r.gcp_project != record.gcp_project
+            || r.gcp_location != record.gcp_location
+            || r.launch_args != record.launch_args
+            || r.env != record.env
+            || r.secret_slot_id != record.secret_slot_id
+            || r.secret_env_slot_id != record.secret_env_slot_id
+            || r.extra != record.extra
+    }) {
+        lifecycle::invalidate_models(inner, &instance_id);
+    }
     Ok(record)
 }
 

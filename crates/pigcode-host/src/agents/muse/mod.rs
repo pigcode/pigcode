@@ -1,7 +1,7 @@
 //! Muse Session Protocol over a host-owned `muse serve` process.
 //! No SDK or provider credentials are bundled with the Rust host.
 mod stream;
-use super::runtime::{self, Fingerprint, JsonLines, Sessions, fingerprint, protocol};
+use super::runtime::{self, JsonLines, Sessions, protocol};
 use super::{
     AdapterSessionHandle, AgentAdapter, AgentDetection, AgentError, AgentFeatures,
     AgentLaunchConfig, AgentSlashCommand, BoxFuture, CreateSessionRequest, ExecutionPolicySnapshot,
@@ -9,20 +9,18 @@ use super::{
 };
 use pigcode_protocol::{AgentModelOption, ModelEffortOption, PermissionMode, RunId};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::time::timeout;
 use uuid::Uuid;
-
-type Models = HashMap<Fingerprint, (Instant, Vec<AgentModelOption>)>;
 
 #[derive(Default)]
 pub struct MuseAdapter {
     tree: Option<ProcessTreeRegistry>,
     sessions: Sessions<tokio::sync::Mutex<Msp>>,
-    catalog: Mutex<Models>,
+    catalog: super::model_cache::ModelCache<Vec<AgentModelOption>>,
 }
 
 struct Msp {
@@ -181,14 +179,6 @@ impl MuseAdapter {
             ..Default::default()
         }
     }
-    fn cached(&self, cfg: &AgentLaunchConfig) -> Option<Vec<AgentModelOption>> {
-        self.catalog
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&fingerprint(cfg))
-            .filter(|(at, _)| at.elapsed() < Duration::from_secs(300))
-            .map(|(_, items)| items.clone())
-    }
     async fn create(&self, req: CreateSessionRequest) -> Result<AdapterSessionHandle, AgentError> {
         if req.fork_session || !req.launch_config.disallowed_tools.is_empty() {
             return Err(AgentError::InvalidConfig {
@@ -303,10 +293,7 @@ impl AgentAdapter for MuseAdapter {
         &'a self,
         cfg: &'a AgentLaunchConfig,
     ) -> BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>> {
-        Box::pin(async move {
-            if let Some(items) = self.cached(cfg) {
-                return Ok(items);
-            }
+        Box::pin(self.catalog.probe(cfg, async move {
             let dir = cfg.profile_dir.clone().unwrap_or_else(std::env::temp_dir);
             let mut host = Msp::open(cfg, &dir, self.tree.as_ref(), None).await?;
             let response = host.call("model/list", json!({})).await?;
@@ -341,31 +328,17 @@ impl AgentAdapter for MuseAdapter {
                     })
                 })
                 .collect::<Vec<_>>();
-            let mut cache = self
-                .catalog
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(300));
-            cache.insert(fingerprint(cfg), (Instant::now(), models.clone()));
             Ok(models)
-        })
+        }))
     }
     fn passive_models<'a>(
         &'a self,
         cfg: &'a AgentLaunchConfig,
     ) -> BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>> {
-        Box::pin(async move { Ok(self.cached(cfg).unwrap_or_default()) })
+        Box::pin(async move { Ok(self.catalog.read(cfg).unwrap_or_default()) })
     }
     fn invalidate_model_cache(&self, cfg: Option<&AgentLaunchConfig>) {
-        let mut cache = self
-            .catalog
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(key) = cfg.map(fingerprint) {
-            cache.remove(&key);
-        } else {
-            cache.clear();
-        }
+        self.catalog.invalidate(cfg);
     }
     fn list_commands<'a>(
         &'a self,

@@ -269,7 +269,7 @@ async fn host_keeps_opencode_service_separate_from_legacy_and_projects_password_
         matches!(dispatch("agent.create",create.clone()).await,RpcMessage::Failure(fail)if fail.error.code==ErrorCode::InvalidParams)
     );
     create["config"]["serverUrl"] = json!(url);
-    success(dispatch("agent.create", create).await);
+    success(dispatch("agent.create", create.clone()).await);
     let status = success(dispatch("agent.probe", json!({"instanceId":"opencode"})).await);
     assert_eq!(status["probe"]["ok"], true, "{status}");
     let list = success(dispatch("agent.list", json!({})).await);
@@ -291,6 +291,22 @@ async fn host_keeps_opencode_service_separate_from_legacy_and_projects_password_
     assert!(
         matches!(dispatch("agent.delete",json!({"instanceId":"opencode","removeRegistryFiles":false})).await,RpcMessage::Failure(fail) if fail.error.code==ErrorCode::InvalidParams)
     );
+    // Repro from desktop: stop the first service, add another instance
+    // sharing its endpoint, probe the second and reset the first.
+    success(
+        dispatch(
+            "agent.configure",
+            json!({
+                "agentId":"opencode","instanceId":"opencode","config":{"enabled":false}
+            }),
+        )
+        .await,
+    );
+    create["instanceId"] = json!("opencode_2");
+    create["commandId"] = json!("opencode-another");
+    success(dispatch("agent.create", create.clone()).await);
+    let probe = success(dispatch("agent.probe", json!({"instanceId":"opencode_2"})).await);
+    assert_eq!(probe["probe"]["ok"], true);
     let ack = success(
         dispatch(
             "agent.reset",
@@ -299,6 +315,78 @@ async fn host_keeps_opencode_service_separate_from_legacy_and_projects_password_
         .await,
     );
     assert_eq!(ack["visible"], false);
+    let check_models = |reply: &Value| {
+        let sibling = reply["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == "opencode_2")
+            .unwrap();
+        assert_eq!(
+            sibling["models"][0]["id"], "qa/demo",
+            "unrelated change dropped the second service's inventory"
+        );
+    };
+    check_models(&success(dispatch("agent.list", json!({})).await));
+    for patch in [
+        json!({"displayName":"工作"}),
+        json!({"accentColor":"#7C3AED"}),
+        json!({"enabled":false}),
+        json!({"enabled":true}),
+    ] {
+        let disabled = patch.get("enabled") == Some(&Value::Bool(false));
+        success(
+            dispatch(
+                "agent.configure",
+                json!({"agentId":"opencode","instanceId":"opencode_2","config":patch}),
+            )
+            .await,
+        );
+        if !disabled {
+            check_models(&success(dispatch("thread.draftOptions", json!({})).await));
+        }
+    }
+    create["instanceId"] = json!("opencode_3");
+    create["commandId"] = json!("opencode-third");
+    success(dispatch("agent.create", create).await);
+    success(dispatch("agent.delete", json!({"instanceId":"opencode_3"})).await);
+    check_models(&success(dispatch("agent.list", json!({})).await));
+    host.shutdown().await;
+    drop(host);
+    let mut cfg = HostConfig::local_default();
+    cfg.profile_dir = tmp.path().to_owned();
+    let mut options = HostStartOptions::new(cfg);
+    options.lan_config_override = Some(None);
+    options.disable_ambient_cli_discovery = true;
+    let mut host = HostRuntime::start_with_options(options).await.unwrap();
+    let rpc = host.desktop_rpc().unwrap();
+    let dispatch = |method: &str, p: Value| {
+        rpc.dispatch_local(RpcRequest::new(
+            uuid::Uuid::new_v4().to_string(),
+            method.to_owned(),
+            Some(p),
+        ))
+    };
+    check_models(&success(dispatch("agent.list", json!({})).await));
+    let cache = tmp.path().join("cache/agent-models");
+    let snapshots: Vec<_> = std::fs::read_dir(&cache).unwrap().collect();
+    assert_eq!(snapshots.len(), 1);
+    let content = std::fs::read_to_string(snapshots[0].as_ref().unwrap().path()).unwrap();
+    assert!(content.starts_with("local:v1:") && !content.contains("qa/demo"));
+    success(
+        dispatch(
+            "agent.configure",
+            json!({"agentId":"opencode","instanceId":"opencode_2","config":{
+                "secretEnv":{"OPENCODE_SERVER_PASSWORD":"changed"}
+            }}),
+        )
+        .await,
+    );
+    assert!(
+        std::fs::read_dir(cache).unwrap().next().is_none(),
+        "rotating the secret must retire the old model catalog"
+    );
+    success(dispatch("agent.delete", json!({"instanceId":"opencode_2"})).await);
     assert_eq!(
         success(dispatch("agent.list", json!({})).await)["instances"]
             .as_array()

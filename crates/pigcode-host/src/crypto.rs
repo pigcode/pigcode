@@ -362,6 +362,14 @@ impl AgentSecretStore {
         }
     }
 
+    /// Store encrypted probe results separately from genuine credentials.
+    pub(crate) fn model_snapshots(&self, profile: &Path) -> Self {
+        Self {
+            secrets_dir: profile.join("cache/agent-models"),
+            master_key: self.master_key.clone(),
+        }
+    }
+
     /// Command payloads can contain user credentials. Do not put an unkeyed
     /// digest of them in command receipts or settings.
     pub(crate) fn command_fingerprint(&self, method: &str, payload: &[u8]) -> String {

@@ -1,7 +1,7 @@
 //! Pi's line-oriented RPC protocol. A separate CLI process owns each turn, and
 //! persisted Pi sessions are scoped to this profile and instance.
 mod rpc;
-use super::runtime::{self, Fingerprint, Sessions, fingerprint, protocol};
+use super::runtime::{self, Sessions, protocol};
 use super::{
     AdapterSessionHandle, AgentAdapter, AgentDetection, AgentError, AgentFeatures,
     AgentLaunchConfig, AgentSlashCommand, BoxFuture, CreateSessionRequest, ExecutionPolicySnapshot,
@@ -11,10 +11,8 @@ use pigcode_protocol::{AgentModelOption, ModelEffortOption, PermissionMode, RunI
 use rpc::PiRpc;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    sync::Arc,
 };
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -23,12 +21,11 @@ use uuid::Uuid;
 pub struct PiAdapter {
     tree: Option<ProcessTreeRegistry>,
     sessions: Sessions<tokio::sync::Mutex<PiRpc>>,
-    inventory: Mutex<HashMap<Fingerprint, Inventory>>,
+    inventory: super::model_cache::ModelCache<Inventory>,
 }
 
 #[derive(Clone)]
 struct Inventory {
-    time: Instant,
     models: Vec<AgentModelOption>,
     commands: Vec<AgentSlashCommand>,
 }
@@ -118,11 +115,7 @@ fn parse_inventory(models: &Value, commands: &Value) -> Result<Inventory, AgentE
             })
         })
         .collect();
-    Ok(Inventory {
-        time: Instant::now(),
-        models,
-        commands,
-    })
+    Ok(Inventory { models, commands })
 }
 
 fn session_dir(config: &AgentLaunchConfig) -> Result<PathBuf, AgentError> {
@@ -173,31 +166,13 @@ impl PiAdapter {
             ..Self::default()
         }
     }
-    fn cached(&self, cfg: &AgentLaunchConfig) -> Option<Inventory> {
-        self.inventory
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&fingerprint(cfg))
-            .filter(|v| v.time.elapsed() < Duration::from_secs(300))
-            .cloned()
-    }
     async fn inventory(&self, cfg: &AgentLaunchConfig) -> Result<Inventory, AgentError> {
         validate_args(&cfg.launch_args)?;
-        if let Some(info) = self.cached(cfg) {
-            return Ok(info);
-        }
         let dir = cfg.profile_dir.clone().unwrap_or_else(std::env::temp_dir);
         let mut pipe = PiRpc::open(cfg, &dir, None, self.tree.as_ref())?;
         let models = pipe.call("get_available_models", json!({})).await?;
         let commands = pipe.call("get_commands", json!({})).await?;
-        let inventory = parse_inventory(&models, &commands)?;
-        let mut cache = self
-            .inventory
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.retain(|_, i| i.time.elapsed() < Duration::from_secs(300));
-        cache.insert(fingerprint(cfg), inventory.clone());
-        Ok(inventory)
+        parse_inventory(&models, &commands)
     }
     async fn create(&self, req: CreateSessionRequest) -> Result<AdapterSessionHandle, AgentError> {
         let cfg = &req.launch_config;
@@ -291,30 +266,34 @@ impl AgentAdapter for PiAdapter {
         &'a self,
         cfg: &'a AgentLaunchConfig,
     ) -> BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>> {
-        Box::pin(async move { Ok(self.inventory(cfg).await?.models) })
+        Box::pin(async move { Ok(self.inventory.probe(cfg, self.inventory(cfg)).await?.models) })
     }
     fn passive_models<'a>(
         &'a self,
         cfg: &'a AgentLaunchConfig,
     ) -> BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>> {
-        Box::pin(async move { Ok(self.cached(cfg).map(|i| i.models).unwrap_or_default()) })
+        Box::pin(async move {
+            Ok(self
+                .inventory
+                .read(cfg)
+                .map(|i| i.models)
+                .unwrap_or_default())
+        })
     }
     fn invalidate_model_cache(&self, cfg: Option<&AgentLaunchConfig>) {
-        let mut cache = self
-            .inventory
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(key) = cfg.map(fingerprint) {
-            cache.remove(&key);
-        } else {
-            cache.clear();
-        }
+        self.inventory.invalidate(cfg);
     }
     fn list_commands<'a>(
         &'a self,
         cfg: &'a AgentLaunchConfig,
     ) -> BoxFuture<'a, Result<Vec<AgentSlashCommand>, AgentError>> {
-        Box::pin(async move { Ok(self.cached(cfg).map(|i| i.commands).unwrap_or_default()) })
+        Box::pin(async move {
+            Ok(self
+                .inventory
+                .read(cfg)
+                .map(|i| i.commands)
+                .unwrap_or_default())
+        })
     }
     fn create_session<'a>(
         &'a self,

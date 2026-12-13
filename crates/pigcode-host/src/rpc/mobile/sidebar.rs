@@ -12,7 +12,7 @@ use pigcode_protocol::methods::{
 };
 use pigcode_protocol::rpc::{ErrorCode, RpcError, RpcMessage};
 use serde_json::Value;
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::agents::{AgentDetection, AgentLaunchConfig, build_instance_option};
 use crate::rpc::desktop::management::resolve_new_thread_selection;
@@ -268,42 +268,10 @@ pub(crate) async fn handle_thread_draft_options(
                         Vec::new(),
                     )
                 } else {
-                    let (det_res, models_res) = tokio::join!(
-                        adapter.detect(&cfg.launch_config),
-                        adapter.passive_models(&cfg.launch_config)
-                    );
-                    let detection = match det_res {
-                        Ok(det) => det,
-                        Err(err) => {
-                            debug!(
-                                instance_id = %cfg.id,
-                                agent_id = %cfg.agent_id,
-                                error = %err,
-                                "agent detect failed while building thread.draftOptions"
-                            );
-                            AgentDetection {
-                                available: false,
-                                version: None,
-                                binary_path: None,
-                                auth: None,
-                                reason: None,
-                            }
-                        }
-                    };
-
-                    let models = match models_res {
-                        Ok(list) => list,
-                        Err(err) => {
-                            debug!(
-                                instance_id = %cfg.id,
-                                agent_id = %cfg.agent_id,
-                                error = %err,
-                                "agent list_models failed while building thread.draftOptions"
-                            );
-                            Vec::new()
-                        }
-                    };
-                    (detection, models)
+                    registry
+                        .probes
+                        .read(adapter.as_ref(), &cfg.launch_config)
+                        .await
                 };
 
                 let default_model_id = cfg

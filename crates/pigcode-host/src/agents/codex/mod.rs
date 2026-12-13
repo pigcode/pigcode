@@ -187,8 +187,12 @@ impl AgentAdapter for CodexAdapter {
         )
     }
 
-    fn invalidate_model_cache(&self, _config: Option<&AgentLaunchConfig>) {
-        self.probe_cache.clear();
+    fn invalidate_model_cache(&self, config: Option<&AgentLaunchConfig>) {
+        if let Some(id) = config.and_then(|cfg| cfg.instance_id.as_deref()) {
+            self.probe_cache.invalidate_instance(id);
+        } else {
+            self.probe_cache.clear();
+        }
     }
 
     fn list_commands<'a>(

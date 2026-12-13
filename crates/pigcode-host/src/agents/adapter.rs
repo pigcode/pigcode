@@ -1120,6 +1120,7 @@ pub fn format_detection_auth_summary(auth: &AgentAuthStatus) -> String {
 /// Thread-safe registry of installed [`AgentAdapter`] implementations keyed by `adapter.id()`.
 #[derive(Clone, Default)]
 pub struct AgentRegistry {
+    pub(crate) probes: Arc<super::probes::AgentProbes>,
     adapters: Arc<RwLock<HashMap<String, Arc<dyn AgentAdapter>>>>,
 }
 

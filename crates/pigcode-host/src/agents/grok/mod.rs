@@ -1,6 +1,6 @@
 //! Grok Build uses the vendor's local Cursor SDK, not the retired Grok ACP
 //! provider. The Node worker uses only the SDK installed on the selected host.
-use super::runtime::{self, Fingerprint, JsonLines, Sessions, fingerprint, protocol};
+use super::runtime::{self, JsonLines, Sessions, protocol};
 use super::{
     AdapterSessionHandle, AgentAdapter, AgentAuthStatus, AgentDetection, AgentError, AgentEvent,
     AgentFeatures, AgentLaunchConfig, AgentSlashCommand, BoxFuture, CreateSessionRequest,
@@ -10,14 +10,12 @@ use super::{
 use pigcode_protocol::{AgentModelOption, DeltaKind, PermissionMode, RunId};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    sync::Arc,
+    time::Duration,
 };
 use tokio::time::timeout;
 
-type Models = HashMap<Fingerprint, (Instant, Vec<AgentModelOption>)>;
 const WORKER: &str = include_str!("worker.mjs");
 const NEED_LOGIN: &str = "请登录 Grok Build 或在实例中配置 CURSOR_API_KEY";
 
@@ -25,7 +23,7 @@ const NEED_LOGIN: &str = "请登录 Grok Build 或在实例中配置 CURSOR_API_
 pub struct GrokBuildAdapter {
     tree: Option<ProcessTreeRegistry>,
     sessions: Sessions<tokio::sync::Mutex<GrokSession>>,
-    models: Mutex<Models>,
+    models: super::model_cache::ModelCache<Vec<AgentModelOption>>,
 }
 struct GrokSession {
     id: String,
@@ -360,7 +358,7 @@ impl AgentAdapter for GrokBuildAdapter {
         &'a self,
         cfg: &'a AgentLaunchConfig,
     ) -> BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>> {
-        Box::pin(async move {
+        Box::pin(self.models.probe(cfg, async move {
             let (mut rpc, _) = self.start(cfg, "models").await?;
             let response = timeout(Duration::from_secs(25), receive(&mut rpc))
                 .await
@@ -380,40 +378,17 @@ impl AgentAdapter for GrokBuildAdapter {
                     })
                 })
                 .collect::<Vec<_>>();
-            let mut cache = self
-                .models
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(300));
-            cache.insert(fingerprint(cfg), (Instant::now(), items.clone()));
             Ok(items)
-        })
+        }))
     }
     fn passive_models<'a>(
         &'a self,
         cfg: &'a AgentLaunchConfig,
     ) -> BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>> {
-        Box::pin(async move {
-            Ok(self
-                .models
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&fingerprint(cfg))
-                .filter(|(at, _)| at.elapsed() < Duration::from_secs(300))
-                .map(|(_, m)| m.clone())
-                .unwrap_or_default())
-        })
+        Box::pin(async move { Ok(self.models.read(cfg).unwrap_or_default()) })
     }
     fn invalidate_model_cache(&self, cfg: Option<&AgentLaunchConfig>) {
-        let mut cache = self
-            .models
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(key) = cfg.map(fingerprint) {
-            cache.remove(&key);
-        } else {
-            cache.clear();
-        }
+        self.models.invalidate(cfg);
     }
     fn list_commands<'a>(
         &'a self,

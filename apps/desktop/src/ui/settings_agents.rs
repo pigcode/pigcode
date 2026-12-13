@@ -346,6 +346,8 @@ fn build_master_agent_row(
         (t.warning, "正在更新版本…".to_owned())
     } else if probing {
         (t.warning, "正在探测…".to_owned())
+    } else if !agent.installed {
+        (t.text_muted, agent.unavailable_label().into())
     } else if matches!(
         agent.auth_state,
         Some(AgentAuthState::Unauthenticated | AgentAuthState::NeedsReauth)
@@ -565,6 +567,8 @@ fn build_agent_detail_pane(
         )
     } else if probing {
         (t.warning, "正在探测握手…".to_owned())
+    } else if !agent.installed {
+        (t.text_muted, agent.unavailable_label().into())
     } else if let Some(p) = probe {
         if p.ok {
             (t.success, format!("探测就绪 · {}ms", p.latency_ms))
@@ -758,7 +762,7 @@ fn build_agent_detail_pane(
             "此主机暂不支持该实例的驱动。原配置与历史会话已保留，可在支持该驱动的主机版本中继续使用。",
             text(agent.id.clone()).max_w(180.).truncate().font(t.ty_caption).color(t.text_muted),t),t));
     }
-    if let Some(p) = probe {
+    if let Some(p) = probe.filter(|_| agent.enabled) {
         page = page.child(build_probe_result_strip(&agent.id, p, false, t));
     }
     if let Some(hint) = &agent.install_hint {
@@ -786,12 +790,20 @@ fn build_agent_detail_pane(
     page = page.child(build_agent_identity_section(state, agent, t, cursor));
 
     // Section 3: Version Control, Updates & Targeted Pinning/Rollback (`版本与更新`)
-    if !agent.managed_codex() {
+    if agent.enabled
+        && !agent.managed_codex()
+        && agent
+            .config_summary
+            .as_ref()
+            .is_none_or(|v| v.server_url.is_none())
+    {
         page = page.child(build_agent_version_section(state, agent, t, cursor, layer));
     }
 
     // Section 4: T3-style Model Management (default, ★ favorite, 👁 hide, custom ×, inline add)
-    page = page.child(build_agent_models_section(state, agent, t, cursor));
+    if agent.enabled || !agent.models.is_empty() {
+        page = page.child(build_agent_models_section(state, agent, t, cursor));
+    }
 
     // Section 5: Unified Launch & Environment + collapsible Advanced Options
     page = page.child(build_agent_launch_section(state, agent, probe, t, cursor));

@@ -742,7 +742,7 @@ pub(crate) async fn agent_configure(inner: &DesktopRpcInner, params: Option<Valu
     let refs = references::References::load(inner).await?;
     let stored = write::save(inner, parsed, None, refs)?;
     let (launch_cfg, resolved_auth) = build_launch_config_with_auth(inner, &stored)?;
-    adapter.invalidate_model_cache(Some(&launch_cfg));
+    // Metadata-only edits must retain the last successful inventory.
     inner
         .deps
         .agent_usage
@@ -894,10 +894,6 @@ pub(crate) async fn delete_agent_instance_inner(
                 )
             })?;
     }
-    for adapter in inner.deps.scheduler.registry().list() {
-        adapter.invalidate_model_cache(None);
-    }
-
     inner.emit_host_event(HostEvent::CapabilitiesChanged {
         kind: CapabilityChangeKind::Agents,
         project_id: None,
@@ -1006,9 +1002,7 @@ pub(crate) async fn agent_auth_start(
 
     if persisted_allocation {
         inner.deps.agent_usage.invalidate_instance(&instance_id);
-        if let Some(acp_adapter) = inner.deps.scheduler.registry().get(ACP_ADAPTER_ID) {
-            acp_adapter.invalidate_model_cache(None);
-        }
+        lifecycle::invalidate_models(inner, &instance_id);
         inner.emit_host_event(HostEvent::CapabilitiesChanged {
             kind: CapabilityChangeKind::Agents,
             project_id: None,
@@ -1023,9 +1017,7 @@ pub(crate) async fn agent_auth_start(
             target,
             Some(Arc::new(move |inst_id| {
                 inner_cb.deps.agent_usage.invalidate_instance(inst_id);
-                for adapter in inner_cb.deps.scheduler.registry().list() {
-                    adapter.invalidate_model_cache(None);
-                }
+                lifecycle::invalidate_models(&inner_cb, inst_id);
                 inner_cb.emit_host_event(HostEvent::CapabilitiesChanged {
                     kind: CapabilityChangeKind::Agents,
                     project_id: None,
@@ -1066,9 +1058,7 @@ pub(crate) async fn agent_auth_respond(
             .deps
             .agent_usage
             .invalidate_instance(&result.instance_id);
-        if let Some(acp_adapter) = inner.deps.scheduler.registry().get(ACP_ADAPTER_ID) {
-            acp_adapter.invalidate_model_cache(None);
-        }
+        lifecycle::invalidate_models(inner, &result.instance_id);
     }
     encode_result(&result)
 }
@@ -1136,9 +1126,7 @@ pub(crate) async fn agent_auth_logout(inner: &DesktopRpcInner, params: Option<Va
         .map_err(super::capabilities::map_instance_auth_error)?;
 
     inner.deps.agent_usage.invalidate_instance(&instance_id);
-    for adapter in inner.deps.scheduler.registry().list() {
-        adapter.invalidate_model_cache(None);
-    }
+    lifecycle::invalidate_models(inner, &instance_id);
     inner.emit_host_event(HostEvent::CapabilitiesChanged {
         kind: CapabilityChangeKind::Agents,
         project_id: None,
@@ -1219,6 +1207,13 @@ pub(crate) async fn agent_version_check(
     let inputs: Vec<AgentInstallDetectInput<'_>> = target_options
         .iter()
         .zip(binary_bufs.iter_mut())
+        .filter(|(item, _)| {
+            item.enabled
+                && item
+                    .config_summary
+                    .as_ref()
+                    .is_none_or(|s| s.server_url.is_none())
+        })
         .filter(|(item, _)| !item.customized || item.config_summary.is_some())
         .filter(|(item, _)| {
             item.config_summary
@@ -1279,6 +1274,13 @@ pub(crate) async fn agent_version_update(
         ));
     };
 
+    if target_opt
+        .config_summary
+        .as_ref()
+        .is_some_and(|s| s.server_url.is_some())
+    {
+        return Err(catalog::invalid("外部 OpenCode 服务由服务端管理"));
+    }
     if target_opt.customized && target_opt.config_summary.is_none() {
         return Err(RpcError::new(
             ErrorCode::AgentUnavailable,
@@ -1350,15 +1352,7 @@ pub(crate) async fn agent_version_update(
     }
 
     // Invalidate model caches so newly added/changed models are discovered on next probe.
-    let registry = inner.deps.scheduler.registry();
-    if let Some(adapter) = registry.get(&target_opt.agent_id) {
-        adapter.invalidate_model_cache(None);
-    }
-    if target_opt.agent_id != ACP_ADAPTER_ID
-        && let Some(acp_adapter) = registry.get(ACP_ADAPTER_ID)
-    {
-        acp_adapter.invalidate_model_cache(None);
-    }
+    lifecycle::invalidate_models(inner, &instance_id);
     inner.deps.agent_versions.invalidate_cache_for(&detected);
 
     // Re-probe actual binary version and refresh upstream cache entry.
@@ -1625,6 +1619,14 @@ pub(crate) async fn agent_usage_check(inner: &DesktopRpcInner, params: Option<Va
 
     let targets: Vec<AgentUsageProbeTarget> = target_options
         .iter()
+        .filter(|item| {
+            item.enabled
+                && (!item.customized || item.config_summary.is_some())
+                && item
+                    .config_summary
+                    .as_ref()
+                    .is_none_or(|s| s.server_url.is_none())
+        })
         .map(|opt| build_usage_probe_target(inner, opt, &stored_instances))
         .collect();
 
@@ -2473,6 +2475,12 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
         ));
     };
 
+    let probes = &inner.deps.scheduler.registry().probes;
+    let ticket = requested_instance_id
+        .as_deref()
+        .filter(|_| !is_draft_probe)
+        .map(|id| probes.start(id));
+    let mut snapshot = Vec::new();
     let probe = if target_agent_id == CLAUDE_ADAPTER_ID {
         probe_claude_instance(inner, &launch_cfg).await
     } else if target_agent_id == CODEX_ADAPTER_ID {
@@ -2481,20 +2489,17 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
             adapter.invalidate_model_cache(Some(&launch_cfg));
         }
         let res = probe_codex_instance(&launch_cfg).await;
-        if !is_draft_probe && res.ok && requested_instance_id.is_some() {
-            if let Some(ref adapter) = codex_adapter
-                && let Err(err) = adapter.list_models(&launch_cfg).await
-            {
-                warn!(
-                    instance_id = ?requested_instance_id,
-                    error = %err,
-                    "Codex model discovery refresh after agent.probe failed"
-                );
-            }
-            inner.emit_host_event(HostEvent::CapabilitiesChanged {
-                kind: CapabilityChangeKind::Agents,
-                project_id: None,
-            });
+        if !is_draft_probe
+            && res.ok
+            && requested_instance_id.is_some()
+            && let Some(ref adapter) = codex_adapter
+            && let Err(err) = adapter.list_models(&launch_cfg).await
+        {
+            warn!(
+                instance_id = ?requested_instance_id,
+                error = %err,
+                "Codex model discovery refresh after agent.probe failed"
+            );
         }
         res
     } else if target_agent_id != ACP_ADAPTER_ID {
@@ -2517,20 +2522,16 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
                 ..Default::default()
             });
         let error = if detection.available {
-            adapter
-                .list_models(&launch_cfg)
-                .await
-                .err()
-                .map(|e| e.to_string())
+            match adapter.list_models(&launch_cfg).await {
+                Ok(models) => {
+                    snapshot = models;
+                    None
+                }
+                Err(e) => Some(e.to_string()),
+            }
         } else {
             detection.reason.or_else(|| Some("此实例当前不可用".into()))
         };
-        if !is_draft_probe && error.is_none() {
-            inner.emit_host_event(HostEvent::CapabilitiesChanged {
-                kind: CapabilityChangeKind::Agents,
-                project_id: None,
-            });
-        }
         AcpProbeResult {
             ok: error.is_none(),
             latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -2558,22 +2559,29 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
             && res.ok
             && let Some(ref adapter) = acp_adapter
         {
-            if let Err(err) = adapter.list_models(&launch_cfg).await {
-                warn!(
-                    instance_id = ?requested_instance_id,
-                    error = %err,
-                    "ACP model discovery refresh after agent.probe failed"
-                );
-            }
-            if requested_instance_id.is_some() {
-                inner.emit_host_event(HostEvent::CapabilitiesChanged {
-                    kind: CapabilityChangeKind::Agents,
-                    project_id: None,
-                });
+            match adapter.list_models(&launch_cfg).await {
+                Ok(models) => snapshot = models,
+                Err(err) => warn!(instance_id=?requested_instance_id,error=%err,
+                    "ACP model discovery refresh after agent.probe failed"),
             }
         }
         res
     };
+
+    if let Some(ticket) = ticket {
+        if !probes.finish(&ticket, &launch_cfg, probe.agent_version.clone(), snapshot) {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                "实例配置已变化，已忽略较早的探测结果",
+            ));
+        }
+        if probe.ok {
+            inner.emit_host_event(HostEvent::CapabilitiesChanged {
+                kind: CapabilityChangeKind::Agents,
+                project_id: None,
+            });
+        }
+    }
 
     encode_result(&AgentProbeResult {
         instance_id: requested_instance_id,
@@ -3031,6 +3039,7 @@ pub(crate) async fn collect_for_project(
         let launch = default_launch_config(inner, adapter.id());
         pending_probes.push(Box::pin(async move {
             let (option, _) = probe_adapter_option_with_detection(
+                inner,
                 adapter.as_ref(),
                 adapter.id().to_owned(),
                 None,
@@ -3419,6 +3428,7 @@ async fn build_probed_stored_option_inner(
             (option, detection)
         } else {
             probe_adapter_option_with_detection(
+                inner,
                 adapter,
                 stored.instance_id.clone(),
                 stored.display_name.clone(),
@@ -3521,36 +3531,20 @@ fn enrich_option_from_stored(
 }
 
 async fn probe_adapter_option_with_detection(
+    inner: &DesktopRpcInner,
     adapter: &dyn AgentAdapter,
     instance_id: String,
     display_name: Option<String>,
     default_model_id: Option<String>,
     launch_cfg: &AgentLaunchConfig,
 ) -> (AgentInstanceOption, AgentDetection) {
-    let (det_res, models_res) = tokio::join!(
-        adapter.detect(launch_cfg),
-        adapter.passive_models(launch_cfg)
-    );
-    let detection = match det_res {
-        Ok(det) => det,
-        Err(err) => AgentDetection {
-            available: false,
-            reason: Some(err.to_string()),
-            ..AgentDetection::default()
-        },
-    };
-    let models = match models_res {
-        Ok(models) => models,
-        Err(err) => {
-            warn!(
-                agent_id = adapter.id(),
-                instance_id = %instance_id,
-                error = %err,
-                "adapter.list_models failed during probe; returning empty model list"
-            );
-            Vec::new()
-        }
-    };
+    let (detection, models) = inner
+        .deps
+        .scheduler
+        .registry()
+        .probes
+        .read(adapter, launch_cfg)
+        .await;
     let effective_default_model =
         filter_default_model_placeholder(default_model_id).or_else(|| {
             models

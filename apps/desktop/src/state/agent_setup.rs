@@ -602,6 +602,21 @@ impl super::AgentConfigItem {
     pub fn brand_key(&self) -> &str {
         crate::ui::icons::driver_key(&self.agent_id, self.driver_kind.as_deref())
     }
+    pub fn unavailable_label(&self) -> &'static str {
+        if self.managed_codex() {
+            "待准备"
+        } else if self
+            .config_summary
+            .as_ref()
+            .is_some_and(|c| c.server_url.is_some())
+        {
+            "服务不可用"
+        } else if self.driver_kind.as_deref() == Some("cursor") {
+            "检查 SDK"
+        } else {
+            "未安装"
+        }
+    }
     pub fn managed_codex(&self) -> bool {
         self.driver_kind.as_deref() == Some("codex")
             && self

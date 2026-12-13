@@ -128,8 +128,9 @@ pub(super) fn validate_config(
             .as_str()
             .ok_or_else(|| invalid("服务 URL 必须是字符串"))?;
         if !url.trim().is_empty() {
-            crate::agents::opencode::validate_url(url)
-                .map_err(|_| invalid("服务 URL 仅支持 HTTP 或 HTTPS，账号密码需单独配置"))?;
+            crate::agents::opencode::validate_url(url).map_err(|_| {
+                invalid("服务 URL 需使用 HTTP 或 HTTPS，不能包含账号、密码、查询参数或片段")
+            })?;
         }
     }
     if let Some(Value::Object(env)) = values.get("env") {

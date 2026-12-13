@@ -6,6 +6,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use pigcode_protocol::{
     ApprovalDecision, ApprovalPayload, DeltaKind, QuestionItem, QuestionOption,
 };
+use std::time::Duration;
 use tempfile::NamedTempFile;
 
 pub(super) struct PiRpc {

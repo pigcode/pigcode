@@ -3,6 +3,7 @@ use crate::agents::{AgentEvent, ApprovalRequest, QuestionRequest, TurnUsageStats
 use pigcode_protocol::{
     ApprovalDecision, ApprovalPayload, DeltaKind, QuestionItem, QuestionOption,
 };
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 impl Msp {

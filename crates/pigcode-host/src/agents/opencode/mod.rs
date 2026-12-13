@@ -20,18 +20,16 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 type ServerEntry = Arc<tokio::sync::Mutex<Weak<Service>>>;
-
-type ModelCache = HashMap<Fingerprint, (Instant, Vec<AgentModelOption>)>;
 
 #[derive(Default)]
 pub struct OpenCodeAdapter {
     tree: Option<ProcessTreeRegistry>,
     sessions: Sessions<OpenSession>,
-    models: Mutex<ModelCache>,
+    models: super::model_cache::ModelCache<Vec<AgentModelOption>>,
     servers: Mutex<HashMap<Fingerprint, ServerEntry>>,
 }
 
@@ -94,15 +92,6 @@ impl OpenCodeAdapter {
         }
     }
 
-    fn cached(&self, config: &AgentLaunchConfig) -> Option<Vec<AgentModelOption>> {
-        self.models
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&fingerprint(config))
-            .filter(|(time, _)| time.elapsed() < Duration::from_secs(300))
-            .map(|(_, data)| data.clone())
-    }
-
     async fn connect(
         &self,
         config: &AgentLaunchConfig,
@@ -155,9 +144,6 @@ impl OpenCodeAdapter {
         &self,
         cfg: &AgentLaunchConfig,
     ) -> Result<Vec<AgentModelOption>, AgentError> {
-        if let Some(models) = self.cached(cfg) {
-            return Ok(models);
-        }
         let dir = cfg
             .profile_dir
             .as_deref()
@@ -189,15 +175,6 @@ impl OpenCodeAdapter {
                 models = snapshot;
             }
         }
-        if models.is_empty() {
-            return Ok(models);
-        }
-        let mut cache = self
-            .models
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.retain(|_, (time, _)| time.elapsed() < Duration::from_secs(300));
-        cache.insert(fingerprint(cfg), (Instant::now(), models.clone()));
         Ok(models)
     }
 
@@ -425,24 +402,16 @@ impl AgentAdapter for OpenCodeAdapter {
         &'a self,
         cfg: &'a AgentLaunchConfig,
     ) -> BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>> {
-        Box::pin(self.load_models(cfg))
+        Box::pin(self.models.probe(cfg, self.load_models(cfg)))
     }
     fn passive_models<'a>(
         &'a self,
         cfg: &'a AgentLaunchConfig,
     ) -> BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>> {
-        Box::pin(async move { Ok(self.cached(cfg).unwrap_or_default()) })
+        Box::pin(async move { Ok(self.models.read(cfg).unwrap_or_default()) })
     }
     fn invalidate_model_cache(&self, cfg: Option<&AgentLaunchConfig>) {
-        let mut guard = self
-            .models
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(c) = cfg {
-            guard.remove(&fingerprint(c));
-        } else {
-            guard.clear();
-        }
+        self.models.invalidate(cfg);
     }
     fn list_commands<'a>(
         &'a self,

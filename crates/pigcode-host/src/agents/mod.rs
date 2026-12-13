@@ -60,7 +60,9 @@ pub use scheduler::{
     SchedulerMetrics, StartRunRequest, StartedRun, SteerRunRequest,
 };
 
+mod model_cache;
 pub mod opencode;
+mod probes;
 mod runtime;
 
 pub mod pi;

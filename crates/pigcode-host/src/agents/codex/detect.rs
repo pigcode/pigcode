@@ -625,7 +625,11 @@ impl CodexProbeCache {
         if config.api_key.is_some() {
             hasher.update(b"has_api_key=1");
         }
-        format!("{:x}", hasher.finalize())
+        format!(
+            "{}:{:x}",
+            config.instance_id.as_deref().unwrap_or_default(),
+            hasher.finalize()
+        )
     }
 
     #[must_use]
@@ -660,6 +664,14 @@ impl CodexProbeCache {
                 cached_at: Instant::now(),
             },
         );
+    }
+
+    pub fn invalidate_instance(&self, instance: &str) {
+        let prefix = format!("{instance}:");
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|k, _| !k.starts_with(&prefix));
     }
 
     pub fn clear(&self) {

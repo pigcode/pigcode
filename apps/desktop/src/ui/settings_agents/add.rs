@@ -694,7 +694,10 @@ pub(super) fn config_fields(state: &DesktopState, t: &PigcodeTheme) -> El {
                     "服务 URL",
                     "http://127.0.0.1:4096",
                     t,
-                    |s| &mut s.settings.new_instance_draft.server_url_edit,
+                    |s| {
+                        s.settings.new_instance_draft.error = None;
+                        &mut s.settings.new_instance_draft.server_url_edit
+                    },
                 )
                 .key("wizard-server-url"),
                 t,
@@ -710,7 +713,10 @@ pub(super) fn config_fields(state: &DesktopState, t: &PigcodeTheme) -> El {
                     "服务密码",
                     "未设置",
                     t,
-                    |s| &mut s.settings.new_instance_draft.server_password_edit,
+                    |s| {
+                        s.settings.new_instance_draft.error = None;
+                        &mut s.settings.new_instance_draft.server_password_edit
+                    },
                 )
                 .key("wizard-server-password"),
                 t,

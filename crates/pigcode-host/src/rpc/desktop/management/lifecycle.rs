@@ -108,12 +108,22 @@ pub(super) fn reset(
     store.save(&document).map_err(internal)?;
     if let Some(old) = previous.as_ref() {
         retire(inner, old, &records);
-        if let Some(adapter) = inner.deps.scheduler.registry().get(&old.agent_id) {
-            adapter.invalidate_model_cache(None);
-        }
     }
     inner.deps.agent_usage.invalidate_instance(id);
     Ok(restored)
+}
+
+/// Reset, delete and authentication only affect the selected account. A
+/// driver can have several independent inventories for the same executable.
+pub(super) fn invalidate_models(inner: &DesktopRpcInner, id: &str) {
+    inner.deps.scheduler.registry().probes.invalidate(id);
+    let identity = AgentLaunchConfig {
+        instance_id: Some(id.to_owned()),
+        ..Default::default()
+    };
+    for adapter in inner.deps.scheduler.registry().list() {
+        adapter.invalidate_model_cache(Some(&identity));
+    }
 }
 
 /// Only the record's own allocated directory may be removed. User paths and
@@ -123,6 +133,7 @@ pub(super) fn retire(
     old: &StoredAgentInstanceConfig,
     other: &[StoredAgentInstanceConfig],
 ) {
+    invalidate_models(inner, &old.instance_id);
     if let Some(id) = old.secret_slot_id.as_ref()
         && !other.iter().any(|r| r.secret_slot_id.as_ref() == Some(id))
         && let Err(err) = inner.deps.secret_store.delete_slot(id)

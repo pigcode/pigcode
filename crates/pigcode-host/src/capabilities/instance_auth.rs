@@ -940,6 +940,22 @@ impl InstanceAuthManager {
             }
             InstanceProviderKind::Other => {
                 env.extend(user_env);
+                if input.agent_id == "pi" {
+                    let dir = input
+                        .config_dir
+                        .map(Path::to_path_buf)
+                        .or_else(|| env.get("PI_CODING_AGENT_DIR").map(PathBuf::from))
+                        .or_else(|| {
+                            std::env::var_os("PI_CODING_AGENT_DIR")
+                                .filter(|s| !s.is_empty())
+                                .map(PathBuf::from)
+                        })
+                        .or_else(|| home_dir().map(|home| home.join(".pi/agent")));
+                    if let Some(dir) = dir {
+                        auth_files_for_fp.push(dir.join("auth.json"));
+                        auth_files_for_fp.push(dir.join("models.json"));
+                    }
+                }
                 if input.agent_id == "pi"
                     && let Some(dir) = input.config_dir
                 {

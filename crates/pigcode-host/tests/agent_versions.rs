@@ -269,6 +269,17 @@ impl VersionFixture {
         }
     }
 
+    // New profiles no longer include Antigravity. Enable its CLI explicitly
+    // only in tests that exercise a real version manifest or update path.
+    async fn enable_antigravity(&self) {
+        let _: AgentConfigureResult = call_ok(
+            &self.dispatcher,
+            desktop_only::AGENT_CONFIGURE,
+            Some(json!({"instanceId":"antigravity","agentId":"acp","config":{"enabled":true}})),
+        )
+        .await;
+    }
+
     async fn shutdown(self) {
         self.dispatcher.shutdown();
         self.transport.shutdown(None).await;
@@ -426,6 +437,7 @@ exit 0
 "#,
     );
 
+    fixture.enable_antigravity().await;
     let _: AgentConfigureResult = call_ok(
         &fixture.dispatcher,
         desktop_only::AGENT_CONFIGURE,
@@ -704,6 +716,7 @@ exit 0
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'agy 1.5.23'; exit 0; fi\nexit 0\n",
     );
 
+    fixture.enable_antigravity().await;
     // Configure manual instance + second Claude instance sharing the exact same native binary.
     let _manual_cfg: AgentConfigureResult = call_ok(
         &fixture.dispatcher,
@@ -1161,6 +1174,7 @@ exit 0
 "#,
     );
 
+    fixture.enable_antigravity().await;
     // 1. Initial failed check (HTTP 500) returns error message & Unknown status, and MUST NOT
     //    poison the 1h TTL cache.
     let first: AgentVersionCheckResult = call_ok(

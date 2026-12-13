@@ -104,8 +104,7 @@ pub fn resolve_claude_binary_with(
     }
 
     BinaryResolution::NotFound {
-        reason: "Claude Code CLI (`claude`) was not found in PATH or common user directories"
-            .to_owned(),
+        reason: "未找到 Claude Code CLI，请在所选主机安装 claude 或指定可执行文件".to_owned(),
     }
 }
 
