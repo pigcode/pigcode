@@ -855,12 +855,14 @@ pub(crate) async fn delete_agent_instance_inner(
             ));
         }
         let removed = instances.remove(pos);
-        let mut defaults = load_agent_defaults(inner)?;
-        defaults.forget_instance_switches(instance_id);
-        let (save_res, _) = inner
+        inner
             .deps
             .settings_store
-            .update(|doc| {
+            .try_update(|doc| {
+                let mut defaults = doc
+                    .get_typed::<AgentDefaultsConfig>(KEY_AGENT_DEFAULTS)?
+                    .unwrap_or_default();
+                defaults.forget_instance_switches(instance_id);
                 doc.set_typed(KEY_AGENT_DEFAULTS, &defaults)?;
                 doc.set_typed(KEY_AGENT_INSTANCES, &instances)
             })
@@ -870,12 +872,6 @@ pub(crate) async fn delete_agent_instance_inner(
                     format!("failed to persist agent deletion: {err}"),
                 )
             })?;
-        save_res.map_err(|err| {
-            RpcError::new(
-                ErrorCode::InternalError,
-                format!("failed to serialize agent instances after delete: {err}"),
-            )
-        })?;
 
         lifecycle::retire(inner, &removed, &instances);
         removed
@@ -1969,7 +1965,7 @@ pub(crate) fn subagent_upsert(inner: &DesktopRpcInner, params: Option<Value>) ->
             .agent_config_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut loaded = inner
+        let loaded = inner
             .deps
             .settings_store
             .load()
@@ -1992,18 +1988,13 @@ pub(crate) fn subagent_upsert(inner: &DesktopRpcInner, params: Option<Value>) ->
         } else {
             list.push(profile.clone());
         }
-        loaded
-            .document
-            .set_subagent_profiles(&list)
-            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
-        inner
+        let (merged, _) = inner
             .deps
             .settings_store
-            .save(&loaded.document)
-            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
-        let merged = loaded
-            .document
-            .subagent_profiles()
+            .try_update(|doc| {
+                doc.set_subagent_profiles(&list)?;
+                doc.subagent_profiles()
+            })
             .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
         (profile, merged)
     };
@@ -2034,7 +2025,7 @@ pub(crate) fn subagent_delete(inner: &DesktopRpcInner, params: Option<Value>) ->
             .agent_config_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut loaded = inner
+        let loaded = inner
             .deps
             .settings_store
             .load()
@@ -2047,18 +2038,13 @@ pub(crate) fn subagent_delete(inner: &DesktopRpcInner, params: Option<Value>) ->
         let before = raw.len();
         raw.retain(|p| !p.id.eq_ignore_ascii_case(&target_id));
         let removed = raw.len() != before;
-        loaded
-            .document
-            .set_subagent_profiles(&raw)
-            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
-        inner
+        let (merged, _) = inner
             .deps
             .settings_store
-            .save(&loaded.document)
-            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
-        let merged = loaded
-            .document
-            .subagent_profiles()
+            .try_update(|doc| {
+                doc.set_subagent_profiles(&raw)?;
+                doc.subagent_profiles()
+            })
             .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?;
         (removed, merged)
     };

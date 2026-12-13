@@ -97,15 +97,16 @@ pub(super) fn reset(
     let store = &inner.deps.settings_store;
     let internal =
         |e: crate::settings::SettingsError| RpcError::new(ErrorCode::InternalError, e.to_string());
-    let mut document = store.load().map_err(internal)?.document;
-    document
-        .set_typed(KEY_AGENT_INSTANCES, &records)
+    store
+        .try_update(|document| {
+            document.set_typed(KEY_AGENT_INSTANCES, &records)?;
+            if let Some(cmd) = command {
+                cmd.result.visible = restored.is_some();
+                cmd.include(document)?;
+            }
+            Ok(())
+        })
         .map_err(internal)?;
-    if let Some(cmd) = command {
-        cmd.result.visible = restored.is_some();
-        cmd.include(&mut document).map_err(internal)?;
-    }
-    store.save(&document).map_err(internal)?;
     if let Some(old) = previous.as_ref() {
         retire(inner, old, &records);
     }

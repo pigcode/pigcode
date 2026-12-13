@@ -1,8 +1,10 @@
 //! Atomic `settings.json` persistence and corruption recovery.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use chrono::Utc;
 use serde::de::DeserializeOwned;
@@ -321,25 +323,51 @@ pub enum SettingsError {
     CorruptBackupExhausted { path: PathBuf },
 }
 
+// The desktop bridge, transport and host construct independent handles.
+// A gate on each handle (or an atomic rename alone) still loses sibling keys.
+fn file_gate(path: &Path) -> Arc<Mutex<()>> {
+    static GATES: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
+        LazyLock::new(Mutex::default);
+    let key = path
+        .parent()
+        .and_then(|parent| parent.canonicalize().ok())
+        .zip(path.file_name())
+        .map(|(parent, name)| parent.join(name))
+        .unwrap_or_else(|| path.to_owned());
+    let mut gates = GATES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    gates.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = gates.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let gate = Arc::new(Mutex::new(()));
+    gates.insert(key, Arc::downgrade(&gate));
+    gate
+}
+
 /// Atomic file store for `<profileDir>/settings.json`.
 #[derive(Debug, Clone)]
 pub struct SettingsStore {
     path: PathBuf,
+    gate: Arc<Mutex<()>>,
 }
 
 impl SettingsStore {
     /// Targets `<profile_dir>/settings.json`.
     #[must_use]
     pub fn in_profile_dir(profile_dir: &Path) -> Self {
-        Self {
-            path: profile_dir.join(SETTINGS_FILE_NAME),
-        }
+        Self::from_path(profile_dir.join(SETTINGS_FILE_NAME))
     }
 
     /// Targets an explicit settings file path.
     #[must_use]
     pub fn from_path(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        let path = path.into();
+        Self {
+            gate: file_gate(&path),
+            path,
+        }
     }
 
     /// Returns the settings file path.
@@ -354,6 +382,14 @@ impl SettingsStore {
     /// - If corrupt JSON or a non-object root value, quarantines the broken file as
     ///   `settings.json.corrupt-<unix_ms>` and atomically rebuilds `settings.json` as `{}`.
     pub fn load(&self) -> Result<SettingsLoadOutcome, SettingsError> {
+        let _guard = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.load_locked()
+    }
+
+    fn load_locked(&self) -> Result<SettingsLoadOutcome, SettingsError> {
         let raw = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -398,6 +434,14 @@ impl SettingsStore {
     /// Atomically persists `document` using a same-directory temp file (`0o600` + `sync_all()`)
     /// followed by atomic `rename`.
     pub fn save(&self, document: &SettingsDocument) -> Result<(), SettingsError> {
+        let _guard = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.save_locked(document)
+    }
+
+    fn save_locked(&self, document: &SettingsDocument) -> Result<(), SettingsError> {
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -419,16 +463,29 @@ impl SettingsStore {
     where
         F: FnOnce(&mut SettingsDocument) -> R,
     {
-        let mut outcome = self.load()?;
-        let result = mutate(&mut outcome.document);
-        self.save(&outcome.document)?;
+        self.try_update(|doc| Ok(mutate(doc)))
+    }
+
+    /// Apply a fallible patch under the same per-profile gate used by every
+    /// writer. Failed patches leave the whole document untouched.
+    pub fn try_update<R>(
+        &self,
+        mutate: impl FnOnce(&mut SettingsDocument) -> Result<R, SettingsError>,
+    ) -> Result<(R, Option<PathBuf>), SettingsError> {
+        let _guard = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut outcome = self.load_locked()?;
+        let result = mutate(&mut outcome.document)?;
+        self.save_locked(&outcome.document)?;
         Ok((result, outcome.recovered_corrupt_path))
     }
 
     fn quarantine_and_rebuild(&self, reason: &str) -> Result<SettingsLoadOutcome, SettingsError> {
         let backup_path = self.allocate_corrupt_backup_link()?;
         let empty = SettingsDocument::new();
-        self.save(&empty)?;
+        self.save_locked(&empty)?;
         sync_parent_dir(&backup_path);
 
         warn!(

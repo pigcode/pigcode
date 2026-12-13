@@ -1138,9 +1138,9 @@ impl McpManager {
     }
 
     fn save_state(&self, state: &StoredMcpState) -> Result<(), McpError> {
-        let mut outcome = self.inner.settings_store.load()?;
-        outcome.document.set_typed(KEY_CAPABILITIES_MCP, state)?;
-        self.inner.settings_store.save(&outcome.document)?;
+        self.inner
+            .settings_store
+            .try_update(|doc| doc.set_typed(KEY_CAPABILITIES_MCP, state))?;
         Ok(())
     }
 

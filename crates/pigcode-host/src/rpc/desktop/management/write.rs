@@ -463,14 +463,17 @@ pub(super) fn save(
             .then_with(|| a.instance_id.cmp(&b.instance_id))
     });
 
-    let mut outcome = inner.deps.settings_store.load().map_err(internal)?;
-    let doc = &mut outcome.document;
-    doc.set_typed(KEY_AGENT_INSTANCES, &instances)
+    inner
+        .deps
+        .settings_store
+        .try_update(|doc| {
+            doc.set_typed(KEY_AGENT_INSTANCES, &instances)?;
+            if let Some(cmd) = create {
+                cmd.include(doc)?;
+            }
+            Ok(())
+        })
         .map_err(internal)?;
-    if let Some(cmd) = create {
-        cmd.include(doc).map_err(internal)?;
-    }
-    inner.deps.settings_store.save(doc).map_err(internal)?;
     staged.committed(existing_record.as_ref(), &record);
     if existing_record.as_ref().is_none_or(|r| {
         r.binary_path != record.binary_path

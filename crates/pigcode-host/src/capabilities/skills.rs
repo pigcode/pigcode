@@ -1495,9 +1495,9 @@ impl SkillsManager {
     }
 
     fn save_state(&self, state: &StoredSkillsState) -> Result<(), SkillError> {
-        let mut outcome = self.inner.settings_store.load()?;
-        outcome.document.set_typed(KEY_CAPABILITIES_SKILLS, state)?;
-        self.inner.settings_store.save(&outcome.document)?;
+        self.inner
+            .settings_store
+            .try_update(|doc| doc.set_typed(KEY_CAPABILITIES_SKILLS, state))?;
         Ok(())
     }
 }
