@@ -898,6 +898,7 @@ pub enum BridgeEvent {
         page: ThreadEventsResult,
     },
     ThreadCreated {
+        local_send_id: u64,
         host_id: HostId,
         result: ThreadCreateResult,
     },
@@ -967,6 +968,11 @@ pub enum BridgeEvent {
     AgentsUpdated {
         host_id: HostId,
         instances: Vec<AgentInstanceOption>,
+    },
+    AgentConfigureFailed {
+        host_id: HostId,
+        instance_id: Option<String>,
+        error: String,
     },
     AgentConfigured {
         host_id: HostId,
@@ -1552,6 +1558,10 @@ impl HostBridge {
         if self.cmd_tx.send(cmd).is_err() {
             debug!("HostBridge command dropped: runtime thread exited");
         }
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.cmd_tx.is_closed()
     }
 
     /// Drains all pending [`BridgeEvent`]s without blocking the Rune UI thread.
@@ -2232,6 +2242,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 Ok(created) => {
                     let tid = created.thread.id.clone();
                     ctx.emitter.send(BridgeEvent::ThreadCreated {
+                        local_send_id,
                         host_id: host_id.clone(),
                         result: created,
                     });
@@ -2775,7 +2786,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 &host_id,
                 desktop_only::AGENT_CONFIGURE,
                 Some(&AgentConfigureParams {
-                    instance_id,
+                    instance_id: instance_id.clone(),
                     agent_id,
                     display_name,
                     config,
@@ -2810,9 +2821,11 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                         select_after_save,
                     });
                 }
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("配置 Agent 失败: {err}"))),
+                Err(err) => ctx.emitter.send(BridgeEvent::AgentConfigureFailed {
+                    host_id,
+                    instance_id,
+                    error: format!("配置 Agent 失败：{err}"),
+                }),
             }
         }
         BridgeCommand::AgentDelete {

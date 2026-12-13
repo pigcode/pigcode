@@ -807,12 +807,7 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
     // centered New-Thread composer AND keeps the exact same NodeId when `ThreadCreated`,
     // `MessageUser`, and `RunStarted` arrive mid-flight.
     if let HomeView::PendingThread(pending_id) = state.home_view {
-        let pending_msgs: Vec<&crate::state::OptimisticUserMessage> = state
-            .pending_live_sends
-            .iter()
-            .filter(|o| o.thread_id.is_none() || o.id == pending_id)
-            .collect();
-        for (idx, opt) in pending_msgs.iter().enumerate() {
+        if let Some(opt) = state.pending_live_sends.iter().find(|o| o.id == pending_id) {
             let user_key = format!("u-local-{}", opt.id);
             let nav_idx = nav_items.len();
             let bubble_imgs = bubble_images_for_drafts(&opt.attachments, state);
@@ -834,7 +829,7 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
                 &[],
                 &opt.skill_refs,
                 &bubble_imgs,
-                if idx == 0 { 12.0 } else { 32.0 },
+                12.0,
                 format_menu_timestamp_ms(opt.created_at_ms),
                 None,
                 None,

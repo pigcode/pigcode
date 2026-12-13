@@ -1298,7 +1298,11 @@ impl DesktopState {
                 self.fetch_missing_turn_checkpoint_diffs(&thread_id);
                 self.ensure_thread_attachments_loaded(&thread_id);
             }
-            BridgeEvent::ThreadCreated { host_id, result } => {
+            BridgeEvent::ThreadCreated {
+                local_send_id,
+                host_id,
+                result,
+            } => {
                 let tid = result.thread.id.0.clone();
                 let tid_typed = result.thread.id.clone();
                 self.store.apply_event_for_host(
@@ -1307,13 +1311,19 @@ impl DesktopState {
                         thread: result.thread,
                     },
                 );
-                // Rebind any optimistic New-Thread send to the newly created thread ID.
-                for opt in &mut self.pending_live_sends {
-                    if opt.thread_id.is_none() {
-                        opt.thread_id = Some(tid.clone());
-                    }
+                // A second creation can start before the first reply arrives.
+                // Keep the old thread in the sidebar without stealing the new view.
+                if let Some(opt) = self
+                    .pending_live_sends
+                    .iter_mut()
+                    .find(|o| o.id == local_send_id && o.thread_id.is_none())
+                {
+                    opt.thread_id = Some(tid.clone());
                 }
                 self.sync_from_store();
+                if self.home_view != HomeView::PendingThread(local_send_id) {
+                    return;
+                }
                 self.home_view = HomeView::Thread(tid.clone());
                 self.active_thread_tab = "main".into();
                 self.sidebar_group_user_folded.clear();
@@ -1577,6 +1587,30 @@ impl DesktopState {
                 {
                     self.probe_agent_instance(&probe_id);
                 }
+            }
+            BridgeEvent::AgentConfigureFailed {
+                host_id,
+                instance_id,
+                error,
+            } => {
+                if self.settings_target_host_id() == host_id
+                    && instance_id.is_some()
+                    && self.settings.pending_auto_auth_instance_id == instance_id
+                {
+                    self.settings.pending_auto_auth_instance_id = None;
+                    let wizard = &mut self.settings.add_agent_wizard;
+                    if self.settings.agent_setup.legacy
+                        && wizard.open
+                        && wizard.awaiting_creation
+                        && wizard.created_instance_id == instance_id
+                    {
+                        wizard.awaiting_creation = false;
+                        wizard.created_instance_id = None;
+                        wizard.step = AddAgentWizardStep::AuthConfig;
+                        self.settings.new_instance_draft.error = Some(error.clone());
+                    }
+                }
+                self.show_toast(error);
             }
             BridgeEvent::AgentConfigured {
                 host_id,
@@ -2982,25 +3016,7 @@ impl DesktopState {
             | BridgeEvent::BotChannelRetried { .. }) => {
                 self.apply_bot_bridge_event(event);
             }
-            BridgeEvent::Toast(msg) => self.show_toast(msg),
-            BridgeEvent::Error(err) => {
-                self.settings.pending_auto_auth_instance_id = None;
-                if self.settings.agent_setup.legacy
-                    && self.settings.add_agent_wizard.open
-                    && self.settings.add_agent_wizard.awaiting_creation
-                {
-                    self.settings.add_agent_wizard.awaiting_creation = false;
-                    self.settings.add_agent_wizard.created_instance_id = None;
-                    self.settings.add_agent_wizard.step = AddAgentWizardStep::AuthConfig;
-                    self.settings.new_instance_draft.error = Some(err.clone());
-                }
-                if let HomeView::PendingThread(local_id) = self.home_view {
-                    self.pending_live_sends
-                        .retain(|o| o.id != local_id || o.thread_id.is_some());
-                    self.home_view = HomeView::NewThread;
-                }
-                self.show_toast(err);
-            }
+            BridgeEvent::Toast(msg) | BridgeEvent::Error(msg) => self.show_toast(msg),
         }
     }
 

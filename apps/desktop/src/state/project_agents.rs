@@ -63,8 +63,39 @@ impl DesktopState {
 
     /// Check before ComposerState::submit consumes text, pills and images.
     pub(crate) fn block_unavailable_draft(&mut self) -> bool {
-        if !self.live_mode || !matches!(self.home_view, HomeView::NewThread) {
+        if !self.live_mode {
             return false;
+        }
+        if self
+            .host_bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.is_closed())
+        {
+            self.show_toast("主机连接已关闭，草稿已保留");
+            return true;
+        }
+        match &self.home_view {
+            HomeView::PendingThread(_) => {
+                self.show_toast("正在创建会话，请稍后再发送");
+                return true;
+            }
+            HomeView::Thread(id) => {
+                if self
+                    .store
+                    .thread(&pigcode_protocol::ThreadId(id.clone()))
+                    .is_none()
+                {
+                    self.show_toast("当前会话尚未就绪，草稿已保留");
+                    return true;
+                }
+                if let Some(host) = self.active_thread_offline_host() {
+                    self.show_toast(format!("主机「{}」当前离线，重连后可继续发送", host.name));
+                    return true;
+                }
+                return false;
+            }
+            HomeView::Schedules => return true,
+            HomeView::NewThread => {}
         }
         if self.project_agents.needs_choice {
             self.show_toast("原实例已不可用，请重新选择 Agent");

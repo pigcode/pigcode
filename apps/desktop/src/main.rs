@@ -15293,7 +15293,7 @@ new file mode 100644
 
         // Legacy agent.configure still uses the pending_auto_auth marker.
         s.settings.agent_setup.legacy = true;
-        // 1. `创建并立即登录` sets pending_auto_auth_instance_id; `BridgeEvent::Error` clears it;
+        // 1. Only the matching configuration failure clears the automatic sign-in marker.
         //    a subsequent `仅创建实例` explicitly overwrites it to None.
         s.select_new_instance_provider(MultiInstanceProvider::Antigravity);
         s.settings
@@ -15309,7 +15309,22 @@ new file mode 100644
             s.settings.pending_auto_auth_instance_id.as_deref(),
             Some("agy-a")
         );
-        s.apply_bridge_event(BridgeEvent::Error("configure failed".into()));
+        for (host, instance) in [("another-host", "agy-a"), ("host_local", "another-id")] {
+            s.apply_bridge_event(BridgeEvent::AgentConfigureFailed {
+                host_id: HostId(host.into()),
+                instance_id: Some(instance.into()),
+                error: "other instance".into(),
+            });
+            assert_eq!(
+                s.settings.pending_auto_auth_instance_id.as_deref(),
+                Some("agy-a")
+            );
+        }
+        s.apply_bridge_event(BridgeEvent::AgentConfigureFailed {
+            host_id: HostId("host_local".into()),
+            instance_id: Some("agy-a".into()),
+            error: "configure failed".into(),
+        });
         assert_eq!(s.settings.pending_auto_auth_instance_id, None);
 
         // Even without an intervening Error, saving with `start_auth_immediately = false` clears it.
@@ -15802,7 +15817,13 @@ new file mode 100644
             Ok(BridgeCommand::AgentConfigure { .. })
         ));
 
-        s.apply_bridge_event(BridgeEvent::Error("disk full".into()));
+        s.apply_bridge_event(BridgeEvent::Error("other operation failed".into()));
+        assert!(s.settings.add_agent_wizard.awaiting_creation);
+        s.apply_bridge_event(BridgeEvent::AgentConfigureFailed {
+            host_id: s.settings_target_host_id(),
+            instance_id: Some("agy-office".into()),
+            error: "disk full".into(),
+        });
         assert!(s.settings.add_agent_wizard.open);
         assert_eq!(
             s.settings.add_agent_wizard.step,
