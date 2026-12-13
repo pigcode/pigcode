@@ -10,6 +10,7 @@ use std::thread::JoinHandle;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use connections::InternalMsg;
 use pigcode_client::{
     CapabilityRpcExt, ClientRpcFuture, HostChannel, HostRpcCaller, HostSlot, OfflineSnapshot,
     RemoteHostCredentials, RemotePairingUpdate, RemoteRpcSession,
@@ -49,7 +50,6 @@ use pigcode_protocol::methods::{
     UsageSummaryResult, WorktreeCreateParams, WorktreeCreateResult, WorktreeListParams,
     WorktreeListResult, desktop_only, shared,
 };
-use pigcode_protocol::noise::{StaticKeypair, StaticPrivateKey};
 use pigcode_protocol::pairing::{DesktopPairPayload, TransportChannel};
 use pigcode_protocol::relay::RelayApnsEnvironment;
 use pigcode_protocol::rpc::{RpcMessage, RpcRequest};
@@ -1576,8 +1576,8 @@ pub(crate) struct BridgeContext {
     pub(crate) local_rpc: Arc<RoleRpcDispatcher>,
     profile_dir: PathBuf,
     settings_store: SettingsStore,
-    client_private_key: Option<StaticPrivateKey>,
-    remote_creds: HashMap<HostId, RemoteHostCredentials>,
+    profiles: Result<remote_profiles::RemoteProfiles, String>,
+    reconnecting: HashMap<HostId, Uuid>,
     pub(crate) remote_sessions: HashMap<HostId, RemoteRpcSession>,
     oauth_poll_tasks: HashMap<String, tokio::task::JoinHandle<()>>,
     pub(crate) bot_update_tails: HashMap<(HostId, BotId), tokio::sync::oneshot::Receiver<()>>,
@@ -1590,17 +1590,6 @@ pub(crate) struct BridgeContext {
     cmd_tx: tokio_mpsc::UnboundedSender<InternalMsg>,
 }
 
-enum InternalMsg {
-    RemoteConnected {
-        creds: RemoteHostCredentials,
-        session: Box<RemoteRpcSession>,
-    },
-    RemoteDisconnected {
-        host_id: HostId,
-        reason: String,
-    },
-}
-
 async fn run_bridge_actor(
     options: HostStartOptions,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<BridgeCommand>,
@@ -1611,16 +1600,13 @@ async fn run_bridge_actor(
     let disable_ambient_cli_discovery = options.disable_ambient_cli_discovery;
     let settings_store = SettingsStore::in_profile_dir(&profile_dir);
 
-    // Load desktop UI preferences and offline remote-host cache immediately.
+    // Load desktop UI preferences immediately.
     if let Ok(outcome) = settings_store.load()
         && let Ok(Some(prefs)) = outcome
             .document
             .get_typed::<DesktopUiPrefs>(KEY_DESKTOP_UI_PREFS)
     {
         emitter.send(BridgeEvent::UiPrefsLoaded(prefs));
-    }
-    if let Some(snapshot) = read_offline_snapshot(&profile_dir) {
-        emitter.send(BridgeEvent::OfflineSnapshotLoaded(snapshot));
     }
 
     let mut host = match HostRuntime::start_with_options(options).await {
@@ -1696,15 +1682,17 @@ async fn run_bridge_actor(
         }
     });
 
-    let master_key = MasterKey::load_or_create(&profile_dir).ok();
-    let client_private_key = master_key
-        .as_ref()
-        .and_then(|mk| load_or_create_desktop_client_key(&settings_store, mk).ok());
-
-    let saved_remotes = load_saved_remote_hosts(&settings_store);
-    let mut remote_creds = HashMap::new();
-    for cred in &saved_remotes {
-        remote_creds.insert(cred.host_id.clone(), cred.clone());
+    let profiles = MasterKey::load_or_create(&profile_dir)
+        .map_err(|_| "无法读取主密钥，已暂停远程主机连接".to_string())
+        .and_then(|key| remote_profiles::RemoteProfiles::load(&settings_store, key));
+    match &profiles {
+        Ok(profiles) => {
+            if let Some(mut snapshot) = read_offline_snapshot(&profile_dir) {
+                profiles.filter_snapshot(&mut snapshot);
+                emitter.send(BridgeEvent::OfflineSnapshotLoaded(snapshot));
+            }
+        }
+        Err(error) => emitter.send(BridgeEvent::Toast(error.clone())),
     }
 
     let (internal_tx, mut internal_rx) = tokio_mpsc::unbounded_channel();
@@ -1713,8 +1701,8 @@ async fn run_bridge_actor(
         local_rpc: local_rpc.clone(),
         profile_dir: profile_dir.clone(),
         settings_store,
-        client_private_key,
-        remote_creds,
+        profiles,
+        reconnecting: HashMap::new(),
         remote_sessions: HashMap::new(),
         oauth_poll_tasks: HashMap::new(),
         bot_update_tails: HashMap::new(),
@@ -1765,16 +1753,10 @@ async fn run_bridge_actor(
         }
     }
 
-    // Attempt background reconnect to any saved remote hosts.
-    if let Some(priv_key) = ctx.client_private_key.clone() {
-        for cred in saved_remotes {
-            spawn_remote_reconnect(
-                priv_key.clone(),
-                cred,
-                ctx.allow_insecure_loopback,
-                internal_tx.clone(),
-                emitter.clone(),
-            );
+    if let Ok(profiles) = &ctx.profiles {
+        let ids = profiles.hosts.keys().cloned().collect::<Vec<_>>();
+        for id in ids {
+            ctx.reconnect(id);
         }
     }
 
@@ -1795,61 +1777,7 @@ async fn run_bridge_actor(
                 let Some(msg) = maybe_internal else {
                     continue;
                 };
-                match msg {
-                    InternalMsg::RemoteConnected { creds, session } => {
-                        let session = *session;
-                        let hid = creds.host_id.clone();
-                        ctx.remote_creds.insert(hid.clone(), creds.clone());
-                        save_remote_hosts(&ctx.settings_store, &ctx.remote_creds);
-                        if let Some(old) = ctx.remote_sessions.insert(hid.clone(), session.clone()) {
-                            old.close();
-                        }
-                        spawn_remote_event_pump(
-                            hid.clone(),
-                            session.clone(),
-                            ctx.emitter.clone(),
-                            ctx.cmd_tx.clone(),
-                        );
-                        match hydration::hydrate_host(RpcTarget::Remote(session.clone()), &hid).await {
-                            Ok(mut hydrated) => {
-                                if !creds.host_name.trim().is_empty() {
-                                    hydrated.slot.summary.name = creds.host_name.clone();
-                                }
-                                ctx.emitter.send(BridgeEvent::HostHydrated(Box::new(hydrated)));
-                                if !disable_ambient_cli_discovery {
-                                    let warm_session = session.clone();
-                                    let warm_host_id = hid.clone();
-                                    let warm_emitter = ctx.emitter.clone();
-                                    drop(tokio::spawn(async move {
-                                        let params = AgentUsageCheckParams {
-                                            instance_id: None,
-                                            force_refresh: false,
-                                        };
-                                        let result = warm_session
-                                            .agent_usage_check(&params)
-                                            .await
-                                            .map_err(|e| e.to_string());
-                                        warm_emitter.send(BridgeEvent::AgentUsageChecked {
-                                            host_id: warm_host_id,
-                                            instance_id: None,
-                                            result,
-                                        });
-                                    }));
-                                }
-                            }
-                            Err(err) => {
-                                ctx.emitter.send(BridgeEvent::Error(format!(
-                                    "远程主机 {} 数据拉取失败: {err}",
-                                    creds.host_name
-                                )));
-                            }
-                        }
-                    }
-                    InternalMsg::RemoteDisconnected { host_id, reason } => {
-                        let _ = ctx.remote_sessions.remove(&host_id);
-                        ctx.emitter.send(BridgeEvent::HostDisconnected { host_id, reason });
-                    }
-                }
+                ctx.apply_connection_event(msg, !disable_ambient_cli_discovery);
             }
         }
     }
@@ -4196,11 +4124,13 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     return;
                 }
             };
-            let Some(priv_key) = ctx.client_private_key.clone() else {
-                ctx.emitter.send(BridgeEvent::RemotePairingFailed(
-                    "本机客户端密钥未初始化".into(),
-                ));
-                return;
+            let priv_key = match &ctx.profiles {
+                Ok(profiles) => profiles.identity.clone(),
+                Err(err) => {
+                    ctx.emitter
+                        .send(BridgeEvent::RemotePairingFailed(err.clone()));
+                    return;
+                }
             };
             let device_name = sysinfo::System::host_name()
                 .ok()
@@ -4239,7 +4169,8 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                         if let Some(name) = custom_name {
                             creds.host_name = name;
                         }
-                        drop(internal_tx.send(InternalMsg::RemoteConnected {
+                        drop(internal_tx.send(InternalMsg::Connected {
+                            attempt: None,
                             creds,
                             session: Box::new(session),
                         }));
@@ -4250,31 +4181,8 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 }
             }));
         }
-        BridgeCommand::ReconnectRemoteHost { host_id } => {
-            let Some(creds) = ctx.remote_creds.get(&host_id).cloned() else {
-                ctx.emitter
-                    .send(BridgeEvent::Error("未找到该远程主机的已保存凭据".into()));
-                return;
-            };
-            let Some(priv_key) = ctx.client_private_key.clone() else {
-                return;
-            };
-            spawn_remote_reconnect(
-                priv_key,
-                creds,
-                ctx.allow_insecure_loopback,
-                ctx.cmd_tx.clone(),
-                ctx.emitter.clone(),
-            );
-        }
-        BridgeCommand::RemoveRemoteHost { host_id } => {
-            if let Some(session) = ctx.remote_sessions.remove(&host_id) {
-                session.close();
-            }
-            let _ = ctx.remote_creds.remove(&host_id);
-            save_remote_hosts(&ctx.settings_store, &ctx.remote_creds);
-            ctx.emitter.send(BridgeEvent::RemoteHostRemoved(host_id));
-        }
+        BridgeCommand::ReconnectRemoteHost { host_id } => ctx.reconnect(host_id),
+        BridgeCommand::RemoveRemoteHost { host_id } => ctx.remove_remote(host_id),
         BridgeCommand::SaveUiPrefs(prefs) => {
             if let Err(err) = ctx
                 .settings_store
@@ -4283,8 +4191,13 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 debug!(error = %err, "failed to persist desktop UI prefs");
             }
         }
-        BridgeCommand::SaveOfflineSnapshot(snap) => {
-            write_offline_snapshot(&ctx.profile_dir, &snap);
+        BridgeCommand::SaveOfflineSnapshot(mut snap) => {
+            if let Ok(profiles) = &ctx.profiles {
+                profiles.filter_snapshot(&mut snap);
+                if let Err(err) = write_offline_snapshot(&ctx.profile_dir, &snap) {
+                    warn!(%err, "failed to persist the offline desktop cache");
+                }
+            }
         }
         BridgeCommand::RefreshWorkspaceGit { root, request_id } => {
             spawn_workspace_git_refresh(ctx, root, request_id, None);
@@ -4734,122 +4647,25 @@ pub fn open_external_https_url(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn spawn_remote_reconnect(
-    priv_key: StaticPrivateKey,
-    creds: RemoteHostCredentials,
-    allow_insecure_loopback: bool,
-    internal_tx: tokio_mpsc::UnboundedSender<InternalMsg>,
-    emitter: UiEmitter,
-) {
-    drop(tokio::spawn(async move {
-        match RemoteRpcSession::connect_desktop(&priv_key, &creds, allow_insecure_loopback).await {
-            Ok(session) => {
-                drop(internal_tx.send(InternalMsg::RemoteConnected {
-                    creds,
-                    session: Box::new(session),
-                }));
-            }
-            Err(err) => {
-                emitter.send(BridgeEvent::HostDisconnected {
-                    host_id: creds.host_id,
-                    reason: format!("重连失败: {err}"),
-                });
-            }
-        }
-    }));
-}
-
-fn spawn_remote_event_pump(
-    host_id: HostId,
-    session: RemoteRpcSession,
-    emitter: UiEmitter,
-    internal_tx: tokio_mpsc::UnboundedSender<InternalMsg>,
-) {
-    let mut events_rx = session.subscribe_events();
-    let mut disconnected = session.disconnected_rx();
-    drop(tokio::spawn(async move {
-        loop {
-            if *disconnected.borrow() {
-                break;
-            }
-            tokio::select! {
-                biased;
-                _ = disconnected.changed() => {
-                    if *disconnected.borrow() {
-                        break;
-                    }
-                }
-                res = events_rx.recv() => {
-                    match res {
-                        Ok(event) => emitter.send(BridgeEvent::HostEvent {
-                            host_id: host_id.clone(),
-                            event,
-                        }),
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            }
-        }
-        drop(internal_tx.send(InternalMsg::RemoteDisconnected {
-            host_id,
-            reason: "连接已断开 · 只读缓存".into(),
-        }));
-    }));
-}
-
-fn load_or_create_desktop_client_key(
-    settings_store: &SettingsStore,
-    master_key: &MasterKey,
-) -> Result<StaticPrivateKey, String> {
-    if let Ok(outcome) = settings_store.load()
-        && let Ok(Some(sealed)) = outcome.document.get_typed::<String>(KEY_DESKTOP_CLIENT_KEY)
-        && let Ok(raw) = master_key.unseal_bytes(&sealed)
-        && raw.len() == 32
-    {
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(&raw);
-        return Ok(StaticPrivateKey::from_bytes(arr));
-    }
-
-    let kp = StaticKeypair::generate().map_err(|e| e.to_string())?;
-    let sealed = master_key
-        .seal_bytes(kp.private.as_bytes())
-        .map_err(|e| e.to_string())?;
-    drop(settings_store.update(|doc| doc.set_typed(KEY_DESKTOP_CLIENT_KEY, &sealed)));
-    Ok(kp.private)
-}
-
-fn load_saved_remote_hosts(settings_store: &SettingsStore) -> Vec<RemoteHostCredentials> {
-    settings_store
-        .load()
-        .ok()
-        .and_then(|o| {
-            o.document
-                .get_typed::<Vec<RemoteHostCredentials>>(KEY_DESKTOP_REMOTE_HOSTS)
-                .ok()
-                .flatten()
-        })
-        .unwrap_or_default()
-}
-
-fn save_remote_hosts(settings_store: &SettingsStore, map: &HashMap<HostId, RemoteHostCredentials>) {
-    let mut list: Vec<RemoteHostCredentials> = map.values().cloned().collect();
-    list.sort_by(|a, b| a.host_name.cmp(&b.host_name));
-    drop(settings_store.update(|doc| doc.set_typed(KEY_DESKTOP_REMOTE_HOSTS, &list)));
-}
-
 fn read_offline_snapshot(profile_dir: &Path) -> Option<OfflineSnapshot> {
     let path = profile_dir.join(OFFLINE_CACHE_FILE_NAME);
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
-fn write_offline_snapshot(profile_dir: &Path, snap: &OfflineSnapshot) {
-    let path = profile_dir.join(OFFLINE_CACHE_FILE_NAME);
-    if let Ok(bytes) = serde_json::to_vec(snap) {
-        drop(std::fs::write(path, bytes));
+fn write_offline_snapshot(profile_dir: &Path, snap: &OfflineSnapshot) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut staged = tempfile::NamedTempFile::new_in(profile_dir)?;
+    {
+        let mut writer = std::io::BufWriter::new(staged.as_file_mut());
+        serde_json::to_writer(&mut writer, snap)?;
+        writer.flush()?;
     }
+    staged.as_file().sync_all()?;
+    staged
+        .persist(profile_dir.join(OFFLINE_CACHE_FILE_NAME))
+        .map_err(|err| err.error)?;
+    Ok(())
 }
 
 /// Opens a native OS folder selection dialog without blocking the Rune UI thread.
@@ -5126,4 +4942,6 @@ fn switch_or_create_git_branch(dir: &Path, raw_branch: &str, create: bool) -> Re
 }
 
 mod agent_setup;
+mod connections;
 mod hydration;
+mod remote_profiles;

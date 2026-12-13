@@ -114,7 +114,7 @@ impl QueuedRequest {
 }
 
 /// Serializable credentials for reconnecting to a previously paired remote Pigcode Host.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteHostCredentials {
     pub host_id: HostId,
@@ -132,6 +132,15 @@ pub struct RemoteHostCredentials {
     /// forwarding) so reconnects and restarts keep working without weakening default guards.
     #[serde(default)]
     pub allow_insecure_loopback: bool,
+}
+
+impl std::fmt::Debug for RemoteHostCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteHostCredentials")
+            .field("host_id", &self.host_id)
+            .field("has_relay", &self.relay_url.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Progress update emitted during an interactive 5-stage Desktop pairing handshake.

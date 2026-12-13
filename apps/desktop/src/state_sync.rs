@@ -2712,6 +2712,9 @@ impl DesktopState {
                 self.store.remove_host(&host_id);
                 self.cleanup_removed_host_bots_state(&host_id);
                 self.sync_from_store();
+                self.send_bridge(BridgeCommand::SaveOfflineSnapshot(
+                    self.store.export_remote_snapshot(),
+                ));
                 self.show_toast("已移除远程主机");
             }
             BridgeEvent::WorkspaceGitFailed { request_id, error } => {

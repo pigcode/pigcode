@@ -1,0 +1,261 @@
+//! Serialize remote connection changes in the bridge actor, leaving network
+//! work off its command loop. A host ID can outlive many connection attempts.
+
+use tokio::sync::{broadcast, watch};
+
+use super::*;
+
+type Connection = watch::Receiver<bool>;
+
+pub(super) enum InternalMsg {
+    Connected {
+        attempt: Option<Uuid>,
+        creds: RemoteHostCredentials,
+        session: Box<RemoteRpcSession>,
+    },
+    Failed {
+        host_id: HostId,
+        attempt: Uuid,
+        reason: String,
+    },
+    Hydrated {
+        host_id: HostId,
+        connection: Connection,
+        result: Result<Box<HostHydrationPayload>, String>,
+        events: broadcast::Receiver<HostEvent>,
+    },
+    Disconnected {
+        host_id: HostId,
+        connection: Connection,
+    },
+}
+
+impl BridgeContext {
+    pub(super) fn reconnect(&mut self, host_id: HostId) {
+        let profiles = match &self.profiles {
+            Ok(profiles) => profiles,
+            Err(err) => {
+                self.emitter.send(BridgeEvent::Toast(err.clone()));
+                return;
+            }
+        };
+        let Some(creds) = profiles.hosts.get(&host_id).cloned() else {
+            self.emitter
+                .send(BridgeEvent::Toast("未找到远程主机的配对资料".into()));
+            return;
+        };
+        let attempt = Uuid::new_v4();
+        self.reconnecting.insert(host_id.clone(), attempt);
+        let identity = profiles.identity.clone();
+        let loopback = self.allow_insecure_loopback;
+        let tx = self.cmd_tx.clone();
+        drop(tokio::spawn(async move {
+            let msg = match RemoteRpcSession::connect_desktop(&identity, &creds, loopback).await {
+                Ok(session) => InternalMsg::Connected {
+                    attempt: Some(attempt),
+                    creds,
+                    session: Box::new(session),
+                },
+                Err(err) => InternalMsg::Failed {
+                    host_id,
+                    attempt,
+                    reason: format!("重连失败：{err}"),
+                },
+            };
+            drop(tx.send(msg));
+        }));
+    }
+
+    pub(super) fn remove_remote(&mut self, host_id: HostId) {
+        let result = match &mut self.profiles {
+            Ok(profiles) => profiles.remove(&self.settings_store, &host_id),
+            Err(err) => Err(err.clone()),
+        };
+        if let Err(err) = result {
+            self.emitter
+                .send(BridgeEvent::Toast(format!("未移除主机。{err}")));
+            return;
+        }
+        self.reconnecting.remove(&host_id);
+        if let Some(old) = self.remote_sessions.remove(&host_id) {
+            old.close();
+        }
+        self.emitter.send(BridgeEvent::RemoteHostRemoved(host_id));
+    }
+
+    pub(super) fn apply_connection_event(&mut self, msg: InternalMsg, warm_up: bool) {
+        match msg {
+            InternalMsg::Connected {
+                attempt,
+                creds,
+                session,
+            } => {
+                let host_id = creds.host_id.clone();
+                let session = *session;
+                if let Some(id) = attempt
+                    && self.reconnecting.get(&host_id) != Some(&id)
+                {
+                    session.close();
+                    return;
+                }
+                self.reconnecting.remove(&host_id);
+                let result = match &mut self.profiles {
+                    Ok(profiles) => profiles.save(&self.settings_store, creds),
+                    Err(err) => Err(err.clone()),
+                };
+                if let Err(err) = result {
+                    session.close();
+                    self.emitter
+                        .send(BridgeEvent::RemotePairingFailed(err.clone()));
+                    self.emitter.send(BridgeEvent::Toast(err));
+                    return;
+                }
+                if let Some(old) = self
+                    .remote_sessions
+                    .insert(host_id.clone(), session.clone())
+                {
+                    old.close();
+                }
+                // Buffer live notifications during the snapshot. Apply them
+                // afterwards so a late list page cannot undo a newer event.
+                let events = session.subscribe_events();
+                let connection = session.disconnected_rx();
+                let tx = self.cmd_tx.clone();
+                drop(tokio::spawn(async move {
+                    let result = hydration::hydrate_host(RpcTarget::Remote(session), &host_id)
+                        .await
+                        .map(Box::new);
+                    drop(tx.send(InternalMsg::Hydrated {
+                        host_id,
+                        connection,
+                        result,
+                        events,
+                    }));
+                }));
+            }
+            InternalMsg::Failed {
+                host_id,
+                attempt,
+                reason,
+            } => {
+                if self.reconnecting.get(&host_id) != Some(&attempt) {
+                    return;
+                }
+                self.reconnecting.remove(&host_id);
+                if self
+                    .remote_sessions
+                    .get(&host_id)
+                    .is_some_and(RemoteRpcSession::is_connected)
+                {
+                    self.emitter.send(BridgeEvent::Toast(reason));
+                } else {
+                    self.emitter
+                        .send(BridgeEvent::HostDisconnected { host_id, reason });
+                }
+            }
+            InternalMsg::Hydrated {
+                host_id,
+                connection,
+                result,
+                events,
+            } => {
+                let Some(session) = self
+                    .remote_sessions
+                    .get(&host_id)
+                    .filter(|s| connection.same_channel(&s.disconnected_rx()))
+                    .cloned()
+                else {
+                    return;
+                };
+                let mut snapshot = match result {
+                    Ok(value) if session.is_connected() => value,
+                    failed => {
+                        let reason = failed.err().unwrap_or_else(|| "连接已断开".to_owned());
+                        session.close();
+                        self.remote_sessions.remove(&host_id);
+                        self.emitter.send(BridgeEvent::HostDisconnected {
+                            host_id,
+                            reason: reason.clone(),
+                        });
+                        self.emitter.send(BridgeEvent::Toast(format!(
+                            "无法加载远程主机数据：{reason}"
+                        )));
+                        return;
+                    }
+                };
+                if let Ok(profiles) = &self.profiles
+                    && let Some(host) = profiles.hosts.get(&host_id)
+                    && !host.host_name.trim().is_empty()
+                {
+                    snapshot.slot.summary.name.clone_from(&host.host_name);
+                }
+                self.emitter.send(BridgeEvent::HostHydrated(snapshot));
+                self.forward_events(host_id.clone(), connection, events);
+                if warm_up {
+                    let emitter = self.emitter.clone();
+                    drop(tokio::spawn(async move {
+                        let result = session
+                            .agent_usage_check(&AgentUsageCheckParams {
+                                instance_id: None,
+                                force_refresh: false,
+                            })
+                            .await
+                            .map_err(|e| e.to_string());
+                        if session.is_connected() {
+                            emitter.send(BridgeEvent::AgentUsageChecked {
+                                host_id,
+                                instance_id: None,
+                                result,
+                            });
+                        }
+                    }));
+                }
+            }
+            InternalMsg::Disconnected {
+                host_id,
+                connection,
+            } => {
+                if self
+                    .remote_sessions
+                    .get(&host_id)
+                    .is_some_and(|s| connection.same_channel(&s.disconnected_rx()))
+                {
+                    self.remote_sessions.remove(&host_id);
+                    self.emitter.send(BridgeEvent::HostDisconnected {
+                        host_id,
+                        reason: "连接已断开 · 只读缓存".into(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn forward_events(
+        &self,
+        host_id: HostId,
+        mut connection: Connection,
+        mut events: broadcast::Receiver<HostEvent>,
+    ) {
+        let emitter = self.emitter.clone();
+        let tx = self.cmd_tx.clone();
+        drop(tokio::spawn(async move {
+            while !*connection.borrow() {
+                tokio::select! {
+                    biased;
+                    _ = connection.changed() => break,
+                    result = events.recv() => match result {
+                        Ok(event) => emitter.send(BridgeEvent::HostEvent {host_id: host_id.clone(), event}),
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            warn!(skipped = n, "desktop UI lagged remote host event stream");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+            drop(tx.send(InternalMsg::Disconnected {
+                host_id,
+                connection,
+            }));
+        }));
+    }
+}

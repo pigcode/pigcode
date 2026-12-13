@@ -262,8 +262,8 @@ pub(super) async fn hydrate_host(
 
     let mut worktrees = HashMap::new();
     let mut project_git_info = HashMap::new();
-    let mut lookups = stream::iter(projects.iter())
-        .map(|project| load_project(&target, project, is_local))
+    let mut lookups = stream::iter(0..projects.len())
+        .map(|idx| load_project(&target, &projects[idx], is_local))
         .buffer_unordered(4);
     while let Some((id, trees, git)) = lookups.next().await {
         if is_local || !trees.is_empty() {
