@@ -1661,8 +1661,9 @@ mod workspace_diff_tests {
             branch: Some("main".into()),
             branches: vec!["main".into()],
             diff,
+            checkout_notice: None,
         };
-        let old = start(&mut state);
+        let old = uuid::Uuid::new_v4();
         let current = start(&mut state);
         state.apply_bridge_event(respond(old, Err("late".into())));
         assert_eq!(state.workbench.workspace_git_request, Some(current));
@@ -1691,6 +1692,64 @@ mod workspace_diff_tests {
             error: "unavailable".into(),
         });
         assert_eq!(state.workbench.workspace_git_request, None);
+    }
+
+    #[test]
+    fn refreshing_during_checkout_keeps_its_success_or_failure_attached_to_the_correct_request() {
+        use crate::host_bridge::{BridgeCommand, BridgeEvent, HostBridge};
+        use crate::state::DesktopState;
+        let dir = tempfile::tempdir().unwrap();
+        let (bridge, mut rx) = HostBridge::mock_channel();
+        let mut state = DesktopState::new_live();
+        state.workbench.files.root = dir.path().to_owned();
+        state.attach_host_bridge(bridge);
+        state.refresh_draft_git();
+        state.refresh_draft_git();
+        let BridgeCommand::RefreshWorkspaceGit {
+            request_id: old, ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("missing initial read")
+        };
+        assert!(rx.try_recv().is_err());
+        state.switch_or_create_draft_branch("next", false);
+        let BridgeCommand::GitSwitchBranch {
+            request_id, root, ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("missing checkout")
+        };
+        state.refresh_draft_git();
+        assert!(rx.try_recv().is_err());
+        state.apply_bridge_event(BridgeEvent::WorkspaceGitFailed {
+            request_id: old,
+            error: "late".into(),
+        });
+        assert_ne!(state.toast_message.as_deref(), Some("late"));
+        state.apply_bridge_event(BridgeEvent::WorkspaceGitLoaded {
+            root,
+            request_id,
+            is_git_repo: true,
+            branch: Some("next".into()),
+            branches: vec!["next".into()],
+            diff: Ok(WorkspaceGitDiff::default()),
+            checkout_notice: Some("switched".into()),
+        });
+        assert_eq!(state.selected_branch, "next");
+        assert_eq!(state.toast_message.as_deref(), Some("switched"));
+        state.switch_or_create_draft_branch("missing", false);
+        let BridgeCommand::GitSwitchBranch { request_id, .. } = rx.try_recv().unwrap() else {
+            panic!("missing second checkout")
+        };
+        state.refresh_draft_git();
+        assert!(rx.try_recv().is_err());
+        state.apply_bridge_event(BridgeEvent::WorkspaceGitFailed {
+            request_id,
+            error: "failed".into(),
+        });
+        assert_eq!(state.toast_message.as_deref(), Some("failed"));
+        assert_eq!(state.selected_branch, "next");
+        assert!(state.workbench.workspace_git_request.is_none());
     }
 
     #[test]

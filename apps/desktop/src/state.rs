@@ -2250,6 +2250,7 @@ impl WorkbenchState {
 
     /// Clears showcase mock diffs, preview tabs, and checkpoints when attaching a live Host.
     pub fn clear_for_live_boot(&mut self) {
+        self.workspace_git_request = None;
         self.checkpoints.clear();
         self.confirming_checkpoint_id = None;
         self.tabs

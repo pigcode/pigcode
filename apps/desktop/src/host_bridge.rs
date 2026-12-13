@@ -1138,6 +1138,7 @@ pub enum BridgeEvent {
         branch: Option<String>,
         branches: Vec<String>,
         diff: Result<crate::workspace_fs::WorkspaceGitDiff, String>,
+        checkout_notice: Option<String>,
     },
     SendAccepted {
         local_id: u64,
@@ -1573,6 +1574,7 @@ pub(crate) struct BridgeContext {
     agent_list_gen: agent_setup::AgentRefreshGenerations,
     agent_defaults_tails: HashMap<HostId, tokio::sync::oneshot::Receiver<()>>,
     draft_requests: HashMap<(HostId, Option<ProjectId>), Arc<AtomicU64>>,
+    workspace_git_tails: HashMap<PathBuf, tokio::sync::oneshot::Receiver<()>>,
     allow_insecure_loopback: bool,
     pub(crate) emitter: UiEmitter,
     cmd_tx: tokio_mpsc::UnboundedSender<InternalMsg>,
@@ -1709,6 +1711,7 @@ async fn run_bridge_actor(
         agent_list_gen: agent_setup::AgentRefreshGenerations::default(),
         agent_defaults_tails: HashMap::new(),
         draft_requests: HashMap::new(),
+        workspace_git_tails: HashMap::new(),
         allow_insecure_loopback,
         emitter: emitter.clone(),
         cmd_tx: internal_tx.clone(),
@@ -4282,7 +4285,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             write_offline_snapshot(&ctx.profile_dir, &snap);
         }
         BridgeCommand::RefreshWorkspaceGit { root, request_id } => {
-            spawn_workspace_git_refresh(ctx.emitter.clone(), root, request_id, None);
+            spawn_workspace_git_refresh(ctx, root, request_id, None);
         }
         BridgeCommand::GitSwitchBranch {
             root,
@@ -4290,12 +4293,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             branch,
             create,
         } => {
-            spawn_workspace_git_refresh(
-                ctx.emitter.clone(),
-                root,
-                request_id,
-                Some((branch, create)),
-            );
+            spawn_workspace_git_refresh(ctx, root, request_id, Some((branch, create)));
         }
         BridgeCommand::RefreshHostStatus { host_id } => {
             if let Ok(status) =
@@ -5319,12 +5317,27 @@ pub fn detect_git_branch(dir: &Path) -> Option<String> {
 
 /// Refreshes draft and post-checkout views through the same off-UI path.
 fn spawn_workspace_git_refresh(
-    emitter: UiEmitter,
+    ctx: &mut BridgeContext,
     root: PathBuf,
     request_id: Uuid,
     checkout: Option<(String, bool)>,
 ) {
+    // Reserve the position before spawning: scheduling tasks alone does not
+    // guarantee that a subsequent read will observe the completed checkout.
+    let emitter = ctx.emitter.clone();
+    let (release, tail) = tokio::sync::oneshot::channel();
+    ctx.workspace_git_tails.retain(|_, pending| {
+        matches!(
+            pending.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        )
+    });
+    let previous = ctx.workspace_git_tails.insert(root.clone(), tail);
     drop(tokio::spawn(async move {
+        let _release = release;
+        if let Some(previous) = previous {
+            let _completion = previous.await;
+        }
         let dir = root.clone();
         let inspected = tokio::task::spawn_blocking(move || {
             if let Some((branch, create)) = &checkout {
@@ -5346,6 +5359,13 @@ fn spawn_workspace_git_refresh(
         } else {
             Ok(Default::default())
         };
+        let checkout_notice = checkout.map(|(label, create)| {
+            if create {
+                format!("已创建并切换到分支「{label}」")
+            } else {
+                format!("已切换到分支「{label}」")
+            }
+        });
         emitter.send(BridgeEvent::WorkspaceGitLoaded {
             root,
             request_id,
@@ -5353,14 +5373,8 @@ fn spawn_workspace_git_refresh(
             branch,
             branches,
             diff,
+            checkout_notice,
         });
-        if let Some((label, create)) = checkout {
-            emitter.send(BridgeEvent::Toast(if create {
-                format!("已创建并切换到分支「{label}」")
-            } else {
-                format!("已切换到分支「{label}」")
-            }));
-        }
     }));
 }
 

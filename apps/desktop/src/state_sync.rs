@@ -2718,6 +2718,7 @@ impl DesktopState {
                 branch,
                 branches,
                 diff,
+                checkout_notice,
             } => {
                 if self.workbench.workspace_git_request != Some(request_id)
                     || self.workbench.files.root != root
@@ -2725,6 +2726,9 @@ impl DesktopState {
                     return;
                 }
                 self.workbench.workspace_git_request = None;
+                if let Some(notice) = checkout_notice {
+                    self.show_toast(notice);
+                }
                 let root_str = root.to_string_lossy().into_owned();
                 let mut touched_project = false;
                 for proj in &self.projects {
@@ -3573,7 +3577,9 @@ impl DesktopState {
 
     /// Refreshes local Git branches and status for the currently active workspace root.
     pub fn refresh_draft_git(&mut self) {
-        if !self.live_mode {
+        // All in-flight reads and checkouts already return branch and diff.
+        // A menu refresh must not supersede a checkout or start another scan.
+        if !self.live_mode || self.workbench.workspace_git_request.is_some() {
             return;
         }
         let root = self.workbench.files.root.clone();
