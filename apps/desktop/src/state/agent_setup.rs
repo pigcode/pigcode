@@ -598,6 +598,36 @@ impl DesktopState {
     }
 }
 
+impl super::SecretKvRow {
+    pub fn agent_credential_name(&self) -> bool {
+        pigcode_protocol::credentials::is_agent_secret_env_key(&self.key_edit.text)
+    }
+
+    pub fn agent_secret(&self) -> bool {
+        self.is_secret || self.agent_credential_name()
+    }
+
+    pub fn validate_agent_env(rows: &[Self]) -> Result<(), String> {
+        let mut keys = std::collections::HashSet::new();
+        for row in rows {
+            let key = row.key_edit.text.trim();
+            if key.is_empty() {
+                if row.value_edit.text.is_empty() && !row.has_existing_secret {
+                    continue;
+                }
+                return Err("请填写环境变量名称".into());
+            }
+            if key.contains(['=', '\0', '\r', '\n']) || row.value_edit.text.contains('\0') {
+                return Err("环境变量的名称或值无效".into());
+            }
+            if !keys.insert(key) {
+                return Err(format!("环境变量「{key}」重复，请只保留一项"));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl super::AgentConfigItem {
     pub fn brand_key(&self) -> &str {
         crate::ui::icons::driver_key(&self.agent_id, self.driver_kind.as_deref())

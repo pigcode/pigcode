@@ -4552,3 +4552,164 @@ async fn antigravity_platform_accepts_a_sealed_api_key_or_project_and_enterprise
     );
     fixture.shutdown().await;
 }
+
+#[tokio::test]
+async fn typed_adapters_cannot_be_activated_via_the_legacy_upsert() {
+    let f = Rfc06Fixture::new(None).await;
+    f.scheduler.registry().register(Arc::new(
+        pigcode_host::agents::opencode::OpenCodeAdapter::default(),
+    ));
+    let err = call_err(
+        &f.dispatcher,
+        "agent.configure",
+        Some(json!({
+            "instanceId":"legacy-shortcut","agentId":"opencode","config":{"enabled":false}
+        })),
+    )
+    .await;
+    assert_eq!(err, ErrorCode::InvalidParams);
+    let list: AgentListResult = call_ok(&f.dispatcher, "agent.list", None).await;
+    assert_eq!(list.instances.len(), 2);
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn local_acp_requires_secrets_in_sealed_fields_and_keeps_ordinary_options_plain() {
+    let f = Rfc06Fixture::new(None).await;
+    for key in [
+        "gemini_api_key",
+        "my-App_Token",
+        "SERVICE_PASSWORD",
+        "GITHUB_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "SERVICE_PRIVATE_KEY",
+    ] {
+        let err = call_err(
+            &f.dispatcher,
+            "agent.create",
+            Some(json!({
+                "driverKind":"acpRegistry","instanceId":"manual","source":{"kind":"local"},
+                "commandId":format!("invalid-{key}"),
+                "config":{"binaryPath":"my-tool","env":{(key):"test-only-hidden"}}
+            })),
+        )
+        .await;
+        assert_eq!(err, ErrorCode::InvalidParams, "{key}");
+    }
+    let _:Value=call_ok(&f.dispatcher, "agent.create", Some(json!({
+        "driverKind":"acpRegistry","instanceId":"manual","source":{"kind":"local"},
+        "commandId":"valid-env","config":{"binaryPath":"my-tool","env":{"MAX_TOKENS":"4096","CLI_MODE":"test"},
+        "secretEnv":{"my-App_Token":"test-only-hidden"}}
+    }))).await;
+    let list: Value = call_ok(&f.dispatcher, "agent.list", None).await;
+    let row = list["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "manual")
+        .unwrap();
+    assert_eq!(
+        row["configSummary"]["env"],
+        json!({"MAX_TOKENS":"4096","CLI_MODE":"test"})
+    );
+    assert_eq!(
+        row["configSummary"]["secretEnvKeys"],
+        json!(["my-App_Token"])
+    );
+    assert!(!list.to_string().contains("test-only-hidden"));
+    assert!(
+        !fs::read_to_string(f.settings_store.path())
+            .unwrap()
+            .contains("test-only-hidden")
+    );
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn legacy_env_credentials_are_hidden_then_sealed_on_first_edit_without_erasure() {
+    let f = Rfc06Fixture::new(None).await;
+    f.settings_store
+        .update(|doc| {
+            doc.set_raw(
+                "agents.instances",
+                json!([
+                    {"instanceId":"imported","agentId":"claude","enabled":false,
+                     "env":{"ANTHROPIC_AUTH_TOKEN":"old-gateway-value","OTHER":"x"},
+                     "extra":{"env":{"SVC_TOKEN":"old-extra-secret"}}}
+                ]),
+            )
+        })
+        .unwrap();
+    let rpc = &f.dispatcher;
+    let list: Value = call_ok(rpc, "agent.list", None).await;
+    assert!(!list.to_string().contains("old-gateway-value"));
+    let edit = |config| {
+        call_ok::<Value>(
+            rpc,
+            "agent.configure",
+            Some(json!({
+                "agentId":"claude","instanceId":"imported","config":config
+            })),
+        )
+    };
+    let saved = edit(json!({"displayName":"保留旧凭据","env":{"OTHER":"y"}})).await;
+    let settings = fs::read_to_string(f.settings_store.path()).unwrap();
+    assert!(!settings.contains("old-gateway-value") && !settings.contains("old-extra-secret"));
+    let summary = &saved["instance"]["configSummary"];
+    assert_eq!(summary["env"], json!({"OTHER":"y"}));
+    assert_eq!(
+        summary["secretEnvKeys"],
+        json!(["ANTHROPIC_AUTH_TOKEN", "SVC_TOKEN"])
+    );
+    let cleared = edit(json!({"secretEnv":{"ANTHROPIC_AUTH_TOKEN":null}})).await;
+    assert_eq!(
+        cleared["instance"]["configSummary"]["secretEnvKeys"],
+        json!(["SVC_TOKEN"])
+    );
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn changing_one_copy_keeps_shared_legacy_slots_until_last_reference_is_gone() {
+    let f = Rfc06Fixture::new(None).await;
+    let _:Value=call_ok(&f.dispatcher,"agent.create",Some(json!({
+        "commandId":"new-gateway","instanceId":"gateway","driverKind":"claudeAgent","source":{"kind":"builtin"},
+        "config":{"apiKey":"dev-fixture","secretEnv":{"CUSTOM_CREDENTIAL":"dev-only"}}
+    }))).await;
+    let settings = f.settings_store.load().unwrap().document;
+    let a = settings.get_raw("agents.instances").unwrap()[0].clone();
+    let mut b = a.clone();
+    b["instanceId"] = json!("gateway2");
+    f.settings_store
+        .update(|doc| doc.set_raw("agents.instances", json!([a, b])))
+        .unwrap();
+    let env = f
+        .profile_path
+        .join("capabilities/.secrets")
+        .join(a["secretEnvSlotId"].as_str().unwrap());
+    let api = f
+        .profile_path
+        .join("agents/.secrets")
+        .join(a["secretSlotId"].as_str().unwrap());
+    assert!(env.is_file() && api.is_file());
+    let _: Value = call_ok(
+        &f.dispatcher,
+        "agent.configure",
+        Some(json!({
+            "agentId":"claude","instanceId":"gateway","config":{"apiKey":null,"secretEnv":null}
+        })),
+    )
+    .await;
+    assert!(
+        env.is_file() && api.is_file(),
+        "the second instance is still using both credentials"
+    );
+    let _: Value = call_ok(
+        &f.dispatcher,
+        "agent.delete",
+        Some(json!({"instanceId":"gateway2"})),
+    )
+    .await;
+    assert!(!env.exists() && !api.exists());
+    f.shutdown().await;
+}

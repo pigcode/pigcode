@@ -5562,7 +5562,7 @@ fn build_env_kv_row(
     remove_fn: fn(&mut DesktopState, u64),
 ) -> El {
     let row_id = kv.id;
-    let secret = kv.is_secret;
+    let secret = kv.agent_secret();
     let clear_flag = kv.clear_existing_secret;
     let val_placeholder = if secret && kv.has_existing_secret {
         if clear_flag {
@@ -5615,14 +5615,18 @@ fn build_env_kv_row(
             move |s| key_edit_fn(s, idx),
         ))
         .child(val_input)
-        .child(pill_secondary_btn(
-            format!("{prefix}-secret-{row_id}"),
-            "密钥",
-            None,
-            secret,
-            t,
-            move |s| toggle_secret_fn(s, row_id),
-        ));
+        .child(if kv.agent_credential_name() {
+            text("自动加密").font(t.ty_caption).color(t.text_secondary)
+        } else {
+            pill_secondary_btn(
+                format!("{prefix}-secret-{row_id}"),
+                "密钥",
+                None,
+                secret,
+                t,
+                move |s| toggle_secret_fn(s, row_id),
+            )
+        });
 
     if secret && kv.has_existing_secret {
         r = r.child(quiet_text_btn(

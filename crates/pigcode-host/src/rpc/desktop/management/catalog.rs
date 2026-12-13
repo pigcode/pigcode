@@ -139,18 +139,7 @@ pub(super) fn validate_config(
             if key.trim().is_empty() || key.contains(['=', '\0']) {
                 return Err(invalid("环境变量名称无效"));
             }
-            if matches!(
-                key.as_str(),
-                "GEMINI_API_KEY"
-                    | "GOOGLE_API_KEY"
-                    | "OPENAI_API_KEY"
-                    | "ANTHROPIC_API_KEY"
-                    | "ANTHROPIC_AUTH_TOKEN"
-                    | "OPENCODE_SERVER_PASSWORD"
-                    | "CURSOR_API_KEY"
-                    | "META_API_KEY"
-                    | "KIRO_API_KEY"
-            ) {
+            if pigcode_protocol::credentials::is_agent_secret_env_key(key) {
                 return Err(invalid(format!("{key} 必须使用密钥变量")));
             }
         }

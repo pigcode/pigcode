@@ -273,6 +273,10 @@ fn enterprise_setup_requires_project_and_local_acp_does_not_interpret_arguments(
     s.close_add_agent_wizard();
     open(&mut s, &mut rx);
     s.settings.custom_acp.command_edit.replace_text("mycli");
+    s.settings.custom_acp.env_rows = vec![
+        crate::state::SecretKvRow::new(7, "vendor_Api_Key", "  保留空格  ", false, false),
+        crate::state::SecretKvRow::new(8, "MAX_TOKENS", "4096", false, false),
+    ];
     s.settings.agent_setup.local_args = ["arg one", "", "'two'", "a\\b"]
         .into_iter()
         .map(rune::TextEdit::new)
@@ -283,6 +287,14 @@ fn enterprise_setup_requires_project_and_local_acp_does_not_interpret_arguments(
         panic!("expected local create")
     };
     assert_eq!(params.source.kind, "local");
+    assert_eq!(
+        params.config["env"],
+        serde_json::json!({"MAX_TOKENS":"4096"})
+    );
+    assert_eq!(
+        params.config["secretEnv"],
+        serde_json::json!({"vendor_Api_Key":"  保留空格  "})
+    );
     assert_eq!(
         params.config["launchArgs"],
         serde_json::json!(["arg one", "", "'two'", "a\\b"])
@@ -640,4 +652,18 @@ fn idle_reminder_respects_account_and_is_dismissible_without_starting_a_turn() {
     s.selected_instance_id = Some("claude".into());
     s.dismissed_claude_compaction = Some(reminder);
     assert!(s.idle_compaction_reminder(301002).is_none());
+}
+
+#[test]
+fn local_command_env_rows_must_be_unambiguous() {
+    use crate::state::SecretKvRow;
+    let mut state = DesktopState::default();
+    state.settings.custom_acp.command_edit.replace_text("mycli");
+    for key in ["", "MY_SETTING", "NO=NAME", "BAD\nKEY"] {
+        state.settings.custom_acp.env_rows = vec![
+            SecretKvRow::new(1, "MY_SETTING", "a", false, false),
+            SecretKvRow::new(2, key, "b", true, false),
+        ];
+        assert!(state.build_custom_acp_config_json().is_err(), "{key}");
+    }
 }

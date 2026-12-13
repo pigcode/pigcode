@@ -1342,6 +1342,22 @@ async fn cross_host_noise_ik_m3_mcp_skills_acp_registry_and_mobile_isolation_e2e
             .is_err()
     );
 
+    // The legacy single-step install also needs rollback. A conflict must
+    // preserve the complete existing tree, including files created at run time.
+    let marker = runtime.join("keep-existing");
+    fs::write(&marker, "prior runtime").unwrap();
+    let conflict = CapabilityRpcExt::acp_registry_install(
+        &remote,
+        &AcpRegistryInstallParams {
+            registry_id: "mock-registry-acp".to_owned(),
+            display_name: None,
+            instance_id: Some("custom-acp-e2e".into()),
+        },
+    )
+    .await;
+    assert!(conflict.is_err());
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "prior runtime");
+
     let installed_reg = CapabilityRpcExt::acp_registry_install(
         &remote,
         &AcpRegistryInstallParams {

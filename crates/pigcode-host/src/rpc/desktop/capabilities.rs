@@ -397,18 +397,19 @@ pub(crate) async fn acp_registry_install(
     let installed = inner
         .deps
         .acp_registry
-        .install(&parsed.registry_id)
+        .prepare(&parsed.registry_id)
         .await
         .map_err(map_acp_registry_error)?;
 
     let (stored, launch_cfg) = management::upsert_registry_installed_instance(
         inner,
-        &installed,
+        installed,
         parsed.instance_id,
         parsed.display_name,
     )
     .await?;
 
+    drop(_permit);
     let probe = probe_acp_launch(&launch_cfg, None, None).await;
     let instance =
         management::build_probed_stored_option(inner, adapter.as_ref(), &stored, &launch_cfg).await;

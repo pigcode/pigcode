@@ -128,6 +128,15 @@ pub(super) fn save(
             ));
         }
     } else {
+        if existing.is_none()
+            && catalog::adapter_requires_instance(&agent_id)
+            && !matches!(
+                agent_id.as_str(),
+                CLAUDE_ADAPTER_ID | CODEX_ADAPTER_ID | ACP_ADAPTER_ID
+            )
+        {
+            return Err(catalog::invalid("请通过添加 Agent 创建此类实例"));
+        }
         if ["driverKind", "sourceKind", "setupMode"]
             .iter()
             .any(|field| config_map.contains_key(*field))
@@ -222,14 +231,8 @@ pub(super) fn save(
             })
         });
 
-    let mut staged = StagedSecrets {
-        inner,
-        api: None,
-        env: None,
-    };
+    let mut staged = StagedSecrets::new(inner);
     let secret_slot_id = staged.api_key(existing_record.as_ref(), parsed_patch.api_key_update)?;
-    let (secret_env_slot_id, secret_env_keys) =
-        staged.secret_env(existing_record.as_ref(), parsed_patch.secret_env_update)?;
     // Start from existing `extra` map so untouched metadata (registryId, installedVersion,
     // presetId, authMethodId, liveOnly, etc.) is strictly preserved on partial patches.
     let mut merged_extra = existing_record
@@ -323,7 +326,7 @@ pub(super) fn save(
         merged_extra.remove("args");
     }
 
-    let env = match parsed_patch.env {
+    let mut env = match parsed_patch.env {
         FieldPatch::Keep => existing_record
             .as_ref()
             .map(|r| r.env.clone())
@@ -331,6 +334,13 @@ pub(super) fn save(
         FieldPatch::Clear => BTreeMap::new(),
         FieldPatch::Set(map) => map,
     };
+
+    let (secret_env_slot_id, secret_env_keys) = staged.environment(
+        existing_record.as_ref(),
+        parsed_patch.secret_env_update,
+        &mut env,
+        &mut merged_extra,
+    )?;
 
     // An empty path resets these drivers to their native CLI, never bare ACP.
     let binary_path =
@@ -474,7 +484,7 @@ pub(super) fn save(
             Ok(())
         })
         .map_err(internal)?;
-    staged.committed(existing_record.as_ref(), &record);
+    staged.committed(existing_record.as_ref(), &instances);
     if existing_record.as_ref().is_none_or(|r| {
         r.binary_path != record.binary_path
             || r.config_dir != record.config_dir
@@ -498,13 +508,47 @@ fn internal(error: impl std::fmt::Display) -> RpcError {
 
 // Write new secrets under fresh identifiers. Before the atomic settings rename
 // Drop rolls these back. After the rename Drop only retires superseded slots.
-struct StagedSecrets<'a> {
+pub(super) struct StagedSecrets<'a> {
     inner: &'a DesktopRpcInner,
     api: Option<String>,
     env: Option<String>,
 }
 
-impl StagedSecrets<'_> {
+impl<'a> StagedSecrets<'a> {
+    pub(super) fn new(inner: &'a DesktopRpcInner) -> Self {
+        Self {
+            inner,
+            api: None,
+            env: None,
+        }
+    }
+
+    pub(super) fn environment(
+        &mut self,
+        existing: Option<&StoredAgentInstanceConfig>,
+        update: SecretEnvUpdate,
+        env: &mut BTreeMap<String, String>,
+        merged_extra: &mut Map<String, Value>,
+    ) -> Result<(Option<String>, Vec<String>), RpcError> {
+        // Older desktops and registry manifests may still use plain env. Never
+        // overwrite a sealed value with an older, shadowed one when converting it.
+        let mut legacy = existing.map(legacy_env_secrets).unwrap_or_default();
+        if let Some(extra_env) = merged_extra.get_mut("env").and_then(Value::as_object_mut) {
+            extra_env.retain(|key, _| !legacy.contains_key(key));
+        }
+        env.retain(|key, value| {
+            if pigcode_protocol::credentials::is_agent_secret_env_key(key) {
+                legacy.insert(key.clone(), value.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let (id, keys) = self.secret_env(existing, update, legacy)?;
+        env.retain(|key, _| !keys.contains(key));
+        Ok((id, keys))
+    }
+
     fn api_key(
         &mut self,
         existing: Option<&StoredAgentInstanceConfig>,
@@ -530,10 +574,11 @@ impl StagedSecrets<'_> {
         &mut self,
         existing: Option<&StoredAgentInstanceConfig>,
         update: SecretEnvUpdate,
+        legacy: BTreeMap<String, String>,
     ) -> Result<(Option<String>, Vec<String>), RpcError> {
         let previous = existing.and_then(|r| r.secret_env_slot_id.as_deref());
         let patch = match update {
-            SecretEnvUpdate::Preserve => {
+            SecretEnvUpdate::Preserve if legacy.is_empty() => {
                 return Ok((
                     previous.map(str::to_owned),
                     existing
@@ -541,6 +586,7 @@ impl StagedSecrets<'_> {
                         .unwrap_or_default(),
                 ));
             }
+            SecretEnvUpdate::Preserve => BTreeMap::new(),
             SecretEnvUpdate::Clear => return Ok((None, Vec::new())),
             SecretEnvUpdate::Patch(patch) => patch,
         };
@@ -549,6 +595,9 @@ impl StagedSecrets<'_> {
             Some(id) => store.unseal_map(id).map_err(internal)?,
             None => BTreeMap::new(),
         };
+        for (key, value) in legacy {
+            merged.entry(key).or_insert(value);
+        }
         for (key, value) in patch {
             if let Some(value) = value {
                 merged.insert(key, value);
@@ -565,17 +614,25 @@ impl StagedSecrets<'_> {
         Ok((Some(id), merged.into_keys().collect()))
     }
 
-    fn committed(
+    pub(super) fn committed(
         &mut self,
         existing: Option<&StoredAgentInstanceConfig>,
-        new: &StoredAgentInstanceConfig,
+        instances: &[StoredAgentInstanceConfig],
     ) {
         self.api = existing
-            .filter(|r| r.secret_slot_id != new.secret_slot_id)
-            .and_then(|r| r.secret_slot_id.clone());
+            .and_then(|r| r.secret_slot_id.clone())
+            .filter(|id| {
+                !instances
+                    .iter()
+                    .any(|r| r.secret_slot_id.as_ref() == Some(id))
+            });
         self.env = existing
-            .filter(|r| r.secret_env_slot_id != new.secret_env_slot_id)
-            .and_then(|r| r.secret_env_slot_id.clone());
+            .and_then(|r| r.secret_env_slot_id.clone())
+            .filter(|id| {
+                !instances
+                    .iter()
+                    .any(|r| r.secret_env_slot_id.as_ref() == Some(id))
+            });
     }
 }
 

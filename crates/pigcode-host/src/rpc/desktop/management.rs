@@ -1385,12 +1385,12 @@ pub(crate) async fn agent_version_update(
         let installed = inner
             .deps
             .acp_registry
-            .install(registry_id)
+            .prepare(registry_id)
             .await
             .map_err(super::capabilities::map_acp_registry_error)?;
         let _upserted = upsert_registry_installed_instance(
             inner,
-            &installed,
+            installed,
             Some(instance_id.clone()),
             Some(target_opt.display_name.clone()),
         )
@@ -2796,180 +2796,184 @@ pub(crate) fn load_installed_registry_infos(
 /// installation, returning the saved record and its resolved [`AgentLaunchConfig`].
 pub(crate) async fn upsert_registry_installed_instance(
     inner: &DesktopRpcInner,
-    installed: &InstalledRegistryAgent,
+    mut prepared: crate::capabilities::acp_registry::PreparedRegistryAgent,
     requested_instance_id: Option<String>,
     requested_display_name: Option<String>,
 ) -> Result<(StoredAgentInstanceConfig, AgentLaunchConfig), RpcError> {
     let refs = references::References::load(inner).await?;
-    let stored = {
-        let _lock = inner
-            .agent_config_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut instances = load_stored_instances(inner)?;
+    let installed = &prepared.agent;
+    let _lock = inner
+        .agent_config_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut instances = load_stored_instances(inner)?;
 
-        let existing_by_registry = instances.iter().find(|item| {
-            extract_installed_registry_info(&item.instance_id, &item.extra)
-                .is_some_and(|info| info.registry_id == installed.registry_id)
-        });
+    let existing_by_registry = instances.iter().find(|item| {
+        extract_installed_registry_info(&item.instance_id, &item.extra)
+            .is_some_and(|info| info.registry_id == installed.registry_id)
+    });
 
-        let instance_id = if let Some(raw_id) = requested_instance_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if !is_valid_instance_id(raw_id) {
-                return Err(RpcError::new(
-                    ErrorCode::InvalidParams,
-                    "instanceId must be 1..=128 ASCII alphanumeric, '-', or '_' characters",
-                ));
-            }
-            raw_id.to_owned()
-        } else if let Some(existing) = existing_by_registry {
-            existing.instance_id.clone()
-        } else {
-            let slug: String = installed
-                .registry_id
-                .chars()
-                .map(|ch| {
-                    if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                        ch
-                    } else {
-                        '-'
-                    }
-                })
-                .collect();
-            let base = format!("acp-{slug}");
-            if instances.iter().any(|item| item.instance_id == base) {
-                format!("{base}-{}", &Uuid::new_v4().simple().to_string()[..6])
-            } else {
-                base
-            }
-        };
-
-        if DefaultAgentSlot::find(&instance_id).is_some() {
+    let instance_id = if let Some(raw_id) = requested_instance_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !is_valid_instance_id(raw_id) {
             return Err(RpcError::new(
                 ErrorCode::InvalidParams,
-                "内置默认实例使用主机 CLI，ACP 目录需要独立实例 ID",
+                "instanceId must be 1..=128 ASCII alphanumeric, '-', or '_' characters",
             ));
         }
-
-        let existing = instances
-            .iter()
-            .find(|item| item.instance_id == instance_id)
-            .cloned();
-
-        if let Some(previous) = existing.as_ref() {
-            catalog::require_known(previous)?;
+        raw_id.to_owned()
+    } else if let Some(existing) = existing_by_registry {
+        existing.instance_id.clone()
+    } else {
+        let slug: String = installed
+            .registry_id
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                    ch
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let base = format!("acp-{slug}");
+        if instances.iter().any(|item| item.instance_id == base) {
+            format!("{base}-{}", &Uuid::new_v4().simple().to_string()[..6])
         } else {
-            refs.with_settings(inner)?.guard_new_id(&instance_id)?;
-            if instances
-                .iter()
-                .any(|r| r.instance_id.eq_ignore_ascii_case(&instance_id))
-            {
-                return Err(RpcError::new(ErrorCode::Conflict, "实例 ID 大小写冲突"));
-            }
+            base
         }
-        if existing.as_ref().is_some_and(|record| {
-            extract_installed_registry_info(&record.instance_id, &record.extra)
-                .is_none_or(|info| info.registry_id != installed.registry_id)
-        }) {
-            return Err(RpcError::new(
-                ErrorCode::Conflict,
-                "目录安装不能覆盖其他实例",
-            ));
-        }
-
-        let display_name = requested_display_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| existing.as_ref().and_then(|e| e.display_name.clone()))
-            .or_else(|| Some(installed.name.clone()));
-
-        let mut extra_map = existing
-            .as_ref()
-            .and_then(|e| e.extra.as_object())
-            .cloned()
-            .unwrap_or_default();
-        for (k, v) in installed.to_extra_metadata() {
-            extra_map.insert(k, v);
-        }
-
-        let mut env = existing.as_ref().map(|e| e.env.clone()).unwrap_or_default();
-        for (k, v) in &installed.env {
-            env.insert(k.clone(), v.clone());
-        }
-
-        let record = StoredAgentInstanceConfig {
-            instance_id: instance_id.clone(),
-            agent_id: ACP_ADAPTER_ID.to_owned(),
-            display_name,
-            enabled: existing.as_ref().is_none_or(|e| e.enabled),
-            accent_color: existing.as_ref().and_then(|e| e.accent_color.clone()),
-            binary_path: Some(installed.command.clone()),
-            config_dir: existing.as_ref().and_then(|e| e.config_dir.clone()),
-            shadow_home: existing.as_ref().and_then(|e| e.shadow_home.clone()),
-            gcp_project: existing.as_ref().and_then(|e| e.gcp_project.clone()),
-            gcp_location: existing.as_ref().and_then(|e| e.gcp_location.clone()),
-            launch_args: installed.args.clone(),
-            env,
-            default_model_id: existing.as_ref().and_then(|e| e.default_model_id.clone()),
-            custom_models: existing
-                .as_ref()
-                .map(|e| e.custom_models.clone())
-                .unwrap_or_default(),
-            hidden_models: existing
-                .as_ref()
-                .map(|e| e.hidden_models.clone())
-                .unwrap_or_default(),
-            secret_slot_id: existing.as_ref().and_then(|e| e.secret_slot_id.clone()),
-            secret_env_slot_id: existing.as_ref().and_then(|e| e.secret_env_slot_id.clone()),
-            secret_env_keys: existing
-                .as_ref()
-                .map(|e| e.secret_env_keys.clone())
-                .unwrap_or_default(),
-            extra: Value::Object(extra_map),
-            extensions: existing
-                .as_ref()
-                .map(|r| r.extensions.clone())
-                .unwrap_or_default(),
-        };
-
-        if let Some(slot) = instances.iter_mut().find(|i| i.instance_id == instance_id) {
-            *slot = record.clone();
-        } else {
-            instances.push(record.clone());
-        }
-        instances.sort_by(|a, b| {
-            a.agent_id
-                .cmp(&b.agent_id)
-                .then_with(|| a.instance_id.cmp(&b.instance_id))
-        });
-
-        let (save_res, _) = inner
-            .deps
-            .settings_store
-            .update(|doc| doc.set_typed(KEY_AGENT_INSTANCES, &instances))
-            .map_err(|err| {
-                RpcError::new(
-                    ErrorCode::InternalError,
-                    format!("failed to persist installed ACP registry instance: {err}"),
-                )
-            })?;
-        save_res.map_err(|err| {
-            RpcError::new(
-                ErrorCode::InternalError,
-                format!("failed to serialize installed ACP registry instance: {err}"),
-            )
-        })?;
-
-        record
     };
 
-    let (launch_cfg, _) = build_launch_config_with_auth(inner, &stored)?;
-    Ok((stored, launch_cfg))
+    if DefaultAgentSlot::find(&instance_id).is_some() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "内置默认实例使用主机 CLI，ACP 目录需要独立实例 ID",
+        ));
+    }
+
+    let existing = instances
+        .iter()
+        .find(|item| item.instance_id == instance_id)
+        .cloned();
+
+    if let Some(previous) = existing.as_ref() {
+        catalog::require_known(previous)?;
+        lifecycle::ensure_idle(inner, &previous.instance_id)?;
+    } else {
+        refs.with_settings(inner)?.guard_new_id(&instance_id)?;
+        if instances
+            .iter()
+            .any(|r| r.instance_id.eq_ignore_ascii_case(&instance_id))
+        {
+            return Err(RpcError::new(ErrorCode::Conflict, "实例 ID 大小写冲突"));
+        }
+    }
+    if existing.as_ref().is_some_and(|record| {
+        extract_installed_registry_info(&record.instance_id, &record.extra)
+            .is_none_or(|info| info.registry_id != installed.registry_id)
+    }) {
+        return Err(RpcError::new(
+            ErrorCode::Conflict,
+            "目录安装不能覆盖其他实例",
+        ));
+    }
+
+    let display_name = requested_display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| existing.as_ref().and_then(|e| e.display_name.clone()))
+        .or_else(|| Some(installed.name.clone()));
+
+    let mut extra_map = existing
+        .as_ref()
+        .and_then(|e| e.extra.as_object())
+        .cloned()
+        .unwrap_or_default();
+    for (k, v) in installed.to_extra_metadata() {
+        extra_map.insert(k, v);
+    }
+
+    let mut env = existing.as_ref().map(|e| e.env.clone()).unwrap_or_default();
+    for (k, v) in &installed.env {
+        env.insert(k.clone(), v.clone());
+    }
+    let mut staged = write::StagedSecrets::new(inner);
+    let (secret_env_slot_id, secret_env_keys) = staged.environment(
+        existing.as_ref(),
+        SecretEnvUpdate::Preserve,
+        &mut env,
+        &mut extra_map,
+    )?;
+
+    let record = StoredAgentInstanceConfig {
+        instance_id: instance_id.clone(),
+        agent_id: ACP_ADAPTER_ID.to_owned(),
+        display_name,
+        enabled: existing.as_ref().is_none_or(|e| e.enabled),
+        accent_color: existing.as_ref().and_then(|e| e.accent_color.clone()),
+        binary_path: Some(installed.command.clone()),
+        config_dir: existing.as_ref().and_then(|e| e.config_dir.clone()),
+        shadow_home: existing.as_ref().and_then(|e| e.shadow_home.clone()),
+        gcp_project: existing.as_ref().and_then(|e| e.gcp_project.clone()),
+        gcp_location: existing.as_ref().and_then(|e| e.gcp_location.clone()),
+        launch_args: installed.args.clone(),
+        env,
+        default_model_id: existing.as_ref().and_then(|e| e.default_model_id.clone()),
+        custom_models: existing
+            .as_ref()
+            .map(|e| e.custom_models.clone())
+            .unwrap_or_default(),
+        hidden_models: existing
+            .as_ref()
+            .map(|e| e.hidden_models.clone())
+            .unwrap_or_default(),
+        secret_slot_id: existing.as_ref().and_then(|e| e.secret_slot_id.clone()),
+        secret_env_slot_id,
+        secret_env_keys,
+        extra: Value::Object(extra_map),
+        extensions: existing
+            .as_ref()
+            .map(|r| r.extensions.clone())
+            .unwrap_or_default(),
+    };
+
+    if let Some(slot) = instances.iter_mut().find(|i| i.instance_id == instance_id) {
+        *slot = record.clone();
+    } else {
+        instances.push(record.clone());
+    }
+    instances.sort_by(|a, b| {
+        a.agent_id
+            .cmp(&b.agent_id)
+            .then_with(|| a.instance_id.cmp(&b.instance_id))
+    });
+
+    // A legacy install and a version update must preserve the old directory
+    // on any validation or persistence error, just like the two-step wizard.
+    let launch_cfg = prepared
+        .publish(|_| -> Result<_, RpcError> {
+            let (launch_cfg, _) = build_launch_config_with_auth(inner, &record)?;
+            inner
+                .deps
+                .settings_store
+                .try_update(|doc| doc.set_typed(KEY_AGENT_INSTANCES, &instances))
+                .map_err(|err| {
+                    RpcError::new(
+                        ErrorCode::InternalError,
+                        format!("failed to persist installed ACP registry instance: {err}"),
+                    )
+                })?;
+            Ok(launch_cfg)
+        })
+        .map_err(super::capabilities::map_acp_registry_error)??;
+    staged.committed(existing.as_ref(), &instances);
+    lifecycle::invalidate_models(inner, &record.instance_id);
+    Ok((record, launch_cfg))
 }
 
 /// Lists configured instances and the default slots enabled on a new Host.
@@ -3280,6 +3284,28 @@ pub(crate) fn resolve_for_project(
     ))
 }
 
+/// Older clients could save credentials in either env map. Project only their
+/// names, then promote the old values to a sealed slot on the next successful edit.
+fn legacy_env_secrets(stored: &StoredAgentInstanceConfig) -> BTreeMap<String, String> {
+    let extra = stored
+        .extra
+        .get("env")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, value)| Some((name, value.as_str()?)));
+    extra
+        .chain(
+            stored
+                .env
+                .iter()
+                .map(|(name, value)| (name, value.as_str())),
+        )
+        .filter(|(name, _)| pigcode_protocol::credentials::is_agent_secret_env_key(name))
+        .map(|(name, value)| (name.clone(), value.to_owned()))
+        .collect()
+}
+
 /// Builds a Desktop-only sanitized [`AgentConfigSummary`] from a persisted
 /// [`StoredAgentInstanceConfig`], falling back `binary_path`→`extra["command"]` and
 /// `launch_args`→`extra["args"]` while NEVER returning plaintext secret values.
@@ -3333,12 +3359,11 @@ pub(crate) fn build_agent_config_summary(
             })
             .unwrap_or_default()
     };
-    // Defense-in-depth: never echo any key owned by the sealed `secretEnv` slot inside plain `env`.
-    for secret_key in &stored.secret_env_keys {
-        env.remove(secret_key);
-    }
-
     let mut secret_env_keys = stored.secret_env_keys.clone();
+    secret_env_keys.extend(legacy_env_secrets(stored).into_keys());
+    for key in &secret_env_keys {
+        env.remove(key);
+    }
     secret_env_keys.sort();
     secret_env_keys.dedup();
 
@@ -4140,12 +4165,18 @@ fn parse_agent_config_patch(map: &Map<String, Value>) -> Result<ParsedAgentConfi
         Some(Value::Object(entries)) => {
             let mut parsed_env = BTreeMap::new();
             for (k, v) in entries {
+                if k.trim().is_empty() || k.contains(['=', '\0', '\r', '\n']) {
+                    return Err(catalog::invalid("环境变量名称无效"));
+                }
                 let Some(val_str) = v.as_str() else {
                     return Err(RpcError::new(
                         ErrorCode::InvalidParams,
                         format!("config.env.{k} must be a string"),
                     ));
                 };
+                if val_str.contains('\0') {
+                    return Err(catalog::invalid("环境变量不能包含空字符"));
+                }
                 parsed_env.insert(k, val_str.to_owned());
             }
             FieldPatch::Set(parsed_env)
@@ -4237,7 +4268,7 @@ fn parse_agent_config_patch(map: &Map<String, Value>) -> Result<ParsedAgentConfi
                 let mut patch = BTreeMap::new();
                 for (k, v) in entries {
                     let key = k.trim();
-                    if key.is_empty() || key.contains('=') || key.contains('\0') {
+                    if key.is_empty() || key.contains(['=', '\0', '\r', '\n']) {
                         return Err(RpcError::new(
                             ErrorCode::InvalidParams,
                             format!("invalid config.secretEnv key `{k}`"),
@@ -4248,6 +4279,9 @@ fn parse_agent_config_patch(map: &Map<String, Value>) -> Result<ParsedAgentConfi
                             patch.insert(key.to_owned(), None);
                         }
                         Value::String(s) => {
+                            if s.contains('\0') {
+                                return Err(catalog::invalid("密钥变量不能包含空字符"));
+                            }
                             if s.is_empty() {
                                 patch.insert(key.to_owned(), None);
                             } else {

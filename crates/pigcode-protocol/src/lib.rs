@@ -3,6 +3,7 @@
 
 pub mod admin;
 pub mod bots;
+pub mod credentials;
 pub mod domain;
 pub mod framing;
 pub mod methods;

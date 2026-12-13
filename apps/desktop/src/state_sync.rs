@@ -10681,6 +10681,7 @@ impl DesktopState {
         if command.is_empty() {
             return Err("请填写 ACP 启动命令（如 npx 或可执行文件绝对路径）".into());
         }
+        SecretKvRow::validate_agent_env(&self.settings.custom_acp.env_rows)?;
         let args = split_cli_args(&self.settings.custom_acp.args_edit.text);
         let mut env = serde_json::Map::new();
         let mut secret_env = serde_json::Map::new();
@@ -10690,8 +10691,8 @@ impl DesktopState {
             if k.is_empty() {
                 continue;
             }
-            let v = row.value_edit.text.trim();
-            if row.is_secret {
+            let v = row.value_edit.text.as_str();
+            if row.agent_secret() {
                 if !v.is_empty() {
                     // Typing a new non-empty value always overrides a prior "clear" toggle.
                     secret_env.insert(k.to_owned(), serde_json::Value::String(v.to_owned()));
@@ -10832,8 +10833,8 @@ impl DesktopState {
                 if k.is_empty() {
                     continue;
                 }
-                let v = row.value_edit.text.trim();
-                if row.is_secret {
+                let v = row.value_edit.text.as_str();
+                if row.agent_secret() {
                     if (!v.is_empty() || (row.has_existing_secret && !row.clear_existing_secret))
                         && !secret_env_keys.iter().any(|existing| existing == k)
                     {
@@ -13121,8 +13122,8 @@ impl DesktopState {
             if k.is_empty() {
                 continue;
             }
-            let v = row.value_edit.text.trim();
-            if row.is_secret {
+            let v = row.value_edit.text.as_str();
+            if row.agent_secret() {
                 if !v.is_empty() || row.clear_existing_secret {
                     return true;
                 }
@@ -13301,6 +13302,11 @@ impl DesktopState {
         let is_codex =
             MultiInstanceProvider::from_agent(&agent) == Some(MultiInstanceProvider::Codex);
 
+        if let Err(message) = SecretKvRow::validate_agent_env(&self.settings.agent_detail.env_rows)
+        {
+            self.settings.agent_detail.error = Some(message);
+            return;
+        }
         let mut env_map = BTreeMap::new();
         let mut secret_env_patch = serde_json::Map::new();
         let mut kept_secret_keys = HashSet::new();
@@ -13309,8 +13315,8 @@ impl DesktopState {
             if k.is_empty() {
                 continue;
             }
-            let v = row.value_edit.text.trim();
-            if row.is_secret {
+            let v = row.value_edit.text.as_str();
+            if row.agent_secret() {
                 if !v.is_empty() {
                     secret_env_patch.insert(k.to_owned(), serde_json::Value::String(v.to_owned()));
                     kept_secret_keys.insert(k.to_owned());
@@ -14982,13 +14988,19 @@ impl DesktopState {
         let mut env_map = BTreeMap::new();
         let mut secret_env_map = serde_json::Map::new();
         let mut secret_keys = Vec::new();
+        if let Err(message) =
+            SecretKvRow::validate_agent_env(&self.settings.new_instance_draft.env_rows)
+        {
+            self.settings.new_instance_draft.error = Some(message);
+            return;
+        }
         for row in &self.settings.new_instance_draft.env_rows {
             let k = row.key_edit.text.trim();
             if k.is_empty() {
                 continue;
             }
-            let v = row.value_edit.text.trim();
-            if row.is_secret {
+            let v = row.value_edit.text.as_str();
+            if row.agent_secret() {
                 if !v.is_empty() {
                     secret_env_map.insert(k.to_owned(), serde_json::Value::String(v.to_owned()));
                     secret_keys.push(k.to_owned());

@@ -5093,45 +5093,7 @@ fn starts_with_redacted_auth_scheme(rest: &str) -> bool {
     }
 }
 
-pub(crate) fn is_sensitive_key_name(key: &str) -> bool {
-    let normalized: String = key
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|ch| ch.to_ascii_lowercase())
-        .collect();
-    if matches!(
-        normalized.as_str(),
-        "token"
-            | "accesstoken"
-            | "refreshtoken"
-            | "apikey"
-            | "password"
-            | "passwd"
-            | "secret"
-            | "clientsecret"
-            | "authorization"
-            | "cookie"
-            | "ticket"
-            | "privatekey"
-            | "credential"
-            | "credentials"
-    ) {
-        return true;
-    }
-
-    const SUFFIXES: &[&str] = &[
-        "token",
-        "apikey",
-        "password",
-        "passwd",
-        "secret",
-        "privatekey",
-        "authorization",
-        "cookie",
-        "credential",
-    ];
-    SUFFIXES.iter().any(|suffix| normalized.ends_with(suffix))
-}
+pub(crate) use pigcode_protocol::credentials::is_sensitive_key_name;
 
 fn redact_known_secret_prefixes(input: &str) -> String {
     const PREFIXES: &[&str] = &[
