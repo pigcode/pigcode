@@ -8,8 +8,8 @@ use super::{
     AgentLaunchConfig, AgentSlashCommand, BoxFuture, CreateSessionRequest, ExecutionPolicySnapshot,
     ProcessTreeRegistry, RunEventSink, SendTurnRequest, TurnOutcome, runtime,
 };
-pub(crate) use api::validate_url;
 use api::{Service, external, problem};
+pub(crate) use api::{check_version, validate_url};
 use hyper::Method;
 use pigcode_protocol::{AgentModelOption, ModelEffortOption, PermissionMode, RunId};
 use runtime::{Fingerprint, fingerprint};

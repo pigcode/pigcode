@@ -2738,6 +2738,17 @@ async fn consume_antigravity_login_stream<R: AsyncRead + Unpin>(
     tail
 }
 
+pub(crate) fn provider_for_driver(kind: &str) -> InstanceProviderKind {
+    match kind {
+        "claudeAgent" => InstanceProviderKind::Claude,
+        "codex" => InstanceProviderKind::Codex,
+        "antigravity" => InstanceProviderKind::Antigravity,
+        "opencode" => InstanceProviderKind::OpenCode,
+        "cursor" => InstanceProviderKind::GrokBuild,
+        _ => InstanceProviderKind::Other,
+    }
+}
+
 /// Infers the provider family for an Agent instance from its `agent_id`, `instance_id`, `presetId`,
 /// binary/command stem, or Registry ID.
 #[must_use]
@@ -2751,14 +2762,7 @@ pub fn detect_instance_provider(
     // Only legacy records infer an account family from the ID, binary, or preset.
     // A local command named "opencode" must never inherit an OpenCode login.
     if let Some(kind) = extra.get("driverKind").and_then(Value::as_str) {
-        return match kind {
-            "claudeAgent" => InstanceProviderKind::Claude,
-            "codex" => InstanceProviderKind::Codex,
-            "antigravity" => InstanceProviderKind::Antigravity,
-            "opencode" => InstanceProviderKind::OpenCode,
-            "cursor" => InstanceProviderKind::GrokBuild,
-            _ => InstanceProviderKind::Other,
-        };
+        return provider_for_driver(kind);
     }
     if agent_id == "claude" || matches!(instance_id, "claude" | "claude-default" | "claude-acp") {
         return InstanceProviderKind::Claude;

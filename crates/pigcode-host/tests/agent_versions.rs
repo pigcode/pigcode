@@ -1078,6 +1078,20 @@ exit 1
     assert!(oc_vi.can_update);
     assert!(!oc_vi.supports_version_pinning);
 
+    // Unpinned brew updates must re-read the real formula, even if the
+    // cached version was compatible an instant ago.
+    let brew = fixture.bin_dir.join("brew");
+    let original = fs::read_to_string(&brew).unwrap();
+    write_executable(&brew, &original.replace("2.5.0", "3.0.0"));
+    let (error, _) = call_err(
+        &fixture.dispatcher,
+        desktop_only::AGENT_VERSION_UPDATE,
+        Some(json!({"instanceId":"opencode-acp"})),
+    )
+    .await;
+    assert_eq!(error, ErrorCode::InvalidParams);
+    assert!(!brew_argv_log.exists());
+    write_executable(&brew, &original);
     let brew_upd: AgentVersionUpdateResult = call_ok(
         &fixture.dispatcher,
         desktop_only::AGENT_VERSION_UPDATE,
@@ -1332,5 +1346,87 @@ exit 0
     assert!(!noop_target_match.updated);
     assert_eq!(noop_target_match.message, "当前已是目标版本 v2.2.0");
 
+    fixture.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn opencode_update_stays_on_installed_major_and_never_updates_a_local_acp_command() {
+    let mut routes = HashMap::new();
+    // Keep the older stable line available even if it drops out of the
+    // twelve newest releases overall.
+    let mut versions = json!({"1.13.0":{},"1.14.26":{},"1.14.19":{}});
+    for minor in 1..=20 {
+        versions[format!("2.{minor}.0")] = json!({});
+    }
+    routes.insert(
+        "/npm/opencode-ai".to_string(),
+        (
+            200,
+            "application/json".into(),
+            json!({"dist-tags":{"latest":"2.20.0"},"versions":versions}).to_string(),
+        ),
+    );
+    let server = MockUpstreamServer::start(routes).await;
+    let config = AgentVersionEndpoints {
+        npm_registry_base: format!("{}/npm", server.base_url),
+        claude_latest_url: format!("{}/claude-releases/latest", server.base_url),
+        ..Default::default()
+    };
+    let fixture = VersionFixture::new(Vec::new(), None, config).await;
+    fixture.scheduler.registry().register(Arc::new(
+        pigcode_host::agents::opencode::OpenCodeAdapter::default(),
+    ));
+    let rpc = &fixture.dispatcher;
+    let program = fixture.bin_dir.join("opencode");
+    let updates = fixture.bin_dir.join("upgrade.log");
+    write_executable(
+        &program,
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = '--version' ]; then echo "opencode 1.14.19"; exit 0; fi
+if [ "$1" = 'upgrade' ]; then echo "$*" >> '{}'; exit 0; fi
+exit 2
+"#,
+            updates.display()
+        ),
+    );
+    for (id, driver, source) in [
+        ("test", "opencode", "builtin"),
+        ("another", "acpRegistry", "local"),
+    ] {
+        let _: Value = call_ok(
+            rpc,
+            "agent.create",
+            Some(json!({"commandId":format!("add-{id}"),"driverKind":driver,
+            "source":{"kind":source},"instanceId":id,"config":{"binaryPath":program}})),
+        )
+        .await;
+    }
+    let checked: AgentVersionCheckResult =
+        call_ok(rpc, desktop_only::AGENT_VERSION_CHECK, None).await;
+    let version = &checked.versions["test"];
+    assert_eq!(version.latest_version.as_deref(), Some("1.14.26"));
+    assert_eq!(version.available_versions, ["1.14.26", "1.14.19"]);
+    assert!(!checked.versions["another"].can_update);
+    for request in [
+        json!({"instanceId":"test","targetVersion":"2.1.0"}),
+        json!({"instanceId":"test","targetVersion":"1.14.18"}),
+        json!({"instanceId":"another"}),
+    ] {
+        let (err, _) = call_err(rpc, desktop_only::AGENT_VERSION_UPDATE, Some(request)).await;
+        assert_eq!(err, ErrorCode::InvalidParams);
+    }
+    assert!(!updates.exists());
+    let _: AgentVersionUpdateResult = call_ok(
+        rpc,
+        desktop_only::AGENT_VERSION_UPDATE,
+        Some(json!({"instanceId":"test"})),
+    )
+    .await;
+    assert_eq!(
+        fs::read_to_string(updates).unwrap().trim(),
+        "upgrade 1.14.26"
+    );
     fixture.shutdown().await;
 }

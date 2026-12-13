@@ -2013,6 +2013,8 @@ fn build_agent_version_section(
     layer: &mut Vec<El>,
 ) -> El {
     let vi = agent.version_info.as_ref();
+    let self_managed = agent.driver_kind.as_deref() == Some("cursor")
+        || (agent.literal_argv() && agent.origin != Some(AgentInstanceOrigin::Registry));
     let checking = state.settings.agent_version_checking
         || state
             .settings
@@ -2055,7 +2057,17 @@ fn build_agent_version_section(
         (None, None) => None,
     };
 
-    let version_desc = if !agent.installed {
+    let version_desc = if self_managed {
+        let description = if agent.driver_kind.as_deref() == Some("cursor") {
+            "请在主机上更新 Cursor SDK"
+        } else {
+            "请在主机上更新本地 ACP 程序"
+        };
+        cur_ver.as_ref().map_or_else(
+            || description.to_owned(),
+            |v| format!("{v} · {description}"),
+        )
+    } else if !agent.installed {
         "尚未检测到本机可执行文件，请先完成安装后检查版本".to_owned()
     } else {
         match status {
@@ -2105,7 +2117,7 @@ fn build_agent_version_section(
     };
 
     let iid_hdr_check = agent.id.clone();
-    let header_action = if agent.installed {
+    let header_action = if agent.installed && !self_managed {
         Some(quiet_text_btn(
             "agent-version-check-btn",
             if checking {
@@ -2121,7 +2133,9 @@ fn build_agent_version_section(
         None
     };
 
-    let row1_control = if !agent.installed {
+    let row1_control = if self_managed {
+        text("自行管理").font(t.ty_caption).color(t.text_muted)
+    } else if !agent.installed {
         text("未安装").font(t.ty_caption).color(t.text_muted)
     } else if updating {
         text("更新中…").font(t.ty_caption).color(t.text_muted)

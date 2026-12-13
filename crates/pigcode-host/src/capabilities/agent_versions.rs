@@ -317,6 +317,7 @@ pub fn validate_target_version(raw: &str) -> Result<String, AgentVersionError> {
 /// Input metadata used to classify how a single Agent instance's CLI binary was installed.
 #[derive(Debug, Clone)]
 pub struct AgentInstallDetectInput<'a> {
+    pub driver_kind: Option<&'a str>,
     pub instance_id: &'a str,
     pub agent_id: &'a str,
     pub preset_id: Option<&'a str>,
@@ -392,12 +393,17 @@ pub struct DetectedInstallMethod {
 /// and upstream lookup strategy cleanly across macOS, Linux, and Windows.
 #[must_use]
 pub fn detect_agent_install_method(input: &AgentInstallDetectInput<'_>) -> DetectedInstallMethod {
-    let provider = detect_instance_provider(
-        input.agent_id,
-        input.instance_id,
-        input.preset_id,
-        input.binary_path,
-        &Value::Null,
+    let provider = input.driver_kind.map_or_else(
+        || {
+            detect_instance_provider(
+                input.agent_id,
+                input.instance_id,
+                input.preset_id,
+                input.binary_path,
+                &Value::Null,
+            )
+        },
+        super::instance_auth::provider_for_driver,
     );
 
     let resolved_binary = input
@@ -455,6 +461,32 @@ pub fn detect_agent_install_method(input: &AgentInstallDetectInput<'_>) -> Detec
             upstream_source: UpstreamVersionSource::AcpRegistry {
                 registry_id: reg_id,
             },
+        };
+    }
+
+    // A user command is not a managed installation. For Grok Build the
+    // executable is Node itself, not the SDK. Never upgrade Node here.
+    if matches!(input.driver_kind, Some("acpRegistry" | "cursor")) {
+        let label = if input.driver_kind == Some("cursor") {
+            "本地 Cursor SDK"
+        } else {
+            "自管 ACP 命令"
+        };
+        return DetectedInstallMethod {
+            provider,
+            install_method: AgentInstallMethod::Manual,
+            install_method_label: label.into(),
+            package_name: None,
+            can_update: false,
+            supports_version_pinning: false,
+            update_command: None,
+            brew_formula_or_cask: None,
+            npm_prefix: None,
+            resolved_binary,
+            canonical_binary,
+            registry_id: None,
+            lock_key: format!("instance:{}", input.instance_id),
+            upstream_source: UpstreamVersionSource::None,
         };
     }
 
@@ -560,7 +592,9 @@ pub fn detect_agent_install_method(input: &AgentInstallDetectInput<'_>) -> Detec
                 upstream_source: UpstreamVersionSource::Homebrew {
                     is_cask: false,
                     formula_or_cask: formula,
-                    fallback_npm_package: package_name,
+                    // Only the formula tells us what an unpinned upgrade will install.
+                    fallback_npm_package: package_name
+                        .filter(|_| provider != InstanceProviderKind::OpenCode),
                 },
             };
         }
@@ -588,7 +622,9 @@ pub fn detect_agent_install_method(input: &AgentInstallDetectInput<'_>) -> Detec
             upstream_source: UpstreamVersionSource::Homebrew {
                 is_cask: true,
                 formula_or_cask: cask,
-                fallback_npm_package: package_name,
+                // Only the formula tells us what an unpinned upgrade will install.
+                fallback_npm_package: package_name
+                    .filter(|_| provider != InstanceProviderKind::OpenCode),
             },
         };
     }
@@ -1459,6 +1495,10 @@ impl AgentVersionManager {
         let resolved = resolve_windows_shim_command(&executable, &plan.args);
         let mut cmd = Command::new(&resolved.program);
         cmd.args(&resolved.args);
+        if plan.program == Path::new("brew") {
+            // Keep the metadata used by the preflight for this invocation.
+            cmd.env("HOMEBREW_NO_AUTO_UPDATE", "1");
+        }
         if let Some(ref path) = self.inner.effective_path
             && !path.is_empty()
         {
@@ -1770,7 +1810,14 @@ impl AgentVersionManager {
         {
             Ok(resp) if resp.status.is_success() => {
                 if let Ok(json) = serde_json::from_slice::<Value>(&resp.body) {
-                    let parsed = parse_npm_packument(&json);
+                    // Filter the release line before trimming the menu. A different
+                    // major may have published dozens of releases in the meantime.
+                    let major = match package_name {
+                        "opencode-ai" => Some(1),
+                        "@opencode/cli" => Some(2),
+                        _ => None,
+                    };
+                    let parsed = parse_npm_releases(&json, major);
                     if parsed.0.is_some() || !parsed.1.is_empty() {
                         return Ok(parsed);
                     }
@@ -1934,20 +1981,52 @@ impl AgentVersionManager {
     }
 }
 
+/// OpenCode 2 has a different package and migrates the service database.
+/// Ordinary in-app updates stay on the major the host is currently running.
+pub(crate) fn open_code_compatible(current: Option<&str>, candidate: &str) -> bool {
+    current
+        .and_then(parse_semver)
+        .zip(parse_semver(candidate))
+        .is_some_and(|(old, next)| {
+            old.major == next.major && crate::agents::opencode::check_version(candidate).is_ok()
+        })
+}
+
 fn assemble_version_info(
     detected: &DetectedInstallMethod,
     current_version: Option<String>,
     cached: Option<&CachedUpstreamVersion>,
 ) -> AgentVersionInfo {
-    let latest_version = cached.and_then(|c| c.latest_version.clone());
-    let status = compute_version_status(current_version.as_deref(), latest_version.as_deref());
-    let available_versions = if detected.supports_version_pinning {
+    let mut latest_version = cached.and_then(|c| c.latest_version.clone());
+    let mut available_versions = if detected.supports_version_pinning {
         cached
             .map(|c| c.available_versions.clone())
             .unwrap_or_default()
     } else {
         Vec::new()
     };
+    let mut message = cached.and_then(|c| c.message.clone());
+    let mut can_update = detected.can_update;
+    if detected.provider == InstanceProviderKind::OpenCode
+        && detected.install_method != AgentInstallMethod::AcpRegistry
+    {
+        let supported = |candidate: &String| {
+            open_code_compatible(current_version.as_deref(), candidate)
+                && parse_semver(candidate).is_some_and(|v| v.prerelease.is_empty())
+        };
+        available_versions.retain(supported);
+        if latest_version
+            .as_ref()
+            .is_some_and(|latest| !supported(latest))
+        {
+            latest_version = available_versions.first().cloned();
+            message = Some("仅提供同一主版本的稳定更新，跨版本迁移请在主机上完成。".into());
+        } else if latest_version.is_none() {
+            latest_version = available_versions.first().cloned();
+        }
+        can_update &= latest_version.is_some();
+    }
+    let status = compute_version_status(current_version.as_deref(), latest_version.as_deref());
     AgentVersionInfo {
         current_version,
         latest_version,
@@ -1955,18 +2034,22 @@ fn assemble_version_info(
         install_method: detected.install_method,
         install_method_label: Some(detected.install_method_label.clone()),
         package_name: detected.package_name.clone(),
-        can_update: detected.can_update,
+        can_update,
         supports_version_pinning: detected.supports_version_pinning,
         available_versions,
         update_command: detected.update_command.clone(),
         checked_at_ms: cached.map(|c| c.checked_at_ms),
-        message: cached.and_then(|c| c.message.clone()),
+        message,
     }
 }
 
 /// Extracts `(dist_tags.latest, top_12_stable_versions_desc)` from an npm packument JSON document.
 #[must_use]
 pub fn parse_npm_packument(json: &Value) -> (Option<String>, Vec<String>) {
+    parse_npm_releases(json, None)
+}
+
+fn parse_npm_releases(json: &Value, major: Option<u64>) -> (Option<String>, Vec<String>) {
     let latest = json
         .get("dist-tags")
         .and_then(|dt| dt.get("latest"))
@@ -1981,7 +2064,7 @@ pub fn parse_npm_packument(json: &Value) -> (Option<String>, Vec<String>) {
                 .keys()
                 .filter_map(|key| {
                     let parsed = parse_semver(key)?;
-                    if !parsed.prerelease.is_empty() {
+                    if !parsed.prerelease.is_empty() || major.is_some_and(|m| m != parsed.major) {
                         return None;
                     }
                     let clean = key.trim().trim_start_matches(['v', 'V']).to_owned();
@@ -2001,7 +2084,8 @@ pub fn parse_npm_packument(json: &Value) -> (Option<String>, Vec<String>) {
         .collect();
 
     if let Some(ref lat) = latest
-        && parse_semver(lat).is_some_and(|p| p.prerelease.is_empty())
+        && parse_semver(lat)
+            .is_some_and(|p| p.prerelease.is_empty() && major.is_none_or(|m| m == p.major))
         && !top.iter().any(|v| v == lat)
     {
         top.insert(0, lat.clone());
@@ -2141,6 +2225,7 @@ mod tests {
     #[test]
     fn bun_codex_updates_use_the_same_registry_as_the_version_check() {
         let detected = detect_agent_install_method(&AgentInstallDetectInput {
+            driver_kind: None,
             instance_id: "codex",
             agent_id: "codex",
             preset_id: None,
@@ -2171,6 +2256,7 @@ mod tests {
     fn detect_agent_install_method_covers_all_channels_and_package_names() {
         // 1. ACP Registry
         let reg = detect_agent_install_method(&AgentInstallDetectInput {
+            driver_kind: None,
             instance_id: "goose-reg",
             agent_id: "acp",
             preset_id: None,
@@ -2188,6 +2274,7 @@ mod tests {
 
         // 2. Bun Global (Claude)
         let bun = detect_agent_install_method(&AgentInstallDetectInput {
+            driver_kind: None,
             instance_id: "claude",
             agent_id: "claude",
             preset_id: None,
@@ -2210,6 +2297,7 @@ mod tests {
 
         // 3. npm Global (default prefix) — Codex ACP vs Codex CLI
         let npm_default = detect_agent_install_method(&AgentInstallDetectInput {
+            driver_kind: None,
             instance_id: "codex-acp",
             agent_id: "acp",
             preset_id: Some("codex-acp"),
@@ -2233,6 +2321,7 @@ mod tests {
 
         // 4. npm Global (custom prefix) — Codex non-acp binary stem
         let npm_custom = detect_agent_install_method(&AgentInstallDetectInput {
+            driver_kind: None,
             instance_id: "codex-cli",
             agent_id: "acp",
             preset_id: Some("codex-acp"),
@@ -2256,6 +2345,7 @@ mod tests {
 
         // 5. pnpm Global (OpenCode v1 -> `opencode-ai`, v2 -> `@opencode/cli`)
         let pnpm_v1 = detect_agent_install_method(&AgentInstallDetectInput {
+            driver_kind: None,
             instance_id: "opencode-acp",
             agent_id: "acp",
             preset_id: Some("opencode-acp"),
@@ -2269,6 +2359,7 @@ mod tests {
         assert!(pnpm_v1.can_update && pnpm_v1.supports_version_pinning);
 
         let pnpm_v2 = detect_agent_install_method(&AgentInstallDetectInput {
+            driver_kind: None,
             instance_id: "opencode-acp",
             agent_id: "acp",
             preset_id: Some("opencode-acp"),
@@ -2282,6 +2373,7 @@ mod tests {
 
         // 6. Yarn Global
         let yarn = detect_agent_install_method(&AgentInstallDetectInput {
+            driver_kind: None,
             instance_id: "claude",
             agent_id: "claude",
             preset_id: None,
@@ -2301,6 +2393,7 @@ mod tests {
 
         // 7. Homebrew Formula & Cask
         let brew_formula = detect_agent_install_method(&AgentInstallDetectInput {
+            driver_kind: None,
             instance_id: "opencode-acp",
             agent_id: "acp",
             preset_id: Some("opencode-acp"),
@@ -2323,6 +2416,7 @@ mod tests {
         );
 
         let brew_cask = detect_agent_install_method(&AgentInstallDetectInput {
+            driver_kind: None,
             instance_id: "claude",
             agent_id: "claude",
             preset_id: None,
@@ -2341,6 +2435,7 @@ mod tests {
 
         // 8. Native installers: Claude, Antigravity, OpenCode
         let claude_native = detect_agent_install_method(&AgentInstallDetectInput {
+            driver_kind: None,
             instance_id: "claude",
             agent_id: "claude",
             preset_id: None,
@@ -2354,6 +2449,7 @@ mod tests {
         assert!(claude_native.can_update && claude_native.supports_version_pinning);
 
         let agy_native = detect_agent_install_method(&AgentInstallDetectInput {
+            driver_kind: None,
             instance_id: "antigravity-acp",
             agent_id: "acp",
             preset_id: Some("antigravity-acp"),
@@ -2368,6 +2464,7 @@ mod tests {
         assert!(!agy_native.supports_version_pinning);
 
         let oc_native = detect_agent_install_method(&AgentInstallDetectInput {
+            driver_kind: None,
             instance_id: "opencode-acp",
             agent_id: "acp",
             preset_id: Some("opencode-acp"),
@@ -2382,6 +2479,7 @@ mod tests {
 
         // 9. mise (non-node -> Mise; node -> NpmGlobal)
         let mise = detect_agent_install_method(&AgentInstallDetectInput {
+            driver_kind: None,
             instance_id: "claude",
             agent_id: "claude",
             preset_id: None,
@@ -2396,6 +2494,7 @@ mod tests {
         assert!(!mise.can_update);
 
         let mise_node_npm = detect_agent_install_method(&AgentInstallDetectInput {
+            driver_kind: None,
             instance_id: "claude",
             agent_id: "claude",
             preset_id: None,
@@ -2411,6 +2510,7 @@ mod tests {
 
         // 10. Nix
         let nix = detect_agent_install_method(&AgentInstallDetectInput {
+            driver_kind: None,
             instance_id: "claude",
             agent_id: "claude",
             preset_id: None,
@@ -2424,6 +2524,7 @@ mod tests {
 
         // 11. Manual fallback (e.g. Claude placed manually in `/opt/custom/bin/claude`)
         let manual = detect_agent_install_method(&AgentInstallDetectInput {
+            driver_kind: None,
             instance_id: "claude",
             agent_id: "claude",
             preset_id: None,
@@ -2473,6 +2574,7 @@ mod tests {
             "/opt/homebrew/Caskroom/.hidden/1.0/tool",
         ] {
             let det = detect_agent_install_method(&AgentInstallDetectInput {
+                driver_kind: None,
                 instance_id: "custom-tool",
                 agent_id: "acp",
                 preset_id: None,
@@ -2498,6 +2600,7 @@ mod tests {
             "/usr/local/lib/node_modules/pkg;id/bin/tool",
         ] {
             let det = detect_agent_install_method(&AgentInstallDetectInput {
+                driver_kind: None,
                 instance_id: "custom-tool",
                 agent_id: "acp",
                 preset_id: None,

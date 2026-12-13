@@ -53,7 +53,7 @@ pub(super) fn external(config: &AgentLaunchConfig) -> Option<&str> {
         .filter(|v| !v.is_empty())
 }
 
-pub(super) fn check_version(version: &str) -> Result<bool, AgentError> {
+pub(crate) fn check_version(version: &str) -> Result<bool, AgentError> {
     let v = version
         .trim_start_matches('v')
         .split(['-', '+'])

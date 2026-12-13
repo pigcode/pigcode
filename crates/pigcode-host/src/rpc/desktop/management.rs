@@ -1162,6 +1162,7 @@ fn detect_input_from_option<'a>(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     AgentInstallDetectInput {
+        driver_kind: opt.driver_kind.as_deref(),
         instance_id: &opt.id,
         agent_id: &opt.agent_id,
         preset_id: opt.preset_id.as_deref(),
@@ -1304,6 +1305,58 @@ pub(crate) async fn agent_version_update(
         detect_agent_install_method(&input)
     };
 
+    // Serialize the preflight together with the update for shared runtimes.
+    let _runtime_lock = inner
+        .deps
+        .agent_versions
+        .acquire_update_lock(&detected.lock_key)
+        .await;
+    let mut runtime_target = validated_target.clone();
+    if detected.provider == InstanceProviderKind::OpenCode
+        && detected.install_method != AgentInstallMethod::AcpRegistry
+    {
+        if let Some(target) = runtime_target.as_deref() {
+            if !crate::capabilities::agent_versions::open_code_compatible(
+                previous_version.as_deref(),
+                target,
+            ) {
+                return Err(catalog::invalid(
+                    "该 OpenCode 版本不兼容，跨主版本迁移请在主机上完成",
+                ));
+            }
+        } else if detected.can_update {
+            let mut binary = None;
+            let input = detect_input_from_option(&target_opt, &mut binary);
+            let (mut entries, _) = inner
+                .deps
+                .agent_versions
+                .check_versions(
+                    &[input],
+                    &inner.deps.acp_registry,
+                    !detected.supports_version_pinning,
+                )
+                .await;
+            let candidate = entries
+                .remove(&instance_id)
+                .filter(|v| v.can_update)
+                .and_then(|v| v.latest_version)
+                .ok_or_else(|| {
+                    catalog::invalid("无法确定同一主版本的 OpenCode 更新，请先检查版本")
+                })?;
+            if previous_version
+                .as_deref()
+                .and_then(|v| compare_semver(v, &candidate))
+                .is_some_and(|o| o.is_gt())
+            {
+                return Err(catalog::invalid(
+                    "当前 OpenCode 已高于可用版本，不会自动降级",
+                ));
+            }
+            if detected.supports_version_pinning {
+                runtime_target = Some(candidate);
+            }
+        }
+    }
     let cli_plan = if detected.install_method == AgentInstallMethod::AcpRegistry {
         if validated_target.is_some() {
             return Err(RpcError::new(
@@ -1317,17 +1370,10 @@ pub(crate) async fn agent_version_update(
         None
     } else {
         Some(
-            AgentVersionManager::plan_cli_update_command(&detected, validated_target.as_deref())
+            AgentVersionManager::plan_cli_update_command(&detected, runtime_target.as_deref())
                 .map_err(map_agent_version_error)?,
         )
     };
-
-    // Serialize updates per underlying binary/package lock key so multi-instances never race.
-    let _runtime_lock = inner
-        .deps
-        .agent_versions
-        .acquire_update_lock(&detected.lock_key)
-        .await;
 
     if detected.install_method == AgentInstallMethod::AcpRegistry {
         let _install_guard = inner.prepared_agents.installing.lock().await;
