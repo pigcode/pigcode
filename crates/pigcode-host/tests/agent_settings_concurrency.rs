@@ -42,6 +42,33 @@ fn independently_opened_profile_stores_do_not_undo_an_agent_change() {
 }
 
 #[test]
+fn rejected_conditional_edit_preserves_the_exact_settings_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SettingsStore::in_profile_dir(dir.path());
+    let raw = br#"{"revision":2, "extension":true}"#;
+    std::fs::write(store.path(), raw).unwrap();
+    let applied = store
+        .update_if(
+            |doc| doc.get_raw("revision") == Some(&1.into()),
+            |_| panic!("stale update must not run"),
+        )
+        .unwrap();
+    assert!(!applied);
+    assert_eq!(std::fs::read(store.path()).unwrap(), raw);
+    assert!(
+        store
+            .update_if(
+                |doc| doc.get_raw("revision") == Some(&2.into()),
+                |doc| doc.set_raw("revision", 3.into()),
+            )
+            .unwrap()
+    );
+    let doc = store.load().unwrap().document;
+    assert_eq!(doc.get_raw("revision"), Some(&3.into()));
+    assert_eq!(doc.get_raw("extension"), Some(&true.into()));
+}
+
+#[test]
 fn a_failed_patch_cannot_publish_a_partial_configuration_or_command_marker() {
     let dir = tempfile::tempdir().unwrap();
     let store = SettingsStore::in_profile_dir(dir.path());

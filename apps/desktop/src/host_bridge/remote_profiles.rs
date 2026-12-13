@@ -18,6 +18,7 @@ const SEALED_TOKEN: &str = "sealedRelayToken";
 pub(super) struct RemoteProfiles {
     key: MasterKey,
     pub identity: StaticPrivateKey,
+    sealed_identity: String,
     pub hosts: HashMap<HostId, RemoteHostCredentials>,
     stored: Option<Value>,
 }
@@ -56,15 +57,16 @@ impl RemoteProfiles {
         let existing = doc
             .get_typed::<String>(KEY_DESKTOP_CLIENT_KEY)
             .map_err(|_| "桌面端身份密钥格式无效，已保留原配置")?;
-        let (identity, new_key) = if let Some(sealed) = &existing {
+        let creating_identity = existing.is_none();
+        let (identity, sealed_identity) = if let Some(sealed) = existing {
             let raw = key
-                .unseal_bytes(sealed)
+                .unseal_bytes(&sealed)
                 .map_err(|_| "无法解密桌面端身份，请检查此配置目录的主密钥")?;
             let bytes = raw
                 .as_slice()
                 .try_into()
                 .map_err(|_| "桌面端身份密钥长度无效")?;
-            (StaticPrivateKey::from_bytes(bytes), None)
+            (StaticPrivateKey::from_bytes(bytes), sealed)
         } else {
             if !hosts.is_empty() {
                 return Err("已配对主机缺少原桌面端身份，请恢复原配置".into());
@@ -73,7 +75,7 @@ impl RemoteProfiles {
             let sealed = key
                 .seal_bytes(kp.private.as_bytes())
                 .map_err(|_| "无法保护桌面端身份")?;
-            (kp.private, Some(sealed))
+            (kp.private, sealed)
         };
 
         let stored = if migrate {
@@ -81,23 +83,23 @@ impl RemoteProfiles {
         } else {
             previous.cloned()
         };
-        if migrate || new_key.is_some() {
-            let (applied, _) = store
-                .try_update(|current| {
-                    if current.get_raw(KEY_DESKTOP_REMOTE_HOSTS) != previous
-                        || current.get_raw(KEY_DESKTOP_CLIENT_KEY)
-                            != doc.get_raw(KEY_DESKTOP_CLIENT_KEY)
-                    {
-                        return Ok(false);
-                    }
-                    if let Some(sealed) = new_key {
-                        current.set_typed(KEY_DESKTOP_CLIENT_KEY, &sealed)?;
-                    }
-                    if let Some(entries) = &stored {
-                        current.set_raw(KEY_DESKTOP_REMOTE_HOSTS, entries.clone());
-                    }
-                    Ok(true)
-                })
+        if migrate || creating_identity {
+            let applied = store
+                .update_if(
+                    |current| {
+                        current.get_raw(KEY_DESKTOP_REMOTE_HOSTS) == previous
+                            && current.get_raw(KEY_DESKTOP_CLIENT_KEY)
+                                == doc.get_raw(KEY_DESKTOP_CLIENT_KEY)
+                    },
+                    |current| {
+                        if creating_identity {
+                            current.set_raw(KEY_DESKTOP_CLIENT_KEY, sealed_identity.clone().into());
+                        }
+                        if let Some(entries) = &stored {
+                            current.set_raw(KEY_DESKTOP_REMOTE_HOSTS, entries.clone());
+                        }
+                    },
+                )
                 .map_err(|_| "无法保存桌面端身份或迁移远程主机凭据")?;
             if !applied {
                 return Err("远程主机配置已变化，请重新加载".into());
@@ -106,6 +108,7 @@ impl RemoteProfiles {
         Ok(Self {
             key,
             identity,
+            sealed_identity,
             hosts,
             stored,
         })
@@ -146,21 +149,30 @@ impl RemoteProfiles {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        entries.retain(|entry| entry.get("hostId").and_then(Value::as_str) != Some(&id.0));
-        if let Some(record) = new {
+        let position = entries
+            .iter()
+            .position(|entry| entry.get("hostId").and_then(Value::as_str) == Some(&id.0));
+        if let Some(index) = position {
+            if let Some(record) = new {
+                replace_record(&mut entries[index], record)?;
+            } else {
+                entries.remove(index);
+            }
+        } else if let Some(record) = new {
             entries.push(record);
         }
         let next = Value::Array(entries);
         // Write before publishing in memory, and do not overwrite a list that
         // changed underneath us. The store merges unrelated settings under its lock.
-        let (applied, _) = store
-            .try_update(|doc| {
-                if doc.get_raw(KEY_DESKTOP_REMOTE_HOSTS) != self.stored.as_ref() {
-                    return Ok(false);
-                }
-                doc.set_raw(KEY_DESKTOP_REMOTE_HOSTS, next.clone());
-                Ok(true)
-            })
+        let applied = store
+            .update_if(
+                |doc| {
+                    doc.get_raw(KEY_DESKTOP_REMOTE_HOSTS) == self.stored.as_ref()
+                        && doc.get_raw(KEY_DESKTOP_CLIENT_KEY).and_then(Value::as_str)
+                            == Some(self.sealed_identity.as_str())
+                },
+                |doc| doc.set_raw(KEY_DESKTOP_REMOTE_HOSTS, next.clone()),
+            )
             .map_err(|_| "无法保存远程主机配置，请检查磁盘空间和目录权限")?;
         if !applied {
             return Err("远程主机配置已变化，请重新加载".into());
@@ -168,6 +180,23 @@ impl RemoteProfiles {
         self.stored = Some(next);
         Ok(())
     }
+}
+
+fn replace_record(current: &mut Value, next: Value) -> Result<(), String> {
+    // A new peer must not inherit extensions from an unrelated identity.
+    if current.get("hostPublicKey") != next.get("hostPublicKey") {
+        *current = next;
+        return Ok(());
+    }
+    let (Value::Object(fields), Value::Object(updated)) = (current, next) else {
+        return Err("远程主机记录格式无效".into());
+    };
+    // Optional fields are omitted on serialization when pairing becomes LAN-only.
+    for key in [SEALED_TOKEN, "relayToken", "relayUrl", "relayRevision"] {
+        fields.remove(key);
+    }
+    fields.extend(updated);
+    Ok(())
 }
 
 fn seal_token(record: &mut Value, key: &MasterKey, token: &str) -> Result<(), String> {
@@ -280,6 +309,78 @@ mod tests {
         let reopened = RemoteProfiles::load(&store, key).unwrap();
         assert_eq!(reopened.hosts, loaded.hosts);
         assert_eq!(std::fs::read_to_string(store.path()).unwrap(), raw);
+    }
+
+    #[test]
+    fn pairing_again_preserves_extensions_and_clears_obsolete_relay_fields_in_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SettingsStore::in_profile_dir(temp.path());
+        let key = MasterKey::from_bytes([9; 32]);
+        RemoteProfiles::load(&store, key.clone()).unwrap();
+        let mut first = credential("first");
+        let second = credential("second");
+        let extra = json!({"label": "工作站", "enabled": false});
+        let mut entries = json!([first, second]);
+        entries[0]["futureValue"] = extra.clone();
+        store
+            .update(|doc| doc.set_raw(KEY_DESKTOP_REMOTE_HOSTS, entries))
+            .unwrap();
+        let mut profiles = RemoteProfiles::load(&store, key.clone()).unwrap();
+
+        first.host_name = "新名称".into();
+        first.relay_token = Some("fixture-secret-rotated".into());
+        first.relay_revision = Some("r2".into());
+        profiles.save(&store, first.clone()).unwrap();
+        let mut profiles = RemoteProfiles::load(&store, key.clone()).unwrap();
+        assert_eq!(profiles.hosts[&first.host_id], first);
+        let raw = std::fs::read_to_string(store.path()).unwrap();
+        assert!(!raw.contains("fixture-secret"));
+        let doc: Value = serde_json::from_str(&raw).unwrap();
+        let prior = &doc[KEY_DESKTOP_REMOTE_HOSTS];
+        assert_eq!(prior[0]["hostId"], "first");
+        assert_eq!(prior[0]["futureValue"], extra);
+
+        first.relay_url = None;
+        first.relay_token = None;
+        first.relay_revision = None;
+        first.allow_insecure_loopback = false;
+        profiles.save(&store, first.clone()).unwrap();
+        let reopened = RemoteProfiles::load(&store, key).unwrap();
+        assert_eq!(reopened.hosts[&first.host_id], first);
+        let saved = reopened.stored.unwrap();
+        assert_eq!(saved[0]["futureValue"], extra);
+        assert_eq!(saved[1], prior[1]);
+        for name in [SEALED_TOKEN, "relayToken", "relayUrl", "relayRevision"] {
+            assert!(saved[0].get(name).is_none());
+        }
+
+        first.host_public_key = "different-peer".into();
+        profiles.save(&store, first).unwrap();
+        let saved = profiles.stored.unwrap();
+        assert!(saved[0].get("futureValue").is_none());
+        assert_eq!(saved[0]["hostPublicKey"], "different-peer");
+        assert_eq!(saved[1], prior[1]);
+    }
+
+    #[test]
+    fn changed_desktop_identity_invalidates_pending_host_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SettingsStore::in_profile_dir(temp.path());
+        let key = MasterKey::from_bytes([6; 32]);
+        let mut profiles = RemoteProfiles::load(&store, key.clone()).unwrap();
+        let first = credential("first");
+        profiles.save(&store, first.clone()).unwrap();
+        let other = StaticKeypair::generate().unwrap();
+        let replacement = key.seal_bytes(other.private.as_bytes()).unwrap();
+        store
+            .update(|doc| doc.set_raw(KEY_DESKTOP_CLIENT_KEY, json!(replacement)))
+            .unwrap();
+        let before = std::fs::read(store.path()).unwrap();
+        assert!(profiles.save(&store, credential("other")).is_err());
+        assert!(profiles.remove(&store, &first.host_id).is_err());
+        assert_eq!(profiles.hosts.len(), 1);
+        assert_eq!(profiles.hosts[&first.host_id], first);
+        assert_eq!(std::fs::read(store.path()).unwrap(), before);
     }
 
     #[test]

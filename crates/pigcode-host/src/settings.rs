@@ -466,6 +466,26 @@ impl SettingsStore {
         self.try_update(|doc| Ok(mutate(doc)))
     }
 
+    /// Compare and patch under the same per-profile gate. A rejected patch
+    /// does not run the mutation or replace a valid settings file.
+    pub fn update_if(
+        &self,
+        matches: impl FnOnce(&SettingsDocument) -> bool,
+        mutate: impl FnOnce(&mut SettingsDocument),
+    ) -> Result<bool, SettingsError> {
+        let _guard = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut outcome = self.load_locked()?;
+        if !matches(&outcome.document) {
+            return Ok(false);
+        }
+        mutate(&mut outcome.document);
+        self.save_locked(&outcome.document)?;
+        Ok(true)
+    }
+
     /// Apply a fallible patch under the same per-profile gate used by every
     /// writer. Failed patches leave the whole document untouched.
     pub fn try_update<R>(
