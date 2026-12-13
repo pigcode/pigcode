@@ -733,18 +733,44 @@ class PigcodeInlineChoiceBar<T> extends StatelessWidget {
         borderRadius: BorderRadius.circular(10),
         border: Border.all(color: c.hairline, width: 0.5),
       ),
-      child: Row(
-        children: <Widget>[
-          for (final opt in options)
-            Expanded(
-              child: _InlineChoiceItem(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final scaler = MediaQuery.textScalerOf(context);
+          final direction = Directionality.of(context);
+          final itemWidth = constraints.maxWidth / options.length;
+          final stack = options.any((opt) {
+            final labelWidth = TextPainter.computeWidth(
+              text: TextSpan(
+                text: opt.label,
+                style: DefaultTextStyle.of(
+                  context,
+                ).style.merge(_InlineChoiceItem.textStyle),
+              ),
+              textDirection: direction,
+              textScaler: scaler,
+              maxLines: 1,
+            );
+            return labelWidth + 22 + (opt.icon == null ? 0 : 20) > itemWidth;
+          });
+          final children = [
+            for (final opt in options)
+              _InlineChoiceItem(
                 label: opt.label,
                 icon: opt.icon,
                 selected: opt.value == selected,
                 onTap: () => onChanged(opt.value),
               ),
-            ),
-        ],
+          ];
+          if (stack) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: children,
+            );
+          }
+          return Row(
+            children: [for (final item in children) Expanded(child: item)],
+          );
+        },
       ),
     );
   }
@@ -758,6 +784,7 @@ class _InlineChoiceItem extends StatelessWidget {
     required this.onTap,
   });
 
+  static const textStyle = TextStyle(fontSize: 13, fontWeight: FontWeight.w500);
   final String label;
   final IconData? icon;
   final bool selected;
@@ -766,43 +793,44 @@ class _InlineChoiceItem extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = PigcodeColors.of(context);
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: onTap,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 140),
-        curve: Curves.easeOut,
-        height: 32,
-        padding: const EdgeInsets.symmetric(horizontal: 10),
-        decoration: BoxDecoration(
-          color: selected ? c.elevated : Colors.transparent,
-          borderRadius: BorderRadius.circular(7.5),
-          border: selected ? Border.all(color: c.hairline, width: 0.5) : null,
-        ),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: <Widget>[
-            if (icon != null) ...<Widget>[
-              Icon(
-                icon,
-                size: 15,
-                color: selected ? c.textPrimary : c.textMuted,
-              ),
-              const SizedBox(width: 5),
-            ],
-            Flexible(
-              child: Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: selected ? FontWeight.w500 : FontWeight.w400,
+    return Semantics(
+      button: true,
+      selected: selected,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 140),
+          curve: Curves.easeOut,
+          constraints: const BoxConstraints(minHeight: 40),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          decoration: BoxDecoration(
+            color: selected ? c.elevated : Colors.transparent,
+            borderRadius: BorderRadius.circular(7.5),
+            border: selected ? Border.all(color: c.hairline, width: 0.5) : null,
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: <Widget>[
+              if (icon != null) ...<Widget>[
+                Icon(
+                  icon,
+                  size: 15,
                   color: selected ? c.textPrimary : c.textMuted,
                 ),
+                const SizedBox(width: 5),
+              ],
+              Flexible(
+                child: Text(
+                  label,
+                  textAlign: TextAlign.center,
+                  style: textStyle.copyWith(
+                    color: selected ? c.textPrimary : c.textMuted,
+                  ),
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

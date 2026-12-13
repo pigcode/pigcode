@@ -166,6 +166,7 @@ void main() {
           find.byKey(const ValueKey<String>('pairing-json-input')),
           payloadJson,
         );
+        await tester.pump(); // Enable the submit button after the edit.
         await tester.tap(
           find.byKey(const ValueKey<String>('pairing-submit-json-button')),
         );
@@ -272,6 +273,18 @@ void main() {
         await tester.tap(
           find.byKey(const ValueKey<String>('pairing-enable-camera-button')),
         );
+        await tester.pumpAndSettle();
+        expect(find.text('模拟相机扫码预览'), findsOneWidget);
+
+        // A single-shot scanner must be rearmed after an unrelated QR code.
+        capturedOnDetected!('not-a-pairing-code');
+        await tester.pumpAndSettle();
+        expect(find.text('模拟相机扫码预览'), findsNothing);
+        final retry = find.byKey(
+          const ValueKey<String>('pairing-enable-camera-button'),
+        );
+        await tester.ensureVisible(retry);
+        await tester.tap(retry);
         await tester.pumpAndSettle();
         expect(find.text('模拟相机扫码预览'), findsOneWidget);
 

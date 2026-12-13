@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
 import '../app/theme.dart';
@@ -33,7 +34,6 @@ class _MobileQrScannerView extends StatefulWidget {
 class _MobileQrScannerViewState extends State<_MobileQrScannerView> {
   late final MobileScannerController _controller;
   bool _handled = false;
-  bool _torchOn = false;
 
   @override
   void initState() {
@@ -51,7 +51,7 @@ class _MobileQrScannerViewState extends State<_MobileQrScannerView> {
   }
 
   void _handleCapture(BarcodeCapture capture) {
-    if (_handled) {
+    if (_handled || !mounted) {
       return;
     }
     for (final barcode in capture.barcodes) {
@@ -64,94 +64,117 @@ class _MobileQrScannerViewState extends State<_MobileQrScannerView> {
     }
   }
 
+  Future<void> _toggleTorch() async {
+    try {
+      await _controller.toggleTorch();
+    } on MobileScannerException {
+      _showTorchError();
+    } on PlatformException {
+      _showTorchError();
+    }
+  }
+
+  void _showTorchError() {
+    if (mounted) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('暂时无法切换闪光灯。')));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = PigcodeColors.of(context);
-    return Stack(
-      fit: StackFit.expand,
-      children: <Widget>[
-        MobileScanner(
-          controller: _controller,
-          onDetect: _handleCapture,
-          errorBuilder: (context, error) {
-            return ColoredBox(
-              color: c.field,
+    return MobileScanner(
+      controller: _controller,
+      onDetect: _handleCapture,
+      errorBuilder: (context, error) {
+        final denied =
+            error.errorCode == MobileScannerErrorCode.permissionDenied;
+        return ColoredBox(
+          color: c.field,
+          child: Center(
+            child: SingleChildScrollView(
+              primary: false,
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.videocam_off_outlined,
+                    size: 32,
+                    color: c.textMuted,
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    denied ? '未获得相机权限' : '无法打开相机',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w500,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    denied
+                        ? '请在系统设置中允许使用相机，或改用粘贴配对 JSON。'
+                        : '可改用「粘贴配对 JSON」完成配对。',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      height: 1.45,
+                      color: c.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+      // Keep controls on the live preview, never on the error/permission view.
+      overlayBuilder: (context, constraints) {
+        final state = _controller.value;
+        final torchOn = state.torchState == TorchState.on;
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            IgnorePointer(
               child: Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      Icon(
-                        Icons.videocam_off_outlined,
-                        size: 32,
-                        color: c.textMuted,
-                      ),
-                      const SizedBox(height: 12),
-                      Text(
-                        '无法访问相机（${error.errorCode.name}）',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w500,
-                          color: c.textPrimary,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        '请授予相机权限，或切换到「粘贴配对 JSON」完成配对。',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          height: 1.45,
-                          color: c.textSecondary,
-                        ),
-                      ),
-                    ],
+                child: SizedBox.square(
+                  dimension: 210,
+                  child: CustomPaint(
+                    painter: _ViewfinderCornersPainter(
+                      color: Colors.white.withValues(alpha: 0.9),
+                    ),
                   ),
                 ),
               ),
-            );
-          },
-        ),
-        IgnorePointer(
-          child: Center(
-            child: SizedBox(
-              width: 210,
-              height: 210,
-              child: CustomPaint(
-                painter: _ViewfinderCornersPainter(
-                  color: Colors.white.withValues(alpha: 0.9),
+            ),
+            if (state.isRunning && state.torchState != TorchState.unavailable)
+              Positioned(
+                right: 12,
+                bottom: 12,
+                child: Material(
+                  color: const Color(0xFF181818).withValues(alpha: 0.72),
+                  shape: const CircleBorder(),
+                  child: IconButton(
+                    tooltip: torchOn ? '关闭闪光灯' : '打开闪光灯',
+                    onPressed: () => unawaited(_toggleTorch()),
+                    icon: Icon(
+                      torchOn
+                          ? Icons.flash_on_rounded
+                          : Icons.flash_off_rounded,
+                      size: 18,
+                      color: Colors.white,
+                    ),
+                  ),
                 ),
               ),
-            ),
-          ),
-        ),
-        Positioned(
-          right: 12,
-          bottom: 12,
-          child: Material(
-            color: const Color(0xFF181818).withValues(alpha: 0.72),
-            shape: const CircleBorder(),
-            child: IconButton(
-              tooltip: _torchOn ? '关闭闪光灯' : '打开闪光灯',
-              onPressed: () async {
-                await _controller.toggleTorch();
-                if (mounted) {
-                  setState(() {
-                    _torchOn = !_torchOn;
-                  });
-                }
-              },
-              icon: Icon(
-                _torchOn ? Icons.flash_on_rounded : Icons.flash_off_rounded,
-                size: 18,
-                color: Colors.white,
-              ),
-            ),
-          ),
-        ),
-      ],
+          ],
+        );
+      },
     );
   }
 }

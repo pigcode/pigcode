@@ -608,14 +608,17 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.text('中继可用'), findsOneWidget);
-        await tester.drag(find.byType(ListView), const Offset(0, -260));
-        await tester.pumpAndSettle();
         final enableSwitch = find.byKey(
           const ValueKey<String>('host-detail-apns-enable-switch'),
         );
-        await tester.ensureVisible(enableSwitch);
+        await tester.scrollUntilVisible(
+          enableSwitch,
+          180,
+          scrollable: find.byType(Scrollable).first,
+        );
         await tester.pumpAndSettle();
+        expect(find.text('中继可用').hitTestable(), findsOneWidget);
+        expect(enableSwitch.hitTestable(), findsOneWidget);
         await tester.tap(enableSwitch);
         await tester.pumpAndSettle();
 

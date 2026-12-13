@@ -118,7 +118,7 @@ class HostListPage extends ConsumerWidget {
                     child: PigcodeEmptyState(
                       icon: Icons.dns_outlined,
                       title: '尚未配对任何主机',
-                      message: '在电脑端打开「设置 → 手机端」，\n用手机扫描二维码或粘贴配对 JSON。',
+                      message: '在桌面端打开「设置 → 手机端」，\n扫描二维码或粘贴配对 JSON。',
                       action: FilledButton.icon(
                         key: const ValueKey<String>('empty-hosts-pair-button'),
                         onPressed: () => _openPairing(context),
@@ -126,7 +126,12 @@ class HostListPage extends ConsumerWidget {
                           Icons.phonelink_setup_rounded,
                           size: 17,
                         ),
-                        label: const Text('配对主机（扫码 / JSON）'),
+                        label: Text(
+                          MediaQuery.textScalerOf(context).scale(14) > 20
+                              ? '开始配对'
+                              : '配对主机（扫码 / JSON）',
+                          textAlign: TextAlign.center,
+                        ),
                       ),
                     ),
                   )
@@ -261,26 +266,26 @@ class _HostFlatRow extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    Row(
-                      children: <Widget>[
-                        Flexible(
-                          child: Text(
-                            host.hostName,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 15,
-                              height: 1.35,
-                              fontWeight: isActive
-                                  ? FontWeight.w600
-                                  : FontWeight.w500,
-                              color: isOfflineStyle
-                                  ? c.textSecondary
-                                  : c.textPrimary,
-                            ),
+                    Wrap(
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 8,
+                      runSpacing: 2,
+                      children: [
+                        Text(
+                          host.hostName,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 15,
+                            height: 1.35,
+                            fontWeight: isActive
+                                ? FontWeight.w600
+                                : FontWeight.w500,
+                            color: isOfflineStyle
+                                ? c.textSecondary
+                                : c.textPrimary,
                           ),
                         ),
-                        const SizedBox(width: 8),
                         Text(
                           statusText,
                           style: TextStyle(
@@ -296,7 +301,7 @@ class _HostFlatRow extends StatelessWidget {
                     const SizedBox(height: 3),
                     Text(
                       '指纹 ${shortFingerprint(host.hostId)} · $relayLabel',
-                      maxLines: 1,
+                      maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: 12, color: c.textMuted),
                     ),

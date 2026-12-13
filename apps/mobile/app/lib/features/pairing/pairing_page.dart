@@ -74,6 +74,7 @@ class _PairingPageState extends ConsumerState<PairingPage> {
     if (trimmed.isEmpty) {
       return;
     }
+    FocusScope.of(context).unfocus();
     final deviceName = _deviceNameController.text.trim();
     final HostProfile? result;
     if (widget.isRelayUpdate) {
@@ -95,12 +96,25 @@ class _PairingPageState extends ConsumerState<PairingPage> {
   }
 
   Future<void> _pasteFromClipboard() async {
-    final data = await Clipboard.getData(Clipboard.kTextPlain);
-    final text = data?.text?.trim();
-    if (text != null && text.isNotEmpty && mounted) {
-      _jsonController.text = text;
-      setState(() {});
+    String? text;
+    try {
+      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      text = data?.text?.trim();
+    } on PlatformException {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('无法读取剪贴板，请在输入框中手动粘贴。')));
+      return;
     }
+    if (!mounted || _mode != _PairingInputMode.paste) return;
+    if (text == null || text.isEmpty) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('剪贴板中没有可粘贴的文本。')));
+      return;
+    }
+    _jsonController.text = text;
   }
 
   @override
@@ -124,7 +138,7 @@ class _PairingPageState extends ConsumerState<PairingPage> {
           surfaceTintColor: Colors.transparent,
           elevation: 0,
           scrolledUnderElevation: 0,
-          title: Text(title),
+          title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
         ),
         body: SafeArea(
           child: switch (pairing.stage) {
@@ -149,12 +163,13 @@ class _PairingPageState extends ConsumerState<PairingPage> {
     final scannerBuilder = ref.watch(qrScannerBuilderProvider);
 
     return ListView(
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
       children: <Widget>[
         Text(
           widget.isRelayUpdate
-              ? '请扫描或粘贴目标主机生成的最新中继配对二维码（手机端配对仅经中继验证可达性）。'
-              : '手机端配对需先在主机启用并配置中继，再扫描二维码或粘贴配对 JSON。',
+              ? '扫描主机生成的新二维码，或粘贴最新的配对 JSON。'
+              : '先在主机上配置中继，再打开「设置 → 手机端」生成配对码。',
           style: TextStyle(fontSize: 13.5, height: 1.5, color: c.textSecondary),
         ),
         const SizedBox(height: 16),
@@ -215,7 +230,10 @@ class _PairingPageState extends ConsumerState<PairingPage> {
         ],
         if (_mode == _PairingInputMode.scan) ...<Widget>[
           Container(
-            height: 296,
+            // Only the live preview needs a fixed viewport. Instructions and
+            // actions must grow with the system font.
+            height: _cameraArmed ? 296 : null,
+            constraints: const BoxConstraints(minHeight: 268),
             decoration: BoxDecoration(
               color: c.field,
               borderRadius: BorderRadius.circular(16),
@@ -224,11 +242,18 @@ class _PairingPageState extends ConsumerState<PairingPage> {
             clipBehavior: Clip.antiAlias,
             child: _cameraArmed
                 ? scannerBuilder(context, (raw) {
+                    if (!mounted || !_cameraArmed) return;
+                    // Dispose the single-shot scanner even when payload parsing
+                    // fails before the waiting view can be presented.
+                    setState(() => _cameraArmed = false);
                     unawaited(_submitRawPayload(raw));
                   })
                 : Center(
                     child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 24),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 20,
+                        vertical: 24,
+                      ),
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: <Widget>[
@@ -239,7 +264,7 @@ class _PairingPageState extends ConsumerState<PairingPage> {
                           ),
                           const SizedBox(height: 12),
                           Text(
-                            '点击下方按钮后才请求相机权限',
+                            '扫描主机配对码',
                             textAlign: TextAlign.center,
                             style: TextStyle(
                               fontSize: 14,
@@ -249,7 +274,7 @@ class _PairingPageState extends ConsumerState<PairingPage> {
                           ),
                           const SizedBox(height: 6),
                           Text(
-                            '相机仅用于扫描主机配对二维码；如不方便授予权限，可直接切换到「粘贴配对 JSON」。',
+                            '点按「开启相机扫码」后才会请求相机权限。',
                             textAlign: TextAlign.center,
                             style: TextStyle(
                               fontSize: 12.5,
@@ -263,6 +288,7 @@ class _PairingPageState extends ConsumerState<PairingPage> {
                               'pairing-enable-camera-button',
                             ),
                             onPressed: () {
+                              _connectionNotifier.resetPairingState();
                               setState(() {
                                 _cameraArmed = true;
                               });
@@ -297,43 +323,35 @@ class _PairingPageState extends ConsumerState<PairingPage> {
                     ),
                   ),
           ),
-          const SizedBox(height: 12),
-          Text(
-            _cameraArmed
-                ? '将主机显示的手机端配对二维码置于取景框内，识别后自动进入 6 位核对码确认步骤。'
-                : '进入页面不会自动弹出相机权限；你可按需开启扫码，或随时粘贴主机复制的配对 JSON。',
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 12.5, height: 1.5, color: c.textMuted),
-          ),
+          if (_cameraArmed) ...[
+            const SizedBox(height: 12),
+            Text(
+              '将配对二维码放入取景框，识别后核对 6 位确认码。',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 12.5, height: 1.5, color: c.textMuted),
+            ),
+          ],
         ] else ...<Widget>[
-          Row(
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
             children: <Widget>[
               Text(
-                '配对载荷 JSON（pigcode.mobilePair）',
+                '配对 JSON',
                 style: TextStyle(
                   fontSize: 12.5,
                   fontWeight: FontWeight.w500,
                   color: c.textSecondary,
                 ),
               ),
-              const Spacer(),
-              TextButton(
-                style: TextButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 2,
-                  ),
-                  minimumSize: const Size(0, 26),
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
+              TextButton.icon(
+                key: const ValueKey<String>('pairing-paste-button'),
                 onPressed: () => unawaited(_pasteFromClipboard()),
-                child: Text(
-                  '粘贴剪贴板',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w500,
-                    color: c.textPrimary,
-                  ),
+                icon: const Icon(Icons.content_paste_rounded, size: 16),
+                label: Text(
+                  '从剪贴板粘贴',
+                  style: TextStyle(fontSize: 12.5, color: c.textPrimary),
                 ),
               ),
             ],
@@ -342,7 +360,11 @@ class _PairingPageState extends ConsumerState<PairingPage> {
           TextField(
             key: const ValueKey<String>('pairing-json-input'),
             controller: _jsonController,
-            minLines: 6,
+            autocorrect: false,
+            enableSuggestions: false,
+            smartDashesType: SmartDashesType.disabled,
+            smartQuotesType: SmartQuotesType.disabled,
+            minLines: 5,
             maxLines: 10,
             style: TextStyle(
               fontFamily: 'monospace',
@@ -353,7 +375,7 @@ class _PairingPageState extends ConsumerState<PairingPage> {
             decoration: InputDecoration(
               filled: true,
               fillColor: c.codeInset,
-              hintText: '{"type":"pigcode.mobilePair","version":1,...}',
+              hintText: '在这里粘贴主机生成的配对 JSON',
               hintStyle: TextStyle(
                 fontFamily: 'monospace',
                 fontSize: 12,
@@ -362,13 +384,14 @@ class _PairingPageState extends ConsumerState<PairingPage> {
             ),
           ),
           const SizedBox(height: 16),
-          SizedBox(
-            height: 44,
-            child: FilledButton(
+          ValueListenableBuilder<TextEditingValue>(
+            valueListenable: _jsonController,
+            builder: (context, value, _) => FilledButton(
               key: const ValueKey<String>('pairing-submit-json-button'),
-              onPressed: () {
-                unawaited(_submitRawPayload(_jsonController.text));
-              },
+              style: FilledButton.styleFrom(minimumSize: const Size(0, 44)),
+              onPressed: value.text.trim().isEmpty
+                  ? null
+                  : () => unawaited(_submitRawPayload(value.text)),
               child: Text(widget.isRelayUpdate ? '开始更新中继' : '开始配对'),
             ),
           ),
@@ -534,22 +557,26 @@ class _VerificationWaitingViewState extends State<_VerificationWaitingView> {
                         style: TextStyle(fontSize: 12, color: c.textMuted),
                       ),
                       const SizedBox(height: 10),
-                      SelectableText(
-                        formatVerificationCode(code),
-                        key: const ValueKey<String>(
-                          'pairing-verification-code',
-                        ),
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          fontFamily: 'monospace',
-                          fontSize: 36,
-                          height: 1.15,
-                          fontWeight: FontWeight.w600,
-                          letterSpacing: 6,
-                          fontFeatures: const <FontFeature>[
-                            FontFeature.tabularFigures(),
-                          ],
-                          color: c.textPrimary,
+                      FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: SelectableText(
+                          formatVerificationCode(code),
+                          maxLines: 1,
+                          key: const ValueKey<String>(
+                            'pairing-verification-code',
+                          ),
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontFamily: 'monospace',
+                            fontSize: 36,
+                            height: 1.15,
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: 6,
+                            fontFeatures: const <FontFeature>[
+                              FontFeature.tabularFigures(),
+                            ],
+                            color: c.textPrimary,
+                          ),
                         ),
                       ),
                       if (_remaining != null) ...<Widget>[
@@ -564,14 +591,16 @@ class _VerificationWaitingViewState extends State<_VerificationWaitingView> {
                               size: 5.5,
                             ),
                             const SizedBox(width: 6),
-                            Text(
-                              '有效期剩余 ${formatCountdownDuration(_remaining!)}',
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontFeatures: const <FontFeature>[
-                                  FontFeature.tabularFigures(),
-                                ],
-                                color: c.textSecondary,
+                            Flexible(
+                              child: Text(
+                                '有效期剩余 ${formatCountdownDuration(_remaining!)}',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontFeatures: const <FontFeature>[
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                  color: c.textSecondary,
+                                ),
                               ),
                             ),
                           ],
@@ -582,7 +611,7 @@ class _VerificationWaitingViewState extends State<_VerificationWaitingView> {
                 ),
                 const SizedBox(height: 18),
                 Text(
-                  '请确认主机界面显示的 6 位核对码与此完全一致，然后在主机端点击批准本次配对。核对码由双方本地独立计算，绝不经网络传输。',
+                  '请对照主机上显示的 6 位核对码。两边一致时，再在主机上批准配对。',
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 12.5,

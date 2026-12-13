@@ -79,12 +79,14 @@ class HostDetailPage extends ConsumerWidget {
                       children: <Widget>[
                         Icon(Icons.block_outlined, size: 17, color: c.danger),
                         const SizedBox(width: 8),
-                        Text(
-                          '此设备权限已被主机撤销',
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w600,
-                            color: c.danger,
+                        Expanded(
+                          child: Text(
+                            '此设备权限已被主机撤销',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                              color: c.danger,
+                            ),
                           ),
                         ),
                       ],
@@ -418,73 +420,88 @@ class _FlatMetaRow extends StatelessWidget {
   final String value;
   final String? copyValue;
 
+  Future<void> _copy(BuildContext context) async {
+    var message = '已复制到剪贴板';
+    try {
+      await Clipboard.setData(ClipboardData(text: copyValue!));
+    } on PlatformException {
+      message = '复制失败，请稍后重试。';
+    }
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(message), duration: const Duration(seconds: 1)),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = PigcodeColors.of(context);
+    final heading = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          label,
+          style: TextStyle(
+            fontSize: 13.5,
+            fontWeight: FontWeight.w500,
+            color: c.textPrimary,
+          ),
+        ),
+        if (subtitle != null) ...[
+          const SizedBox(height: 2),
+          Text(
+            subtitle!,
+            style: TextStyle(fontSize: 11, height: 1.35, color: c.textMuted),
+          ),
+        ],
+      ],
+    );
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          SizedBox(
-            width: 108,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Text(
-                  label,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          // Preserve room for the fingerprint and its copy action. At larger
+          // scales, give the value the full line instead of wrapping the label.
+          final labelWidth = MediaQuery.textScalerOf(context).scale(13.5) * 8;
+          final stacked = constraints.maxWidth < labelWidth * 3;
+          final content = Row(
+            children: [
+              Expanded(
+                child: SelectableText(
+                  value,
+                  textAlign: stacked ? TextAlign.start : TextAlign.end,
                   style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w500,
-                    color: c.textPrimary,
+                    fontSize: 13,
+                    height: 1.4,
+                    color: c.textSecondary,
                   ),
                 ),
-                if (subtitle != null) ...<Widget>[
-                  const SizedBox(height: 2),
-                  Text(
-                    subtitle!,
-                    style: TextStyle(
-                      fontSize: 11,
-                      height: 1.35,
-                      color: c.textMuted,
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: SelectableText(
-              value,
-              textAlign: TextAlign.right,
-              style: TextStyle(
-                fontSize: 13,
-                height: 1.4,
-                color: c.textSecondary,
               ),
-            ),
-          ),
-          if (copyValue != null) ...<Widget>[
-            const SizedBox(width: 6),
-            InkWell(
-              onTap: () {
-                unawaited(Clipboard.setData(ClipboardData(text: copyValue!)));
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('已复制到剪贴板'),
-                    duration: Duration(seconds: 1),
-                  ),
-                );
-              },
-              borderRadius: BorderRadius.circular(6),
-              child: Padding(
-                padding: const EdgeInsets.all(2),
-                child: Icon(Icons.copy_rounded, size: 14, color: c.textMuted),
-              ),
-            ),
-          ],
-        ],
+              if (copyValue != null)
+                IconButton(
+                  tooltip: '复制$label',
+                  icon: Icon(Icons.copy_rounded, size: 16, color: c.textMuted),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () => unawaited(_copy(context)),
+                ),
+            ],
+          );
+          if (stacked) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [heading, const SizedBox(height: 4), content],
+            );
+          }
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(width: labelWidth, child: heading),
+              const SizedBox(width: 12),
+              Expanded(child: content),
+            ],
+          );
+        },
       ),
     );
   }
@@ -646,34 +663,42 @@ class _ApnsPushSection extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    Row(
+                    Wrap(
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 8,
+                      runSpacing: 2,
                       children: <Widget>[
-                        Flexible(
-                          child: Text(
-                            '离线推送提醒（APNs）',
-                            style: TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w500,
-                              color: host.revoked ? c.textMuted : c.textPrimary,
-                            ),
+                        Text(
+                          '离线推送提醒（APNs）',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w500,
+                            color: host.revoked ? c.textMuted : c.textPrimary,
                           ),
                         ),
-                        if (isConnectedToHost) ...<Widget>[
-                          const SizedBox(width: 8),
-                          PigcodeStatusDot(
-                            color: apnsEnabled ? c.success : c.textMuted,
-                            hollow: !apnsEnabled,
-                            size: 5.5,
+                        if (isConnectedToHost)
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              PigcodeStatusDot(
+                                color: apnsEnabled ? c.success : c.textMuted,
+                                hollow: !apnsEnabled,
+                                size: 5.5,
+                              ),
+                              const SizedBox(width: 4),
+                              Flexible(
+                                child: Text(
+                                  apnsEnabled ? '中继可用' : '中继未启用',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: apnsEnabled
+                                        ? c.success
+                                        : c.textMuted,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
-                          const SizedBox(width: 4),
-                          Text(
-                            apnsEnabled ? '中继可用' : '中继未启用',
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: apnsEnabled ? c.success : c.textMuted,
-                            ),
-                          ),
-                        ],
                       ],
                     ),
                     const SizedBox(height: 2),
