@@ -352,74 +352,94 @@ fn build_file_toolbar(
         bar = bar.child(toggle);
     }
 
-    // Breadcrumbs: root › dir › file
+    // Collapse the middle of long paths before shrinking the filename.
+    // Every compact segment can still reveal the containing directory.
+    let width = effective_workbench_width(state);
+    let closing = files
+        .pending_close_dirty_tab
+        .as_deref()
+        .and_then(|tab| state.dirty_path_for_workbench_tab(tab))
+        .is_some_and(|dirty| Some(dirty.as_str()) == path);
+    let split_toolbar = width < 520.0 || (width < 600.0 && is_dirty);
+    let compact = width < 450.0 || (!split_toolbar && width < 600.0);
     let mut crumbs = row()
         .key("wb-files-breadcrumbs")
         .grow(1.0)
         .shrink()
         .min_w(0.0)
         .gap(3.0)
-        .center_y()
-        .scroll_x();
-
-    crumbs = crumbs.child(
-        el().key("wb-crumb-root")
+        .center_y();
+    let part = |key: String, name: &str, dir: String| {
+        let help = if dir.is_empty() {
+            files.root_name.clone()
+        } else {
+            dir.clone()
+        };
+        el().key(key)
             .role("button")
+            .help(help)
             .px(4.0)
             .py(2.0)
             .radius(4.0)
             .cursor(t.interactive_cursor())
             .hover(t.hover)
+            .transition(Transition::none())
             .hover_motion(Anim::INSTANT, Anim::INSTANT)
-            .on_press(|s: &mut DesktopState| s.current_workbench_mut().files.reveal_dir(""))
+            .on_press(move |s: &mut DesktopState| s.current_workbench_mut().files.reveal_dir(&dir))
             .child(
-                text(files.root_name.clone())
+                text(name.to_owned())
                     .font(t.ty_caption)
-                    .color(t.text_muted),
-            ),
-    );
-
+                    .color(t.text_muted)
+                    .max_w(108.0)
+                    .truncate(),
+            )
+    };
+    let separator = || text("›").font(t.ty_small).color(t.text_muted);
+    if !compact || path.is_none() {
+        crumbs = crumbs.child(part(
+            "wb-crumb-root".into(),
+            &files.root_name,
+            String::new(),
+        ));
+    }
     if let Some(rel) = path {
-        let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
-        let mut accum = String::new();
-        for (idx, seg) in parts.iter().enumerate() {
-            let is_last = idx + 1 == parts.len();
-            if !accum.is_empty() {
-                accum.push('/');
-            }
-            accum.push_str(seg);
-            crumbs = crumbs.child(text("›").font(t.ty_small).color(t.text_muted));
-            if is_last {
-                crumbs = crumbs.child(
-                    text((*seg).to_owned())
-                        .font(t.ty_caption)
-                        .color(t.text_primary)
-                        .single_line(),
-                );
+        let (parent, filename) = rel.rsplit_once('/').unwrap_or(("", rel));
+        if !parent.is_empty() {
+            let segments = parent.split('/').count();
+            if compact || segments > 3 || (segments > 1 && width < 900.0) {
+                if !compact {
+                    crumbs = crumbs.child(separator());
+                }
+                crumbs = crumbs.child(part(format!("wb-crumb-{parent}"), "…", parent.to_owned()));
             } else {
-                let target_dir = accum.clone();
-                crumbs = crumbs.child(
-                    el().key(format!("wb-crumb-{target_dir}"))
-                        .role("button")
-                        .px(4.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .cursor(t.interactive_cursor())
-                        .hover(t.hover)
-                        .hover_motion(Anim::INSTANT, Anim::INSTANT)
-                        .on_press(move |s: &mut DesktopState| {
-                            s.current_workbench_mut().files.reveal_dir(&target_dir);
-                        })
-                        .child(
-                            text((*seg).to_owned())
-                                .font(t.ty_caption)
-                                .color(t.text_muted),
-                        ),
-                );
+                let mut directory = String::new();
+                for name in parent.split('/') {
+                    if !directory.is_empty() {
+                        directory.push('/');
+                    }
+                    directory.push_str(name);
+                    crumbs = crumbs.child(separator()).child(part(
+                        format!("wb-crumb-{directory}"),
+                        name,
+                        directory.clone(),
+                    ));
+                }
             }
         }
+        if !compact || !parent.is_empty() {
+            crumbs = crumbs.child(separator());
+        }
+        crumbs = crumbs.child(
+            text(filename.to_owned())
+                .key("wb-files-basename")
+                .font(t.ty_caption)
+                .color(t.text_primary)
+                .help(rel.to_owned())
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
     }
-
     bar = bar.child(crumbs);
 
     // Line-selection badge (`L12` / `L12–L28`) when lines are selected in source view.
@@ -472,7 +492,7 @@ fn build_file_toolbar(
 
         // Keep a readable path and put file actions below it when the two groups
         // cannot share one row (especially with a selected line range or edit controls).
-        if effective_workbench_width(state) < 520.0 {
+        if split_toolbar {
             info_row = Some(bar);
             bar = row()
                 .w_full()
@@ -623,7 +643,11 @@ fn build_file_toolbar(
                             .px(8.0)
                             .radius(5.0)
                             .center()
-                            .fill(t.text_primary)
+                            .fill(if closing {
+                                t.surface_active
+                            } else {
+                                t.primary_bg
+                            })
                             .cursor(t.interactive_cursor())
                             .transition(Transition::none())
                             .hover_motion(Anim::INSTANT, Anim::INSTANT)
@@ -634,7 +658,11 @@ fn build_file_toolbar(
                             .child(
                                 text("保存")
                                     .font(t.ty_small)
-                                    .color(t.content_bg)
+                                    .color(if closing {
+                                        t.text_primary
+                                    } else {
+                                        t.primary_fg
+                                    })
                                     .single_line(),
                             ),
                     )
@@ -702,10 +730,8 @@ fn build_file_toolbar(
                 t,
             )
             .on_press(move |s: &mut DesktopState| {
-                if let Some(ref rel) = wrap_path
-                    && let Some(loaded) = s.current_workbench_mut().files.loaded_file(rel).cloned()
-                {
-                    s.current_workbench_mut().files.toggle_wrap(&loaded);
+                if let Some(ref rel) = wrap_path {
+                    s.current_workbench_mut().files.toggle_wrap(rel);
                 } else {
                     let cur = s.current_workbench_mut().files.wrap_lines.unwrap_or(false);
                     s.current_workbench_mut().files.wrap_lines = Some(!cur);
@@ -715,14 +741,15 @@ fn build_file_toolbar(
         }
 
         // Copy Content / Selection (for any text-backed file including Markdown, CSV, SVG).
-        if (!file.is_binary || file.kind == FileKind::Svg)
-            && file.error.is_none()
+        if (is_editing || ((!file.is_binary || file.kind == FileKind::Svg) && file.error.is_none()))
             && let Some(rel) = path
         {
             let copy_rel = rel.to_owned();
             let has_line_sel = showing_source && files.selected_line_range().is_some();
             let is_copied = state.copied_feedback_key.as_deref() == Some("wb-file-copy");
-            let copy_tip = if has_line_sel {
+            let copy_tip = if is_editing {
+                "复制当前草稿"
+            } else if has_line_sel {
                 "复制选中行"
             } else {
                 "复制内容"
@@ -821,11 +848,38 @@ fn build_file_toolbar(
         bar = bar.child(open_tab_btn);
     }
 
-    match info_row {
-        Some(info) => col().w_full().instant_changes().child(info).child(bar),
-        None => bar,
+    let mut toolbar = col()
+        .key("wb-files-toolbar")
+        .w_full()
+        .instant_changes()
+        .children(info_row)
+        .child(bar);
+    if let Some(error) = path
+        .and_then(|p| files.drafts.get(p))
+        .and_then(|d| d.save_error.as_deref())
+    {
+        toolbar = toolbar.child(
+            row()
+                .key("wb-file-save-error")
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .fill(t.warning.alpha(0.10))
+                .child(icon(&icons::FILE, 14.0).color(t.warning))
+                .child(
+                    text(error)
+                        .font(t.ty_caption)
+                        .color(t.text_primary)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        );
     }
-    .key("wb-files-toolbar")
+    toolbar
 }
 
 fn format_file_metadata(
@@ -834,6 +888,12 @@ fn format_file_metadata(
     files: &crate::workspace_fs::WorkspaceFilesState,
 ) -> String {
     let size = format_byte_size(file.byte_size);
+    if file.invalid_utf8 {
+        return format!("只读 · 非 UTF-8 · {size}");
+    }
+    if file.truncated {
+        return format!("部分预览 · {size}");
+    }
     if file.kind.is_image_like()
         && let Some(rel) = path
         && let Some(img) = files.image_handle(rel)
@@ -1372,6 +1432,13 @@ fn build_file_viewer(
             );
     };
 
+    if (state.nav != crate::state::PrimaryNav::Bots || !state.is_active_bot_thread_archived())
+        && state.current_workbench().files.is_editing(path)
+        && state.current_workbench().files.drafts.contains_key(path)
+    {
+        return build_inline_code_editor(path, file, state, t);
+    }
+
     if let Some(err) = &file.error {
         return col()
             .key("wb-file-viewer-error")
@@ -1383,13 +1450,6 @@ fn build_file_viewer(
             .center()
             .px(16.0)
             .child(text(err.clone()).font(t.ty_caption).color(t.danger).wrap());
-    }
-
-    if (state.nav != crate::state::PrimaryNav::Bots || !state.is_active_bot_thread_archived())
-        && state.current_workbench().files.is_editing(path)
-        && state.current_workbench().files.drafts.contains_key(path)
-    {
-        return build_inline_code_editor(path, file, state, t);
     }
 
     let preview_mode = state.current_workbench().files.markdown_preview;
@@ -1604,71 +1664,111 @@ fn build_image_viewer(path: &str, file: &LoadedFile, state: &DesktopState, t: &P
 // CSV / TSV Hairline Table Preview
 // ============================================================================
 
-fn build_csv_viewer(path: &str, file: &LoadedFile, t: &PigcodeTheme) -> El {
-    let col_count = file.csv_rows.first().map_or(0, Vec::len);
-    let mut col_widths = vec![84.0f32; col_count];
-    for r in file.csv_rows.iter().take(60) {
-        for (ci, cell) in r.iter().enumerate() {
-            let est = (cell.chars().count() as f32 * 8.2 + 24.0).clamp(80.0, 260.0);
-            if est > col_widths[ci] {
-                col_widths[ci] = est;
-            }
-        }
-    }
-
-    let header_font = TextStyle {
-        weight: 530.0,
+fn csv_cell(value: &str, width: f32, height: f32, header: bool, t: &PigcodeTheme) -> El {
+    let font = TextStyle {
         features: "'tnum' 1",
+        weight: if header { 530.0 } else { t.ty_cv_ui.weight },
         ..t.ty_cv_ui
     };
-    let cell_font = TextStyle {
-        features: "'tnum' 1",
-        ..t.ty_cv_ui
-    };
-
-    let mut table = col()
-        .key("wb-csv-table")
-        .radius(8.0)
-        .border(0.5, t.hairline)
-        .fill(t.content_bg)
-        .clip_rounded(8.0);
-
-    for (ri, r) in file.csv_rows.iter().enumerate() {
-        let is_header = ri == 0;
-        if ri > 0 {
-            table = table.child(hairline(t.hairline).w_full());
-        }
-        let mut line_row = row().min_h(30.0).center_y().fill(if is_header {
+    let mut cell = el()
+        .size(width, height)
+        .px(10.0)
+        .center_y()
+        .fill(if header {
             t.code_inset_bg
         } else {
             t.content_bg
-        });
-        for (ci, cell) in r.iter().enumerate() {
-            if ci > 0 {
-                line_row = line_row.child(el().w(0.5).self_stretch().fill(t.hairline));
-            }
-            let w = col_widths.get(ci).copied().unwrap_or(120.0);
-            line_row = line_row.child(
-                el().w(w).px(10.0).py(6.0).child(
-                    text(if cell.is_empty() {
-                        " ".to_owned()
-                    } else {
-                        cell.clone()
-                    })
-                    .font(if is_header { header_font } else { cell_font })
-                    .color(if is_header {
-                        t.cv_subtle
-                    } else {
-                        t.text_primary
-                    })
-                    .selectable(true)
-                    .selection_color(t.selection_bg)
-                    .single_line(),
-                ),
-            );
-        }
-        table = table.child(line_row);
+        })
+        .border(0.25, t.hairline);
+    if !value.is_empty() {
+        cell = cell.child(
+            text(value)
+                .font(font)
+                .color(if header { t.cv_subtle } else { t.text_primary })
+                .selectable(true)
+                .selection_color(t.selection_bg)
+                .max_w((width - 20.0).max(0.0))
+                .truncate()
+                .help(value.to_owned()),
+        );
     }
+    cell
+}
+
+fn build_csv_viewer(path: &str, file: &LoadedFile, t: &PigcodeTheme) -> El {
+    let col_count = file.csv_rows.iter().map(Vec::len).max().unwrap_or(0);
+    let row_count = file.csv_rows.len();
+    let height = (t.ty_cv_ui.line_height + 12.0).max(30.0);
+    let theme = t.clone();
+    let rel = path.to_owned();
+    // Virtualize the larger axis. Ragged rows stay sparse in memory. A
+    // one-off extra-wide record cannot allocate rows × columns UI elements.
+    let table = if col_count > 32 {
+        let width = 152.0;
+        row()
+            .key("wb-csv-table")
+            .h(height * row_count as f32)
+            .virtual_cols(
+                col_count,
+                width,
+                |_: &DesktopState, i| format!("wb-csv-col-{i}").into(),
+                move |state: &DesktopState, i| {
+                    let Some(file) = state.current_workbench().files.loaded_file(&rel) else {
+                        return el();
+                    };
+                    let mut column = col().w(width);
+                    for (ri, row) in file.csv_rows.iter().enumerate() {
+                        column = column.child(csv_cell(
+                            row.get(i).map_or("", String::as_str),
+                            width,
+                            height,
+                            ri == 0,
+                            &theme,
+                        ));
+                    }
+                    column
+                },
+            )
+    } else {
+        let mut widths = vec![84.0f32; col_count];
+        for cells in file.csv_rows.iter().take(60) {
+            for (width, cell) in widths.iter_mut().zip(cells) {
+                let estimate = cell.chars().take(32).count() as f32 * 8.2 + 24.0;
+                *width = width.max(estimate.min(260.0));
+            }
+        }
+        let width: f32 = widths.iter().sum();
+        col()
+            .key("wb-csv-table")
+            .w(width)
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                row_count,
+                height,
+                |_: &DesktopState, i| format!("wb-csv-row-{i}").into(),
+                move |state: &DesktopState, i| {
+                    let Some(values) = state
+                        .current_workbench()
+                        .files
+                        .loaded_file(&rel)
+                        .and_then(|file| file.csv_rows.get(i))
+                    else {
+                        return el();
+                    };
+                    let mut line = row().size(width, height);
+                    for (ci, &w) in widths.iter().enumerate() {
+                        line = line.child(csv_cell(
+                            values.get(ci).map_or("", String::as_str),
+                            w,
+                            height,
+                            i == 0,
+                            &theme,
+                        ));
+                    }
+                    line
+                },
+            )
+    };
 
     let mut inner = col().px(16.0).py(12.0).gap(10.0).child(table);
     if file.csv_total_rows > file.csv_rows.len() {
@@ -2014,6 +2114,8 @@ fn build_inline_code_editor(
     };
 
     let edit_path = path.to_owned();
+    let edit_root = state.current_workbench().files.root.clone();
+    let change_root = edit_root.clone();
     let change_path = path.to_owned();
     let editor = TextArea::new(&draft.edit)
         .plain()
@@ -2024,22 +2126,22 @@ fn build_inline_code_editor(
         .reveal_caret_on_focus(true)
         .spans(live_spans)
         .on_edit(move |s: &mut DesktopState| {
-            &mut s
-                .current_workbench_mut()
-                .files
-                .drafts
-                .entry(edit_path.clone())
-                .or_insert_with(|| crate::workspace_fs::FileDraft {
-                    edit: rune::TextEdit::new(""),
-                    original: String::new(),
-                    dirty: false,
-                })
-                .edit
+            let files = &mut s.current_workbench_mut().files;
+            if files.root == edit_root
+                && let Some(draft) = files.drafts.get_mut(&edit_path)
+            {
+                return &mut draft.edit;
+            }
+            &mut files.detached_editor
         })
         .on_change(move |s: &mut DesktopState, _tx: &mut Tx| {
-            s.current_workbench_mut()
-                .files
-                .sync_draft_dirty(&change_path);
+            let panel = s.current_workbench_mut();
+            if panel.files.root == change_root {
+                panel.files.sync_draft_dirty(&change_path);
+                if panel.files.is_dirty(&change_path) {
+                    panel.promote_preview(&format!("tab:file:{change_path}"));
+                }
+            }
         })
         .build(&mono_kit)
         .key("wb_file_editor_input")

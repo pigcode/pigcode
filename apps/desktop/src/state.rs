@@ -1755,6 +1755,7 @@ pub struct WorkbenchState {
     pub browser_pane: BrowserPaneState,
     pub computer_use_pane: ComputerUsePaneState,
     pub files: WorkspaceFilesState,
+    parked_drafts: HashMap<PathBuf, HashMap<String, crate::workspace_fs::FileDraft>>,
     pub terminals: HashMap<usize, TerminalViewState>,
     pub diff_state: DiffState,
     pub diff_scope: WorkbenchDiffScope,
@@ -1857,6 +1858,7 @@ impl WorkbenchState {
             browser_pane: BrowserPaneState::default(),
             computer_use_pane: ComputerUsePaneState::default(),
             files,
+            parked_drafts: HashMap::new(),
             terminals: HashMap::new(),
             diff_state,
             diff_scope: WorkbenchDiffScope::Session,
@@ -1924,6 +1926,7 @@ impl WorkbenchState {
             browser_pane: BrowserPaneState::default(),
             computer_use_pane: ComputerUsePaneState::default(),
             files: WorkspaceFilesState::empty(),
+            parked_drafts: HashMap::new(),
             terminals: HashMap::new(),
             diff_state,
             diff_scope: WorkbenchDiffScope::Session,
@@ -2076,7 +2079,16 @@ impl WorkbenchState {
             self.active_tab_id = Some(existing.id.clone());
             return;
         }
-        // Replace existing preview tab when opening a new preview file, matching opencode-rune.
+        // A draft outlives a transient preview. Promote it before reusing
+        // the preview slot so it remains reachable from the tab bar.
+        for existing in &mut self.tabs {
+            if existing.preview
+                && let WorkbenchTabKind::FilePreview(path) = &existing.kind
+                && self.files.is_dirty(path)
+            {
+                existing.preview = false;
+            }
+        }
         if tab.preview
             && let Some(pos) = self.tabs.iter().position(|t| t.preview)
         {
@@ -2097,7 +2109,7 @@ impl WorkbenchState {
             title: file_name.to_owned(),
             badge: None,
             closable: true,
-            preview: !pin,
+            preview: !pin && !self.files.is_dirty(path),
         });
     }
 
@@ -2245,7 +2257,18 @@ impl WorkbenchState {
         let markdown_preview = self.files.markdown_preview;
         let wrap_lines = self.files.wrap_lines;
         let wake_cb = self.files.wake_cb();
-        let mut next_files = WorkspaceFilesState::from_root(root);
+        // Only retain unsaved edits while switching projects. Directory
+        // indexes, file contents, image decoders and watchers stay disposable.
+        let mut drafts = std::mem::take(&mut self.files.drafts);
+        drafts.retain(|_, draft| draft.dirty);
+        if !drafts.is_empty() && !self.files.root.as_os_str().is_empty() {
+            self.parked_drafts.insert(self.files.root.clone(), drafts);
+        }
+        let mut next_files = if root.as_os_str().is_empty() {
+            WorkspaceFilesState::empty()
+        } else {
+            WorkspaceFilesState::from_root(root)
+        };
         next_files.explorer_open = explorer_open;
         next_files.explorer_width = explorer_width;
         next_files.markdown_preview = markdown_preview;
@@ -2254,9 +2277,31 @@ impl WorkbenchState {
             next_files.attach_wake_cb(cb);
         }
         self.files = next_files;
-        // Close stale file-preview tabs belonging to the previous workspace root.
+        self.new_tab_query.clear();
         self.tabs
             .retain(|t| !matches!(t.kind, WorkbenchTabKind::FilePreview(_)));
+        self.recently_closed
+            .retain(|t| !matches!(t.kind, WorkbenchTabKind::FilePreview(_)));
+        if let Some(drafts) = self.parked_drafts.remove(&self.files.root) {
+            self.files.drafts = drafts;
+            let mut paths = self.files.drafts.keys().cloned().collect::<Vec<_>>();
+            paths.sort();
+            for path in paths {
+                self.files.ensure_loaded(&path);
+                if let Some(draft) = self.files.drafts.get_mut(&path) {
+                    draft.edit.focused = false;
+                }
+                self.files.editing_paths.insert(path.clone());
+                self.tabs.push(WorkbenchTab {
+                    id: format!("tab:file:{path}"),
+                    title: path.rsplit('/').next().unwrap_or(&path).to_owned(),
+                    kind: WorkbenchTabKind::FilePreview(path),
+                    closable: true,
+                    badge: None,
+                    preview: false,
+                });
+            }
+        }
         if let Some(active) = self.active_tab_id.as_deref()
             && !self.tabs.iter().any(|t| t.id == active)
         {
@@ -2269,6 +2314,7 @@ impl WorkbenchState {
 
     /// Clears showcase mock diffs, preview tabs, and checkpoints when attaching a live Host.
     pub fn clear_for_live_boot(&mut self) {
+        self.parked_drafts.clear();
         self.workspace_git_request = None;
         self.checkpoints.clear();
         self.confirming_checkpoint_id = None;
@@ -8256,9 +8302,6 @@ impl DesktopState {
         }
         if self.workbench.switch_workspace_root_deferred_diff(dir) {
             self.workbench.files.root_name = "草稿工作区".into();
-            self.workbench
-                .recently_closed
-                .retain(|tab| !matches!(tab.kind, WorkbenchTabKind::FilePreview(_)));
             if self.workbench.open
                 && self
                     .workbench

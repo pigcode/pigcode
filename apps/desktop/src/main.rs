@@ -1705,8 +1705,7 @@ fn configure_wave15_file_edit_diff_scene(s: &mut DesktopState) {
             draft.edit.focused = false;
         }
         s.workbench.files.sync_draft_dirty(rel);
-        // Surface the flat discard-guard banner so tab dirty dot + discard guard + Save/Discard
-        // toolbar + live syntax editor are all clearly auditable in one clean frame.
+        // Exercise the dirty-tab confirmation above the live syntax editor.
         s.workbench.files.pending_close_dirty_tab = Some(tab_id);
     }
 }
@@ -11113,6 +11112,8 @@ new file mode 100644
                     edit: rune::TextEdit::new("nope"),
                     original: String::new(),
                     dirty: true,
+                    source: None,
+                    save_error: None,
                 },
             );
             let res = s.workbench.files.save_draft("../escape_wave15.txt");
@@ -11129,6 +11130,8 @@ new file mode 100644
                         edit: rune::TextEdit::new("pwned"),
                         original: String::new(),
                         dirty: true,
+                        source: None,
+                        save_error: None,
                     },
                 );
                 assert!(
@@ -11144,6 +11147,8 @@ new file mode 100644
                         edit: rune::TextEdit::new("pwned"),
                         original: String::new(),
                         dirty: true,
+                        source: None,
+                        save_error: None,
                     },
                 );
                 assert!(

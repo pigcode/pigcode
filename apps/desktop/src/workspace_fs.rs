@@ -18,6 +18,8 @@ use rune::{Image, ImageCache, TextEdit, Tx};
 use rune_kit::StageZoom;
 use rune_kit::syntax::{Highlight, highlight as syntax_highlight, lang_for_path};
 
+mod io;
+
 const IGNORED_NAMES: &[&str] = &[
     ".git",
     "target",
@@ -97,6 +99,7 @@ pub struct LoadedFile {
     pub csv_rows: Vec<Vec<String>>,
     pub csv_total_rows: usize,
     pub is_binary: bool,
+    pub invalid_utf8: bool,
     pub truncated: bool,
     pub error: Option<String>,
 }
@@ -106,6 +109,8 @@ pub struct FileDraft {
     pub edit: TextEdit,
     pub original: String,
     pub dirty: bool,
+    pub source: Option<PathBuf>,
+    pub save_error: Option<String>,
 }
 
 /// Lives only while a local file tree is visible. Dropping the sender stops
@@ -134,7 +139,7 @@ impl VisibleTreeWatch {
             files
                 .expanded_dirs
                 .iter()
-                .filter(|dir| files.stays_in_assistant_root(dir))
+                .filter(|dir| files.inside_root(dir))
                 .map(|dir| files.root.join(dir)),
         );
         let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -180,7 +185,6 @@ impl VisibleTreeWatch {
 pub struct WorkspaceFilesState {
     pub root: PathBuf,
     pub root_name: String,
-    pub assistant_root: bool,
     pub dir_cache: HashMap<String, Vec<DirEntryInfo>>,
     pub expanded_dirs: HashSet<String>,
     pub search_edit: TextEdit,
@@ -196,6 +200,7 @@ pub struct WorkspaceFilesState {
     pub find_query: TextEdit,
     pub find_active_idx: usize,
     pub drafts: HashMap<String, FileDraft>,
+    pub detached_editor: TextEdit,
     pub editing_paths: HashSet<String>,
     pub pending_close_dirty_tab: Option<String>,
     pub file_cache: HashMap<String, LoadedFile>,
@@ -226,7 +231,6 @@ impl WorkspaceFilesState {
         Self {
             root: PathBuf::new(),
             root_name: "未选择项目".into(),
-            assistant_root: false,
             dir_cache: HashMap::new(),
             expanded_dirs: HashSet::new(),
             search_edit: TextEdit::new(""),
@@ -242,6 +246,7 @@ impl WorkspaceFilesState {
             find_query: TextEdit::new(""),
             find_active_idx: 0,
             drafts: HashMap::new(),
+            detached_editor: TextEdit::new(""),
             editing_paths: HashSet::new(),
             pending_close_dirty_tab: None,
             file_cache: HashMap::new(),
@@ -262,7 +267,6 @@ impl WorkspaceFilesState {
             .to_owned();
         let mut state = Self::empty();
         state.root = root;
-        state.assistant_root = true;
         state.root_name = root_name;
         state.dir_cache.insert(String::new(), entries);
         state
@@ -279,30 +283,7 @@ impl WorkspaceFilesState {
         let mut state = Self {
             root,
             root_name,
-            assistant_root: false,
-            dir_cache: HashMap::new(),
-            expanded_dirs: HashSet::new(),
-            search_edit: TextEdit::new(""),
-            all_files_index: Vec::new(),
-            explorer_open: true,
-            explorer_width: FILE_EXPLORER_DEFAULT_W,
-            explorer_drag_origin_w: None,
-            selected_path: None,
-            markdown_preview: true,
-            wrap_lines: None,
-            selected_lines: None,
-            find_open: false,
-            find_query: TextEdit::new(""),
-            find_active_idx: 0,
-            drafts: HashMap::new(),
-            editing_paths: HashSet::new(),
-            pending_close_dirty_tab: None,
-            file_cache: HashMap::new(),
-            image_cache: Self::new_image_cache(None),
-            image_handles: HashMap::new(),
-            image_zoom: StageZoom::default(),
-            image_stage_size: [520.0, 420.0],
-            wake_cb: None,
+            ..Self::empty()
         };
 
         let root_entries = state.load_dir("");
@@ -364,7 +345,10 @@ impl WorkspaceFilesState {
 
     pub fn refresh(&mut self) {
         self.refresh_tree();
-        self.file_cache.clear();
+        // Keep the baseline and editor accessible if an agent rewrites,
+        // renames or removes the selected file. Discard reloads from disk.
+        self.file_cache
+            .retain(|path, _| self.drafts.get(path).is_some_and(|draft| draft.dirty));
         self.image_handles.clear();
         if let Some(path) = self.selected_path.clone() {
             self.ensure_loaded(&path);
@@ -419,6 +403,9 @@ impl WorkspaceFilesState {
 
     pub fn select_file(&mut self, rel_path: &str) {
         if self.selected_path.as_deref() != Some(rel_path) {
+            if self.pending_close_dirty_tab.as_deref() == Some("tab:files") {
+                self.pending_close_dirty_tab = None;
+            }
             self.selected_lines = None;
             self.find_active_idx = 0;
             self.image_zoom = StageZoom::default();
@@ -427,9 +414,9 @@ impl WorkspaceFilesState {
         self.ensure_loaded(rel_path);
     }
 
-    fn stays_in_assistant_root(&self, rel_path: &str) -> bool {
-        if !self.assistant_root {
-            return true;
+    fn inside_root(&self, rel_path: &str) -> bool {
+        if self.root.as_os_str().is_empty() {
+            return false;
         }
         let rel = Path::new(rel_path);
         if rel.is_absolute()
@@ -447,10 +434,10 @@ impl WorkspaceFilesState {
 
     pub fn ensure_loaded(&mut self, rel_path: &str) {
         if !self.file_cache.contains_key(rel_path) {
-            let loaded = if self.stays_in_assistant_root(rel_path) {
+            let loaded = if self.inside_root(rel_path) {
                 read_workspace_file(&self.root, rel_path)
             } else {
-                empty_loaded_error(rel_path, 0, "文件位于助手工作区之外".into())
+                empty_loaded_error(rel_path, 0, "找不到文件，或文件位于当前工作区外".into())
             };
             self.file_cache.insert(rel_path.to_owned(), loaded);
         }
@@ -464,7 +451,7 @@ impl WorkspaceFilesState {
     }
 
     pub fn ensure_image_loaded(&mut self, rel_path: &str) -> Option<Image> {
-        if !self.stays_in_assistant_root(rel_path) {
+        if !self.inside_root(rel_path) {
             return None;
         }
         if let Some(existing) = self.image_handles.get(rel_path) {
@@ -475,7 +462,10 @@ impl WorkspaceFilesState {
         if meta.len() > MAX_IMAGE_BYTES {
             return None;
         }
-        let bytes = fs::read(&full).ok()?;
+        let bytes = io::preview(&full, MAX_IMAGE_BYTES).ok()?;
+        if bytes.len() as u64 > MAX_IMAGE_BYTES {
+            return None;
+        }
         let img = if is_svg_path(rel_path) {
             self.image_cache.svg(bytes, 1024.0, 2.0)
         } else {
@@ -504,10 +494,16 @@ impl WorkspaceFilesState {
     /// Whether `rel_path` is a loaded, non-truncated, text-backed file eligible for inline editing.
     #[must_use]
     pub fn is_editable_file(&self, rel_path: &str) -> bool {
+        // A restored draft is still copyable and editable when its source
+        // no longer exists. Saving always checks the original path and bytes.
+        if self.is_dirty(rel_path) {
+            return true;
+        }
         let Some(f) = self.loaded_file(rel_path) else {
             return false;
         };
         f.error.is_none()
+            && !f.invalid_utf8
             && !f.truncated
             && matches!(
                 f.kind,
@@ -535,6 +531,9 @@ impl WorkspaceFilesState {
         if !self.drafts.contains_key(rel_path)
             && let Some(content) = self.loaded_file(rel_path).map(|f| f.content.clone())
         {
+            let Ok(source) = io::resolve(&self.root, rel_path) else {
+                return false;
+            };
             let mut edit = TextEdit::new(&content);
             edit.focused = true;
             self.drafts.insert(
@@ -543,10 +542,13 @@ impl WorkspaceFilesState {
                     edit,
                     original: content,
                     dirty: false,
+                    source: Some(source),
+                    save_error: None,
                 },
             );
         }
         self.editing_paths.insert(rel_path.to_owned());
+        self.selected_lines = None;
         self.find_open = false;
         true
     }
@@ -577,6 +579,9 @@ impl WorkspaceFilesState {
     pub fn sync_draft_dirty(&mut self, rel_path: &str) {
         if let Some(draft) = self.drafts.get_mut(rel_path) {
             draft.dirty = draft.edit.text != draft.original;
+            if !draft.dirty {
+                draft.save_error = None;
+            }
         }
         self.clear_pending_close_if_clean(rel_path);
     }
@@ -586,67 +591,27 @@ impl WorkspaceFilesState {
         self.drafts.remove(rel_path);
         self.editing_paths.remove(rel_path);
         self.clear_pending_close_if_clean(rel_path);
+        self.reload_file(rel_path);
     }
 
-    /// Validates that `rel_path` resolves strictly inside `self.root` (blocking path traversal
-    /// and live or dangling symlink escapes) and writes the active draft to disk, reloading cached
-    /// syntax spans.
-    pub fn save_draft(&mut self, rel_path: &str) -> Result<String, String> {
-        let Some(new_content) = self.drafts.get(rel_path).map(|d| d.edit.text.clone()) else {
-            return Err("没有可保存的草稿".into());
-        };
-        let rel = Path::new(rel_path);
-        if rel_path.is_empty()
-            || rel.is_absolute()
-            || rel.components().any(|c| {
-                matches!(
-                    c,
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                )
-            })
-        {
-            return Err("拒绝写入工作区目录之外的路径".into());
-        }
-        let canon_root =
-            fs::canonicalize(&self.root).map_err(|e| format!("无法解析工作区根目录：{e}"))?;
-        let target = self.root.join(rel);
-        let parent = target
-            .parent()
-            .ok_or_else(|| "无效的目标文件路径".to_owned())?;
-        let canon_parent =
-            fs::canonicalize(parent).map_err(|e| format!("目标目录不存在或无权访问：{e}"))?;
-        if !canon_parent.starts_with(&canon_root) {
-            return Err("拒绝写入工作区目录之外的路径".into());
-        }
-        match fs::symlink_metadata(&target) {
-            Ok(meta) => {
-                let canon_target = fs::canonicalize(&target).map_err(|e| {
-                    if meta.file_type().is_symlink() {
-                        "拒绝通过悬空符号链接写入文件".to_owned()
-                    } else {
-                        format!("无法校验目标路径：{e}")
-                    }
-                })?;
-                if !canon_target.starts_with(&canon_root) {
-                    return Err("拒绝通过符号链接写入工作区目录之外".into());
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("无法校验目标路径：{e}")),
-        }
-
-        fs::write(&target, new_content.as_bytes()).map_err(|e| format!("保存文件失败：{e}"))?;
-
-        if let Some(draft) = self.drafts.get_mut(rel_path) {
-            draft.original = new_content;
-            draft.dirty = false;
-        }
-        self.clear_pending_close_if_clean(rel_path);
+    fn reload_file(&mut self, rel_path: &str) {
         self.file_cache.remove(rel_path);
         self.image_handles.remove(rel_path);
         self.ensure_loaded(rel_path);
-        let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path).to_owned();
-        Ok(file_name)
+    }
+
+    pub fn save_draft(&mut self, rel_path: &str) -> Result<String, String> {
+        let draft = self.drafts.get_mut(rel_path).ok_or("没有可保存的草稿")?;
+        if let Err(error) = io::save(&self.root, rel_path, draft) {
+            draft.save_error = Some(error.clone());
+            return Err(error);
+        }
+        draft.original.clone_from(&draft.edit.text);
+        draft.dirty = false;
+        draft.save_error = None;
+        self.clear_pending_close_if_clean(rel_path);
+        self.reload_file(rel_path);
+        Ok(rel_path.rsplit('/').next().unwrap_or(rel_path).to_owned())
     }
 
     /// Effective word-wrap mode: user override if set, else wrapped for prose/Markdown/plain text
@@ -659,8 +624,10 @@ impl WorkspaceFilesState {
         })
     }
 
-    pub fn toggle_wrap(&mut self, file: &LoadedFile) {
-        self.wrap_lines = Some(!self.effective_wrap(file));
+    pub fn toggle_wrap(&mut self, path: &str) {
+        if let Some(file) = self.loaded_file(path) {
+            self.wrap_lines = Some(!self.effective_wrap(file));
+        }
     }
 
     /// Click on a 1-based line number: single-click selects (or toggles off if already the sole
@@ -706,6 +673,11 @@ impl WorkspaceFilesState {
     /// Returns selected lines joined by `\n` when a line selection is active, otherwise full file content.
     #[must_use]
     pub fn copy_text_for_file(&self, rel_path: &str) -> Option<String> {
+        if self.is_editing(rel_path)
+            && let Some(draft) = self.drafts.get(rel_path)
+        {
+            return Some(draft.edit.text.clone());
+        }
         let file = self.loaded_file(rel_path)?;
         if file.is_binary && file.kind != FileKind::Svg {
             return None;
@@ -848,7 +820,7 @@ impl WorkspaceFilesState {
     }
 
     fn load_dir(&mut self, dir_rel: &str) -> Vec<DirEntryInfo> {
-        if !self.stays_in_assistant_root(dir_rel) {
+        if !self.inside_root(dir_rel) {
             return Vec::new();
         }
         let entries = read_directory_entries(&self.root, dir_rel);
@@ -866,7 +838,9 @@ pub(crate) fn read_directory_entries(root: &Path, dir_rel: &str) -> Vec<DirEntry
     let mut entries = Vec::new();
     if let Ok(read_dir) = fs::read_dir(&full) {
         for item in read_dir.flatten() {
-            let name = item.file_name().to_string_lossy().into_owned();
+            let Ok(name) = item.file_name().into_string() else {
+                continue;
+            };
             if is_ignored(&name) {
                 continue;
             }
@@ -932,7 +906,9 @@ fn collect_files_recursive(root: &Path, dir_rel: &str, depth: usize, out: &mut V
     let mut dirs = Vec::new();
     let mut files = Vec::new();
     for item in read_dir.flatten() {
-        let name = item.file_name().to_string_lossy().into_owned();
+        let Ok(name) = item.file_name().into_string() else {
+            continue;
+        };
         if is_ignored(&name) {
             continue;
         }
@@ -983,6 +959,7 @@ fn empty_loaded_error(rel_path: &str, byte_size: u64, error: String) -> LoadedFi
         csv_rows: Vec::new(),
         csv_total_rows: 0,
         is_binary: false,
+        invalid_utf8: false,
         truncated: false,
         error: Some(error),
     }
@@ -997,6 +974,9 @@ fn read_workspace_file(root: &Path, rel_path: &str) -> LoadedFile {
     };
 
     let byte_size = meta.len();
+    if !meta.is_file() {
+        return empty_loaded_error(rel_path, byte_size, "只能预览普通文件".into());
+    }
 
     // Raster image files bypass text/NUL decoding and load directly into `ImageCache`.
     if initial_kind == FileKind::Image {
@@ -1023,18 +1003,18 @@ fn read_workspace_file(root: &Path, rel_path: &str) -> LoadedFile {
             csv_rows: Vec::new(),
             csv_total_rows: 0,
             is_binary: true,
+            invalid_utf8: false,
             truncated: false,
             error,
         };
     }
 
-    let bytes = match fs::read(&full) {
+    let bytes = match io::preview(&full, MAX_FILE_BYTES) {
         Ok(b) => b,
         Err(err) => return empty_loaded_error(rel_path, byte_size, format!("无法读取文件：{err}")),
     };
 
-    let probe_len = bytes.len().min(8192);
-    if bytes[..probe_len].contains(&0) {
+    if bytes.contains(&0) {
         return LoadedFile {
             byte_size,
             content: String::new(),
@@ -1051,6 +1031,7 @@ fn read_workspace_file(root: &Path, rel_path: &str) -> LoadedFile {
             csv_rows: Vec::new(),
             csv_total_rows: 0,
             is_binary: true,
+            invalid_utf8: false,
             truncated: false,
             error: None,
         };
@@ -1069,15 +1050,17 @@ fn read_workspace_file(root: &Path, rel_path: &str) -> LoadedFile {
         &bytes[..]
     };
 
-    let content = String::from_utf8_lossy(slice).into_owned();
-    let all_lines: Vec<String> = content.lines().map(ToOwned::to_owned).collect();
-    let total_lines = all_lines.len();
-    let lines: Vec<String> = if total_lines > MAX_DISPLAY_LINES {
-        truncated = true;
-        all_lines.into_iter().take(MAX_DISPLAY_LINES).collect()
-    } else {
-        all_lines
-    };
+    let decoded = String::from_utf8_lossy(slice);
+    let invalid_utf8 = matches!(decoded, std::borrow::Cow::Owned(_));
+    let content = decoded.into_owned();
+    let mut remaining = content.lines();
+    let lines: Vec<_> = remaining
+        .by_ref()
+        .take(MAX_DISPLAY_LINES)
+        .map(str::to_owned)
+        .collect();
+    let total_lines = lines.len() + remaining.count();
+    truncated |= total_lines > MAX_DISPLAY_LINES;
 
     let expanded_lines: Vec<String> = lines.iter().map(|l| tab_expand_line(l)).collect();
     let max_line_chars = expanded_lines
@@ -1118,6 +1101,7 @@ fn read_workspace_file(root: &Path, rel_path: &str) -> LoadedFile {
         csv_rows,
         csv_total_rows,
         is_binary: false,
+        invalid_utf8,
         truncated,
         error: None,
     }
@@ -1327,14 +1311,8 @@ pub fn parse_delimited_table(
         push_row(&mut current_row, &mut rows, &mut total_rows);
     }
 
-    // Pad ragged rows to uniform column count so table columns align cleanly.
-    let col_count = rows.iter().map(Vec::len).max().unwrap_or(0);
-    for r in &mut rows {
-        if r.len() < col_count {
-            r.resize_with(col_count, String::new);
-        }
-    }
-
+    // Keep ragged rows sparse. Padding every row to the widest record
+    // makes a single delimiter-heavy line multiply the entire preview size.
     (rows, total_rows)
 }
 
@@ -1761,3 +1739,6 @@ mod workspace_diff_tests {
         assert!(panel.diff_state.wrap());
     }
 }
+
+#[cfg(test)]
+mod editor_tests;
