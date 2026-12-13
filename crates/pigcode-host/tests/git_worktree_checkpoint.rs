@@ -870,6 +870,60 @@ async fn historical_checkpoint_diff_survives_worktree_deletion_with_utf8_paginat
 }
 
 #[tokio::test]
+async fn workbench_preview_matches_full_first_page_at_utf8_and_file_boundaries() {
+    use pigcode_host::git::diff::preview_working_tree;
+
+    let tmp = TempDir::new().unwrap();
+    let (repo, _) = init_committed_repo(tmp.path());
+    let cli = GitCli::new();
+    fs::write(repo.join("staged.txt"), "首行\n🚀中文正文\n").unwrap();
+    run_git(&repo, &["add", "staged.txt"]);
+    fs::write(repo.join("a.txt"), "第二行\n尾行\n").unwrap();
+    fs::write(repo.join("b.txt"), "第三行\n").unwrap();
+    let full = diff_working_tree(&cli, &repo, None, &DiffPageRequest::default())
+        .await
+        .unwrap();
+    assert!(!full.has_more);
+    assert_eq!(full.total_bytes, full.patch.len());
+    assert_eq!(full.changed_paths.len(), 3);
+    for limit in [
+        full.patch.find('🚀').unwrap() + 1,
+        full.patch.find("diff --git a/a.txt").unwrap(),
+        full.patch.find("尾行").unwrap() + 2,
+        full.total_bytes - 1,
+        full.total_bytes,
+        full.total_bytes + 1,
+    ] {
+        let expected = paginate_utf8_patch(
+            &full.patch,
+            &DiffPageRequest {
+                limit_bytes: Some(limit),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let preview = preview_working_tree(&cli, &repo, limit).await.unwrap();
+        assert_eq!(preview.patch, expected.patch, "limit {limit}");
+        assert_eq!(preview.truncated, expected.has_more);
+        assert_eq!(preview.total_files, full.changed_paths.len());
+        assert!(!preview.patch.contains('�'));
+    }
+
+    // More than a pipe buffer of tracked output: drain without retaining it.
+    fs::write(repo.join("staged.txt"), "长行文本\n".repeat(100_000)).unwrap();
+    let preview = tokio::time::timeout(
+        Duration::from_secs(10),
+        preview_working_tree(&cli, &repo, 4096),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(preview.truncated && preview.patch.len() <= 4096);
+    assert_eq!(preview.total_files, 3);
+    assert!(preview.patch.ends_with('\n'));
+}
+
+#[tokio::test]
 async fn live_diff_supports_empty_unborn_repo_via_empty_tree_and_untracked_files() {
     let tmp = TempDir::new().expect("tempdir");
     let empty_repo = tmp.path().join("brand-new-empty");
@@ -1108,6 +1162,12 @@ async fn live_diff_against_checkpoint_avoids_duplicate_untracked_and_caps_200_fi
     assert!(capped.untracked_truncated);
     // 1 modified (`note.txt`) + 200 capped untracked files = 201 changed paths.
     assert_eq!(capped.changed_paths.len(), 201);
+    let preview = pigcode_host::git::diff::preview_working_tree(&cli, &repo, 1024)
+        .await
+        .unwrap();
+    assert!(preview.truncated);
+    // Against HEAD the new note and all 205 new files count, even beyond the cap.
+    assert_eq!(preview.total_files, 206);
 }
 
 #[tokio::test]

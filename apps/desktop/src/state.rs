@@ -2202,16 +2202,37 @@ impl WorkbenchState {
         next.set_wrap(self.diff_state.wrap());
         self.diff_notice = None;
         self.diff_state = next;
-        self.diff_file_count = files;
         self.diff_added = added;
         self.diff_removed = removed;
         self.diff_is_live_git = is_live_git;
+        self.set_diff_file_count(files);
+    }
+
+    fn set_diff_file_count(&mut self, files: usize) {
+        self.diff_file_count = files;
         if let Some(diff_tab) = self
             .tabs
             .iter_mut()
             .find(|t| matches!(t.kind, WorkbenchTabKind::Diff))
         {
             diff_tab.badge = (files > 0).then(|| files.to_string());
+        }
+    }
+
+    pub fn refresh_diff(&mut self, result: Result<crate::workspace_fs::WorkspaceGitDiff, String>) {
+        match result {
+            Ok(diff) => {
+                self.apply_patch_text(&diff.patch, true);
+                if diff.truncated {
+                    let shown = self.diff_file_count;
+                    self.set_diff_file_count(diff.total_files);
+                    self.diff_notice = Some(format!(
+                        "已预览 {shown} / {} 个文件，增删行数仅统计已显示的内容。",
+                        diff.total_files
+                    ));
+                }
+            }
+            Err(message) => self.diff_notice = Some(message),
         }
     }
 

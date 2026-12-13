@@ -1549,27 +1549,13 @@ pub fn format_byte_size(bytes: u64) -> String {
     }
 }
 
-/// First page of the same worktree diff used by Host checkpoint RPCs.
-#[derive(Debug, Clone, Default)]
-pub struct WorkspaceGitDiff {
-    pub patch: String,
-    pub truncated: bool,
-}
+pub use pigcode_host::git::diff::WorkingTreePreview as WorkspaceGitDiff;
 
 pub async fn load_workspace_git_diff(root: &Path) -> Result<WorkspaceGitDiff, String> {
-    use pigcode_host::git::{DiffPageRequest, GitCli, diff_working_tree};
-
-    let page = DiffPageRequest {
-        limit_bytes: Some(MAX_GIT_DIFF_BYTES),
-        ..Default::default()
-    };
-    let diff = diff_working_tree(&GitCli::new(), root, None, &page)
+    use pigcode_host::git::{GitCli, diff::preview_working_tree};
+    preview_working_tree(&GitCli::new(), root, MAX_GIT_DIFF_BYTES)
         .await
-        .map_err(|_| "无法读取工作区改动，请检查项目目录和 Git 状态后重试。".to_owned())?;
-    Ok(WorkspaceGitDiff {
-        patch: diff.patch,
-        truncated: diff.has_more || diff.untracked_truncated,
-    })
+        .map_err(|_| "无法读取工作区改动，请检查项目目录和 Git 状态后重试。".to_owned())
 }
 
 /// Count parsed hunk lines so source text starting with ++ or -- is not
@@ -1673,13 +1659,21 @@ mod workspace_diff_tests {
             Ok(WorkspaceGitDiff {
                 patch: "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -0,0 +1 @@\n+new\n".into(),
                 truncated: true,
+                total_files: 101,
             }),
         ));
-        assert_eq!(state.workbench.diff_file_count, 1);
-        assert!(state.workbench.diff_notice.is_some());
+        assert_eq!(state.workbench.diff_file_count, 101);
+        assert!(
+            state
+                .workbench
+                .diff_notice
+                .as_deref()
+                .unwrap()
+                .contains("1 / 101")
+        );
         let failed = start(&mut state);
         state.apply_bridge_event(respond(failed, Err("retry".into())));
-        assert_eq!(state.workbench.diff_file_count, 1);
+        assert_eq!(state.workbench.diff_file_count, 101);
         assert_eq!(state.workbench.diff_notice.as_deref(), Some("retry"));
         let stale = start(&mut state);
         state.workbench.diff_base_checkpoint_id = Some("explicit".into());

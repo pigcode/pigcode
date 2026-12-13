@@ -332,6 +332,60 @@ pub async fn diff_working_tree(
     base_rev: Option<&str>,
     page: &DiffPageRequest,
 ) -> Result<DiffResult, GitError> {
+    let result = collect_working_tree(cli, workspace_path, base_rev, None).await?;
+    let paginated = paginate_utf8_patch(&result.text, page)?;
+    Ok(DiffResult {
+        patch: paginated.patch,
+        changed_paths: result.changed_paths,
+        has_more: paginated.has_more,
+        next_cursor: paginated.next_cursor,
+        total_bytes: paginated.total_bytes,
+        untracked_truncated: result.untracked_truncated,
+    })
+}
+
+/// First-page preview without a cursor or exact full-patch length.
+#[derive(Debug, Clone, Default)]
+pub struct WorkingTreePreview {
+    pub patch: String,
+    pub truncated: bool,
+    /// All tracked changes and non-ignored new files, even past the preview.
+    pub total_files: usize,
+}
+
+/// Matches the first page of [`diff_working_tree`] without materializing
+/// all file contents just to count the bytes outside the viewport.
+pub async fn preview_working_tree(
+    cli: &GitCli,
+    workspace_path: &Path,
+    limit_bytes: usize,
+) -> Result<WorkingTreePreview, GitError> {
+    let page = DiffPageRequest {
+        limit_bytes: Some(limit_bytes),
+        ..Default::default()
+    };
+    let result = collect_working_tree(cli, workspace_path, None, Some(limit_bytes)).await?;
+    let first = paginate_utf8_patch(&result.text, &page)?;
+    Ok(WorkingTreePreview {
+        patch: first.patch,
+        truncated: first.has_more || result.untracked_truncated,
+        total_files: result.total_files,
+    })
+}
+
+struct WorkingTreePatch {
+    text: String,
+    changed_paths: Vec<String>,
+    total_files: usize,
+    untracked_truncated: bool,
+}
+
+async fn collect_working_tree(
+    cli: &GitCli,
+    workspace_path: &Path,
+    base_rev: Option<&str>,
+    preview_limit: Option<usize>,
+) -> Result<WorkingTreePatch, GitError> {
     let layout = resolve_repo_layout(cli, workspace_path).await?;
     let canon_ws = canonicalize_or_normalize(workspace_path);
 
@@ -435,7 +489,11 @@ pub async fn diff_working_tree(
     tracked_args.push(effective_base.clone());
     tracked_args.push("--".to_owned());
 
-    let tracked_patch = cli
+    // Retain one complete UTF-8 scalar beyond the page boundary so truncation
+    // is distinguishable from an exact fit, even on a long non-ASCII line.
+    let patch_cli = preview_limit.map(|n| cli.capture_prefix(n.saturating_add(4)));
+    let patch_cli = patch_cli.as_ref().unwrap_or(cli);
+    let tracked_patch = patch_cli
         .run_checked(Some(&layout.repo_root), &tracked_args, &diff_opts)
         .await?
         .stdout_string();
@@ -460,6 +518,8 @@ pub async fn diff_working_tree(
     drop(temp_diff_index);
 
     let mut changed_set: BTreeSet<String> = tracked_names.into_iter().collect();
+    // Files present in the baseline were already removed from untracked_files.
+    let total_files = changed_set.len().saturating_add(untracked_files.len());
 
     // 3. Brand-new untracked non-ignored files (capped at `MAX_UNTRACKED_DIFF_FILES`).
     let untracked_truncated = untracked_files.len() > MAX_UNTRACKED_DIFF_FILES;
@@ -473,7 +533,12 @@ pub async fn diff_working_tree(
 
     let mut full_patch = tracked_patch;
     for rel in untracked_files {
-        changed_set.insert(rel.clone());
+        if preview_limit.is_some_and(|limit| full_patch.len() > limit) {
+            break;
+        }
+        if preview_limit.is_none() {
+            changed_set.insert(rel.clone());
+        }
 
         let args = [
             OsString::from("diff"),
@@ -486,7 +551,9 @@ pub async fn diff_working_tree(
             OsString::from(&rel),
         ];
 
-        let out = cli.run_raw(Some(&canon_ws), &args, &no_index_opts).await?;
+        let out = patch_cli
+            .run_raw(Some(&canon_ws), &args, &no_index_opts)
+            .await?;
         // `git diff --no-index` returns exit code 1 when differences are found (normal).
         match out.status_code {
             Some(0 | 1) => {
@@ -515,13 +582,10 @@ pub async fn diff_working_tree(
         }
     }
 
-    let paginated = paginate_utf8_patch(&full_patch, page)?;
-    Ok(DiffResult {
-        patch: paginated.patch,
+    Ok(WorkingTreePatch {
+        text: full_patch,
         changed_paths: changed_set.into_iter().collect(),
-        has_more: paginated.has_more,
-        next_cursor: paginated.next_cursor,
-        total_bytes: paginated.total_bytes,
+        total_files,
         untracked_truncated,
     })
 }

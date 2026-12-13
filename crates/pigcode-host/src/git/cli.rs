@@ -257,6 +257,7 @@ impl GitOutput {
 pub struct GitCli {
     git_bin: PathBuf,
     default_timeout: Duration,
+    stdout_limit: Option<usize>,
 }
 
 impl Default for GitCli {
@@ -272,6 +273,7 @@ impl GitCli {
         Self {
             git_bin: PathBuf::from("git"),
             default_timeout: DEFAULT_GIT_TIMEOUT,
+            stdout_limit: None,
         }
     }
 
@@ -281,6 +283,15 @@ impl GitCli {
         Self {
             git_bin: git_bin.into(),
             default_timeout: DEFAULT_GIT_TIMEOUT,
+            stdout_limit: None,
+        }
+    }
+
+    /// Only for commands whose consumer needs a prefix, never for path lists.
+    pub(super) fn capture_prefix(&self, bytes: usize) -> Self {
+        Self {
+            stdout_limit: Some(bytes),
+            ..self.clone()
         }
     }
 
@@ -426,7 +437,14 @@ impl GitCli {
             let read_stdout = async move {
                 let mut buf = Vec::new();
                 if let Some(mut pipe) = stdout_pipe.take() {
-                    pipe.read_to_end(&mut buf).await?;
+                    if let Some(limit) = self.stdout_limit {
+                        (&mut pipe).take(limit as u64).read_to_end(&mut buf).await?;
+                        // Drain the rest so Git can finish without a blocked pipe
+                        // or SIGPIPE. We still check the command's real status.
+                        tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
+                    } else {
+                        pipe.read_to_end(&mut buf).await?;
+                    }
                 }
                 Ok::<Vec<u8>, std::io::Error>(buf)
             };

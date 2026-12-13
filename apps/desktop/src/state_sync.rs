@@ -2754,18 +2754,7 @@ impl DesktopState {
                     && (!matches!(self.home_view, HomeView::Thread(_))
                         || self.workbench.diff_scope == WorkbenchDiffScope::Workspace)
                 {
-                    match diff {
-                        Ok(diff) => {
-                            self.workbench.apply_patch_text(&diff.patch, true);
-                            if diff.truncated {
-                                self.workbench.diff_notice =
-                                    Some("改动较多，仅显示部分内容。".into());
-                            }
-                        }
-                        Err(message) => {
-                            self.workbench.diff_notice = Some(message);
-                        }
-                    }
+                    self.workbench.refresh_diff(diff);
                 }
                 if touched_project {
                     self.sync_from_store();
