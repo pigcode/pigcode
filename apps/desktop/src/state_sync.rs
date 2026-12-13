@@ -547,16 +547,6 @@ impl DesktopState {
                 }
 
                 if is_remote {
-                    self.settings.remote_pairing_banner = None;
-                    if matches!(
-                        self.settings.remote_host_dialog,
-                        Some(RemoteHostDialog::AddServer)
-                    ) {
-                        self.settings.remote_host_dialog = None;
-                        self.settings.remote_pair_input.replace_text("");
-                        self.settings.remote_pair_name_input.replace_text("");
-                        self.settings.remote_pair_allow_loopback = false;
-                    }
                     self.show_toast(format!("已连接远程主机「{host_name}」"));
                     let snap = self.store.export_remote_snapshot();
                     self.send_bridge(BridgeCommand::SaveOfflineSnapshot(snap));
@@ -2693,18 +2683,41 @@ impl DesktopState {
                 self.sync_from_store();
             }
             BridgeEvent::RemotePairingAwaitingApproval {
+                request_id,
                 host_name,
                 verification_code,
             } => {
-                self.settings.remote_pairing_banner = Some(RemotePairingBanner::AwaitingApproval {
-                    host_name,
-                    verification_code,
-                });
+                if self
+                    .settings
+                    .remote_pairing_request
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == request_id)
+                {
+                    self.settings.remote_pairing_banner =
+                        Some(RemotePairingBanner::AwaitingApproval {
+                            host_name,
+                            verification_code,
+                        });
+                }
             }
-            BridgeEvent::RemotePairingFailed(err) => {
-                self.settings.remote_pairing_banner =
-                    Some(RemotePairingBanner::Failed(err.clone()));
-                self.show_toast(format!("远程主机配对失败: {err}"));
+            BridgeEvent::RemotePairingFinished { request_id, result } => {
+                if self
+                    .settings
+                    .remote_pairing_request
+                    .as_ref()
+                    .is_none_or(|(id, _)| *id != request_id)
+                {
+                    return;
+                }
+                self.settings.remote_pairing_request = None;
+                match result {
+                    Ok(()) => self.close_remote_host_dialog(true),
+                    Err(err) => {
+                        self.settings.remote_pairing_banner =
+                            Some(RemotePairingBanner::Failed(err.clone()));
+                        self.show_toast(format!("远程主机配对失败：{err}"));
+                    }
+                }
             }
             BridgeEvent::RemoteHostRemoved(host_id) => {
                 self.project_agents.forget_host(&host_id.0);
@@ -6657,6 +6670,7 @@ impl DesktopState {
     pub fn open_add_remote_host_dialog(&mut self, tx: Option<&mut rune::Tx>) {
         self.open_settings(SettingsSection::RemoteHosts);
         self.settings.default_host_menu_open = false;
+        self.settings.remote_pairing_request = None;
         self.settings.remote_pair_input.replace_text("");
         self.settings.remote_pair_name_input.replace_text("");
         self.settings.remote_pair_allow_loopback = false;
@@ -6728,6 +6742,7 @@ impl DesktopState {
         self.settings.pairing_pending = None;
         self.settings.pending_revoke = None;
         self.settings.share_name_edit.clear();
+        self.settings.remote_pairing_request = None;
         self.settings.remote_pair_input.replace_text("");
         self.settings.remote_pair_name_input.replace_text("");
         self.settings.remote_pair_allow_loopback = false;
@@ -6735,6 +6750,9 @@ impl DesktopState {
     }
 
     pub fn paste_remote_pair_link_from_clipboard(&mut self) {
+        if self.settings.remote_pairing_request.is_some() {
+            return;
+        }
         let Some(raw) = read_system_clipboard_text() else {
             self.show_toast("无法读取系统剪贴板");
             return;
@@ -6750,6 +6768,9 @@ impl DesktopState {
     }
 
     pub fn start_remote_host_pairing(&mut self) {
+        if self.settings.remote_pairing_request.is_some() {
+            return;
+        }
         let raw = self.settings.remote_pair_input.text.trim().to_owned();
         if raw.is_empty() {
             self.show_toast("请先粘贴远程主机的 pigcode://pair 链接或 JSON");
@@ -6786,7 +6807,12 @@ impl DesktopState {
         if !self.live_mode {
             return;
         }
+        let request_id = uuid::Uuid::new_v4();
+        let (stop, cancelled) = tokio::sync::oneshot::channel();
+        self.settings.remote_pairing_request = Some((request_id, stop));
         self.send_bridge(BridgeCommand::PairRemoteHost {
+            request_id,
+            cancelled,
             payload_input: raw,
             display_name,
             allow_loopback,

@@ -574,6 +574,8 @@ pub enum BridgeCommand {
         device_id: DeviceId,
     },
     PairRemoteHost {
+        request_id: Uuid,
+        cancelled: tokio::sync::oneshot::Receiver<()>,
         payload_input: String,
         display_name: Option<String>,
         allow_loopback: bool,
@@ -1132,10 +1134,14 @@ pub enum BridgeEvent {
         devices: Vec<DeviceSummary>,
     },
     RemotePairingAwaitingApproval {
+        request_id: Uuid,
         host_name: String,
         verification_code: String,
     },
-    RemotePairingFailed(String),
+    RemotePairingFinished {
+        request_id: Uuid,
+        result: Result<(), String>,
+    },
     RemoteHostRemoved(HostId),
     WorkspaceGitFailed {
         request_id: Uuid,
@@ -4111,24 +4117,29 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             }
         }
         BridgeCommand::PairRemoteHost {
+            request_id,
+            mut cancelled,
             payload_input,
             display_name,
             allow_loopback,
         } => {
             let payload = match DesktopPairPayload::from_uri_or_json(&payload_input) {
                 Ok(p) => p,
-                Err(err) => {
-                    ctx.emitter.send(BridgeEvent::RemotePairingFailed(format!(
-                        "配对凭据格式无效: {err}"
-                    )));
+                Err(_) => {
+                    ctx.emitter.send(BridgeEvent::RemotePairingFinished {
+                        request_id,
+                        result: Err("配对链接无效，请从主机重新复制".into()),
+                    });
                     return;
                 }
             };
             let priv_key = match &ctx.profiles {
                 Ok(profiles) => profiles.identity.clone(),
                 Err(err) => {
-                    ctx.emitter
-                        .send(BridgeEvent::RemotePairingFailed(err.clone()));
+                    ctx.emitter.send(BridgeEvent::RemotePairingFinished {
+                        request_id,
+                        result: Err(err.clone()),
+                    });
                     return;
                 }
             };
@@ -4145,7 +4156,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             let internal_tx = ctx.cmd_tx.clone();
             drop(tokio::spawn(async move {
                 let cb_emitter = emitter.clone();
-                match RemoteRpcSession::pair_desktop(
+                let connect = RemoteRpcSession::pair_desktop(
                     &priv_key,
                     &device_name,
                     &payload,
@@ -4157,26 +4168,37 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                             ..
                         } => {
                             cb_emitter.send(BridgeEvent::RemotePairingAwaitingApproval {
+                                request_id,
                                 host_name,
                                 verification_code,
                             });
                         }
                     },
-                )
-                .await
-                {
+                );
+                let result = tokio::select! {
+                    biased;
+                    _ = &mut cancelled => return,
+                    result = connect => result,
+                };
+                match result {
                     Ok((mut creds, session)) => {
                         if let Some(name) = custom_name {
                             creds.host_name = name;
                         }
                         drop(internal_tx.send(InternalMsg::Connected {
-                            attempt: None,
+                            origin: connections::Origin::Pair {
+                                request_id,
+                                cancelled,
+                            },
                             creds,
                             session: Box::new(session),
                         }));
                     }
                     Err(err) => {
-                        emitter.send(BridgeEvent::RemotePairingFailed(err.to_string()));
+                        emitter.send(BridgeEvent::RemotePairingFinished {
+                            request_id,
+                            result: Err(err.to_string()),
+                        });
                     }
                 }
             }));

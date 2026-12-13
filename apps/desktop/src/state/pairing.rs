@@ -588,4 +588,67 @@ mod tests {
             assert!(rt.find("dev-revoke-dev-iphone").is_some());
         }
     }
+    #[test]
+    fn dismissing_outgoing_pairing_ends_the_handshake_and_fences_late_responses() {
+        use pigcode_protocol::pairing::{
+            DESKTOP_PAIR_TYPE, DesktopPairPayload, PAIRING_PAYLOAD_VERSION,
+        };
+        let (mut s, mut rx) = live();
+        s.open_add_remote_host_dialog(None);
+        let payload = DesktopPairPayload {
+            kind: DESKTOP_PAIR_TYPE.into(),
+            version: PAIRING_PAYLOAD_VERSION,
+            relay_url: None,
+            relay_token: None,
+            lan_addresses: vec!["ws://127.0.0.1:39871/ws".into()],
+            host_key: "A".repeat(43),
+            host_name: "test".into(),
+            secret: "B".repeat(43),
+            expires_at: chrono::Utc::now().timestamp_millis() + 180_000,
+        };
+        s.settings
+            .remote_pair_input
+            .replace_text(payload.to_uri().unwrap());
+        s.settings.remote_pair_allow_loopback = true;
+        s.start_remote_host_pairing();
+        s.start_remote_host_pairing();
+        let (request_id, mut cancelled) = loop {
+            if let BridgeCommand::PairRemoteHost {
+                request_id,
+                cancelled,
+                ..
+            } = rx.try_recv().unwrap()
+            {
+                break (request_id, cancelled);
+            }
+        };
+        assert!(rx.try_recv().is_err());
+        s.close_remote_host_dialog(false);
+        assert!(matches!(
+            cancelled.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        s.close_remote_host_dialog(true);
+        assert!(matches!(
+            cancelled.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        s.open_add_remote_host_dialog(None);
+        s.settings.remote_pair_name_input.replace_text("新主机");
+        s.apply_bridge_event(BridgeEvent::RemotePairingAwaitingApproval {
+            request_id,
+            host_name: "old".into(),
+            verification_code: "000000".into(),
+        });
+        s.apply_bridge_event(BridgeEvent::RemotePairingFinished {
+            request_id,
+            result: Ok(()),
+        });
+        assert_eq!(
+            s.settings.remote_host_dialog,
+            Some(RemoteHostDialog::AddServer)
+        );
+        assert_eq!(s.settings.remote_pair_name_input.text, "新主机");
+        assert!(s.settings.remote_pairing_banner.is_none());
+    }
 }

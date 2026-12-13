@@ -7,9 +7,17 @@ use super::*;
 
 type Connection = watch::Receiver<bool>;
 
+pub(super) enum Origin {
+    Reconnect(Uuid),
+    Pair {
+        request_id: Uuid,
+        cancelled: tokio::sync::oneshot::Receiver<()>,
+    },
+}
+
 pub(super) enum InternalMsg {
     Connected {
-        attempt: Option<Uuid>,
+        origin: Origin,
         creds: RemoteHostCredentials,
         session: Box<RemoteRpcSession>,
     },
@@ -52,7 +60,7 @@ impl BridgeContext {
         drop(tokio::spawn(async move {
             let msg = match RemoteRpcSession::connect_desktop(&identity, &creds, loopback).await {
                 Ok(session) => InternalMsg::Connected {
-                    attempt: Some(attempt),
+                    origin: Origin::Reconnect(attempt),
                     creds,
                     session: Box::new(session),
                 },
@@ -86,28 +94,52 @@ impl BridgeContext {
     pub(super) fn apply_connection_event(&mut self, msg: InternalMsg, warm_up: bool) {
         match msg {
             InternalMsg::Connected {
-                attempt,
+                origin,
                 creds,
                 session,
             } => {
                 let host_id = creds.host_id.clone();
                 let session = *session;
-                if let Some(id) = attempt
-                    && self.reconnecting.get(&host_id) != Some(&id)
-                {
-                    session.close();
-                    return;
-                }
+                let pairing = match origin {
+                    Origin::Reconnect(id) => {
+                        if self.reconnecting.get(&host_id) != Some(&id) {
+                            session.close();
+                            return;
+                        }
+                        None
+                    }
+                    Origin::Pair {
+                        request_id,
+                        mut cancelled,
+                    } => {
+                        // The dialog may have closed after the network task completed
+                        // but before the actor could commit the new credentials.
+                        if !matches!(
+                            cancelled.try_recv(),
+                            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                        ) {
+                            session.close();
+                            return;
+                        }
+                        Some(request_id)
+                    }
+                };
                 self.reconnecting.remove(&host_id);
                 let result = match &mut self.profiles {
                     Ok(profiles) => profiles.save(&self.settings_store, creds),
                     Err(err) => Err(err.clone()),
                 };
+                if let Some(request_id) = pairing {
+                    self.emitter.send(BridgeEvent::RemotePairingFinished {
+                        request_id,
+                        result: result.clone(),
+                    });
+                }
                 if let Err(err) = result {
                     session.close();
-                    self.emitter
-                        .send(BridgeEvent::RemotePairingFailed(err.clone()));
-                    self.emitter.send(BridgeEvent::Toast(err));
+                    if pairing.is_none() {
+                        self.emitter.send(BridgeEvent::Toast(err));
+                    }
                     return;
                 }
                 if let Some(old) = self

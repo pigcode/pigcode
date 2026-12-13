@@ -3467,6 +3467,8 @@ pub struct SettingsState {
     pub remote_pair_name_input: TextEdit,
     pub remote_pair_allow_loopback: bool,
     pub remote_pairing_banner: Option<RemotePairingBanner>,
+    /// Dropping the sender retires an outgoing handshake, even if it is waiting for approval.
+    pub remote_pairing_request: Option<(uuid::Uuid, tokio::sync::oneshot::Sender<()>)>,
     pub default_host_menu_open: bool,
     pub config_host_menu_open: bool,
     pub share_editing_name: bool,
@@ -4750,6 +4752,7 @@ impl SettingsState {
             remote_pair_name_input: TextEdit::new(""),
             remote_pair_allow_loopback: false,
             remote_pairing_banner: None,
+            remote_pairing_request: None,
             default_host_menu_open: false,
             config_host_menu_open: false,
             share_editing_name: false,

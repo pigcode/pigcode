@@ -2564,7 +2564,7 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
     let parsed = parse_pair_link_preview(raw_link);
     let busy = matches!(
         state.settings.remote_pairing_banner,
-        Some(RemotePairingBanner::Connecting)
+        Some(RemotePairingBanner::Connecting | RemotePairingBanner::AwaitingApproval { .. })
     );
 
     let parsed_ok = parsed.as_ref().and_then(|r| r.as_ref().ok());
@@ -2613,6 +2613,8 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
 
     let link_input = TextInput::new(&state.settings.remote_pair_input)
         .plain()
+        .secure()
+        .read_only(busy)
         .label("远程主机访问链接")
         .placeholder("pigcode://pair?v=1&d=...")
         .text_style(t.ty_caption)
@@ -2643,13 +2645,15 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
                         .color(t.text_primary)
                         .grow(1.0),
                 )
-                .child(quiet_text_btn(
-                    "add-host-paste-btn",
-                    "从剪贴板粘贴",
-                    t.text_secondary,
-                    t,
-                    |s| s.paste_remote_pair_link_from_clipboard(),
-                )),
+                .children((!busy).then(|| {
+                    quiet_text_btn(
+                        "add-host-paste-btn",
+                        "从剪贴板粘贴",
+                        t.text_secondary,
+                        t,
+                        |s| s.paste_remote_pair_link_from_clipboard(),
+                    )
+                })),
         )
         .child(
             el().key("add-host-link-input")
@@ -2807,8 +2811,9 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
                                     .label("允许通过 SSH 隧道连接本机回环地址")
                                     .hide_label()
                                     .on_toggle(|s: &mut DesktopState| {
-                                        s.settings.remote_pair_allow_loopback =
-                                            !s.settings.remote_pair_allow_loopback;
+                                        if s.settings.remote_pairing_request.is_none() {
+                                            s.settings.remote_pair_allow_loopback = !s.settings.remote_pair_allow_loopback;
+                                        }
                                     })
                                     .build(&t.kit),
                             ),
@@ -2849,6 +2854,7 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
                 .child(
                     TextInput::new(&state.settings.remote_pair_name_input)
                         .plain()
+                        .read_only(busy)
                         .label("远程主机显示名称")
                         .placeholder(name_placeholder)
                         .text_style(t.ty_caption)
@@ -2950,7 +2956,12 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
                 ),
         );
 
-    let submit_label = if busy {
+    let submit_label = if matches!(
+        state.settings.remote_pairing_banner,
+        Some(RemotePairingBanner::AwaitingApproval { .. })
+    ) {
+        "等待确认"
+    } else if busy {
         "连接中…"
     } else if tunnel_override {
         "通过隧道添加"
