@@ -2700,13 +2700,26 @@ impl DesktopState {
                 self.sync_from_store();
                 self.show_toast("已移除远程主机");
             }
+            BridgeEvent::WorkspaceGitFailed { request_id, error } => {
+                if self.workbench.workspace_git_request == Some(request_id) {
+                    self.workbench.workspace_git_request = None;
+                    self.show_toast(error);
+                }
+            }
             BridgeEvent::WorkspaceGitLoaded {
                 root,
+                request_id,
                 is_git_repo,
                 branch,
                 branches,
-                patch_text,
+                diff,
             } => {
+                if self.workbench.workspace_git_request != Some(request_id)
+                    || self.workbench.files.root != root
+                {
+                    return;
+                }
+                self.workbench.workspace_git_request = None;
                 let root_str = root.to_string_lossy().into_owned();
                 let mut touched_project = false;
                 for proj in &self.projects {
@@ -2723,11 +2736,27 @@ impl DesktopState {
                         touched_project = true;
                     }
                 }
-                if self.workbench.files.root == root {
-                    self.workspace_is_git = is_git_repo;
-                    self.selected_branch = branch.unwrap_or_default();
-                    self.workspace_branches = branches;
-                    self.workbench.apply_patch_text(&patch_text, true);
+                self.workspace_is_git = is_git_repo;
+                self.selected_branch = branch.unwrap_or_default();
+                self.workspace_branches = branches;
+                // Branch metadata is useful everywhere. A draft refresh must
+                // never replace an explicit checkpoint or a thread-scoped diff.
+                if self.workbench.diff_base_checkpoint_id.is_none()
+                    && (!matches!(self.home_view, HomeView::Thread(_))
+                        || self.workbench.diff_scope == WorkbenchDiffScope::Workspace)
+                {
+                    match diff {
+                        Ok(diff) => {
+                            self.workbench.apply_patch_text(&diff.patch, true);
+                            if diff.truncated {
+                                self.workbench.diff_notice =
+                                    Some("改动较多，仅显示部分内容。".into());
+                            }
+                        }
+                        Err(message) => {
+                            self.workbench.diff_notice = Some(message);
+                        }
+                    }
                 }
                 if touched_project {
                     self.sync_from_store();
@@ -3544,7 +3573,9 @@ impl DesktopState {
         }
         let root = self.workbench.files.root.clone();
         if !root.as_os_str().is_empty() && root.is_dir() {
-            self.send_bridge(BridgeCommand::RefreshWorkspaceGit { root });
+            let request_id = uuid::Uuid::new_v4();
+            self.workbench.workspace_git_request = Some(request_id);
+            self.send_bridge(BridgeCommand::RefreshWorkspaceGit { root, request_id });
         }
     }
 
@@ -3572,8 +3603,11 @@ impl DesktopState {
             self.show_toast("当前项目不在本机，暂不支持切换分支");
             return;
         }
+        let request_id = uuid::Uuid::new_v4();
+        self.workbench.workspace_git_request = Some(request_id);
         self.send_bridge(BridgeCommand::GitSwitchBranch {
             root,
+            request_id,
             branch: trimmed,
             create,
         });
@@ -3657,11 +3691,9 @@ impl DesktopState {
         if changed || self.selected_branch.is_empty() {
             self.selected_branch = "main".into();
             if self.live_mode {
-                self.send_bridge(BridgeCommand::RefreshWorkspaceGit {
-                    root: root.to_path_buf(),
-                });
+                self.refresh_draft_git();
             } else {
-                self.workbench.refresh_diff();
+                self.workbench.apply_patch_text(SAMPLE_DIFF_PATCH, false);
             }
         }
     }
@@ -6005,6 +6037,10 @@ impl DesktopState {
             });
             return;
         }
+        if self.live_mode {
+            self.refresh_draft_git();
+            return;
+        }
         if let Some(cp_id) = self.workbench.diff_base_checkpoint_id.as_deref() {
             let patch = if cp_id.contains("manual") {
                 SAMPLE_DIFF_PATCH
@@ -6017,7 +6053,7 @@ impl DesktopState {
             self.workbench.apply_patch_text(patch, false);
             return;
         }
-        self.workbench.refresh_diff();
+        self.workbench.apply_patch_text(SAMPLE_DIFF_PATCH, false);
     }
 
     fn refresh_bot_workbench_diff(&mut self) {
@@ -17289,7 +17325,7 @@ impl DesktopState {
                 request_id: None,
             });
         } else {
-            self.workbench.refresh_diff();
+            self.workbench.apply_patch_text(SAMPLE_DIFF_PATCH, false);
         }
     }
 

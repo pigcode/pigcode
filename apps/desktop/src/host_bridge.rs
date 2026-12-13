@@ -586,9 +586,11 @@ pub enum BridgeCommand {
     SaveOfflineSnapshot(OfflineSnapshot),
     RefreshWorkspaceGit {
         root: PathBuf,
+        request_id: Uuid,
     },
     GitSwitchBranch {
         root: PathBuf,
+        request_id: Uuid,
         branch: String,
         create: bool,
     },
@@ -1125,12 +1127,17 @@ pub enum BridgeEvent {
     },
     RemotePairingFailed(String),
     RemoteHostRemoved(HostId),
+    WorkspaceGitFailed {
+        request_id: Uuid,
+        error: String,
+    },
     WorkspaceGitLoaded {
         root: PathBuf,
+        request_id: Uuid,
         is_git_repo: bool,
         branch: Option<String>,
         branches: Vec<String>,
-        patch_text: String,
+        diff: Result<crate::workspace_fs::WorkspaceGitDiff, String>,
     },
     SendAccepted {
         local_id: u64,
@@ -4274,56 +4281,21 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
         BridgeCommand::SaveOfflineSnapshot(snap) => {
             write_offline_snapshot(&ctx.profile_dir, &snap);
         }
-        BridgeCommand::RefreshWorkspaceGit { root } => {
-            let emitter = ctx.emitter.clone();
-            drop(tokio::task::spawn_blocking(move || {
-                let (is_git_repo, branch, branches) = inspect_local_git(&root);
-                let patch_text = if is_git_repo {
-                    crate::workspace_fs::load_workspace_git_diff(&root).unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                emitter.send(BridgeEvent::WorkspaceGitLoaded {
-                    root,
-                    is_git_repo,
-                    branch,
-                    branches,
-                    patch_text,
-                });
-            }));
+        BridgeCommand::RefreshWorkspaceGit { root, request_id } => {
+            spawn_workspace_git_refresh(ctx.emitter.clone(), root, request_id, None);
         }
         BridgeCommand::GitSwitchBranch {
             root,
+            request_id,
             branch,
             create,
         } => {
-            let emitter = ctx.emitter.clone();
-            drop(tokio::task::spawn_blocking(
-                move || match switch_or_create_git_branch(&root, &branch, create) {
-                    Ok(()) => {
-                        let (is_git_repo, current, branches) = inspect_local_git(&root);
-                        let patch_text = if is_git_repo {
-                            crate::workspace_fs::load_workspace_git_diff(&root).unwrap_or_default()
-                        } else {
-                            String::new()
-                        };
-                        emitter.send(BridgeEvent::WorkspaceGitLoaded {
-                            root,
-                            is_git_repo,
-                            branch: current.clone(),
-                            branches,
-                            patch_text,
-                        });
-                        let label = current.unwrap_or(branch);
-                        emitter.send(BridgeEvent::Toast(if create {
-                            format!("已创建并切换到分支「{label}」")
-                        } else {
-                            format!("已切换到分支「{label}」")
-                        }));
-                    }
-                    Err(err) => emitter.send(BridgeEvent::Error(err)),
-                },
-            ));
+            spawn_workspace_git_refresh(
+                ctx.emitter.clone(),
+                root,
+                request_id,
+                Some((branch, create)),
+            );
         }
         BridgeCommand::RefreshHostStatus { host_id } => {
             if let Ok(status) =
@@ -5343,6 +5315,53 @@ pub fn detect_git_branch(dir: &Path) -> Option<String> {
     } else {
         Some(branch)
     }
+}
+
+/// Refreshes draft and post-checkout views through the same off-UI path.
+fn spawn_workspace_git_refresh(
+    emitter: UiEmitter,
+    root: PathBuf,
+    request_id: Uuid,
+    checkout: Option<(String, bool)>,
+) {
+    drop(tokio::spawn(async move {
+        let dir = root.clone();
+        let inspected = tokio::task::spawn_blocking(move || {
+            if let Some((branch, create)) = &checkout {
+                switch_or_create_git_branch(&dir, branch, *create)?;
+            }
+            Ok::<_, String>((inspect_local_git(&dir), checkout))
+        })
+        .await;
+        let ((is_git_repo, branch, branches), checkout) =
+            match inspected.unwrap_or_else(|_| Err("无法检查工作区的 Git 状态".into())) {
+                Ok(info) => info,
+                Err(error) => {
+                    emitter.send(BridgeEvent::WorkspaceGitFailed { request_id, error });
+                    return;
+                }
+            };
+        let diff = if is_git_repo {
+            crate::workspace_fs::load_workspace_git_diff(&root).await
+        } else {
+            Ok(Default::default())
+        };
+        emitter.send(BridgeEvent::WorkspaceGitLoaded {
+            root,
+            request_id,
+            is_git_repo,
+            branch,
+            branches,
+            diff,
+        });
+        if let Some((label, create)) = checkout {
+            emitter.send(BridgeEvent::Toast(if create {
+                format!("已创建并切换到分支「{label}」")
+            } else {
+                format!("已切换到分支「{label}」")
+            }));
+        }
+    }));
 }
 
 /// Inspects whether `dir` is a Git repository, its active branch label, and local branches.

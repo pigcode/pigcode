@@ -1342,7 +1342,26 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
                     .map(|error| ("无法加载 Worktree 改动", Some(error)))
             }
         });
-    let body = if let Some((title, detail)) = bot_status {
+    let body = if file_count == 0
+        && workbench.workspace_git_request.is_some()
+        && workbench.diff_base_checkpoint_id.is_none()
+        && !matches!(state.home_view, HomeView::Thread(_))
+    {
+        el().w_full().grow(1.0).center().child(
+            text("正在读取工作区改动…")
+                .font(t.ty_caption)
+                .color(t.text_muted),
+        )
+    } else if file_count == 0
+        && let Some(message) = &workbench.diff_notice
+    {
+        el().w_full().grow(1.0).px(20.0).center().child(
+            text(message.clone())
+                .font(t.ty_caption)
+                .color(t.warning)
+                .wrap(),
+        )
+    } else if let Some((title, detail)) = bot_status {
         col()
             .w_full()
             .grow(1.0)
@@ -1407,6 +1426,20 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         .min_h(0.0)
         .child(summary_bar)
         .child(hairline(t.hairline).w_full())
+        .children(
+            workbench
+                .diff_notice
+                .as_ref()
+                .filter(|_| file_count > 0)
+                .map(|message| {
+                    el().w_full().px(12.0).py(6.0).child(
+                        text(message.clone())
+                            .font(t.ty_caption)
+                            .color(t.warning)
+                            .wrap(),
+                    )
+                }),
+        )
         .child(body)
 }
 

@@ -52,7 +52,7 @@ use crate::host_bridge::{BridgeCommand, HostBridge, HostM3Status};
 use crate::terminal_view::TerminalViewState;
 use crate::ui::cua_pip_overlay::CuaIndicatorOverlayState;
 use crate::ui::theme::{AccentPreset, AppearanceConfig, HostDotColor, MotionPref, ThemeMode};
-use crate::workspace_fs::{WorkspaceFilesState, diff_stats, load_workspace_git_diff};
+use crate::workspace_fs::{WorkspaceFilesState, diff_stats};
 
 pub const RAIL_COLLAPSED_W: f32 = 48.0;
 pub const RAIL_EXPANDED_W: f32 = 176.0;
@@ -1774,6 +1774,8 @@ pub struct WorkbenchState {
     pub checkpoints: Vec<CheckpointItem>,
     pub confirming_checkpoint_id: Option<String>,
     pub next_terminal_seq: usize,
+    pub workspace_git_request: Option<uuid::Uuid>,
+    pub diff_notice: Option<String>,
 }
 
 pub struct BotWorkbench {
@@ -1805,16 +1807,9 @@ impl WorkbenchState {
             .unwrap_or(&initial_file)
             .to_owned();
 
-        let (patch_text, is_live_git) = if cfg!(test) {
-            (SAMPLE_DIFF_PATCH.to_owned(), false)
-        } else {
-            match load_workspace_git_diff(&files.root) {
-                Some(live) => (live, true),
-                None => (SAMPLE_DIFF_PATCH.to_owned(), false),
-            }
-        };
-        let (diff_file_count, diff_added, diff_removed) = diff_stats(&patch_text);
-        let mut diff_state = DiffState::new(parse_diff(&patch_text));
+        // Preview scenes use stable fixtures. Live Git runs on the bridge.
+        let mut diff_state = DiffState::new(parse_diff(SAMPLE_DIFF_PATCH));
+        let (diff_file_count, diff_added, diff_removed) = diff_stats(&diff_state);
         diff_state.set_mode(DiffMode::Unified);
 
         let diff_badge = (diff_file_count > 0).then(|| diff_file_count.to_string());
@@ -1877,7 +1872,7 @@ impl WorkbenchState {
             diff_file_count,
             diff_added,
             diff_removed,
-            diff_is_live_git: is_live_git,
+            diff_is_live_git: false,
             checkpoints: vec![
                 CheckpointItem {
                     id: "cp_final_1".into(),
@@ -1900,6 +1895,8 @@ impl WorkbenchState {
             ],
             confirming_checkpoint_id: None,
             next_terminal_seq: 1,
+            workspace_git_request: None,
+            diff_notice: None,
         }
     }
 
@@ -1946,6 +1943,8 @@ impl WorkbenchState {
             checkpoints: Vec::new(),
             confirming_checkpoint_id: None,
             next_terminal_seq: 1,
+            workspace_git_request: None,
+            diff_notice: None,
         }
     }
 
@@ -2197,9 +2196,11 @@ impl WorkbenchState {
 
     pub fn apply_patch_text(&mut self, patch_text: &str, is_live_git: bool) {
         let mode = self.diff_state.mode();
-        let (files, added, removed) = diff_stats(patch_text);
         let mut next = DiffState::new(parse_diff(patch_text));
+        let (files, added, removed) = diff_stats(&next);
         next.set_mode(mode);
+        next.set_wrap(self.diff_state.wrap());
+        self.diff_notice = None;
         self.diff_state = next;
         self.diff_file_count = files;
         self.diff_added = added;
@@ -2212,14 +2213,6 @@ impl WorkbenchState {
         {
             diff_tab.badge = (files > 0).then(|| files.to_string());
         }
-    }
-
-    pub fn refresh_diff(&mut self) {
-        let (patch_text, is_live_git) = match load_workspace_git_diff(&self.files.root) {
-            Some(live) => (live, true),
-            None => (String::new(), true),
-        };
-        self.apply_patch_text(&patch_text, is_live_git);
     }
 
     /// Switches the workbench root directory and clears stale file-preview tabs + diff without
@@ -2250,6 +2243,7 @@ impl WorkbenchState {
         {
             self.active_tab_id = self.tabs.first().map(|t| t.id.clone());
         }
+        self.workspace_git_request = None;
         self.apply_patch_text("", true);
         true
     }

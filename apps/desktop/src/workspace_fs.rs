@@ -12,7 +12,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 use rune::{Image, ImageCache, TextEdit, Tx};
@@ -1550,44 +1549,162 @@ pub fn format_byte_size(bytes: u64) -> String {
     }
 }
 
-/// Runs `git diff --no-color` in `root`, returning `Some(patch)` when non-empty and within budget.
-#[must_use]
-pub fn load_workspace_git_diff(root: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .args(["-C", &root.to_string_lossy(), "diff", "--no-color"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    if text.trim().is_empty() {
-        return None;
-    }
-    if text.len() > MAX_GIT_DIFF_BYTES {
-        let mut end = MAX_GIT_DIFF_BYTES;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        return Some(text[..end].to_owned());
-    }
-    Some(text)
+/// First page of the same worktree diff used by Host checkpoint RPCs.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceGitDiff {
+    pub patch: String,
+    pub truncated: bool,
 }
 
-/// Computes `(changed_files, added_lines, removed_lines)` for a unified diff patch.
-#[must_use]
-pub fn diff_stats(patch: &str) -> (usize, usize, usize) {
-    let mut files = 0usize;
-    let mut added = 0usize;
-    let mut removed = 0usize;
-    for line in patch.lines() {
-        if line.starts_with("diff --git ") {
-            files += 1;
-        } else if line.starts_with('+') && !line.starts_with("+++") {
-            added += 1;
-        } else if line.starts_with('-') && !line.starts_with("---") {
-            removed += 1;
-        }
+pub async fn load_workspace_git_diff(root: &Path) -> Result<WorkspaceGitDiff, String> {
+    use pigcode_host::git::{DiffPageRequest, GitCli, diff_working_tree};
+
+    let page = DiffPageRequest {
+        limit_bytes: Some(MAX_GIT_DIFF_BYTES),
+        ..Default::default()
+    };
+    let diff = diff_working_tree(&GitCli::new(), root, None, &page)
+        .await
+        .map_err(|_| "无法读取工作区改动，请检查项目目录和 Git 状态后重试。".to_owned())?;
+    Ok(WorkspaceGitDiff {
+        patch: diff.patch,
+        truncated: diff.has_more || diff.untracked_truncated,
+    })
+}
+
+/// Count parsed hunk lines so source text starting with ++ or -- is not
+/// mistaken for a file header.
+pub fn diff_stats(diff: &rune_kit::diff::DiffState) -> (usize, usize, usize) {
+    let files = diff.files();
+    (
+        files.len(),
+        files.iter().map(|file| file.additions()).sum(),
+        files.iter().map(|file| file.deletions()).sum(),
+    )
+}
+
+#[cfg(test)]
+mod workspace_diff_tests {
+    use super::*;
+    use crate::state::WorkbenchState;
+
+    #[tokio::test]
+    async fn draft_diff_includes_staged_and_new_files_only_under_project_without_touching_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(repo)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        let project = repo.join("project");
+        fs::create_dir(&project).unwrap();
+        fs::write(repo.join(".gitignore"), "ignored.txt\n").unwrap();
+        fs::write(repo.join("outside.txt"), "original\n").unwrap();
+        fs::write(project.join("draft.txt"), "before\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "baseline"]);
+        fs::write(project.join("draft.txt"), "after\n").unwrap();
+        fs::write(project.join("staged.txt"), "staged\n").unwrap();
+        git(&["add", "project/staged.txt"]);
+        fs::write(project.join("示例记录.csv"), "分类,金额\n交通,12\n").unwrap();
+        fs::write(project.join("ignored.txt"), "ignored\n").unwrap();
+        fs::write(repo.join("outside.txt"), "outside\n").unwrap();
+        let index = fs::read(repo.join(".git/index")).unwrap();
+        let patch = load_workspace_git_diff(&project).await.unwrap().patch;
+        assert!(patch.contains("staged.txt"));
+        assert!(patch.contains("示例记录.csv"));
+        assert!(patch.contains("+after"));
+        assert!(!patch.contains("outside.txt") && !patch.contains("ignored.txt"));
+        assert!(!patch.contains("a/project/"));
+        assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
     }
-    (files, added, removed)
+
+    #[test]
+    fn stale_draft_git_responses_never_replace_newer_or_checkpoint_results() {
+        use crate::host_bridge::{BridgeCommand, BridgeEvent, HostBridge};
+        use crate::state::DesktopState;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let (bridge, mut rx) = HostBridge::mock_channel();
+        let mut state = DesktopState::new_live();
+        state.workbench.files.root = root.clone();
+        state.attach_host_bridge(bridge);
+        let mut start = |s: &mut DesktopState| {
+            s.refresh_active_diff();
+            let BridgeCommand::RefreshWorkspaceGit { request_id, .. } = rx.try_recv().unwrap()
+            else {
+                panic!("expected a background Git refresh")
+            };
+            request_id
+        };
+        let respond = |request_id, diff| BridgeEvent::WorkspaceGitLoaded {
+            root: root.clone(),
+            request_id,
+            is_git_repo: true,
+            branch: Some("main".into()),
+            branches: vec!["main".into()],
+            diff,
+        };
+        let old = start(&mut state);
+        let current = start(&mut state);
+        state.apply_bridge_event(respond(old, Err("late".into())));
+        assert_eq!(state.workbench.workspace_git_request, Some(current));
+        assert!(state.workbench.diff_notice.is_none());
+        state.apply_bridge_event(respond(
+            current,
+            Ok(WorkspaceGitDiff {
+                patch: "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -0,0 +1 @@\n+new\n".into(),
+                truncated: true,
+            }),
+        ));
+        assert_eq!(state.workbench.diff_file_count, 1);
+        assert!(state.workbench.diff_notice.is_some());
+        let failed = start(&mut state);
+        state.apply_bridge_event(respond(failed, Err("retry".into())));
+        assert_eq!(state.workbench.diff_file_count, 1);
+        assert_eq!(state.workbench.diff_notice.as_deref(), Some("retry"));
+        let stale = start(&mut state);
+        state.workbench.diff_base_checkpoint_id = Some("explicit".into());
+        state.workbench.apply_patch_text("", true);
+        state.apply_bridge_event(respond(stale, Err("old project".into())));
+        assert!(state.workbench.diff_notice.is_none());
+        let pending = start(&mut state);
+        state.apply_bridge_event(BridgeEvent::WorkspaceGitFailed {
+            request_id: pending,
+            error: "unavailable".into(),
+        });
+        assert_eq!(state.workbench.workspace_git_request, None);
+    }
+
+    #[test]
+    fn refreshing_preserves_wrap_and_counts_patch_like_user_text_in_hunks() {
+        let mut panel = WorkbenchState::empty_live();
+        panel.diff_state.set_wrap(true);
+        panel.apply_patch_text(
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n--- old\n+++ new\n",
+            true,
+        );
+        assert_eq!(
+            (panel.diff_file_count, panel.diff_added, panel.diff_removed),
+            (1, 1, 1)
+        );
+        assert!(panel.diff_state.wrap());
+    }
 }
