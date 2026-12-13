@@ -1,11 +1,7 @@
 //! Mobile thread lifecycle, subscription, and pure `seq` timeline pagination RPC handlers
 //! (`thread.create`, `thread.update`, `thread.subscribe`, `thread.unsubscribe`, `thread.events`).
 
-use std::collections::HashSet;
-
-use pigcode_protocol::domain::{
-    AttachmentId, HostEvent, MAX_MESSAGE_ATTACHMENTS, RunId, ThreadId, WorktreeStatus,
-};
+use pigcode_protocol::domain::{HostEvent, RunId, ThreadId, WorktreeStatus};
 use pigcode_protocol::methods::{
     ThreadCompactParams, ThreadCreateParams, ThreadCreateResult, ThreadEventsParams,
     ThreadEventsResult, ThreadForkParams, ThreadRewindParams, ThreadSubscribeParams,
@@ -17,12 +13,11 @@ use serde_json::{Value, json};
 use tracing::debug;
 
 use crate::agents::{CompactThreadRequest, StartRunRequest, TurnImageAttachment};
-use crate::storage::{
-    NewThread, ReceiptLookup, ThreadEventsQuery, ThreadPatch, compute_request_fingerprint,
-};
+use crate::storage::{NewThread, ReceiptLookup, ThreadEventsQuery, ThreadPatch};
 use crate::transport::AuthenticatedPeer;
 
 use super::sidebar::resolve_instance;
+use super::turn_input::{normalize_effort_param, turn_fingerprint, validate_attachment_ids};
 use super::{
     MobileRpcDispatcher, map_scheduler_error, map_storage_error, parse_required_params,
     reject_if_bot_channel_thread, rpc_err, rpc_ok,
@@ -80,7 +75,7 @@ pub(crate) async fn handle_thread_create(
 
     let plan_mode = parsed.plan_mode.unwrap_or(false);
     let effort = normalize_effort_param(parsed.effort);
-    let mut fp_payload = json!({
+    let fp_payload = json!({
         "projectId": parsed.project_id.0,
         "worktreeId": parsed.worktree_id.as_ref().map(|w| w.0.as_str()),
         "instanceId": parsed.instance_id,
@@ -89,19 +84,13 @@ pub(crate) async fn handle_thread_create(
         "planMode": plan_mode,
         "text": parsed.text,
     });
-    if !parsed.attachment_ids.is_empty() {
-        fp_payload["attachmentIds"] = json!(
-            parsed
-                .attachment_ids
-                .iter()
-                .map(|a| a.0.as_str())
-                .collect::<Vec<_>>()
-        );
-    }
-    if let Some(ref eff) = effort {
-        fp_payload["effort"] = json!(eff);
-    }
-    let fingerprint = compute_request_fingerprint(shared::THREAD_CREATE, &fp_payload);
+    let fingerprint = turn_fingerprint(
+        shared::THREAD_CREATE,
+        fp_payload,
+        &parsed.attachment_ids,
+        &parsed.skill_refs,
+        effort.as_deref(),
+    );
 
     let inner = dispatcher.inner();
     let _cmd_guard = inner.inflight_commands.lock(&parsed.command_id).await;
@@ -969,36 +958,6 @@ pub(crate) async fn handle_thread_compact(
         Ok(res) => rpc_ok(id, &res),
         Err(err) => map_scheduler_error(id, err),
     }
-}
-
-fn normalize_effort_param(raw: Option<String>) -> Option<String> {
-    raw.and_then(|value| {
-        let trimmed = value.trim();
-        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
-            None
-        } else {
-            Some(trimmed.to_owned())
-        }
-    })
-}
-
-fn validate_attachment_ids(ids: &[AttachmentId]) -> Result<(), String> {
-    if ids.len() > MAX_MESSAGE_ATTACHMENTS {
-        return Err(format!(
-            "at most {MAX_MESSAGE_ATTACHMENTS} image attachments are allowed per message"
-        ));
-    }
-    let mut seen = HashSet::with_capacity(ids.len());
-    for att_id in ids {
-        let trimmed = att_id.0.trim();
-        if trimmed.is_empty() {
-            return Err("attachmentIds must not contain empty IDs".to_owned());
-        }
-        if !seen.insert(trimmed) {
-            return Err(format!("duplicate attachmentId `{trimmed}`"));
-        }
-    }
-    Ok(())
 }
 
 fn derive_thread_title(text: &str, fallback_attachment_name: Option<&str>) -> String {

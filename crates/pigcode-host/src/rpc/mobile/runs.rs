@@ -1,9 +1,7 @@
 //! Mobile run lifecycle and idempotent receipt RPC handlers
 //! (`run.start`, `run.interrupt`, `command.receipt`).
 
-use std::collections::HashSet;
-
-use pigcode_protocol::domain::{AttachmentId, MAX_MESSAGE_ATTACHMENTS, RunId, RunStatus};
+use pigcode_protocol::domain::{RunId, RunStatus};
 use pigcode_protocol::methods::{
     CommandReceiptParams, CommandReceiptResult, RunInterruptParams, RunStartParams, RunStartResult,
     RunSteerParams, shared,
@@ -12,10 +10,11 @@ use pigcode_protocol::rpc::{ErrorCode, RpcFailure, RpcMessage};
 use serde_json::{Value, json};
 
 use crate::agents::{StartRunRequest, SteerRunRequest, TurnImageAttachment};
-use crate::storage::{ReceiptLookup, compute_request_fingerprint};
+use crate::storage::ReceiptLookup;
 use crate::transport::AuthenticatedPeer;
 
 use super::sidebar::{lookup_launch_config, resolve_instance};
+use super::turn_input::{normalize_effort_param, turn_fingerprint, validate_attachment_ids};
 use super::{
     MobileRpcDispatcher, map_scheduler_error, map_storage_error, parse_required_params,
     reject_if_bot_channel_thread, rpc_err, rpc_ok,
@@ -66,7 +65,7 @@ pub(crate) async fn handle_run_start(
     }
 
     let effort = normalize_effort_param(parsed.effort);
-    let mut fp_payload = json!({
+    let fp_payload = json!({
         "threadId": parsed.thread_id.0,
         "text": parsed.text,
         "instanceId": parsed.instance_id,
@@ -74,19 +73,13 @@ pub(crate) async fn handle_run_start(
         "permissionMode": parsed.permission_mode,
         "planMode": parsed.plan_mode,
     });
-    if !parsed.attachment_ids.is_empty() {
-        fp_payload["attachmentIds"] = json!(
-            parsed
-                .attachment_ids
-                .iter()
-                .map(|a| a.0.as_str())
-                .collect::<Vec<_>>()
-        );
-    }
-    if let Some(ref eff) = effort {
-        fp_payload["effort"] = json!(eff);
-    }
-    let fingerprint = compute_request_fingerprint(shared::RUN_START, &fp_payload);
+    let fingerprint = turn_fingerprint(
+        shared::RUN_START,
+        fp_payload,
+        &parsed.attachment_ids,
+        &parsed.skill_refs,
+        effort.as_deref(),
+    );
 
     let inner = dispatcher.inner();
     let _cmd_guard = inner.inflight_commands.lock(&parsed.command_id).await;
@@ -263,36 +256,6 @@ pub(crate) async fn handle_run_start(
         status: started.initial_status,
     };
     rpc_ok(id, &result)
-}
-
-fn validate_attachment_ids(ids: &[AttachmentId]) -> Result<(), String> {
-    if ids.len() > MAX_MESSAGE_ATTACHMENTS {
-        return Err(format!(
-            "at most {MAX_MESSAGE_ATTACHMENTS} image attachments are allowed per message"
-        ));
-    }
-    let mut seen = HashSet::with_capacity(ids.len());
-    for att_id in ids {
-        let trimmed = att_id.0.trim();
-        if trimmed.is_empty() {
-            return Err("attachmentIds must not contain empty IDs".to_owned());
-        }
-        if !seen.insert(trimmed) {
-            return Err(format!("duplicate attachmentId `{trimmed}`"));
-        }
-    }
-    Ok(())
-}
-
-fn normalize_effort_param(raw: Option<String>) -> Option<String> {
-    raw.and_then(|value| {
-        let trimmed = value.trim();
-        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
-            None
-        } else {
-            Some(trimmed.to_owned())
-        }
-    })
 }
 
 async fn replay_run_start_receipt(

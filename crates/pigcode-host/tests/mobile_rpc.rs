@@ -802,6 +802,23 @@ async fn pure_seq_pagination_read_seq_update_and_thread_create_idempotency() {
         .await;
     assert_eq!(conflict.error.code, ErrorCode::CommandIdConflict);
 
+    let changed_skills = env
+        .call_err(
+            shared::THREAD_CREATE,
+            Some(json!({
+                "commandId": create_cmd_id,
+                "projectId": project.id,
+                "instanceId": "claude",
+                "modelId": "mock-sonnet",
+                "permissionMode": "auto-accept-edits",
+                "planMode": true,
+                "text": "Implement mobile RPC dispatcher\nwith full tests",
+                "skillRefs": [{"id": "review", "name": "Review"}]
+            })),
+        )
+        .await;
+    assert_eq!(changed_skills.error.code, ErrorCode::CommandIdConflict);
+
     // 2. Seed a clean thread with 10 sequential timeline events for pure `seq` pagination checks.
     let paged_thread_id = env
         .seed_thread(&project.id, "Pagination thread", "claude")
@@ -1253,6 +1270,20 @@ async fn run_start_idempotency_conflict_receipt_busy_and_interrupt() {
         )
         .await;
     assert_eq!(text_conflict.error.code, ErrorCode::CommandIdConflict);
+
+    let changed_skills = env
+        .call_err(
+            shared::RUN_START,
+            Some(json!({
+                "commandId": cmd_id,
+                "threadId": thread_id,
+                "text": "quick-turn",
+                "permissionMode": "auto",
+                "skillRefs": [{"id": "review", "name": "Review"}]
+            })),
+        )
+        .await;
+    assert_eq!(changed_skills.error.code, ErrorCode::CommandIdConflict);
 
     // Cross-method reuse of `cmd_id` on `thread.create` -> `COMMAND_ID_CONFLICT`.
     let cross_method_conflict = env

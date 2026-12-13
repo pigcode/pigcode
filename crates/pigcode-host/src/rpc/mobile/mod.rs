@@ -17,6 +17,7 @@ mod runs;
 mod sidebar;
 mod terminal;
 mod thread;
+mod turn_input;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
