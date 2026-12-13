@@ -173,6 +173,8 @@ fn mcp_save_errors_stay_with_the_original_form_and_retry_only_once() {
     s.settings.mcp_import.json_edit.replace_text("new draft");
     let server = DesktopState::default().settings.mcp_servers.remove(0);
     s.apply_bridge_event(BridgeEvent::McpUpserted {
+        probe_after_save: false,
+        list_project_id: None,
         host_id,
         request_id: retry,
         server,
@@ -233,6 +235,65 @@ fn mcp_blank_rename_never_clears_a_stored_secret_but_header_case_only_is_safe() 
     s.save_mcp_editor(false);
     assert!(s.settings.mcp_editor.error.is_none());
     assert!(s.settings.mcp_modal.is_none());
+}
+
+#[test]
+fn mcp_probe_replies_follow_the_latest_request_and_saved_configuration() {
+    use crate::host_bridge::{BridgeCommand, BridgeEvent, HostBridge};
+    use pigcode_protocol::{HostId, ProjectId};
+    let (bridge, mut rx) = HostBridge::mock_channel();
+    let mut s = DesktopState::new_live();
+    s.attach_host_bridge(bridge);
+    let host_id = HostId("test".into());
+    s.settings.active_host_id = host_id.0.clone();
+    let mut server = DesktopState::default().settings.mcp_servers.remove(0);
+    let probe = server.last_probe.take().unwrap();
+    let id = server.id.clone();
+    s.settings.mcp_servers = vec![server.clone()];
+    let mut start = |s: &mut DesktopState| {
+        s.probe_mcp_server(&id);
+        let BridgeCommand::McpProbe { request_id, .. } = rx.try_recv().unwrap() else {
+            panic!("expected probe");
+        };
+        request_id
+    };
+    let reply = |request_id| BridgeEvent::McpProbed {
+        host_id: host_id.clone(),
+        id: id.clone(),
+        request_id,
+        result: Ok(probe.clone()),
+    };
+    let stale = start(&mut s);
+    let latest = start(&mut s);
+    s.apply_bridge_event(reply(stale));
+    assert_eq!(s.settings.mcp_pending_probes.get(&id), Some(&latest));
+    assert!(s.settings.mcp_servers[0].last_probe.is_none());
+    s.apply_bridge_event(reply(latest));
+    assert!(s.settings.mcp_pending_probes.is_empty());
+    assert_eq!(s.settings.mcp_servers[0].last_probe.as_ref(), Some(&probe));
+
+    let old = start(&mut s);
+    s.apply_bridge_event(BridgeEvent::McpUpserted {
+        host_id: host_id.clone(),
+        server: server.clone(),
+        request_id: uuid::Uuid::new_v4(),
+        probe_after_save: false,
+        list_project_id: None,
+    });
+    s.apply_bridge_event(reply(old));
+    assert!(s.settings.mcp_servers[0].last_probe.is_none());
+    let old = start(&mut s);
+    s.select_mcp_project(Some("new".into()));
+    s.settings.mcp_servers = vec![server];
+    s.apply_bridge_event(reply(old));
+    assert!(s.settings.mcp_servers[0].last_probe.is_none());
+    s.apply_bridge_event(BridgeEvent::McpListLoaded {
+        host_id,
+        project_id: Some(ProjectId("old".into())),
+        for_composer: false,
+        result: Err("old project".into()),
+    });
+    assert!(s.settings.mcp_error.is_none());
 }
 
 #[test]

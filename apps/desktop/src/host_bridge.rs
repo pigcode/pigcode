@@ -486,6 +486,7 @@ pub enum BridgeCommand {
         list_project_id: Option<ProjectId>,
     },
     McpProbe {
+        request_id: Uuid,
         host_id: HostId,
         id: String,
         project_id: Option<ProjectId>,
@@ -1042,6 +1043,8 @@ pub enum BridgeEvent {
         result: Result<McpListResult, String>,
     },
     McpUpserted {
+        probe_after_save: bool,
+        list_project_id: Option<ProjectId>,
         host_id: HostId,
         server: McpServerEntry,
         request_id: Uuid,
@@ -1053,13 +1056,14 @@ pub enum BridgeEvent {
         error: String,
     },
     McpProbed {
+        request_id: Uuid,
         host_id: HostId,
         id: String,
         result: Result<McpProbeSummary, String>,
     },
     McpImported {
         host_id: HostId,
-        imported: usize,
+        imported_ids: Vec<String>,
         skipped: usize,
         request_id: Option<Uuid>,
     },
@@ -1851,6 +1855,7 @@ pub(crate) fn mcp_probe_project(
 
 fn spawn_mcp_probe(
     ctx: &BridgeContext,
+    request_id: Uuid,
     host_id: HostId,
     id: String,
     project_id: Option<ProjectId>,
@@ -1870,6 +1875,7 @@ fn spawn_mcp_probe(
                     .await
                     .map(|r| r.probe);
                 emitter.send(BridgeEvent::McpProbed {
+                    request_id,
                     host_id,
                     id,
                     result,
@@ -1877,6 +1883,7 @@ fn spawn_mcp_probe(
             }));
         }
         Err(err) => ctx.emitter.send(BridgeEvent::McpProbed {
+            request_id,
             host_id,
             id,
             result: Err(err),
@@ -3518,6 +3525,8 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     let probe_project =
                         mcp_probe_project(&saved.server.scope, list_project_id.clone());
                     ctx.emitter.send(BridgeEvent::McpUpserted {
+                        probe_after_save,
+                        list_project_id: list_project_id.clone(),
                         host_id: host_id.clone(),
                         request_id,
                         server: saved.server,
@@ -3538,7 +3547,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                         result: list,
                     });
                     if probe_after_save {
-                        spawn_mcp_probe(ctx, host_id, saved_id, probe_project);
+                        spawn_mcp_probe(ctx, request_id, host_id, saved_id, probe_project);
                     }
                 }
                 Err(err) => ctx.emitter.send(BridgeEvent::McpSaveFailed {
@@ -3617,10 +3626,11 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             }
         }
         BridgeCommand::McpProbe {
+            request_id,
             host_id,
             id,
             project_id,
-        } => spawn_mcp_probe(ctx, host_id, id, project_id),
+        } => spawn_mcp_probe(ctx, request_id, host_id, id, project_id),
         BridgeCommand::McpImport {
             host_id,
             request_id,
@@ -3634,7 +3644,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     ctx.emitter.send(BridgeEvent::McpImported {
                         host_id: host_id.clone(),
                         request_id,
-                        imported: imp.imported.len(),
+                        imported_ids: imp.imported.into_iter().map(|s| s.id).collect(),
                         skipped: imp.skipped.len(),
                     });
                     let list = dispatch_typed::<_, McpListResult>(

@@ -48,6 +48,9 @@ use crate::crypto::MasterKey;
 use crate::settings::{SettingsError, SettingsStore};
 
 mod managed;
+mod probe_cache;
+
+use probe_cache::ProbeCache;
 
 /// Top-level `settings.json` key holding managed MCP entries and discovery toggle overrides.
 pub const KEY_CAPABILITIES_MCP: &str = "capabilities.mcp";
@@ -200,6 +203,16 @@ struct DiscoveredServerRecord {
     default_enabled: bool,
 }
 
+fn probe_project<'a>(
+    scope: &'a McpServerScope,
+    selected: Option<&'a ProjectId>,
+) -> Option<&'a ProjectId> {
+    match scope {
+        McpServerScope::Project { project_id } => Some(project_id),
+        McpServerScope::Global {} => selected,
+    }
+}
+
 /// Thread-safe MCP capability manager shared by `HostRuntime`, `RunScheduler`, and RPC dispatchers.
 #[derive(Clone)]
 pub struct McpManager {
@@ -213,7 +226,7 @@ struct McpManagerInner {
     scan_roots: McpScanRoots,
     bridge_endpoint: Mutex<Option<McpBridgeEndpoint>>,
     toggleable_builtins: Mutex<Vec<ToggleableBuiltinMcp>>,
-    probe_cache: Mutex<HashMap<String, McpProbeSummary>>,
+    probe_cache: ProbeCache,
     write_lock: Mutex<()>,
 }
 
@@ -260,7 +273,7 @@ impl McpManager {
                 scan_roots,
                 bridge_endpoint: Mutex::new(None),
                 toggleable_builtins: Mutex::new(Vec::new()),
-                probe_cache: Mutex::new(HashMap::new()),
+                probe_cache: ProbeCache::default(),
                 write_lock: Mutex::new(()),
             }),
         }
@@ -328,13 +341,7 @@ impl McpManager {
         let (discovered, mut discovered_files) =
             self.scan_external_configs(project_id, project_root);
 
-        let cache = self
-            .inner
-            .probe_cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-
+        let cache = &self.inner.probe_cache;
         let mut entries: Vec<McpServerEntry> = Vec::new();
         entries.push(self.builtin_entry(redact_paths));
         for builtin in self.snapshot_toggleable_builtins() {
@@ -346,7 +353,7 @@ impl McpManager {
             entries.push(toggleable_builtin_to_entry(
                 &builtin,
                 enabled,
-                cache.get(&builtin.id).cloned(),
+                cache.get(&builtin.id, project_id),
                 redact_paths,
             ));
         }
@@ -364,7 +371,7 @@ impl McpManager {
             if redact_paths {
                 redact_transport_paths(&mut transport);
             }
-            let mut last_probe = cache.get(&stored.id).cloned();
+            let mut last_probe = cache.get(&stored.id, probe_project(&stored.scope, project_id));
             if redact_paths {
                 redact_probe_paths(&mut last_probe);
             }
@@ -395,7 +402,7 @@ impl McpManager {
                 redact_transport_paths(&mut transport);
                 redact_source_paths(&mut source);
             }
-            let mut last_probe = cache.get(&rec.id).cloned();
+            let mut last_probe = cache.get(&rec.id, project_id);
             if redact_paths {
                 redact_probe_paths(&mut last_probe);
             }
@@ -513,11 +520,7 @@ impl McpManager {
         let stored = state.servers.swap_remove(idx);
 
         // Invalidate stale cached probe after configuration changes.
-        self.inner
-            .probe_cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&id);
+        self.inner.probe_cache.invalidate(&id);
 
         Ok(McpServerEntry {
             id: stored.id,
@@ -566,13 +569,10 @@ impl McpManager {
                 enabled: stored.enabled,
                 agent_allowlist: stored.agent_allowlist.clone(),
                 shadowed_by: None,
-                last_probe: self
-                    .inner
-                    .probe_cache
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&stored.id)
-                    .cloned(),
+                last_probe: self.inner.probe_cache.get(
+                    &stored.id,
+                    probe_project(&stored.scope, params.project_id.as_ref()),
+                ),
             };
             self.persist_managed(&mut state, None)?;
             return Ok(entry);
@@ -589,10 +589,7 @@ impl McpManager {
             let cached = self
                 .inner
                 .probe_cache
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(&builtin.id)
-                .cloned();
+                .get(&builtin.id, params.project_id.as_ref());
             return Ok(toggleable_builtin_to_entry(
                 &builtin,
                 params.enabled,
@@ -623,10 +620,7 @@ impl McpManager {
             last_probe: self
                 .inner
                 .probe_cache
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(&rec.id)
-                .cloned(),
+                .get(&rec.id, params.project_id.as_ref()),
         })
     }
 
@@ -659,11 +653,7 @@ impl McpManager {
         if let Some(slot_id) = removed.secret_slot_id.as_deref() {
             self.retire_slot(&state, slot_id);
         }
-        self.inner
-            .probe_cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(trimmed);
+        self.inner.probe_cache.invalidate(trimmed);
         Ok(true)
     }
 
@@ -776,6 +766,9 @@ impl McpManager {
             return Ok(self.builtin_probe_summary());
         }
 
+        // Register before reading settings: a concurrent edit or delete invalidates
+        // this exact attempt, even if it finishes after the newer settings commit.
+        let pending = self.inner.probe_cache.begin(trimmed, project_id);
         let compiled = self.resolve_unsealed_by_id(trimmed, project_id, project_root)?;
         let started = Instant::now();
         let probe_res = match &compiled.transport {
@@ -822,12 +815,7 @@ impl McpManager {
             },
         };
 
-        self.inner
-            .probe_cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(trimmed.to_owned(), summary.clone());
-
+        pending.complete(&summary);
         Ok(summary)
     }
 
@@ -1008,6 +996,13 @@ impl McpManager {
                 .unwrap_or_else(|p| p.into_inner());
             let state = self.load_state()?;
             if let Some(stored) = state.servers.iter().find(|s| s.id == id) {
+                if let McpServerScope::Project { project_id: owner } = &stored.scope
+                    && project_id.is_some_and(|selected| selected != owner)
+                {
+                    return Err(McpError::InvalidParams(
+                        "请在服务器所属项目中测试连接。".into(),
+                    ));
+                }
                 return self.unseal_managed(stored);
             }
         }
@@ -2792,9 +2787,10 @@ async fn probe_stdio_mcp(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if let Some(dir) = cwd
-        && dir.is_dir()
-    {
+    if let Some(dir) = cwd {
+        if !dir.is_dir() {
+            return Err("MCP 工作目录不存在或不可访问，请检查项目目录和服务器配置。".into());
+        }
         cmd.current_dir(dir);
     }
     if let Some(path) = effective_path {

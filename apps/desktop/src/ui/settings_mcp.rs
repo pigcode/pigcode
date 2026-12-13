@@ -371,7 +371,7 @@ fn build_mcp_server_row(
     let cursor = t.interactive_cursor();
     let id = entry.id.clone();
     let expanded = state.settings.mcp_expanded_ids.contains(&entry.id);
-    let probing = state.settings.mcp_probing_ids.contains(&entry.id);
+    let probing = state.settings.mcp_pending_probes.contains_key(&entry.id);
     let is_builtin = matches!(entry.source, McpServerSource::Builtin {});
     let is_locked_builtin = entry.id == "builtin:pigcode";
     let is_managed = matches!(entry.source, McpServerSource::Managed {});

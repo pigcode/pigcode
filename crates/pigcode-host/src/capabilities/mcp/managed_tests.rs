@@ -38,6 +38,92 @@ fn compiled_values(m: &McpManager, id: &str) -> BTreeMap<String, String> {
     }
 }
 
+#[tokio::test]
+async fn a_project_probe_never_falls_back_to_an_unrelated_working_directory() {
+    let dir = TempDir::new().unwrap();
+    let m = manager(&dir);
+    let project = ProjectId("owner".into());
+    let saved = m
+        .upsert(McpUpsertParams {
+            scope: McpServerScope::Project {
+                project_id: project.clone(),
+            },
+            transport: McpTransport::Stdio {
+                command: "unused-fixture".into(),
+                args: Vec::new(),
+                cwd: None,
+                env: BTreeMap::new(),
+                secret_env_keys: Vec::new(),
+            },
+            ..request("local")
+        })
+        .unwrap();
+    assert!(matches!(
+        m.probe(
+            &saved.id,
+            Some(&ProjectId("other".into())),
+            Some(dir.path()),
+            None
+        )
+        .await,
+        Err(McpError::InvalidParams(_))
+    ));
+    let missing = dir.path().join("absent");
+    let result = m
+        .probe(&saved.id, Some(&project), Some(&missing), None)
+        .await
+        .unwrap();
+    assert!(!result.ok);
+    assert!(result.error.unwrap().contains("工作目录"));
+}
+
+#[tokio::test]
+async fn probes_are_project_scoped_and_cannot_resurrect_old_settings() {
+    use tokio::net::TcpListener;
+    let dir = TempDir::new().unwrap();
+    let m = manager(&dir);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut add = request("local");
+    if let McpTransport::Http { url, .. } = &mut add.transport {
+        *url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    }
+    let id = m.upsert(add.clone()).unwrap().id;
+    let a = ProjectId("a".into());
+    let b = ProjectId("b".into());
+    let cached = |project| {
+        m.list(project, None, false)
+            .unwrap()
+            .servers
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .unwrap()
+            .last_probe
+    };
+    for edit_while_pending in [false, true] {
+        let pending = m.probe(&id, Some(&a), None, None);
+        tokio::pin!(pending);
+        let socket = tokio::select! {
+            incoming = listener.accept() => incoming.unwrap().0,
+            _ = &mut pending => panic!("local probe did not connect"),
+        };
+        if edit_while_pending {
+            add.id = Some(id.clone());
+            add.name = "changed".into();
+            m.upsert(add.clone()).unwrap();
+        }
+        drop(socket);
+        let probe = pending.await.unwrap();
+        assert!(!probe.ok);
+        if edit_while_pending {
+            assert_eq!(cached(Some(&a)), None);
+        } else {
+            assert_eq!(cached(Some(&a)), Some(probe));
+            assert_eq!(cached(Some(&b)), None);
+            assert_eq!(cached(None), None);
+        }
+    }
+}
+
 #[test]
 fn managed_credentials_are_hidden_in_replies_and_settings_even_from_plain_maps() {
     let dir = TempDir::new().unwrap();

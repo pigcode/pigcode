@@ -141,7 +141,7 @@ pub(crate) async fn mcp_delete(inner: &DesktopRpcInner, params: Option<Value>) -
 pub(crate) async fn mcp_probe(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
     let parsed: McpProbeParams = decode_required_params(params)?;
     let project_root =
-        resolve_optional_project_root(inner, parsed.project_id.as_ref(), false).await?;
+        resolve_optional_project_root(inner, parsed.project_id.as_ref(), true).await?;
     let probe = inner
         .deps
         .mcp_manager

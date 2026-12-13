@@ -123,7 +123,7 @@ impl DesktopState {
         self.settings.mcp_servers.clear();
         self.settings.mcp_discovered_files.clear();
         self.settings.mcp_expanded_ids.clear();
-        self.settings.mcp_probing_ids.clear();
+        self.settings.mcp_pending_probes.clear();
         self.settings.mcp_project_id = None;
         self.settings.mcp_modal = None;
         self.settings.skills.clear();
@@ -2394,7 +2394,11 @@ impl DesktopState {
                     }
                 }
                 Err(err) => {
-                    if !for_composer && self.settings.active_host_id == host_id.0 {
+                    if !for_composer
+                        && self.settings.active_host_id == host_id.0
+                        && project_id.as_ref().map(|p| p.0.as_str())
+                            == self.settings.mcp_project_id.as_deref()
+                    {
                         self.settings.mcp_loading = false;
                         self.settings.mcp_error = Some(err);
                     }
@@ -2407,8 +2411,10 @@ impl DesktopState {
                 error,
             } => {
                 if self.settings.active_host_id == host_id.0 {
-                    if let Some(id) = probe_id {
-                        self.settings.mcp_probing_ids.remove(&id);
+                    if let Some(id) = probe_id
+                        && self.settings.mcp_pending_probes.get(&id) == Some(&request_id)
+                    {
+                        self.settings.mcp_pending_probes.remove(&id);
                     }
                     if self.settings.mcp_editor.pending_request == Some(request_id) {
                         self.settings.mcp_editor.pending_request = None;
@@ -2425,8 +2431,27 @@ impl DesktopState {
                 host_id,
                 server,
                 request_id,
+                probe_after_save,
+                list_project_id,
             } => {
                 if self.settings.active_host_id == host_id.0 {
+                    self.settings.mcp_pending_probes.remove(&server.id);
+                    if probe_after_save
+                        && list_project_id.as_ref().map(|p| p.0.as_str())
+                            == self.settings.mcp_project_id.as_deref()
+                    {
+                        self.settings
+                            .mcp_pending_probes
+                            .insert(server.id.clone(), request_id);
+                    }
+                    if let Some(entry) = self
+                        .settings
+                        .mcp_servers
+                        .iter_mut()
+                        .find(|s| s.id == server.id)
+                    {
+                        entry.last_probe = None;
+                    }
                     if self.settings.mcp_editor.pending_request == Some(request_id) {
                         self.close_mcp_modal();
                     }
@@ -2437,10 +2462,13 @@ impl DesktopState {
             BridgeEvent::McpProbed {
                 host_id,
                 id,
+                request_id,
                 result,
             } => {
-                if self.settings.active_host_id == host_id.0 {
-                    self.settings.mcp_probing_ids.remove(&id);
+                if self.settings.active_host_id == host_id.0
+                    && self.settings.mcp_pending_probes.get(&id) == Some(&request_id)
+                {
+                    self.settings.mcp_pending_probes.remove(&id);
                     match result {
                         Ok(probe) => {
                             let ok = probe.ok;
@@ -2471,10 +2499,14 @@ impl DesktopState {
             BridgeEvent::McpImported {
                 host_id,
                 request_id,
-                imported,
+                imported_ids,
                 skipped,
             } => {
                 if self.settings.active_host_id == host_id.0 {
+                    let imported = imported_ids.len();
+                    for id in imported_ids {
+                        self.settings.mcp_pending_probes.remove(&id);
+                    }
                     if request_id.is_some()
                         && self.settings.mcp_import.pending_request == request_id
                     {
@@ -7505,7 +7537,7 @@ impl DesktopState {
         self.settings.custom_acp.open = false;
         self.settings.add_agent_wizard = AddAgentWizardState::default();
         self.settings.mcp_expanded_ids.clear();
-        self.settings.mcp_probing_ids.clear();
+        self.settings.mcp_pending_probes.clear();
         self.settings.agent_probes.clear();
         self.settings.agent_probing_ids.clear();
         self.settings.acp_registry_installing_ids.clear();
@@ -7626,6 +7658,9 @@ impl DesktopState {
             .as_deref()
             .is_none_or(|pid| !host_projects.iter().any(|p| p.id == pid))
         {
+            if first_id != self.settings.mcp_project_id {
+                self.settings.mcp_pending_probes.clear();
+            }
             self.settings.mcp_project_id = first_id.clone();
         }
         if self
@@ -7692,6 +7727,14 @@ impl DesktopState {
     }
 
     pub fn select_mcp_project(&mut self, project_id: Option<String>) {
+        if self.settings.mcp_project_id != project_id {
+            self.settings.mcp_pending_probes.clear();
+            if self.live_mode {
+                self.settings.mcp_servers.clear();
+                self.settings.mcp_discovered_files.clear();
+                self.settings.mcp_error = None;
+            }
+        }
         self.settings.mcp_project_id = project_id;
         self.settings.mcp_project_menu_open = false;
         self.refresh_settings_mcp();
@@ -8067,10 +8110,15 @@ impl DesktopState {
 
         let host_id = self.settings_target_host_id();
         let list_project_id = self.settings.mcp_project_id.clone().map(ProjectId);
-        if probe_after_save && let Some(ref eid) = editing_id {
-            self.settings.mcp_probing_ids.insert(eid.clone());
-        }
         let request_id = uuid::Uuid::new_v4();
+        if let Some(ref eid) = editing_id {
+            self.settings.mcp_pending_probes.remove(eid);
+            if probe_after_save {
+                self.settings
+                    .mcp_pending_probes
+                    .insert(eid.clone(), request_id);
+            }
+        }
         self.settings.mcp_editor.pending_request = Some(request_id);
         self.send_bridge(BridgeCommand::McpUpsert {
             host_id,
@@ -10217,6 +10265,7 @@ impl DesktopState {
     }
 
     pub fn delete_mcp_server(&mut self, id: &str) {
+        self.settings.mcp_pending_probes.remove(id);
         if !self.live_mode {
             self.settings.mcp_servers.retain(|s| s.id != id);
             self.settings.mcp_expanded_ids.remove(id);
@@ -10238,7 +10287,10 @@ impl DesktopState {
             self.show_toast("演示模式下探测通过");
             return;
         }
-        self.settings.mcp_probing_ids.insert(id.to_owned());
+        let request_id = uuid::Uuid::new_v4();
+        self.settings
+            .mcp_pending_probes
+            .insert(id.to_owned(), request_id);
         let host_id = self.settings_target_host_id();
         let selected = self.settings.mcp_project_id.clone().map(ProjectId);
         let project_id = match self
@@ -10251,6 +10303,7 @@ impl DesktopState {
             None => selected,
         };
         self.send_bridge(BridgeCommand::McpProbe {
+            request_id,
             host_id,
             id: id.to_owned(),
             project_id,
