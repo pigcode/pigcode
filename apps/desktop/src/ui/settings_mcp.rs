@@ -17,7 +17,8 @@ use crate::ui::icons;
 use crate::ui::settings::{
     SettingsModalBody, build_inline_choice_pill, instant_interactive, mount_settings_modal,
     pill_primary_btn, pill_secondary_btn, quiet_badge, quiet_text_btn, section_header,
-    settings_field_input, settings_flat_row, settings_group_section, status_dot_label,
+    settings_field_input, settings_flat_row, settings_group_section, settings_secure_field_input,
+    status_dot_label,
 };
 use crate::ui::theme::PigcodeTheme;
 
@@ -701,11 +702,7 @@ fn build_mcp_server_row(
             .center_y()
             .flex_wrap()
             .child(icon(&icons::SHIELD_CHECK, 12.5).color(t.text_muted))
-            .child(
-                text("已密封密钥（local:v1:）：")
-                    .font(t.ty_small)
-                    .color(t.text_muted),
-            );
+            .child(text("已加密的密钥：").font(t.ty_small).color(t.text_muted));
         for key in secret_keys {
             keys_row = keys_row.child(quiet_badge(key.clone(), t.text_secondary, t));
         }
@@ -836,12 +833,15 @@ fn mount_mcp_editor_modal(
         ],
         draft.transport,
         t,
-        |s, tr| {
-            s.settings.mcp_editor.transport = tr;
-        },
+        |s, tr| s.settings.mcp_editor.select_transport(tr),
     );
 
     let mut form = col()
+        .key(if is_stdio {
+            "mcp-stdio-fields"
+        } else {
+            "mcp-http-fields"
+        })
         .w_full()
         .px(22.0)
         .py(6.0)
@@ -1004,7 +1004,7 @@ fn mount_mcp_editor_modal(
 
     if draft.kv_rows.is_empty() {
         kv_section = kv_section.child(
-            text("可添加普通值，或将敏感值标为密钥。")
+            text("常见密钥自动加密，其他敏感值请手动标为密钥。")
                 .font(t.ty_small)
                 .wrap()
                 .color(t.text_muted),
@@ -1015,6 +1015,14 @@ fn mount_mcp_editor_modal(
         }
     }
 
+    if draft.inactive_kv_rows.iter().any(|r| r.has_existing_secret) {
+        kv_section = kv_section.child(
+            text("更换传输方式后，原密钥不会用于新连接。保存后将移除原密钥。")
+                .font(t.ty_caption)
+                .color(t.warning)
+                .wrap(),
+        );
+    }
     form = form.child(hairline(t.hairline).w_full()).child(kv_section);
 
     let footer = row()
@@ -1039,14 +1047,25 @@ fn mount_mcp_editor_modal(
         ))
         .child(pill_primary_btn(
             "mcp-editor-save-probe",
-            "保存并测试",
+            if draft.pending_request.is_some() {
+                "保存中…"
+            } else {
+                "保存并测试"
+            },
             t,
             |s| s.save_mcp_editor(true),
         ));
 
     let is_dirty = !draft.name_edit.text.trim().is_empty()
         || !draft.command_edit.text.trim().is_empty()
-        || !draft.url_edit.text.trim().is_empty();
+        || !draft.url_edit.text.trim().is_empty()
+        || !draft.args_edit.text.is_empty()
+        || !draft.cwd_edit.text.is_empty()
+        || draft
+            .kv_rows
+            .iter()
+            .chain(&draft.inactive_kv_rows)
+            .any(|row| !row.key_edit.text.is_empty() || !row.value_edit.text.is_empty());
     mount_settings_modal(
         "settings-mcp-editor-modal",
         580.0,
@@ -1057,7 +1076,11 @@ fn mount_mcp_editor_modal(
             quiet_text_btn("mcp-editor-close", "关闭", t.text_muted, t, |s| {
                 s.close_mcp_modal()
             }),
-            form,
+            if draft.pending_request.is_some() {
+                form.inert()
+            } else {
+                form
+            },
             draft.error.as_deref(),
             footer,
             t,
@@ -1069,49 +1092,54 @@ fn mount_mcp_editor_modal(
 
 fn build_mcp_kv_row(idx: usize, kv: &SecretKvRow, is_stdio: bool, t: &PigcodeTheme) -> El {
     let row_id = kv.id;
+    let secret = kv.agent_secret();
     let clearing = kv.clear_existing_secret && kv.value_edit.text.trim().is_empty();
-    let value_placeholder = if kv.has_existing_secret {
-        if clearing {
-            "保存后将清除此密钥"
-        } else {
-            "已密封（留空保留，输入新值更新）"
-        }
-    } else if kv.is_secret {
-        "输入密钥值（写入后加密密封）"
+    let placeholder = if clearing {
+        "保存后清除"
+    } else if kv.has_existing_secret {
+        "已加密，留空保留"
+    } else if secret {
+        "输入密钥"
     } else if is_stdio {
         "变量值"
     } else {
-        "Header 值"
+        "请求头的值"
     };
-
-    let mut secret_pill = el()
-        .key(format!("mcp-kv-secret-{row_id}"))
-        .role("button")
-        .cursor(t.interactive_cursor())
-        .h(28.0)
-        .px(8.0)
-        .radius(6.0)
-        .center()
-        .fill(if kv.is_secret {
-            t.selected
-        } else {
-            Color::TRANSPARENT
-        })
-        .border(0.5, t.control_border)
-        .on_press(move |s: &mut DesktopState| s.toggle_mcp_kv_secret(row_id))
-        .child(
-            text(if kv.is_secret { "密钥 ✓" } else { "密钥" })
-                .font(t.ty_small)
-                .color(if kv.is_secret {
-                    t.text_primary
-                } else {
-                    t.text_muted
-                }),
-        );
-    if !kv.is_secret {
-        secret_pill = secret_pill.hover(t.hover);
-    }
-    secret_pill = instant_interactive(secret_pill);
+    let value = if secret {
+        settings_secure_field_input(
+            None,
+            8.0,
+            &kv.value_edit,
+            "密钥值",
+            placeholder,
+            t,
+            move |s| &mut s.settings.mcp_editor.kv_rows[idx].value_edit,
+        )
+        .key(format!("mcp-kv-value-{row_id}-secure"))
+    } else {
+        settings_field_input(
+            None,
+            8.0,
+            &kv.value_edit,
+            "键值",
+            placeholder,
+            t,
+            move |s| &mut s.settings.mcp_editor.kv_rows[idx].value_edit,
+        )
+        .key(format!("mcp-kv-value-{row_id}-plain"))
+    };
+    let secret_pill = if kv.agent_credential_name() {
+        quiet_badge("自动加密", t.text_secondary, t).key(format!("mcp-kv-auto-{row_id}"))
+    } else {
+        pill_secondary_btn(
+            format!("mcp-kv-secret-{row_id}"),
+            "密钥",
+            secret.then_some(&icons::CHECK),
+            secret,
+            t,
+            move |s| s.toggle_mcp_kv_secret(row_id),
+        )
+    };
 
     let mut r = row()
         .key(format!("mcp-kv-row-{row_id}"))
@@ -1119,7 +1147,7 @@ fn build_mcp_kv_row(idx: usize, kv: &SecretKvRow, is_stdio: bool, t: &PigcodeThe
         .gap(6.0)
         .center_y()
         .child(settings_field_input(
-            Some(148.0),
+            Some((t.ty_caption.size * 9.0 + 24.0).max(148.0)),
             8.0,
             &kv.key_edit,
             "键名",
@@ -1127,18 +1155,10 @@ fn build_mcp_kv_row(idx: usize, kv: &SecretKvRow, is_stdio: bool, t: &PigcodeThe
             t,
             move |s| &mut s.settings.mcp_editor.kv_rows[idx].key_edit,
         ))
-        .child(settings_field_input(
-            None,
-            8.0,
-            &kv.value_edit,
-            "键值",
-            value_placeholder,
-            t,
-            move |s| &mut s.settings.mcp_editor.kv_rows[idx].value_edit,
-        ))
+        .child(value)
         .child(secret_pill);
 
-    if kv.has_existing_secret {
+    if secret && kv.has_existing_secret {
         r = r.child(quiet_text_btn(
             format!("mcp-kv-clear-{row_id}"),
             if clearing { "撤销清空" } else { "清空" },
@@ -1271,7 +1291,11 @@ fn mount_mcp_import_modal(
         ))
         .child(pill_primary_btn(
             "mcp-import-submit",
-            "解析并导入",
+            if draft.pending_request.is_some() {
+                "导入中…"
+            } else {
+                "解析并导入"
+            },
             t,
             |s| s.submit_mcp_import_json(),
         ));
@@ -1286,7 +1310,11 @@ fn mount_mcp_import_modal(
             quiet_text_btn("mcp-import-close", "关闭", t.text_muted, t, |s| {
                 s.close_mcp_modal()
             }),
-            form,
+            if draft.pending_request.is_some() {
+                form.inert()
+            } else {
+                form
+            },
             draft.error.as_deref(),
             footer,
             t,

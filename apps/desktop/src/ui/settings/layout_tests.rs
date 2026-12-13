@@ -79,3 +79,128 @@ fn form_actions_and_validation_remain_visible_with_long_content() {
         assert!(action[1] + action[3] <= 596.5, "{button} {action:?}");
     }
 }
+
+#[test]
+fn mcp_auto_masks_known_names_and_keeps_transport_drafts_separate() {
+    use crate::state::McpTransportChoice;
+    let mut s = DesktopState::default();
+    s.open_settings(SettingsSection::Mcp);
+    s.open_mcp_create_modal();
+    s.add_mcp_kv_row();
+    let env = &mut s.settings.mcp_editor.kv_rows[0];
+    env.key_edit.replace_text("DEMO_API_KEY");
+    env.value_edit.replace_text("mock-value");
+    let mut rt = rendered(s, 960.0);
+    assert!(rt.find("mcp-kv-value-1-secure").is_some());
+    assert!(rt.find("mcp-kv-value-1-plain").is_none());
+    rt.update(|s, _| {
+        s.settings
+            .mcp_editor
+            .select_transport(McpTransportChoice::Http);
+        assert!(s.settings.mcp_editor.kv_rows.is_empty());
+        s.add_mcp_kv_row();
+        s.settings.mcp_editor.kv_rows[0]
+            .key_edit
+            .replace_text("X-Local");
+        s.toggle_mcp_kv_secret(2);
+        s.settings
+            .mcp_editor
+            .select_transport(McpTransportChoice::Sse);
+    });
+    rt.frame(0.1);
+    rt.settle_all();
+    assert!(rt.find("mcp-kv-value-2-secure").is_some());
+    rt.update(|s, _| {
+        s.settings
+            .mcp_editor
+            .select_transport(McpTransportChoice::Stdio);
+        assert_eq!(
+            s.settings.mcp_editor.kv_rows[0].value_edit.text,
+            "mock-value"
+        );
+        s.close_mcp_modal();
+        assert!(s.settings.mcp_editor.kv_rows.is_empty());
+        assert!(s.settings.mcp_editor.inactive_kv_rows.is_empty());
+    });
+}
+
+#[test]
+fn mcp_save_errors_stay_with_the_original_form_and_retry_only_once() {
+    use crate::host_bridge::{BridgeCommand, BridgeEvent, HostBridge};
+    use crate::state::McpModal;
+    use pigcode_protocol::McpTransport;
+    let (bridge, mut rx) = HostBridge::mock_channel();
+    let mut s = DesktopState::new_live();
+    s.attach_host_bridge(bridge);
+    s.settings.active_host_id = "test".into();
+    s.open_mcp_create_modal();
+    s.settings.mcp_editor.name_edit.replace_text("original");
+    s.settings.mcp_editor.command_edit.replace_text("mock");
+    s.add_mcp_kv_row();
+    let row = &mut s.settings.mcp_editor.kv_rows[0];
+    row.key_edit.replace_text("DEMO_API_KEY");
+    row.value_edit.replace_text("fictional");
+    s.save_mcp_editor(false);
+    s.save_mcp_editor(false);
+    let BridgeCommand::McpUpsert {
+        request_id, params, ..
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("expected MCP save")
+    };
+    assert!(rx.try_recv().is_err());
+    assert!(matches!(params.transport,McpTransport::Stdio{env,..} if env.is_empty()));
+    assert_eq!(params.secret_env["DEMO_API_KEY"], "fictional");
+    let host_id = pigcode_protocol::HostId("test".into());
+    s.apply_bridge_event(BridgeEvent::McpSaveFailed {
+        host_id: host_id.clone(),
+        request_id,
+        probe_id: None,
+        error: "retry".into(),
+    });
+    assert_eq!(s.settings.mcp_editor.error.as_deref(), Some("retry"));
+    assert_eq!(s.settings.mcp_editor.name_edit.text, "original");
+    s.save_mcp_editor(false);
+    let BridgeCommand::McpUpsert {
+        request_id: retry, ..
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("retry")
+    };
+    assert_ne!(request_id, retry);
+    s.close_mcp_modal();
+    s.open_mcp_import_modal();
+    s.settings.mcp_import.json_edit.replace_text("new draft");
+    let server = DesktopState::default().settings.mcp_servers.remove(0);
+    s.apply_bridge_event(BridgeEvent::McpUpserted {
+        host_id,
+        request_id: retry,
+        server,
+    });
+    assert_eq!(s.settings.mcp_modal, Some(McpModal::ImportJson));
+    assert_eq!(s.settings.mcp_import.json_edit.text, "new draft");
+}
+
+#[test]
+fn mcp_http_header_check_is_case_insensitive() {
+    use crate::state::{McpTransportChoice, SecretKvRow};
+    let mut s = DesktopState::default();
+    s.open_mcp_create_modal();
+    let draft = &mut s.settings.mcp_editor;
+    draft.name_edit.replace_text("local");
+    draft.select_transport(McpTransportChoice::Http);
+    draft.url_edit.replace_text("https://example.invalid/mcp");
+    draft.kv_rows = vec![
+        SecretKvRow::new(1, "Authorization", "mock", false, false),
+        SecretKvRow::new(2, "authorization", "other", false, false),
+    ];
+    s.save_mcp_editor(false);
+    assert!(
+        s.settings
+            .mcp_editor
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("重复")
+    );
+}

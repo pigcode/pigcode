@@ -2400,10 +2400,36 @@ impl DesktopState {
                     }
                 }
             },
-            BridgeEvent::McpUpserted { host_id, server } => {
+            BridgeEvent::McpSaveFailed {
+                host_id,
+                request_id,
+                probe_id,
+                error,
+            } => {
                 if self.settings.active_host_id == host_id.0 {
-                    self.settings.mcp_modal = None;
-                    self.settings.mcp_editor = McpEditorDraft::default();
+                    if let Some(id) = probe_id {
+                        self.settings.mcp_probing_ids.remove(&id);
+                    }
+                    if self.settings.mcp_editor.pending_request == Some(request_id) {
+                        self.settings.mcp_editor.pending_request = None;
+                        self.settings.mcp_editor.error = Some(error);
+                    } else if self.settings.mcp_import.pending_request == Some(request_id) {
+                        self.settings.mcp_import.pending_request = None;
+                        self.settings.mcp_import.error = Some(error);
+                    } else {
+                        self.show_toast(error);
+                    }
+                }
+            }
+            BridgeEvent::McpUpserted {
+                host_id,
+                server,
+                request_id,
+            } => {
+                if self.settings.active_host_id == host_id.0 {
+                    if self.settings.mcp_editor.pending_request == Some(request_id) {
+                        self.close_mcp_modal();
+                    }
                     self.settings.mcp_expanded_ids.insert(server.id.clone());
                     self.show_toast(format!("已保存 MCP 服务器「{}」", server.name));
                 }
@@ -2444,12 +2470,16 @@ impl DesktopState {
             }
             BridgeEvent::McpImported {
                 host_id,
+                request_id,
                 imported,
                 skipped,
             } => {
                 if self.settings.active_host_id == host_id.0 {
-                    self.settings.mcp_modal = None;
-                    self.settings.mcp_import = McpImportDraft::default();
+                    if request_id.is_some()
+                        && self.settings.mcp_import.pending_request == request_id
+                    {
+                        self.close_mcp_modal();
+                    }
                     if skipped > 0 {
                         self.show_toast(format!("已导入 {imported} 个服务器（跳过 {skipped} 个）"));
                     } else {
@@ -7469,7 +7499,7 @@ impl DesktopState {
         self.settings.active_pairing = None;
         self.settings.mcp_project_menu_open = false;
         self.settings.skills_project_menu_open = false;
-        self.settings.mcp_modal = None;
+        self.close_mcp_modal();
         self.settings.skill_editor.open = false;
         self.settings.skill_import.open = false;
         self.settings.custom_acp.open = false;
@@ -7789,14 +7819,15 @@ impl DesktopState {
             overwrite: false,
             json_edit: rune::TextEdit::new(""),
             error: None,
+            pending_request: None,
         };
         self.settings.mcp_modal = Some(McpModal::ImportJson);
     }
 
     pub fn close_mcp_modal(&mut self) {
         self.settings.mcp_modal = None;
-        self.settings.mcp_editor.error = None;
-        self.settings.mcp_import.error = None;
+        self.settings.mcp_editor = McpEditorDraft::default();
+        self.settings.mcp_import = McpImportDraft::default();
     }
 
     pub fn add_mcp_kv_row(&mut self) {
@@ -7818,7 +7849,7 @@ impl DesktopState {
             .mcp_editor
             .kv_rows
             .iter_mut()
-            .find(|r| r.id == row_id)
+            .find(|r| r.id == row_id && !r.agent_credential_name())
         {
             row.is_secret = !row.is_secret;
         }
@@ -7840,6 +7871,9 @@ impl DesktopState {
     }
 
     pub fn save_mcp_editor(&mut self, probe_after_save: bool) {
+        if self.settings.mcp_editor.pending_request.is_some() {
+            return;
+        }
         let name = self.settings.mcp_editor.name_edit.text.trim().to_owned();
         if name.is_empty() {
             self.settings.mcp_editor.error = Some("服务器名称不能为空".into());
@@ -7871,13 +7905,28 @@ impl DesktopState {
         let mut plain_map = BTreeMap::new();
         let mut secret_map = BTreeMap::new();
         let mut secret_keys = Vec::new();
+        let headers = self.settings.mcp_editor.transport != McpTransportChoice::Stdio;
+        let mut seen = std::collections::HashSet::new();
         for row in &self.settings.mcp_editor.kv_rows {
             let key = row.key_edit.text.trim();
             if key.is_empty() {
+                if !row.value_edit.text.is_empty() || row.has_existing_secret {
+                    self.settings.mcp_editor.error = Some("请为已填写的值指定键名".into());
+                    return;
+                }
                 continue;
             }
+            let normalized = if headers {
+                key.to_ascii_lowercase()
+            } else {
+                key.to_owned()
+            };
+            if !seen.insert(normalized) {
+                self.settings.mcp_editor.error = Some("键名重复，请为每个值使用不同的键名".into());
+                return;
+            }
             let val = row.value_edit.text.trim();
-            if row.is_secret {
+            if row.agent_secret() {
                 if !val.is_empty() {
                     // Typing a new non-empty value always overrides a previous "clear" toggle.
                     secret_map.insert(key.to_owned(), val.to_owned());
@@ -7896,10 +7945,12 @@ impl DesktopState {
         // Any previously sealed key that was removed via `×` or renamed must emit `""` so Host
         // deletes it instead of preserving the old sealed value (unless promoted to plain).
         for orig_key in &self.settings.mcp_editor.original_secret_keys {
-            if !secret_keys.iter().any(|k| k == orig_key)
-                && !secret_map.contains_key(orig_key)
-                && !plain_map.contains_key(orig_key)
-            {
+            let normalized = if headers {
+                orig_key.to_ascii_lowercase()
+            } else {
+                orig_key.clone()
+            };
+            if !seen.contains(&normalized) {
                 secret_map.insert(orig_key.clone(), String::new());
             }
         }
@@ -8008,8 +8059,11 @@ impl DesktopState {
         if probe_after_save && let Some(ref eid) = editing_id {
             self.settings.mcp_probing_ids.insert(eid.clone());
         }
+        let request_id = uuid::Uuid::new_v4();
+        self.settings.mcp_editor.pending_request = Some(request_id);
         self.send_bridge(BridgeCommand::McpUpsert {
             host_id,
+            request_id,
             params: McpUpsertParams {
                 id: editing_id,
                 name,
@@ -8026,6 +8080,9 @@ impl DesktopState {
     }
 
     pub fn submit_mcp_import_json(&mut self) {
+        if self.settings.mcp_import.pending_request.is_some() {
+            return;
+        }
         let raw_json = self.settings.mcp_import.json_edit.text.trim().to_owned();
         if raw_json.is_empty() {
             self.settings.mcp_import.error =
@@ -8057,8 +8114,11 @@ impl DesktopState {
         }
         let host_id = self.settings_target_host_id();
         let list_project_id = self.settings.mcp_project_id.clone().map(ProjectId);
+        let request_id = uuid::Uuid::new_v4();
+        self.settings.mcp_import.pending_request = Some(request_id);
         self.send_bridge(BridgeCommand::McpImport {
             host_id,
+            request_id: Some(request_id),
             params: McpImportParams {
                 source_id: None,
                 raw_json: Some(raw_json),
@@ -8096,6 +8156,7 @@ impl DesktopState {
         let list_project_id = self.settings.mcp_project_id.clone().map(ProjectId);
         self.send_bridge(BridgeCommand::McpImport {
             host_id,
+            request_id: None,
             params: McpImportParams {
                 source_id: Some(source_id.to_owned()),
                 raw_json: None,

@@ -473,6 +473,7 @@ pub enum BridgeCommand {
         params: McpUpsertParams,
         list_project_id: Option<ProjectId>,
         probe_after_save: bool,
+        request_id: Uuid,
     },
     McpToggle {
         host_id: HostId,
@@ -493,6 +494,7 @@ pub enum BridgeCommand {
         host_id: HostId,
         params: McpImportParams,
         list_project_id: Option<ProjectId>,
+        request_id: Option<Uuid>,
     },
     SkillList {
         host_id: HostId,
@@ -1042,6 +1044,13 @@ pub enum BridgeEvent {
     McpUpserted {
         host_id: HostId,
         server: McpServerEntry,
+        request_id: Uuid,
+    },
+    McpSaveFailed {
+        host_id: HostId,
+        request_id: Uuid,
+        probe_id: Option<String>,
+        error: String,
     },
     McpProbed {
         host_id: HostId,
@@ -1052,6 +1061,7 @@ pub enum BridgeEvent {
         host_id: HostId,
         imported: usize,
         skipped: usize,
+        request_id: Option<Uuid>,
     },
     SkillListLoaded {
         host_id: HostId,
@@ -3450,6 +3460,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
         }
         BridgeCommand::McpUpsert {
             host_id,
+            request_id,
             params,
             list_project_id,
             probe_after_save,
@@ -3461,6 +3472,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     let saved_id = saved.server.id.clone();
                     ctx.emitter.send(BridgeEvent::McpUpserted {
                         host_id: host_id.clone(),
+                        request_id,
                         server: saved.server,
                     });
                     let list = dispatch_typed::<_, McpListResult>(
@@ -3500,9 +3512,12 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                         }));
                     }
                 }
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("保存 MCP 服务器失败: {err}"))),
+                Err(err) => ctx.emitter.send(BridgeEvent::McpSaveFailed {
+                    host_id,
+                    request_id,
+                    probe_id: params.id.filter(|_| probe_after_save),
+                    error: format!("保存 MCP 服务器失败：{err}"),
+                }),
             }
         }
         BridgeCommand::McpToggle {
@@ -3605,6 +3620,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
         },
         BridgeCommand::McpImport {
             host_id,
+            request_id,
             params,
             list_project_id,
         } => {
@@ -3614,6 +3630,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 Ok(imp) => {
                     ctx.emitter.send(BridgeEvent::McpImported {
                         host_id: host_id.clone(),
+                        request_id,
                         imported: imp.imported.len(),
                         skipped: imp.skipped.len(),
                     });
@@ -3633,9 +3650,19 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                         result: list,
                     });
                 }
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("导入 MCP 配置失败: {err}"))),
+                Err(err) => {
+                    let error = format!("导入 MCP 配置失败：{err}");
+                    if let Some(request_id) = request_id {
+                        ctx.emitter.send(BridgeEvent::McpSaveFailed {
+                            host_id,
+                            request_id,
+                            probe_id: None,
+                            error,
+                        });
+                    } else {
+                        ctx.emitter.send(BridgeEvent::Error(error));
+                    }
+                }
             }
         }
         BridgeCommand::SkillList {

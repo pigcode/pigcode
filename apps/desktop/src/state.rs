@@ -3091,6 +3091,9 @@ pub struct McpEditorDraft {
     pub next_kv_id: u64,
     pub enabled: bool,
     pub error: Option<String>,
+    /// Stdio environment and HTTP/SSE headers are separate editing contexts.
+    pub inactive_kv_rows: Vec<SecretKvRow>,
+    pub pending_request: Option<uuid::Uuid>,
 }
 
 impl Default for McpEditorDraft {
@@ -3110,6 +3113,8 @@ impl Default for McpEditorDraft {
             next_kv_id: 1,
             enabled: true,
             error: None,
+            inactive_kv_rows: Vec::new(),
+            pending_request: None,
         }
     }
 }
@@ -3120,6 +3125,7 @@ pub struct McpImportDraft {
     pub overwrite: bool,
     pub json_edit: TextEdit,
     pub error: Option<String>,
+    pub pending_request: Option<uuid::Uuid>,
 }
 
 impl Default for McpImportDraft {
@@ -3130,6 +3136,7 @@ impl Default for McpImportDraft {
             overwrite: false,
             json_edit: TextEdit::new(""),
             error: None,
+            pending_request: None,
         }
     }
 }
@@ -10071,3 +10078,13 @@ mod agent_setup;
 mod claude_compaction;
 mod project_agents;
 pub(crate) use claude_compaction::ClaudeCompactionDraft;
+
+impl McpEditorDraft {
+    pub(crate) fn select_transport(&mut self, next: McpTransportChoice) {
+        if (self.transport == McpTransportChoice::Stdio) != (next == McpTransportChoice::Stdio) {
+            std::mem::swap(&mut self.kv_rows, &mut self.inactive_kv_rows);
+        }
+        self.transport = next;
+        self.error = None;
+    }
+}
