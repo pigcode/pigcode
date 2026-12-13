@@ -24,6 +24,10 @@
 
 桌面和 CLI 发布包都附带同版本的 CEF 引擎。运行包内的 `pigcode --json browser-check` 会在临时配置目录中启动引擎，打开本地测试页、点击按钮、回应页面的 JavaScript 提示框并核对页面更新。JSON 结果包含实际引擎路径。macOS 桌面包中的 CLI 位于 `Pigcode.app/Contents/MacOS/pigcode`。
 
+macOS 的清理进程需要使用内层 `Pigcode Browser Engine.app` 的路径。Chromium 在退出时只传入进程类型和临时目录后缀，缺少这一路径时会把外层 `Pigcode.app` 当成浏览器。辅助程序仅为缺少该参数的清理进程补充路径，保留 Chromium 自身的目录校验和删除逻辑。
+
+运行 `python3 scripts/smoke-cef-release.py dist` 可同时检查桌面包和命令行包。macOS 上该脚本还会在命令返回后等待引擎文件的硬链接数恢复到启动前的水平，以发现异步清理失败。
+
 Linux 提供 Debian 安装包，系统安装会把 Chromium 沙箱助手放在 root 所有的目录中。在限制非特权用户命名空间的桌面系统上使用该安装包。解压版可在支持 Chromium 用户命名空间沙箱的环境中使用。
 
 ## 浏览器操作与接入

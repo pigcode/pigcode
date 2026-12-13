@@ -29,6 +29,10 @@ def check_browser(cli, staging, package_root):
         env.update(XDG_CONFIG_HOME=str(home / "config"), XDG_CACHE_HOME=str(home / "cache"), XDG_DATA_HOME=str(home / "data"))
     if sys.platform == "darwin":
         env["PIGCODE_CEF_MOCK_KEYCHAIN"] = "1"
+        # Chromium hard-links the engine executable into its temporary
+        # code-sign clone. Its cleanup helper can outlive a successful CLI.
+        (engine,) = package_root.rglob("pigcode-cef-engine")
+        links_before = engine.stat().st_nlink
     command = [str(cli), "--profile-dir", str(staging / "check-profile"), "--json", "browser-check"]
     if sys.platform.startswith("linux") and not env.get("DISPLAY") and shutil.which("xvfb-run"):
         command = ["xvfb-run", "-a", *command]
@@ -39,6 +43,12 @@ def check_browser(cli, staging, package_root):
     if (report.get("javascript") is not True or report.get("javascriptDialog") is not True
             or not Path(report["engine"]).resolve().is_relative_to(package_root)):
         raise RuntimeError(f"Expected the renderer in {package_root}: {report}")
+    if sys.platform == "darwin":
+        deadline = time.monotonic() + 10
+        while engine.stat().st_nlink > links_before:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Chromium left a code-sign clone behind after shutdown: {engine}")
+            time.sleep(0.1)
 
 
 @contextmanager

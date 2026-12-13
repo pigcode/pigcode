@@ -906,11 +906,19 @@ fn handle_command(
             preserve_if_exists,
             remote_proxy: _,
         } => {
-            let isolated_assistant = |profile: &BrowserProfileKind| matches!(
-                profile, BrowserProfileKind::IsolatedThread { thread_slug } if thread_slug.starts_with("assistant-")
-            );
-            let registered = tabs.get(&tab_id).map(|tab| (&tab.profile, tab.agent_guard.owner()))
-                .or_else(|| pending_tabs.get(&tab_id).map(|tab| (&tab.request.profile, tab.request.agent_guard.owner())));
+            let isolated_assistant = |profile: &BrowserProfileKind| {
+                matches!(
+                    profile, BrowserProfileKind::IsolatedThread { thread_slug } if thread_slug.starts_with("assistant-")
+                )
+            };
+            let registered = tabs
+                .get(&tab_id)
+                .map(|tab| (&tab.profile, tab.agent_guard.owner()))
+                .or_else(|| {
+                    pending_tabs
+                        .get(&tab_id)
+                        .map(|tab| (&tab.request.profile, tab.request.agent_guard.owner()))
+                });
             if let Some((existing_profile, existing_owner)) = registered
                 && (isolated_assistant(&profile) || isolated_assistant(existing_profile))
                 && (existing_profile != &profile || existing_owner != owner_thread)
