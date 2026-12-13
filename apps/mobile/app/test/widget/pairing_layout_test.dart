@@ -13,6 +13,42 @@ import '../helpers/fake_rpc_transport.dart';
 import '../helpers/test_fixtures.dart';
 
 void main() {
+  testWidgets('相机被拒绝后可直接改用粘贴，过时的扫码结果不能发起连接', (tester) async {
+    late void Function(String) lateCapture;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          secureStoreProvider.overrideWithValue(InMemorySecureStore()),
+          qrScannerBuilderProvider.overrideWithValue((context, onDetected) {
+            lateCapture = onDetected;
+            return const Text('未获得相机权限');
+          }),
+        ],
+        child: MaterialApp(
+          theme: PigcodeTheme.light(),
+          home: const PairingPage(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const ValueKey('pairing-enable-camera-button')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('未获得相机权限'), findsOneWidget);
+    expect(find.textContaining('对准二维码'), findsNothing);
+    final fallback = find.byKey(
+      const ValueKey('pairing-switch-to-paste-button'),
+    );
+    await tester.ensureVisible(fallback);
+    await tester.tap(fallback);
+    await tester.pumpAndSettle();
+    lateCapture('invalid');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('pairing-json-input')), findsOneWidget);
+    expect(find.textContaining('配对信息无效'), findsNothing);
+  });
+
   testWidgets('切换配对方式或修正输入会清除旧错误，保留设备名和原输入', (tester) async {
     await tester.pumpWidget(
       ProviderScope(

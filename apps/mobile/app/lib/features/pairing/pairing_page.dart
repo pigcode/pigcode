@@ -188,6 +188,16 @@ class _PairingPageState extends ConsumerState<PairingPage> {
   Widget _buildInputView(BuildContext context, PairingSessionState pairing) {
     final c = PigcodeColors.of(context);
     final scannerBuilder = ref.watch(qrScannerBuilderProvider);
+    // The preview can be a permission or camera error. The alternative
+    // stays reachable without scrolling back to the mode selector.
+    final pasteShortcut = TextButton(
+      key: const ValueKey<String>('pairing-switch-to-paste-button'),
+      onPressed: () => _changeMode(_PairingInputMode.paste),
+      child: Text(
+        '改用粘贴配对 JSON',
+        style: TextStyle(fontSize: 12.5, color: c.textSecondary),
+      ),
+    );
 
     return ListView(
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
@@ -321,32 +331,15 @@ class _PairingPageState extends ConsumerState<PairingPage> {
                             label: const Text('开启相机扫码'),
                           ),
                           const SizedBox(height: 6),
-                          TextButton(
-                            key: const ValueKey<String>(
-                              'pairing-switch-to-paste-button',
-                            ),
-                            onPressed: () =>
-                                _changeMode(_PairingInputMode.paste),
-                            child: Text(
-                              '改用粘贴配对 JSON',
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                color: c.textSecondary,
-                              ),
-                            ),
-                          ),
+                          pasteShortcut,
                         ],
                       ),
                     ),
                   ),
           ),
           if (_cameraArmed) ...[
-            const SizedBox(height: 12),
-            Text(
-              '对准二维码后，请核对两端的 6 位确认码。',
-              textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 12.5, height: 1.5, color: c.textMuted),
-            ),
+            const SizedBox(height: 6),
+            Center(child: pasteShortcut),
           ],
         ] else ...<Widget>[
           Wrap(

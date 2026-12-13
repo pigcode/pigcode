@@ -308,8 +308,7 @@ String describeError(Object error) {
       return describeError(cause);
     }
     return switch (error.code) {
-      SecureLinkErrorCode.invalidPairingPayload =>
-        '配对信息无效，请重新扫码或粘贴主机生成的完整配对 JSON。',
+      SecureLinkErrorCode.invalidPairingPayload => '配对信息无效，请重新扫码或粘贴完整 JSON。',
       SecureLinkErrorCode.expiredPairingPayload => '配对二维码已过期，请在主机重新发起配对。',
       SecureLinkErrorCode.rejected => '主机已拒绝本次配对请求。',
       SecureLinkErrorCode.revoked => '此手机端设备已被主机撤销访问权限。',
