@@ -255,7 +255,11 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
       final contentUnchanged =
           previousKey != null &&
           tab.workingRawContent == _controller.document.toMarkdown();
-      if (!contentUnchanged) {
+      if (!contentUnchanged &&
+          (switchedTab ||
+              !_controller.document.tryUpdateFrontmatter(
+                tab.workingRawContent,
+              ))) {
         _controller.loadMarkdown(tab.workingRawContent);
       }
       if (!_inlineTitleFocusNode.hasFocus &&

@@ -447,6 +447,87 @@ void main() {
     );
 
     test(
+      'retry after a rejected property patch keeps the intended status',
+      () async {
+        final h = await createConnectedHarness();
+        addTearDown(h.container.dispose);
+        final notifier = h.container.read(kbProvider.notifier);
+        final tab = (await notifier.openNote('engineering/架构决策.md'))!;
+        h.transport.onRequest = (req, t) {
+          if (req.method == RpcMethods.kbNoteUpdate) {
+            t.respondFailure(
+              req.id,
+              code: ErrorCode.internalError,
+              message: '保存失败',
+            );
+          } else {
+            h.server.handleRequest(req, t);
+          }
+        };
+        expect(
+          await notifier.updateTabProperties(
+            tab.key,
+            propertiesPatch: const {'status': 'accepted'},
+          ),
+          isFalse,
+        );
+        h.server.attach(h.transport);
+        expect(await notifier.saveTabNow(tab.key), isTrue);
+        expect(h.server.lastNoteUpdateParams!['properties'], {
+          'status': 'accepted',
+        });
+        final latest = h.container.read(kbProvider).activeTab!;
+        expect(latest.workingProperties['status'], 'accepted');
+        expect(latest.isDirty, isFalse);
+      },
+    );
+
+    test(
+      'typing while saving a property keeps the acknowledged frontmatter',
+      () async {
+        final h = await createConnectedHarness(
+          debounce: const Duration(seconds: 10),
+        );
+        addTearDown(h.container.dispose);
+        final notifier = h.container.read(kbProvider.notifier);
+        const path = 'engineering/架构决策.md';
+        final tab = (await notifier.openNote(path))!;
+        final record = h.server.notesByKb['kb_arch']![path]!;
+        final started = Completer<void>();
+        final released = Completer<void>();
+        h.transport.onRequest = (req, t) async {
+          if (req.method == RpcMethods.kbNoteUpdate && !started.isCompleted) {
+            started.complete();
+            await released.future;
+            record.properties = {...record.properties, 'status': 'accepted'};
+            record.rawContent = record.rawContent.replaceFirst(
+              'status: invalid_option',
+              'status: accepted',
+            );
+            record.revision++;
+            t.respondSuccess(
+              req.id,
+              KbNoteUpdateResult(note: record.toDetail()).toJson(),
+            );
+          } else {
+            h.server.handleRequest(req, t);
+          }
+        };
+        final updating = notifier.updateTabProperties(
+          tab.key,
+          propertiesPatch: const {'status': 'accepted'},
+        );
+        await started.future;
+        notifier.editTabContent(tab.key, '${tab.workingRawContent}\n最新输入');
+        released.complete();
+        expect(await updating, isTrue);
+        expect(await notifier.saveTabNow(tab.key), isTrue);
+        expect(record.rawContent, contains('status: accepted'));
+        expect(record.rawContent, endsWith('最新输入'));
+      },
+    );
+
+    test(
       'debounced autosave carries baseRevision and CONFLICT opens resolution without silent overwrite',
       () async {
         final h = await createConnectedHarness(

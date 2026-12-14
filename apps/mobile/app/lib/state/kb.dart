@@ -723,6 +723,7 @@ final class KbOpenTab {
     required this.note,
     required this.workingRawContent,
     required this.workingProperties,
+    this.pendingProperties = const {},
     this.workingNoteType,
     this.isDirty = false,
     this.isOfflineCached = false,
@@ -740,6 +741,9 @@ final class KbOpenTab {
   final KbNoteDetail note;
   final String workingRawContent;
   final Map<String, Object?> workingProperties;
+
+  /// Only values not yet acknowledged by the host. Null means remove a key.
+  final Map<String, Object?> pendingProperties;
   final String? workingNoteType;
   final bool isDirty;
   final bool isOfflineCached;
@@ -777,6 +781,7 @@ final class KbOpenTab {
     KbNoteDetail? note,
     String? workingRawContent,
     Map<String, Object?>? workingProperties,
+    Map<String, Object?>? pendingProperties,
     String? workingNoteType,
     bool clearWorkingNoteType = false,
     bool? isDirty,
@@ -798,6 +803,7 @@ final class KbOpenTab {
       note: note ?? this.note,
       workingRawContent: workingRawContent ?? this.workingRawContent,
       workingProperties: workingProperties ?? this.workingProperties,
+      pendingProperties: pendingProperties ?? this.pendingProperties,
       workingNoteType: clearWorkingNoteType
           ? null
           : (workingNoteType ?? this.workingNoteType),
@@ -1868,6 +1874,10 @@ final class KbNotifier extends Notifier<KbState> {
       workingRawContent: workingRaw,
       workingProperties: Map<String, Object?>.unmodifiable(workingProps),
       workingNoteType: workingType,
+      pendingProperties: {
+        ...?pending?.properties,
+        if (pending?.noteType != null) 'type': pending!.noteType,
+      },
       isDirty: pending != null,
       isOfflineCached: fromOfflineCache,
       saveStatus: pending != null
@@ -2074,7 +2084,7 @@ final class KbNotifier extends Notifier<KbState> {
       return false;
     }
     final merged = Map<String, Object?>.of(tab.workingProperties);
-    final outgoingPatch = Map<String, Object?>.of(propertiesPatch);
+    final outgoingPatch = {...tab.pendingProperties, ...propertiesPatch};
     for (final entry in propertiesPatch.entries) {
       if (entry.value == null) {
         merged.remove(entry.key);
@@ -2090,11 +2100,13 @@ final class KbNotifier extends Notifier<KbState> {
         outgoingPatch['type'] = null;
       } else {
         merged['type'] = noteType;
+        outgoingPatch['type'] = noteType;
       }
     }
 
     final updated = tab.copyWith(
       workingProperties: Map<String, Object?>.unmodifiable(merged),
+      pendingProperties: Map.unmodifiable(outgoingPatch),
       workingNoteType: noteType != null && noteType.isEmpty ? null : noteType,
       clearWorkingNoteType: noteType != null && noteType.isEmpty,
       isDirty: true,
@@ -2105,12 +2117,7 @@ final class KbNotifier extends Notifier<KbState> {
     );
     _upsertTab(updated, activate: false);
 
-    return _saveTabInternal(
-      tabKey,
-      propertiesPatch: outgoingPatch,
-      noteTypePatch: noteType != null && noteType.isNotEmpty ? noteType : null,
-      snapshotReason: KbSnapshotReason.manual,
-    );
+    return saveTabNow(tabKey);
   }
 
   /// Immediately persists the tab carrying `baseRevision` (no debounce delay).
@@ -2119,15 +2126,6 @@ final class KbNotifier extends Notifier<KbState> {
     KbSnapshotReason snapshotReason = KbSnapshotReason.manual,
   }) {
     _autosaveTimers.remove(tabKey)?.cancel();
-    return _saveTabInternal(tabKey, snapshotReason: snapshotReason);
-  }
-
-  Future<bool> _saveTabInternal(
-    String tabKey, {
-    Map<String, Object?>? propertiesPatch,
-    String? noteTypePatch,
-    KbSnapshotReason? snapshotReason,
-  }) {
     final host = state.hostId;
     final previous = _saveTails[tabKey];
     Future<bool> write() async {
@@ -2137,12 +2135,7 @@ final class KbNotifier extends Notifier<KbState> {
         final flush = _flushingDrafts;
         if (flush != null && _activeClient != null) await flush;
         if (_disposed || host != state.hostId) return false;
-        return await _saveTabOnce(
-          tabKey,
-          propertiesPatch: propertiesPatch,
-          noteTypePatch: noteTypePatch,
-          snapshotReason: snapshotReason,
-        );
+        return await _saveTabOnce(tabKey, snapshotReason);
       } catch (err) {
         if (_disposed || host != state.hostId) return false;
         final current = _tabByKey(tabKey);
@@ -2168,25 +2161,15 @@ final class KbNotifier extends Notifier<KbState> {
   }
 
   Future<bool> _saveTabOnce(
-    String tabKey, {
-    Map<String, Object?>? propertiesPatch,
-    String? noteTypePatch,
-    KbSnapshotReason? snapshotReason,
-  }) async {
+    String tabKey,
+    KbSnapshotReason snapshotReason,
+  ) async {
     final tab = _tabByKey(tabKey);
-    if (tab == null || tab.activeConflict != null) {
-      return false;
-    }
-    if (!tab.isDirty && propertiesPatch == null && noteTypePatch == null) {
-      return true;
-    }
+    if (tab == null || tab.activeConflict != null) return false;
+    if (!tab.isDirty && tab.pendingProperties.isEmpty) return true;
     final client = _activeClient;
     if (client == null) {
-      await _enqueueTabAsOfflineDraft(
-        tab,
-        propertiesPatch: propertiesPatch,
-        noteTypePatch: noteTypePatch,
-      );
+      await _enqueueTabAsOfflineDraft(tab);
       return false;
     }
 
@@ -2204,8 +2187,10 @@ final class KbNotifier extends Notifier<KbState> {
           baseRevision: tab.baseRevision,
           expectedSha256: tab.note.contentSha256,
           rawContent: tab.workingRawContent,
-          properties: propertiesPatch,
-          noteType: noteTypePatch,
+          properties: tab.pendingProperties.isEmpty
+              ? null
+              : tab.pendingProperties,
+          noteType: tab.pendingProperties['type'] as String?,
           snapshotReason: snapshotReason,
         ),
       );
@@ -2215,38 +2200,12 @@ final class KbNotifier extends Notifier<KbState> {
       await offlineCache.removeDraft(tab.kbId, tab.relPath);
 
       if (_disposed || !identical(client, _activeClient)) return false;
-      final latestTab = _tabByKey(tabKey);
-      if (latestTab != null) {
-        final stillHasNewerLocalEdits =
-            latestTab.workingRawContent != tab.workingRawContent;
-        final syncedTab = latestTab.copyWith(
-          note: res.note,
-          workingRawContent: stillHasNewerLocalEdits
-              ? latestTab.workingRawContent
-              : res.note.rawContent,
-          workingProperties: Map<String, Object?>.unmodifiable(
-            _extractPropertiesMap(res.note.properties),
-          ),
-          workingNoteType: res.note.summary.noteType,
-          clearWorkingNoteType: res.note.summary.noteType == null,
-          isDirty: stillHasNewerLocalEdits,
-          isOfflineCached: false,
-          saveStatus: stillHasNewerLocalEdits
-              ? KbSaveStatus.dirty
-              : KbSaveStatus.saved,
-          clearActiveConflict: true,
-          hasPendingRemoteUpdate: false,
-          clearRemotePendingRevision: true,
-          clearSaveError: true,
-          editorReloadVersion:
-              (propertiesPatch != null || noteTypePatch != null) &&
-                  !stillHasNewerLocalEdits
-              ? latestTab.editorReloadVersion + 1
-              : latestTab.editorReloadVersion,
-          lastSavedAt: ref.read(clockProvider)(),
-        );
-        _upsertTab(syncedTab, activate: false);
-      }
+      _acknowledgeSave(
+        tabKey,
+        res.note,
+        tab.workingRawContent,
+        tab.pendingProperties,
+      );
       state = state.copyWith(
         pendingDrafts: offlineCache.pendingDrafts,
         cachedNoteCount: offlineCache.cachedNoteCount,
@@ -2296,11 +2255,7 @@ final class KbNotifier extends Notifier<KbState> {
       }
       if (_isOfflineTransportError(err)) {
         final latestTab = _tabByKey(tabKey) ?? tab;
-        await _enqueueTabAsOfflineDraft(
-          latestTab,
-          propertiesPatch: propertiesPatch,
-          noteTypePatch: noteTypePatch,
-        );
+        await _enqueueTabAsOfflineDraft(latestTab);
         return false;
       }
       final latestTab = _tabByKey(tabKey);
@@ -2319,11 +2274,72 @@ final class KbNotifier extends Notifier<KbState> {
     }
   }
 
-  Future<void> _enqueueTabAsOfflineDraft(
-    KbOpenTab tab, {
-    Map<String, Object?>? propertiesPatch,
-    String? noteTypePatch,
-  }) async {
+  void _acknowledgeSave(
+    String key,
+    KbNoteDetail saved,
+    String submitted,
+    Map<String, Object?> sentProperties,
+  ) {
+    final latest = _tabByKey(key);
+    if (latest == null) return;
+    final changes = Map.of(latest.pendingProperties)
+      ..removeWhere(
+        (k, v) => sentProperties.containsKey(k) && sentProperties[k] == v,
+      );
+    final properties = {..._extractPropertiesMap(saved.properties), ...changes}
+      ..removeWhere((_, value) => value == null);
+    final type = changes.containsKey('type')
+        ? changes['type'] as String?
+        : saved.summary.noteType;
+    final newer = latest.workingRawContent != submitted;
+    var raw = newer ? latest.workingRawContent : saved.rawContent;
+    // The controller may have continued editing with the previous YAML prefix.
+    // Carry forward only the newly typed body, never stale acknowledged fields.
+    if (newer && sentProperties.isNotEmpty) {
+      final oldPrefix = _notePrefix(latest.note);
+      final newPrefix = _notePrefix(saved);
+      if (raw.startsWith(oldPrefix) && oldPrefix != newPrefix) {
+        raw = newPrefix + raw.substring(oldPrefix.length);
+      }
+    }
+    final dirty = newer || changes.isNotEmpty;
+    _upsertTab(
+      latest.copyWith(
+        note: saved,
+        workingRawContent: raw,
+        pendingProperties: Map.unmodifiable(changes),
+        workingProperties: Map.unmodifiable(properties),
+        workingNoteType: type,
+        clearWorkingNoteType: type == null,
+        isDirty: dirty,
+        isOfflineCached: false,
+        saveStatus: dirty ? KbSaveStatus.dirty : KbSaveStatus.saved,
+        clearActiveConflict: true,
+        hasPendingRemoteUpdate: false,
+        clearRemotePendingRevision: true,
+        clearSaveError: true,
+        editorReloadVersion:
+            latest.editorReloadVersion +
+            (raw != latest.workingRawContent ? 1 : 0),
+        lastSavedAt: ref.read(clockProvider)(),
+      ),
+      activate: false,
+    );
+  }
+
+  static String _notePrefix(KbNoteDetail note) {
+    if (!note.rawContent.endsWith(note.body)) return '';
+    return note.rawContent.substring(
+      0,
+      note.rawContent.length - note.body.length,
+    );
+  }
+
+  Future<void> _enqueueTabAsOfflineDraft(KbOpenTab tab) async {
+    final propertiesPatch = tab.pendingProperties.isEmpty
+        ? null
+        : tab.pendingProperties;
+    final noteTypePatch = tab.pendingProperties['type'] as String?;
     final cache = offlineCache;
     final now = ref.read(clockProvider)();
     final owner = state.hostId ?? ref.read(connectionProvider).activeHostId;
@@ -2392,61 +2408,19 @@ final class KbNotifier extends Notifier<KbState> {
       return false;
     }
     _upsertTab(
-      tab.copyWith(saveStatus: KbSaveStatus.saving, clearSaveError: true),
+      tab.copyWith(
+        note: conflict.remoteNote,
+        isDirty: true,
+        clearActiveConflict: true,
+        clearSaveError: true,
+      ),
       activate: false,
     );
-    try {
-      final res = await client.updateNote(
-        KbNoteUpdateParams(
-          kbId: tab.kbId,
-          relPath: tab.relPath,
-          baseRevision: conflict.currentRevision,
-          expectedSha256: conflict.remoteNote.contentSha256,
-          rawContent: tab.workingRawContent,
-          snapshotReason: KbSnapshotReason.manual,
-        ),
-      );
-      await offlineCache.cacheNote(tab.kbId, res.note);
-      await offlineCache.removeDraft(tab.kbId, tab.relPath);
-      if (!_disposed) {
-        _upsertTab(
-          tab.copyWith(
-            note: res.note,
-            workingRawContent: res.note.rawContent,
-            workingProperties: Map<String, Object?>.unmodifiable(
-              _extractPropertiesMap(res.note.properties),
-            ),
-            workingNoteType: res.note.summary.noteType,
-            clearWorkingNoteType: res.note.summary.noteType == null,
-            isDirty: false,
-            saveStatus: KbSaveStatus.saved,
-            clearActiveConflict: true,
-            hasPendingRemoteUpdate: false,
-            clearRemotePendingRevision: true,
-            clearSaveError: true,
-            lastSavedAt: ref.read(clockProvider)(),
-          ),
-          activate: false,
-        );
-        state = state.copyWith(
-          pendingDrafts: offlineCache.pendingDrafts,
-          statusMessage: '已保留本地版本并覆盖远端（r${res.note.summary.revision}）。',
-        );
-      }
-      return true;
-    } catch (err) {
-      await _handleRpcFailure(err);
-      if (!_disposed) {
-        _upsertTab(
-          tab.copyWith(
-            saveStatus: KbSaveStatus.conflict,
-            saveError: describeError(err),
-          ),
-          activate: false,
-        );
-      }
-      return false;
+    final saved = await saveTabNow(tabKey);
+    if (saved && !_disposed && identical(client, _activeClient)) {
+      state = state.copyWith(statusMessage: '已保存本地版本。');
     }
+    return saved;
   }
 
   /// Resolves an active conflict by adopting the latest remote revision.
@@ -2463,6 +2437,7 @@ final class KbNotifier extends Notifier<KbState> {
       _upsertTab(
         tab.copyWith(
           note: remote,
+          pendingProperties: const {},
           workingRawContent: remote.rawContent,
           workingProperties: Map<String, Object?>.unmodifiable(
             _extractPropertiesMap(remote.properties),
@@ -2506,7 +2481,12 @@ final class KbNotifier extends Notifier<KbState> {
     if (created == null || _disposed) {
       return null;
     }
-    await resolveConflictUseRemote(tabKey);
+    if (!identical(client, _activeClient)) return null;
+    final latest = _tabByKey(tabKey);
+    if (latest?.workingRawContent == tab.workingRawContent &&
+        identical(latest?.activeConflict, conflict)) {
+      await resolveConflictUseRemote(tabKey);
+    }
     await refreshTree(kbId: tab.kbId);
     final copyTab = await openNote(created.summary.relPath, kbId: tab.kbId);
     if (!_disposed) {
@@ -2587,34 +2567,15 @@ final class KbNotifier extends Notifier<KbState> {
             expected: draft,
           );
           if (!connected()) return;
-          final openTab = state.findTab(draft.kbId, draft.relPath);
-          if (openTab != null) {
-            final newer =
-                openTab.isDirty &&
-                openTab.workingRawContent != (draft.rawContent ?? draft.body);
-            _upsertTab(
-              openTab.copyWith(
-                note: res.note,
-                workingRawContent: newer
-                    ? openTab.workingRawContent
-                    : res.note.rawContent,
-                workingProperties: Map<String, Object?>.unmodifiable(
-                  _extractPropertiesMap(res.note.properties),
-                ),
-                workingNoteType: res.note.summary.noteType,
-                clearWorkingNoteType: res.note.summary.noteType == null,
-                isDirty: newer,
-                isOfflineCached: false,
-                saveStatus: newer ? KbSaveStatus.dirty : KbSaveStatus.saved,
-                clearActiveConflict: true,
-                hasPendingRemoteUpdate: false,
-                clearRemotePendingRevision: true,
-                clearSaveError: true,
-                lastSavedAt: ref.read(clockProvider)(),
-              ),
-              activate: false,
-            );
-          }
+          _acknowledgeSave(
+            draftKey,
+            res.note,
+            draft.rawContent ?? draft.body ?? '',
+            {
+              ...?draft.properties,
+              if (draft.noteType != null) 'type': draft.noteType,
+            },
+          );
         } on RpcRemoteException catch (err) {
           if (!connected()) return;
           await _handleRpcFailure(err);
@@ -2661,6 +2622,7 @@ final class KbNotifier extends Notifier<KbState> {
                   _upsertTab(
                     openTab.copyWith(
                       note: remoteRead.note,
+                      pendingProperties: const {},
                       workingRawContent: remoteRead.note.rawContent,
                       workingProperties: Map<String, Object?>.unmodifiable(
                         _extractPropertiesMap(remoteRead.note.properties),

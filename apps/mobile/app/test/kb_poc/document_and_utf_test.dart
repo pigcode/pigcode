@@ -272,6 +272,21 @@ void main() {
     });
   });
 
+  test('metadata acknowledgement preserves the live body, caret and undo stack', () {
+    final doc = DocumentBuffer.fromMarkdown('已输入');
+    final id = doc.blockAt(0).id;
+    doc.replaceBlockText(id, 3, 3, '新内容');
+    final caret = doc.selection.focus;
+    const header = '---\nstatus: accepted\n---\n';
+    expect(doc.tryUpdateFrontmatter('$header已输入新内容'), isTrue);
+    expect(doc.blockAt(0).id, id);
+    expect(doc.selection.focus, caret);
+    expect(doc.frontmatterFields['status'], 'accepted');
+    expect(doc.tryUpdateFrontmatter('$header远端内容'), isFalse);
+    expect(doc.undo(), isTrue);
+    expect(doc.toMarkdown(), '$header已输入');
+  });
+
   test('paragraph shortcuts match the incremental parser and preserve indented blocks', () {
     for (final source in [
       '', '  ', '中文 🚀 [[链接|文字]] 与 **强调** 和 #标签',

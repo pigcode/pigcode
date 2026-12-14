@@ -41,12 +41,7 @@ enum BlockKind {
 }
 
 /// Horizontal alignment for a GFM table column.
-enum TableAlign {
-  none,
-  left,
-  center,
-  right,
-}
+enum TableAlign { none, left, center, right }
 
 /// Inline AST node types parsed within textual blocks.
 enum InlineKind {
@@ -411,7 +406,7 @@ class DocumentBuffer {
     );
   }
 
-  final FrontmatterData? _frontmatter;
+  FrontmatterData? _frontmatter;
   final List<BlockNode> _blocks;
   final Map<int, int> _idToIndex = <int, int>{};
   int _nextBlockId;
@@ -423,10 +418,32 @@ class DocumentBuffer {
 
   FrontmatterData? get frontmatter => _frontmatter;
   String? get frontmatterRaw => _frontmatter?.raw;
-  Map<String, String> get frontmatterFields =>
-      _frontmatter == null
-          ? const <String, String>{}
-          : Map<String, String>.unmodifiable(_frontmatter.fields);
+  Map<String, String> get frontmatterFields => _frontmatter == null
+      ? const <String, String>{}
+      : Map<String, String>.unmodifiable(_frontmatter!.fields);
+
+  /// Adopt host-generated YAML without replacing the live body, caret, IME
+  /// state or undo history. A changed body needs a regular document reload.
+  bool tryUpdateFrontmatter(String markdown) {
+    final old = _frontmatter;
+    final prefixLength = old == null
+        ? 0
+        : old.raw.length + (old.trailingNewline ? 1 : 0);
+    final body = toMarkdown().substring(prefixLength);
+    if (!markdown.endsWith(body)) return false;
+    final prefix = markdown.substring(0, markdown.length - body.length);
+    if (prefix.isEmpty) {
+      _frontmatter = null;
+      return true;
+    }
+    final frontmatter = MarkdownBlockParser.parseDocument(prefix).frontmatter;
+    if (frontmatter == null ||
+        prefix != frontmatter.raw + (frontmatter.trailingNewline ? '\n' : '')) {
+      return false;
+    }
+    _frontmatter = frontmatter;
+    return true;
+  }
 
   List<BlockNode> get blocks => List<BlockNode>.unmodifiable(_blocks);
   int get blockCount => _blocks.length;
@@ -477,10 +494,12 @@ class DocumentBuffer {
       return null;
     }
     final blockLen = _blocks[idx].source.length;
-    final localStart =
-        idx == startIdx ? start.utf16Offset.clamp(0, blockLen) : 0;
-    final localEnd =
-        idx == endIdx ? end.utf16Offset.clamp(0, blockLen) : blockLen;
+    final localStart = idx == startIdx
+        ? start.utf16Offset.clamp(0, blockLen)
+        : 0;
+    final localEnd = idx == endIdx
+        ? end.utf16Offset.clamp(0, blockLen)
+        : blockLen;
     return SourceRange(localStart, localEnd);
   }
 
