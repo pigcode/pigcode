@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::error::EngineError;
 use crate::index::{KbIndex, NoteSummary, stem_of_rel_path, strip_md_ext};
-use crate::meta::{atomic_write_checked, atomic_write_like};
+use crate::meta::{StagedWrite, atomic_write_checked, atomic_write_like};
 use crate::snapshots::{SnapshotReason, SnapshotStore};
 use crate::ulid::{
     folder_of_rel_path, new_batch_group_id, normalize_user_rel_path, resolve_path_within_root,
@@ -64,35 +64,288 @@ pub fn rename_note_with_refactor(
     auto_update_links: bool,
     actor: &str,
 ) -> Result<RenameResult, EngineError> {
-    let old_rel = normalize_user_rel_path(old_rel_path)?;
-    let new_rel = normalize_user_rel_path(new_rel_path)?;
-    if old_rel == new_rel {
-        let summary = index
-            .get_note_summary_by_path(&old_rel)?
-            .ok_or_else(|| EngineError::NoteNotFound(old_rel.clone()))?;
-        return Ok(RenameResult {
-            note_key: summary.note_key,
-            old_rel_path: old_rel,
-            new_rel_path: new_rel,
-            new_revision: summary.revision,
-            batch_group_id: new_batch_group_id(),
-            updated_files: Vec::new(),
-            updated_link_count: 0,
-        });
+    plan_rename(
+        kb_root,
+        index,
+        old_rel_path,
+        new_rel_path,
+        auto_update_links,
+    )?
+    .commit(kb_root, index, snapshots, actor, None)
+}
+
+pub(crate) struct RenamePlan {
+    moved: NoteRewrite,
+    destination: String,
+    references: Vec<NoteRewrite>,
+}
+
+struct NoteRewrite {
+    summary: NoteSummary,
+    before: String,
+    after: String,
+    changed_links: usize,
+}
+
+impl RenamePlan {
+    /// The same paths and link counts drive approval and the actual write.
+    pub(crate) fn impact(&self) -> std::collections::BTreeMap<String, usize> {
+        self.references
+            .iter()
+            .map(|r| (r.summary.rel_path.clone(), r.changed_links))
+            .collect()
     }
 
+    pub(crate) fn commit(
+        self,
+        root: &Path,
+        index: &mut KbIndex,
+        snapshots: &SnapshotStore,
+        actor: &str,
+        reviewed: Option<&[String]>,
+    ) -> Result<RenameResult, EngineError> {
+        let from = &self.moved.summary.rel_path;
+        let to = &self.destination;
+        let group = new_batch_group_id();
+        if from == to {
+            return Ok(RenameResult {
+                note_key: self.moved.summary.note_key.clone(),
+                old_rel_path: from.clone(),
+                new_rel_path: to.clone(),
+                new_revision: self.moved.summary.revision,
+                batch_group_id: group,
+                updated_files: Vec::new(),
+                updated_link_count: 0,
+            });
+        }
+        if let Some(paths) = reviewed
+            && self
+                .references
+                .iter()
+                .any(|r| !paths.contains(&r.summary.rel_path))
+        {
+            return Err(EngineError::InvalidQuery(
+                "引用范围已变化，请重新预览重命名。".into(),
+            ));
+        }
+        let old = resolve_path_within_root(root, from)?;
+        let new = resolve_path_within_root(root, to)?;
+        let mut stages = Vec::with_capacity(self.references.len());
+        for r in &self.references {
+            let dest = resolve_path_within_root(root, &r.summary.rel_path)?;
+            stages.push(StagedWrite::prepare(&dest, &dest, r.after.as_bytes())?);
+        }
+        if let Some(parent) = new.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let moved_stage = if self.moved.before == self.moved.after {
+            None
+        } else {
+            Some(StagedWrite::prepare(
+                &new,
+                &old,
+                self.moved.after.as_bytes(),
+            )?)
+        };
+        let mut committed = 0;
+        let mut moved_to = false;
+        let mut source_removed = false;
+        let mut indexed = false;
+        let result = (|| {
+            for change in std::iter::once(&self.moved).chain(&self.references) {
+                let n = &change.summary;
+                snapshots.capture(
+                    index,
+                    &n.note_key,
+                    &n.rel_path,
+                    n.revision,
+                    SnapshotReason::RenameRefactor,
+                    actor,
+                    Some(&group),
+                    &change.before,
+                )?;
+            }
+            index.conn().execute(
+                "INSERT INTO snapshot_batch_moves (batch_group_id, old_rel_path, new_rel_path) VALUES (?1, ?2, ?3)",
+                params![group, from, to],
+            )?;
+            // Check every file after staging and snapshot compression. Recheck
+            // each immediately before replace in case another editor won.
+            for change in std::iter::once(&self.moved).chain(&self.references) {
+                change.verify(root, &change.before)?;
+            }
+            if new.try_exists()? {
+                return Err(EngineError::AlreadyExists(to.clone()));
+            }
+            for (reference, stage) in self.references.iter().zip(stages) {
+                reference.verify(root, &reference.before)?;
+                stage.commit()?;
+                committed += 1;
+            }
+            self.moved.verify(root, &self.moved.before)?;
+            if new.try_exists()? {
+                return Err(EngineError::AlreadyExists(to.clone()));
+            }
+            if let Some(stage) = moved_stage {
+                stage.commit()?;
+                moved_to = true;
+                self.moved.verify(root, &self.moved.before)?;
+                fs::remove_file(&old)?;
+            } else {
+                fs::rename(&old, &new)?;
+                moved_to = true;
+            }
+            source_removed = true;
+            indexed = true;
+            index.remove_note_by_path(from)?;
+            let moved = index
+                .reindex_single_file(root, to, Some(self.moved.summary.revision + 1))?
+                .ok_or_else(|| EngineError::NoteNotFound(to.clone()))?;
+            let mut updated_files = Vec::with_capacity(self.references.len());
+            let mut updated_link_count = self.moved.changed_links;
+            for edit in &self.references {
+                let rel = &edit.summary.rel_path;
+                let updated = index
+                    .reindex_single_file(root, rel, Some(edit.summary.revision + 1))?
+                    .ok_or_else(|| EngineError::NoteNotFound(rel.clone()))?;
+                updated_link_count += edit.changed_links;
+                updated_files.push(RefactoredFile {
+                    note_key: updated.note_key,
+                    rel_path: rel.clone(),
+                    new_revision: updated.revision,
+                    updated_links: edit.changed_links,
+                });
+            }
+            index.move_bookmark(from, to)?;
+            index.retarget_history(&self.moved.summary.note_key, &moved.note_key)?;
+            Ok(RenameResult {
+                note_key: moved.note_key,
+                old_rel_path: from.clone(),
+                new_rel_path: to.clone(),
+                new_revision: moved.revision,
+                batch_group_id: group.clone(),
+                updated_files,
+                updated_link_count,
+            })
+        })();
+        if let Err(error) = result {
+            // Restore only bytes written by this invocation. Keep all recovery
+            // snapshots if a parallel writer has changed any of the paths.
+            let mut restored = true;
+            if moved_to {
+                restored &= self.restore_moved(&old, &new, source_removed).is_ok();
+            }
+            for change in self.references[..committed].iter().rev() {
+                restored &= change.restore(root).is_ok();
+            }
+            if indexed {
+                // Rebuild affected index rows from disk even if one restore
+                // was obstructed. Unrelated files and their revisions stay put.
+                restored &= index.remove_note_by_path(to).is_ok();
+                for edit in std::iter::once(&self.moved).chain(&self.references) {
+                    restored &= index
+                        .reindex_single_file(
+                            root,
+                            &edit.summary.rel_path,
+                            Some(edit.summary.revision),
+                        )
+                        .is_ok();
+                }
+                if !restored
+                    && let Ok(manifest) = crate::meta::MetaStore::effective_manifest(root, "")
+                {
+                    drop(index.reindex_all(root, &manifest, false));
+                }
+            }
+            if restored {
+                snapshots.discard_failed_batch(index, &group)?;
+                return Err(error);
+            }
+            return Err(EngineError::Io(std::io::Error::other(format!(
+                "重命名未完成，部分文件在恢复时发生变化。请检查历史快照 {group}。{error}"
+            ))));
+        }
+        result
+    }
+
+    fn restore_moved(
+        &self,
+        old: &Path,
+        new: &Path,
+        source_removed: bool,
+    ) -> Result<(), EngineError> {
+        verify_rename_source(new, &self.destination, &self.moved.after)?;
+        if source_removed {
+            if old.try_exists()? {
+                return Err(EngineError::AlreadyExists(
+                    self.moved.summary.rel_path.clone(),
+                ));
+            }
+            if self.moved.before == self.moved.after {
+                fs::rename(new, old)?;
+                return Ok(());
+            }
+            atomic_write_like(old, new, self.moved.before.as_bytes(), || {
+                if old.try_exists()? {
+                    return Err(EngineError::AlreadyExists(
+                        self.moved.summary.rel_path.clone(),
+                    ));
+                }
+                Ok(())
+            })?;
+        }
+        verify_rename_source(new, &self.destination, &self.moved.after)?;
+        fs::remove_file(new)?;
+        Ok(())
+    }
+}
+
+impl NoteRewrite {
+    fn verify(&self, root: &Path, expected: &str) -> Result<(), EngineError> {
+        let rel = &self.summary.rel_path;
+        verify_rename_source(&resolve_path_within_root(root, rel)?, rel, expected)
+    }
+    fn restore(&self, root: &Path) -> Result<(), EngineError> {
+        let dest = resolve_path_within_root(root, &self.summary.rel_path)?;
+        atomic_write_checked(&dest, self.before.as_bytes(), || {
+            self.verify(root, &self.after)
+        })
+    }
+}
+
+pub(crate) fn plan_rename(
+    kb_root: &Path,
+    index: &mut KbIndex,
+    old_rel_path: &str,
+    new_rel_path: &str,
+    auto_update_links: bool,
+) -> Result<RenamePlan, EngineError> {
+    let old_rel = normalize_user_rel_path(old_rel_path)?;
+    let new_rel = normalize_user_rel_path(new_rel_path)?;
     let old_abs = resolve_path_within_root(kb_root, &old_rel)?;
     if !old_abs.is_file() {
         return Err(EngineError::NoteNotFound(old_rel));
     }
     let new_abs = resolve_path_within_root(kb_root, &new_rel)?;
-    if new_abs.exists() {
+    if new_rel != old_rel && new_abs.exists() {
         return Err(EngineError::AlreadyExists(new_rel));
     }
 
     let moved_content_before = fs::read_to_string(&old_abs)?;
     let moved_summary =
         index.current_summary(kb_root, &old_rel, &old_abs, &moved_content_before)?;
+    if new_rel == old_rel {
+        return Ok(RenamePlan {
+            moved: NoteRewrite {
+                summary: moved_summary,
+                before: moved_content_before.clone(),
+                after: moved_content_before,
+                changed_links: 0,
+            },
+            destination: new_rel,
+            references: Vec::new(),
+        });
+    }
     let moved_key = moved_summary.note_key.clone();
 
     // Build post-move note path table to compute shortest unique wikilink targets & detect stem collisions.
@@ -213,25 +466,6 @@ pub fn rename_note_with_refactor(
         self_link_count += count;
     }
 
-    let batch_group_id = new_batch_group_id();
-
-    // Step 1: Capture pre-refactor snapshots for moved note AND all referencing notes under `batch_group_id`.
-    snapshots.capture(
-        index,
-        &moved_key,
-        &old_rel,
-        moved_summary.revision,
-        SnapshotReason::RenameRefactor,
-        actor,
-        Some(&batch_group_id),
-        &moved_content_before,
-    )?;
-    index.conn().execute(
-        "INSERT OR REPLACE INTO snapshot_batch_moves (batch_group_id, old_rel_path, new_rel_path)
-         VALUES (?1, ?2, ?3)",
-        params![batch_group_id, old_rel, new_rel],
-    )?;
-
     let mut ref_paths_sorted: Vec<String> = planned_rewrites
         .keys()
         .chain(planned_relation_path_updates.iter())
@@ -242,105 +476,38 @@ pub fn rename_note_with_refactor(
         .collect();
     ref_paths_sorted.sort();
 
-    for ref_rel in &ref_paths_sorted {
-        let (summary, content) = originals
-            .get(ref_rel)
-            .ok_or_else(|| EngineError::NoteNotFound(ref_rel.clone()))?;
-        snapshots.capture(
-            index,
-            &summary.note_key,
-            ref_rel,
-            summary.revision,
-            SnapshotReason::RenameRefactor,
-            actor,
-            Some(&batch_group_id),
-            content,
-        )?;
-    }
-
-    // Compression may take time. Refuse stale offsets before moving any files.
-    verify_rename_source(&old_abs, &old_rel, &moved_content_before)?;
-    for rel in &ref_paths_sorted {
-        let abs = resolve_path_within_root(kb_root, rel)?;
-        verify_rename_source(&abs, rel, &originals[rel].1)?;
-    }
-    if new_abs.try_exists()? {
-        return Err(EngineError::AlreadyExists(new_rel.clone()));
-    }
-
-    // Step 2: Move the renamed note on disk (writing updated self-links if needed).
-    if let Some(parent) = new_abs.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if moved_content_after == moved_content_before {
-        fs::rename(&old_abs, &new_abs)?;
-    } else {
-        atomic_write_like(&new_abs, &old_abs, moved_content_after.as_bytes(), || {
-            if new_abs.try_exists()? {
-                return Err(EngineError::AlreadyExists(new_rel.clone()));
-            }
-            verify_rename_source(&old_abs, &old_rel, &moved_content_before)
-        })?;
-        verify_rename_source(&old_abs, &old_rel, &moved_content_before)?;
-        fs::remove_file(&old_abs)?;
-    }
-
-    // Remove old path from index and index new path (preserving monotonic revision bump).
-    index.remove_note_by_path(&old_rel)?;
-    let new_moved_summary = index
-        .reindex_single_file(kb_root, &new_rel, Some(moved_summary.revision + 1))?
-        .ok_or_else(|| EngineError::NoteNotFound(new_rel.clone()))?;
-
-    // Step 3: Rewrite referencing notes on disk and incrementally reindex each.
-    let mut updated_files = Vec::new();
-    let mut total_updated_links = self_link_count;
-    for ref_rel in &ref_paths_sorted {
-        let (previous, orig_content) = &originals[ref_rel];
-        let mut updated_text = orig_content.clone();
-        let mut count = 0usize;
-
-        if let Some(edits) = planned_rewrites.remove(ref_rel) {
-            count += edits.len();
-            updated_text = apply_byte_edits(&updated_text, edits);
+    let mut references = Vec::new();
+    for rel in ref_paths_sorted {
+        let (summary, before) = originals
+            .remove(&rel)
+            .ok_or_else(|| EngineError::NoteNotFound(rel.clone()))?;
+        let edits = planned_rewrites.remove(&rel).unwrap_or_default();
+        let mut changed_links = edits.len();
+        let mut after = apply_byte_edits(&before, edits);
+        if planned_relation_path_updates.contains(&rel) {
+            let (updated, count) =
+                rewrite_path_fallback_relations(&after, &old_path_key, &new_path_key);
+            after = updated;
+            changed_links += count;
         }
-
-        if planned_relation_path_updates.contains(ref_rel) {
-            let (rewritten, rel_changes) =
-                rewrite_path_fallback_relations(&updated_text, &old_path_key, &new_path_key);
-            updated_text = rewritten;
-            count += rel_changes;
-        }
-
-        if updated_text != *orig_content {
-            let abs = resolve_path_within_root(kb_root, ref_rel)?;
-            atomic_write_checked(&abs, updated_text.as_bytes(), || {
-                verify_rename_source(&abs, ref_rel, orig_content)
-            })?;
-            let updated_summary = index
-                .reindex_single_file(kb_root, ref_rel, Some(previous.revision + 1))?
-                .ok_or_else(|| EngineError::NoteNotFound(ref_rel.clone()))?;
-            total_updated_links += count;
-            updated_files.push(RefactoredFile {
-                note_key: updated_summary.note_key,
-                rel_path: ref_rel.clone(),
-                new_revision: updated_summary.revision,
-                updated_links: count,
+        if before != after {
+            references.push(NoteRewrite {
+                summary,
+                before,
+                after,
+                changed_links,
             });
         }
     }
-
-    // Update bookmark entry if the renamed note was bookmarked.
-    index.retarget_history(&moved_key, &new_moved_summary.note_key)?;
-    index.move_bookmark(&old_rel, &new_rel)?;
-
-    Ok(RenameResult {
-        note_key: new_moved_summary.note_key,
-        old_rel_path: old_rel,
-        new_rel_path: new_rel,
-        new_revision: new_moved_summary.revision,
-        batch_group_id,
-        updated_files,
-        updated_link_count: total_updated_links,
+    Ok(RenamePlan {
+        moved: NoteRewrite {
+            summary: moved_summary,
+            before: moved_content_before,
+            after: moved_content_after,
+            changed_links: self_link_count,
+        },
+        destination: new_rel,
+        references,
     })
 }
 
@@ -653,4 +820,67 @@ pub fn relative_posix_path(from_folder: &str, to_rel_path: &str) -> String {
         out.push(*seg);
     }
     out.join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CreateNoteRequest, KbEngine, KbManifest};
+
+    #[test]
+    fn failed_backlink_index_update_restores_all_files_and_revisions() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut engine = KbEngine::init_new(
+            root.path(),
+            data.path(),
+            &KbManifest::default_with_name("回滚", ""),
+        )
+        .unwrap();
+        for (file, text) in [
+            ("old.md", "[[old]]"),
+            ("a.md", "A [[old]]"),
+            ("z.md", "B [[old]]"),
+        ] {
+            engine
+                .create_note(CreateNoteRequest {
+                    rel_path: file.into(),
+                    content: text.into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        engine.set_bookmarks(&["old.md".into()]).unwrap();
+        let previous = engine.read_note("z.md").unwrap();
+        engine.index().conn().execute_batch(&format!(
+            "CREATE TRIGGER fail_last_ref BEFORE INSERT ON notes WHEN NEW.rel_path='z.md' AND NEW.content_sha256 != '{}' BEGIN SELECT RAISE(ABORT, 'simulated index failure'); END;",previous.content_sha256)).unwrap();
+        assert!(
+            engine
+                .rename_note("old.md", "renamed.md", Some(true), "test")
+                .is_err()
+        );
+        assert!(!root.path().join("renamed.md").exists());
+        for (file, text) in [
+            ("old.md", "[[old]]"),
+            ("a.md", "A [[old]]"),
+            ("z.md", "B [[old]]"),
+        ] {
+            assert_eq!(fs::read_to_string(root.path().join(file)).unwrap(), text);
+            let note = engine.read_note(file).unwrap();
+            assert_eq!(note.revision, 1);
+            assert_eq!(note.content, text);
+        }
+        assert_eq!(engine.list_bookmarks().unwrap(), ["old.md"]);
+        assert!(engine.list_history("old.md", 10).unwrap().is_empty());
+        engine
+            .index()
+            .conn()
+            .execute_batch("DROP TRIGGER fail_last_ref")
+            .unwrap();
+        assert!(
+            engine
+                .rename_note("old.md", "renamed.md", Some(true), "test")
+                .is_ok()
+        );
+    }
 }

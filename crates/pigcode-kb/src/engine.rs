@@ -28,7 +28,7 @@ use crate::meta::{
 };
 use crate::model::BlockKind;
 use crate::parser::parse_body_blocks;
-use crate::refactor::{RenameResult, rename_note_with_refactor};
+use crate::refactor::{RenameResult, plan_rename};
 use crate::snapshots::{
     SnapshotDiff, SnapshotReason, SnapshotStore, SnapshotSummary, TrashItem, TrashStore,
     unified_diff,
@@ -694,20 +694,42 @@ impl KbEngine {
         update_links: Option<bool>,
         actor: &str,
     ) -> Result<RenameResult, EngineError> {
-        let manifest = self.manifest()?;
-        let effective_update_links = update_links.unwrap_or(manifest.links.auto_update_on_rename);
-        rename_note_with_refactor(
+        self.rename_note_reviewed(old_rel_path, new_rel_path, update_links, actor, None)
+    }
+
+    /// Return distinct files that actually need edits, with the number of
+    /// changed references per file. No snapshots or user files are written.
+    pub fn rename_impact(
+        &mut self,
+        from: &str,
+        to: &str,
+        update_links: Option<bool>,
+    ) -> Result<BTreeMap<String, usize>, EngineError> {
+        let rewrite = update_links.unwrap_or(self.manifest()?.links.auto_update_on_rename);
+        Ok(plan_rename(&self.kb_root, &mut self.index, from, to, rewrite)?.impact())
+    }
+
+    /// Enforce the set of paths reviewed at preview time inside the commit.
+    pub fn rename_note_reviewed(
+        &mut self,
+        from: &str,
+        to: &str,
+        update_links: Option<bool>,
+        actor: &str,
+        reviewed: Option<&[String]>,
+    ) -> Result<RenameResult, EngineError> {
+        let rewrite = update_links.unwrap_or(self.manifest()?.links.auto_update_on_rename);
+        let plan = plan_rename(&self.kb_root, &mut self.index, from, to, rewrite)?;
+        plan.commit(
             &self.kb_root,
             &mut self.index,
             &self.snapshots,
-            old_rel_path,
-            new_rel_path,
-            effective_update_links,
             if actor.is_empty() {
                 "user_desktop"
             } else {
                 actor
             },
+            reviewed,
         )
     }
 

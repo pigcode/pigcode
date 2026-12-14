@@ -1306,16 +1306,19 @@ impl KnowledgeBaseManager {
             let manifest_bytes = serialize_meta_json(&core_manifest);
             self.suppress_write_bytes(&kb_id, ".pigcode-kb/manifest.json", &manifest_bytes);
 
-            tokio::task::spawn_blocking(move || {
+            let written = tokio::task::spawn_blocking(move || {
                 let guard = engine_arc
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.write_manifest(&core_manifest)
+                pigcode_kb::MetaStore::write_manifest_bytes(guard.kb_root(), &core_manifest)
             })
             .await
             .map_err(|err| KbManagerError::Internal(format!("manifest write join error: {err}")))?
             .map_err(|err| map_engine_error(&kb_id_clone, None, err))?;
 
+            if written != manifest_bytes {
+                self.suppress_write_bytes(&kb_id, ".pigcode-kb/manifest.json", &written);
+            }
             if let Some(ref watcher) = self.inner.watcher {
                 watcher.update_ignore_globs(&kb_id.0, ignore_globs);
             }
@@ -1774,6 +1777,15 @@ impl KnowledgeBaseManager {
         params: KbNoteRenameParams,
         actor: &str,
     ) -> Result<KbNoteRenameResult, KbManagerError> {
+        self.rename_note_reviewed(params, actor, None).await
+    }
+
+    pub(super) async fn rename_note_reviewed(
+        &self,
+        params: KbNoteRenameParams,
+        actor: &str,
+        reviewed_paths: Option<Vec<String>>,
+    ) -> Result<KbNoteRenameResult, KbManagerError> {
         let (_, managed) = self.resolve_managed(&params.kb_id).await?;
         let (from_rel, _) = resolve_confined_path(&managed.root_path, &params.from_rel_path)?;
         let (to_rel, _) = resolve_confined_path(&managed.root_path, &params.to_rel_path)?;
@@ -1821,7 +1833,7 @@ impl KnowledgeBaseManager {
             }
 
             let rename_res = guard
-                .rename_note(&from_rel, &to_rel, update_links, &actor_owned)
+                .rename_note_reviewed(&from_rel,&to_rel,update_links,&actor_owned,reviewed_paths.as_deref())
                 .map_err(|err| map_engine_error(&kb_id_bg, Some(&mut guard), err))?;
             sync_moved_bookmarks(&guard, [(from_rel.as_str(), to_rel.as_str())]);
             let moved_detail = guard
@@ -3439,6 +3451,7 @@ impl KnowledgeBaseManager {
         from_rel_path: String,
         to_rel_path: String,
         base_revision: Option<u64>,
+        update_links: Option<bool>,
     ) -> Result<KbDiffPreviewItem, KbManagerError> {
         let (_, managed) = self.resolve_managed(kb_id).await?;
         let engine_arc = Arc::clone(&managed.engine);
@@ -3454,6 +3467,7 @@ impl KnowledgeBaseManager {
                 &from_rel_path,
                 &to_rel_path,
                 base_revision,
+                update_links,
             )
         })
         .await

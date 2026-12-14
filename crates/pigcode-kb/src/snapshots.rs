@@ -198,6 +198,34 @@ impl SnapshotStore {
         }))
     }
 
+    /// Only called for a just-created rename group after the filesystem and
+    /// index have both been restored. Incomplete groups must never be offered
+    /// to the user as valid history.
+    pub(crate) fn discard_failed_batch(
+        &self,
+        index: &KbIndex,
+        group: &str,
+    ) -> Result<(), EngineError> {
+        let snapshots = self.list_for_batch(index, group)?;
+        let tx = index.conn().unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM snapshot_batch_moves WHERE batch_group_id=?1",
+            params![group],
+        )?;
+        tx.execute(
+            "DELETE FROM note_snapshots WHERE batch_group_id=?1",
+            params![group],
+        )?;
+        tx.commit()?;
+        for snap in snapshots {
+            if let Ok(blob) = normalize_rel_path(&snap.blob_rel_path) {
+                drop(fs::remove_file(self.root.join(blob)));
+            }
+        }
+        drop(fs::remove_dir(self.root.join(sanitize_dir_segment(group))));
+        Ok(())
+    }
+
     pub fn get_summary(
         &self,
         index: &KbIndex,

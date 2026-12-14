@@ -398,9 +398,9 @@ fn parse_batch_op(raw: &Value, idx: usize) -> Result<KbBatchOp, McpBridgeError> 
             let update_links = raw
                 .get("updateLinks")
                 .or_else(|| raw.get("update_links"))
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+                .and_then(Value::as_bool);
             Ok(KbBatchOp::RenameNote {
+                reviewed_paths: None,
                 from_rel_path,
                 to_rel_path,
                 base_revision,
@@ -1411,6 +1411,14 @@ impl KbProposeBatchTool {
             Err(err) => return map_manager_err_to_mcp(err),
         };
 
+        // Keep the approved scope even on the fast path. A new reference
+        // discovered while waiting for approval must trigger a new preview.
+        for (op, preview) in ops.iter_mut().zip(&previews) {
+            if let KbBatchOp::RenameNote { reviewed_paths, .. } = op {
+                *reviewed_paths = Some(preview.affected_paths.clone());
+            }
+        }
+
         // Evaluate high-risk forced-approval floor (applies EVEN under `auto_write`!).
         let mut high_risk_reasons: Vec<&'static str> = Vec::new();
         if ops.len() > KB_AUTO_WRITE_MAX_BATCH_OPS {
@@ -1693,8 +1701,7 @@ impl KbRenameNoteTool {
         let update_links = arguments
             .get("updateLinks")
             .or_else(|| arguments.get("update_links"))
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+            .and_then(Value::as_bool);
 
         let preview = match self
             .manager
@@ -1703,6 +1710,7 @@ impl KbRenameNoteTool {
                 from_rel_path.clone(),
                 to_rel_path.clone(),
                 base_revision,
+                update_links,
             )
             .await
         {
@@ -1710,7 +1718,8 @@ impl KbRenameNoteTool {
             Err(err) => return map_manager_err_to_mcp(err),
         };
 
-        let is_high_risk = preview.affected_backlinks > KB_AUTO_WRITE_MAX_RENAME_BACKLINKS as u64;
+        let reviewed_paths = preview.affected_paths.clone();
+        let is_high_risk = preview.high_risk;
         let requires_approval =
             visible.effective_policy == KbAgentPolicy::ApprovalWrite || is_high_risk;
         let observed_revision = preview.observed_revision;
@@ -1761,15 +1770,16 @@ impl KbRenameNoteTool {
         let actor = agent_actor(ctx);
         match self
             .manager
-            .rename_note(
+            .rename_note_reviewed(
                 KbNoteRenameParams {
                     kb_id: kb_id.clone(),
                     from_rel_path,
                     to_rel_path,
                     base_revision: effective_base_revision,
-                    update_links: Some(update_links),
+                    update_links,
                 },
                 &actor,
+                Some(reviewed_paths),
             )
             .await
         {

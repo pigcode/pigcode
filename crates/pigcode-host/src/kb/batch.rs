@@ -3,7 +3,7 @@
 //! `batch_group_id` execution, and 1-click batch rollback (including newly created notes and
 //! `.pigcode-kb/{types,views}` schema changes).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -92,7 +92,9 @@ pub enum KbBatchOp {
         from_rel_path: String,
         to_rel_path: String,
         base_revision: Option<u64>,
-        update_links: bool,
+        update_links: Option<bool>,
+        /// Pinned from the preview, never read from caller-supplied arguments.
+        reviewed_paths: Option<Vec<String>>,
     },
     DeleteNote {
         rel_path: String,
@@ -698,6 +700,7 @@ pub fn preview_rename_on_engine(
     from_rel_path: &str,
     to_rel_path: &str,
     base_revision: Option<u64>,
+    update_links: Option<bool>,
 ) -> Result<KbDiffPreviewItem, KbManagerError> {
     let from_clean = validate_confined_note_path(engine.kb_root(), from_rel_path)?;
     let to_clean = validate_confined_note_path(engine.kb_root(), to_rel_path)?;
@@ -715,14 +718,11 @@ pub fn preview_rename_on_engine(
         }
     }
 
-    let backlinks = engine
-        .backlinks(&from_clean)
-        .map_err(|err| KbManagerError::Internal(err.to_string()))?;
-    let affected_backlinks = backlinks.len() as u64;
-    let mut path_set = BTreeMap::<String, usize>::new();
-    for bl in &backlinks {
-        *path_set.entry(bl.source_rel_path.clone()).or_insert(0) += 1;
-    }
+    let path_set = engine
+        .rename_impact(&from_clean, &to_clean, update_links)
+        .map_err(|err| map_simple_engine_err(kb_id, err))?;
+    let affected_backlinks = path_set.len() as u64;
+    let changed_links = path_set.values().sum::<usize>();
     let affected_paths: Vec<String> = path_set.keys().cloned().collect();
 
     let mut diff = format!(
@@ -730,7 +730,7 @@ pub fn preview_rename_on_engine(
     );
     if !path_set.is_empty() {
         diff.push_str(&format!(
-            "@@ backlink auto-refactor: {affected_backlinks} link(s) across {} note(s) @@\n",
+            "@@ backlink auto-refactor: {changed_links} link(s) across {} note(s) @@\n",
             path_set.len()
         ));
         for (src, count) in path_set.iter().take(20) {
@@ -1102,6 +1102,7 @@ pub fn preview_batch_ops_on_engine(
                 from_rel_path,
                 to_rel_path,
                 base_revision,
+                update_links,
                 ..
             } => preview_rename_on_engine(
                 kb_id,
@@ -1110,6 +1111,7 @@ pub fn preview_batch_ops_on_engine(
                 from_rel_path,
                 to_rel_path,
                 *base_revision,
+                *update_links,
             )?,
             KbBatchOp::DeleteNote {
                 rel_path,
@@ -1556,13 +1558,20 @@ fn execute_single_batch_op(
             to_rel_path,
             base_revision,
             update_links,
+            reviewed_paths,
         } => {
             let from_clean = validate_confined_note_path(engine.kb_root(), from_rel_path)?;
             let to_clean = validate_confined_note_path(engine.kb_root(), to_rel_path)?;
             let _ = check_base_revision(kb_id, engine, &from_clean, *base_revision)?;
 
             let rename_res = engine
-                .rename_note(&from_clean, &to_clean, Some(*update_links), actor)
+                .rename_note_reviewed(
+                    &from_clean,
+                    &to_clean,
+                    *update_links,
+                    actor,
+                    reviewed_paths.as_deref(),
+                )
                 .map_err(|err| map_simple_engine_err(kb_id, err))?;
 
             let primary_snap_id = engine
@@ -2340,5 +2349,106 @@ fn map_simple_engine_err(kb_id: &KbId, err: EngineError) -> KbManagerError {
         EngineError::Json(e) => KbManagerError::InvalidParams(format!("JSON error: {e}")),
         EngineError::Sqlite(e) => KbManagerError::Internal(format!("KB index SQLite error: {e}")),
         EngineError::Io(e) => KbManagerError::Internal(format!("KB filesystem error: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    #[test]
+    fn rename_approval_counts_real_files_and_guards_late_references() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let kb = KbId("kb_review".into());
+        let mut engine = KbEngine::init_new(
+            root.path(),
+            data.path(),
+            &pigcode_kb::KbManifest::default_with_name("审批", ""),
+        )
+        .unwrap();
+        for (rel, text) in [
+            ("old.md", "正文"),
+            ("B/new.md", "同名"),
+            ("repeat.md", "[[old]] ".repeat(6).as_str()),
+        ] {
+            engine
+                .create_note(CreateNoteRequest {
+                    rel_path: rel.into(),
+                    content: text.into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let simple =
+            preview_rename_on_engine(&kb, &mut engine, 0, "old.md", "A/next.md", None, None)
+                .unwrap();
+        assert_eq!(simple.affected_backlinks, 1);
+        assert!(!simple.high_risk);
+        assert_eq!(simple.affected_paths, ["repeat.md"]);
+        for i in 0..6 {
+            engine
+                .create_note(CreateNoteRequest {
+                    rel_path: format!("ref{i}.md"),
+                    content: "[[new]]".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let none =
+            preview_rename_on_engine(&kb, &mut engine, 0, "old.md", "A/new.md", None, Some(false))
+                .unwrap();
+        assert!(none.affected_paths.is_empty());
+        assert!(!none.high_risk);
+        let high = preview_rename_on_engine(&kb, &mut engine, 0, "old.md", "A/new.md", None, None)
+            .unwrap();
+        assert!(high.high_risk);
+        assert_eq!(high.affected_backlinks, 7);
+        assert_eq!(high.affected_paths.len(), 7);
+        assert!(engine.list_history("old.md", 10).unwrap().is_empty());
+        engine
+            .create_note(CreateNoteRequest {
+                rel_path: "late.md".into(),
+                content: "[[old]]".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            engine
+                .rename_note_reviewed(
+                    "old.md",
+                    "A/new.md",
+                    None,
+                    "agent",
+                    Some(&high.affected_paths)
+                )
+                .is_err()
+        );
+        assert!(root.path().join("old.md").exists());
+        assert!(!root.path().join("A/new.md").exists());
+        assert_eq!(
+            fs::read_to_string(root.path().join("late.md")).unwrap(),
+            "[[old]]"
+        );
+        let preview =
+            preview_rename_on_engine(&kb, &mut engine, 0, "old.md", "A/new.md", None, None)
+                .unwrap();
+        let result = engine
+            .rename_note_reviewed(
+                "old.md",
+                "A/new.md",
+                None,
+                "agent",
+                Some(&preview.affected_paths),
+            )
+            .unwrap();
+        assert_eq!(
+            preview.affected_paths,
+            result
+                .updated_files
+                .into_iter()
+                .map(|f| f.rel_path)
+                .collect::<Vec<_>>()
+        );
     }
 }

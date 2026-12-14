@@ -465,19 +465,49 @@ impl MetaStore {
 
     /// Writes `.pigcode-kb/manifest.json` atomically.
     pub fn write_manifest(kb_root: &Path, manifest: &KbManifest) -> Result<(), EngineError> {
-        let dir = Self::meta_dir(kb_root);
-        fs::create_dir_all(&dir)?;
-        let path = dir.join(MANIFEST_FILE_NAME);
-        let mut value = serde_json::to_value(manifest)?;
-        if path.try_exists()? {
-            // Preserve optional extension keys (including nested ones) owned
-            // by other clients. A malformed config must not be overwritten.
-            let old = fs::read_to_string(&path)?;
-            let _: KbManifest = serde_json::from_str(&old)?;
-            merge_manifest_extensions(&mut value, serde_json::from_str(&old)?);
-        }
-        let json = serde_json::to_string_pretty(&value)?;
-        atomic_write_text(&path, &format!("{json}\n"))
+        Self::write_manifest_bytes(kb_root, manifest).map(drop)
+    }
+
+    /// Return the exact bytes for watcher suppression, including extensions.
+    pub fn write_manifest_bytes(
+        kb_root: &Path,
+        manifest: &KbManifest,
+    ) -> Result<Vec<u8>, EngineError> {
+        let path = Self::manifest_path(kb_root);
+        let previous = match fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        // Keep the typed struct's normal field order on initial creation. This
+        // also matches the payload used by lazy schema initialization.
+        let mut bytes = if let Some(raw) = previous.as_deref() {
+            let _: KbManifest = serde_json::from_slice(raw)?;
+            let typed = serde_json::to_value(manifest)?;
+            let mut merged = typed.clone();
+            merge_manifest_extensions(&mut merged, serde_json::from_slice(raw)?);
+            if merged == typed {
+                serde_json::to_vec_pretty(manifest)?
+            } else {
+                serde_json::to_vec_pretty(&merged)?
+            }
+        } else {
+            serde_json::to_vec_pretty(manifest)?
+        };
+        bytes.push(b'\n');
+        atomic_write_checked(&path, &bytes, || {
+            let unchanged = match &previous {
+                Some(old) => fs::read(&path)? == *old,
+                None => !path.try_exists()?,
+            };
+            if !unchanged {
+                return Err(EngineError::InvalidQuery(
+                    "写作设置已在外部更新，请刷新后重试。".into(),
+                ));
+            }
+            Ok(())
+        })?;
+        Ok(bytes)
     }
 
     /// Lazily initializes `.pigcode-kb/manifest.json` ONLY when an explicit structured meta-layer
@@ -723,35 +753,70 @@ pub(crate) fn atomic_write_like(
     bytes: &[u8],
     verify: impl FnOnce() -> Result<(), EngineError>,
 ) -> Result<(), EngineError> {
-    #[cfg(not(unix))]
-    let _ = permissions_from;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("tmp");
-    let nonce = crate::ulid::generate_ulid();
-    let tmp_path = path.with_file_name(format!(".{file_name}.{nonce}.tmp"));
-    let mut tmp = fs::File::create_new(&tmp_path)?;
-    let result = (|| {
-        #[cfg(unix)]
-        if let Ok(meta) = fs::symlink_metadata(permissions_from)
-            && meta.is_file()
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tmp.set_permissions(fs::Permissions::from_mode(
-                meta.permissions().mode() & 0o777,
-            ))?;
+    let staged = StagedWrite::prepare(path, permissions_from, bytes)?;
+    verify()?;
+    staged.commit()
+}
+
+/// Stage in a sibling file so the final replace never crosses filesystems.
+/// Dropping an uncommitted stage also cleans up a partially written file.
+pub(crate) struct StagedWrite {
+    temporary: Option<PathBuf>,
+    destination: PathBuf,
+}
+
+impl StagedWrite {
+    pub(crate) fn prepare(
+        path: &Path,
+        permissions_from: &Path,
+        bytes: &[u8],
+    ) -> Result<Self, EngineError> {
+        #[cfg(not(unix))]
+        let _ = permissions_from;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
         }
-        tmp.write_all(bytes)?;
-        drop(tmp);
-        verify()?;
-        fs::rename(&tmp_path, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        drop(fs::remove_file(&tmp_path));
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("tmp");
+        let temporary =
+            path.with_file_name(format!(".{name}.{}.tmp", crate::ulid::generate_ulid()));
+        let mut file = fs::File::create_new(&temporary)?;
+        let staged = Self {
+            temporary: Some(temporary),
+            destination: path.to_path_buf(),
+        };
+        let write_result = (|| -> Result<(), EngineError> {
+            #[cfg(unix)]
+            if let Ok(meta) = fs::symlink_metadata(permissions_from)
+                && meta.is_file()
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(
+                    meta.permissions().mode() & 0o777,
+                ))?;
+            }
+            file.write_all(bytes)?;
+            Ok(())
+        })();
+        drop(file);
+        write_result?;
+        Ok(staged)
     }
-    result
+
+    pub(crate) fn commit(mut self) -> Result<(), EngineError> {
+        if let Some(tmp) = &self.temporary {
+            fs::rename(tmp, &self.destination)?;
+            self.temporary = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StagedWrite {
+    fn drop(&mut self) {
+        if let Some(tmp) = &self.temporary {
+            drop(fs::remove_file(tmp));
+        }
+    }
 }
 
 /// Checks whether a POSIX relative path matches any ignore glob pattern (supports `**`, `*`, `?`).
