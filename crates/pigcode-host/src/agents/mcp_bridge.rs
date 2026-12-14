@@ -573,6 +573,14 @@ impl McpSessionLease {
     /// thread session lease so multi-turn ACP sessions keep a stable `/s/<session_token>` URL
     /// without restarting the live subprocess on every turn.
     pub fn update_run_context(&self, run_id: RunId, cancel: CancelSignal) {
+        self.modify_context(|ctx| {
+            ctx.run_id = run_id;
+            ctx.cancel = cancel;
+        });
+    }
+
+    /// Keep the stable endpoint while publishing a turn's identity and policy together.
+    pub(crate) fn modify_context(&self, update: impl FnOnce(&mut ToolCallContext)) {
         if self.revoked {
             return;
         }
@@ -582,8 +590,7 @@ impl McpSessionLease {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(session) = guard.get_mut(&self.token) {
-            session.context.run_id = run_id;
-            session.context.cancel = cancel;
+            update(&mut session.context);
         }
     }
 

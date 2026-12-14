@@ -180,6 +180,12 @@ fn make_mobile_peer(name: &str) -> AuthenticatedPeer {
 }
 
 async fn mcp_post_json(endpoint: &McpBridgeEndpoint, body: &Value) -> Value {
+    let (status, raw) = mcp_post(endpoint, body).await;
+    assert_eq!(status, hyper::StatusCode::OK);
+    serde_json::from_slice(&raw).expect("parse MCP JSON-RPC response")
+}
+
+async fn mcp_post(endpoint: &McpBridgeEndpoint, body: &Value) -> (hyper::StatusCode, Bytes) {
     let stream = TcpStream::connect(endpoint.addr)
         .await
         .expect("connect to MCP bridge");
@@ -200,14 +206,14 @@ async fn mcp_post_json(endpoint: &McpBridgeEndpoint, body: &Value) -> Value {
         .expect("build MCP HTTP request");
 
     let resp = sender.send_request(req).await.expect("send MCP request");
-    assert_eq!(resp.status(), hyper::StatusCode::OK);
+    let status = resp.status();
     let raw = resp
         .into_body()
         .collect()
         .await
         .expect("read MCP body")
         .to_bytes();
-    serde_json::from_slice(&raw).expect("parse MCP JSON-RPC response")
+    (status, raw)
 }
 
 // ---------------------------------------------------------------------------
@@ -2211,12 +2217,11 @@ async fn kb_mcp_readonly_tools_enforce_project_scope_isolation_and_auto_approval
         "kb_read_note",
         "kb_graph_neighbors",
         "kb_query_view",
-        "mcp__pigcode__kb_list",
-        "mcp__pigcode__kb_search",
-        "mcp__pigcode__kb_read_note",
-        "mcp__pigcode__kb_graph_neighbors",
-        "mcp__pigcode__kb_query_view",
     ] {
+        assert!(is_auto_approved_tool(&format!(
+            "mcp__pigcode-mcp-bridge__{tool}"
+        )));
+        assert!(!is_auto_approved_tool(&format!("mcp__pigcode__{tool}")));
         assert!(
             is_auto_approved_tool(tool),
             "read-only tool `{tool}` must be auto-approved"
@@ -2755,9 +2760,9 @@ async fn kb_mcp_readonly_tools_enforce_project_scope_isolation_and_auto_approval
     .await;
     assert_eq!(deny_alpha_for_b["result"]["isError"], json!(true));
 
-    // 11. Base MCP route (no session token) sees ONLY globally enabled KBs (fail-closed!).
+    // 11. A bare bridge request must not list even globally enabled KBs.
     let base_endpoint = bridge.endpoint();
-    let res_list_base = mcp_post_json(
+    let (status, _) = mcp_post(
         &base_endpoint,
         &json!({
             "jsonrpc": "2.0",
@@ -2767,17 +2772,7 @@ async fn kb_mcp_readonly_tools_enforce_project_scope_isolation_and_auto_approval
         }),
     )
     .await;
-    let list_base_json: Value = serde_json::from_str(
-        res_list_base["result"]["content"][0]["text"]
-            .as_str()
-            .expect("base kb_list text"),
-    )
-    .expect("parse base kb_list");
-    let kbs_base = list_base_json["knowledgeBases"]
-        .as_array()
-        .expect("kbs base");
-    assert_eq!(kbs_base.len(), 1);
-    assert_eq!(kbs_base[0]["kbId"], json!(kb_global.kb.id.0));
+    assert_eq!(status, hyper::StatusCode::UNAUTHORIZED);
 
     // 12. Forged non-existent thread_id fails closed!
     let (_ctrl_bad, cancel_bad) = CancelSignal::channel();
@@ -2919,7 +2914,7 @@ async fn kb_slice6_write_mcp_policy_matrix_and_approval_bridge() {
             "SAFETY VIOLATION: write tool `{write_tool}` MUST NEVER be in BUILTIN_AUTO_APPROVE_TOOLS"
         );
         assert!(
-            !is_auto_approved_tool(&format!("mcp__pigcode__{write_tool}")),
+            !is_auto_approved_tool(&format!("mcp__pigcode-mcp-bridge__{write_tool}")),
             "SAFETY VIOLATION: namespaced write tool `{write_tool}` MUST NEVER auto-approve"
         );
     }
@@ -3155,7 +3150,7 @@ async fn kb_slice6_write_mcp_policy_matrix_and_approval_bridge() {
 
     let bridge = host.mcp_bridge_handle().expect("mcp_bridge_handle");
     let (_ctrl, cancel) = CancelSignal::channel();
-    let lease_a = bridge.issue_session_token(ToolCallContext {
+    let run_context = ToolCallContext {
         host_id: host.host_id(),
         thread_id: thread_a.id.clone(),
         run_id: run_a.clone(),
@@ -3168,7 +3163,8 @@ async fn kb_slice6_write_mcp_policy_matrix_and_approval_bridge() {
         workspace_path: None,
         activity_heartbeat: None,
         cancel,
-    });
+    };
+    let lease_a = bridge.issue_session_token(run_context.clone());
 
     // 1. Verify tools/list advertises all 10 KB MCP tools.
     let list_tools = mcp_post_json(
@@ -3224,12 +3220,42 @@ async fn kb_slice6_write_mcp_policy_matrix_and_approval_bridge() {
             json!({ "kbId": kb_auto.kb.id.0, "kind": "note_type", "action": "delete", "slug": "adr" }),
         ),
     ] {
-        let resp = mcp_call_tool(&base_ep, 2, tool, args).await;
+        let (status, _) = mcp_post(
+            &base_ep,
+            &json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": tool, "arguments": args }
+            }),
+        )
+        .await;
+        assert_eq!(status, hyper::StatusCode::UNAUTHORIZED, "{tool}");
+    }
+
+    // Auto-write on a library never overrides a planning or cancelled turn.
+    for plan_mode in [true, false] {
+        let (controller, cancel) = CancelSignal::channel();
+        if !plan_mode {
+            controller.cancel();
+        }
+        let lease = bridge.issue_session_token(ToolCallContext {
+            plan_mode,
+            cancel,
+            ..run_context.clone()
+        });
+        let result = mcp_call_tool(
+            lease.endpoint(),
+            2,
+            "kb_write_note",
+            json!({ "kbId": kb_auto.kb.id.0, "relPath": "plan.md", "content": "draft" }),
+        )
+        .await;
         assert_eq!(
-            resp["result"]["isError"],
+            result["result"]["isError"],
             json!(true),
-            "base route without session context must fail closed for `{tool}`: {resp}"
+            "plan_mode={plan_mode}"
         );
+        assert!(!kb_auto_root.join("plan.md").exists());
+        assert_eq!(scheduler.approvals().pending_waiter_count(), 0);
     }
 
     // 3. Same-host project scope isolation: Thread A CANNOT write to Project B's `kb_other`!

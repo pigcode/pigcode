@@ -32,8 +32,8 @@ use serde_json::{Map, Value, json};
 use crate::agents::adapter::{ApprovalResolution, BoxFuture};
 use crate::agents::approval::ApprovalBridge;
 use crate::agents::mcp_bridge::{
-    McpBridgeError, McpBridgeHandle, McpToolDescriptor, McpToolHandler, McpToolOutput,
-    ToolCallContext,
+    McpBridgeError, McpBridgeHandle, McpToolDescriptor, McpToolEffect, McpToolHandler,
+    McpToolOutput, ToolCallContext,
 };
 
 use super::batch::{
@@ -476,9 +476,16 @@ fn parse_batch_op(raw: &Value, idx: usize) -> Result<KbBatchOp, McpBridgeError> 
 }
 
 fn require_writable_kb<'a>(
+    ctx: &ToolCallContext,
     visible: &'a VisibleKbEntry,
     tool_name: &str,
 ) -> Result<&'a VisibleKbEntry, McpToolOutput> {
+    if ctx.cancel.is_cancelled() {
+        return Err(McpToolOutput::error("知识库写入已取消。"));
+    }
+    if ctx.plan_mode {
+        return Err(McpToolOutput::error("计划模式仅允许读取知识库。"));
+    }
     if visible.effective_policy == KbAgentPolicy::ReadOnly {
         return Err(McpToolOutput::error(format!(
             "write rejected: `{tool_name}` cannot modify knowledge base `{}` (`{}`) because its effective Agent policy is `read_only`",
@@ -500,7 +507,7 @@ async fn recheck_writable_kb_after_approval(
         .require_kb_visible_for_thread(Some(&ctx.thread_id), kb_id)
         .await
         .map_err(map_manager_err_to_mcp)?;
-    if let Err(denied_out) = require_writable_kb(&visible_now, tool_name) {
+    if let Err(denied_out) = require_writable_kb(ctx, &visible_now, tool_name) {
         return Err(Ok(denied_out));
     }
     Ok(())
@@ -670,6 +677,10 @@ impl KbListTool {
 }
 
 impl McpToolHandler for KbListTool {
+    fn effect(&self) -> McpToolEffect {
+        McpToolEffect::ReadOnly
+    }
+
     fn descriptor(&self) -> McpToolDescriptor {
         McpToolDescriptor {
             name: BUILTIN_TOOL_KB_LIST.to_owned(),
@@ -788,6 +799,10 @@ impl KbSearchTool {
 }
 
 impl McpToolHandler for KbSearchTool {
+    fn effect(&self) -> McpToolEffect {
+        McpToolEffect::ReadOnly
+    }
+
     fn descriptor(&self) -> McpToolDescriptor {
         McpToolDescriptor {
             name: BUILTIN_TOOL_KB_SEARCH.to_owned(),
@@ -880,6 +895,10 @@ impl KbReadNoteTool {
 }
 
 impl McpToolHandler for KbReadNoteTool {
+    fn effect(&self) -> McpToolEffect {
+        McpToolEffect::ReadOnly
+    }
+
     fn descriptor(&self) -> McpToolDescriptor {
         McpToolDescriptor {
             name: BUILTIN_TOOL_KB_READ_NOTE.to_owned(),
@@ -1016,6 +1035,10 @@ impl KbGraphNeighborsTool {
 }
 
 impl McpToolHandler for KbGraphNeighborsTool {
+    fn effect(&self) -> McpToolEffect {
+        McpToolEffect::ReadOnly
+    }
+
     fn descriptor(&self) -> McpToolDescriptor {
         McpToolDescriptor {
             name: BUILTIN_TOOL_KB_GRAPH_NEIGHBORS.to_owned(),
@@ -1119,6 +1142,10 @@ impl KbQueryViewTool {
 }
 
 impl McpToolHandler for KbQueryViewTool {
+    fn effect(&self) -> McpToolEffect {
+        McpToolEffect::ReadOnly
+    }
+
     fn descriptor(&self) -> McpToolDescriptor {
         McpToolDescriptor {
             name: BUILTIN_TOOL_KB_QUERY_VIEW.to_owned(),
@@ -1182,7 +1209,7 @@ impl KbWriteNoteTool {
             Ok(v) => v,
             Err(err) => return map_manager_err_to_mcp(err),
         };
-        if let Err(denied_out) = require_writable_kb(&visible, BUILTIN_TOOL_KB_WRITE_NOTE) {
+        if let Err(denied_out) = require_writable_kb(ctx, &visible, BUILTIN_TOOL_KB_WRITE_NOTE) {
             return Ok(denied_out);
         }
 
@@ -1362,7 +1389,7 @@ impl KbProposeBatchTool {
             Ok(v) => v,
             Err(err) => return map_manager_err_to_mcp(err),
         };
-        if let Err(denied_out) = require_writable_kb(&visible, BUILTIN_TOOL_KB_PROPOSE_BATCH) {
+        if let Err(denied_out) = require_writable_kb(ctx, &visible, BUILTIN_TOOL_KB_PROPOSE_BATCH) {
             return Ok(denied_out);
         }
 
@@ -1643,7 +1670,7 @@ impl KbRenameNoteTool {
             Ok(v) => v,
             Err(err) => return map_manager_err_to_mcp(err),
         };
-        if let Err(denied_out) = require_writable_kb(&visible, BUILTIN_TOOL_KB_RENAME_NOTE) {
+        if let Err(denied_out) = require_writable_kb(ctx, &visible, BUILTIN_TOOL_KB_RENAME_NOTE) {
             return Ok(denied_out);
         }
 
@@ -1824,7 +1851,7 @@ impl KbDeleteNoteTool {
             Ok(v) => v,
             Err(err) => return map_manager_err_to_mcp(err),
         };
-        if let Err(denied_out) = require_writable_kb(&visible, BUILTIN_TOOL_KB_DELETE_NOTE) {
+        if let Err(denied_out) = require_writable_kb(ctx, &visible, BUILTIN_TOOL_KB_DELETE_NOTE) {
             return Ok(denied_out);
         }
 
@@ -1960,7 +1987,7 @@ impl KbUpsertSchemaTool {
             Ok(v) => v,
             Err(err) => return map_manager_err_to_mcp(err),
         };
-        if let Err(denied_out) = require_writable_kb(&visible, BUILTIN_TOOL_KB_UPSERT_SCHEMA) {
+        if let Err(denied_out) = require_writable_kb(ctx, &visible, BUILTIN_TOOL_KB_UPSERT_SCHEMA) {
             return Ok(denied_out);
         }
 

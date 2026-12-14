@@ -695,11 +695,24 @@ impl RunScheduler {
     fn resolve_or_issue_user_mcp_endpoint(
         &self,
         bridge: &McpBridgeHandle,
-        thread_id: &ThreadId,
-        run_id: &RunId,
-        cancel: &CancelSignal,
+        job: &PreparedRunJob,
     ) -> McpBridgeEndpoint {
         const MAX_CACHED_USER_LEASES: usize = 256;
+        let thread_id = &job.thread_id;
+        let context = ToolCallContext {
+            host_id: self.inner.config.host_id.clone(),
+            thread_id: thread_id.clone(),
+            run_id: job.run_id.clone(),
+            bot_id: None,
+            initiator_kind: "person".to_owned(),
+            root_run_id: job.root_run_id.clone(),
+            handoff_depth: job.handoff_depth,
+            permission_mode: Some(job.policy.permission_mode),
+            plan_mode: job.policy.plan_mode,
+            workspace_path: Some(job.workspace_path.clone()),
+            cancel: job.cancel.clone(),
+            activity_heartbeat: None,
+        };
         let base_url = bridge.endpoint().url;
         let mut leases = self
             .inner
@@ -712,7 +725,7 @@ impl RunScheduler {
             && existing.endpoint().url.starts_with(&base_url)
         {
             *last_used = access_seq;
-            existing.update_run_context(run_id.clone(), cancel.clone());
+            existing.modify_context(|current| *current = context);
             return existing.endpoint().clone();
         }
         // Evict ONLY the single least-recently-used inactive lease when reaching the cap so warm
@@ -741,23 +754,7 @@ impl RunScheduler {
                 let _evicted = leases.1.remove(&evict_tid);
             }
         }
-        let lease = bridge.issue_session_token_with_gate(
-            crate::agents::mcp_bridge::ToolCallContext {
-                host_id: self.inner.config.host_id.clone(),
-                thread_id: thread_id.clone(),
-                run_id: run_id.clone(),
-                bot_id: None,
-                initiator_kind: "person".to_owned(),
-                root_run_id: None,
-                handoff_depth: 0,
-                permission_mode: None,
-                plan_mode: false,
-                workspace_path: None,
-                cancel: cancel.clone(),
-                activity_heartbeat: None,
-            },
-            None,
-        );
+        let lease = bridge.issue_session_token_with_gate(context, None);
         let ep = lease.endpoint().clone();
         leases.1.insert(thread_id.clone(), (lease, access_seq));
         ep
@@ -3237,12 +3234,7 @@ impl RunScheduler {
             if is_archived_or_missing {
                 return Err(RunOutcomeError::Interrupted("会话已归档".to_owned()));
             }
-            Some(self.resolve_or_issue_user_mcp_endpoint(
-                &bridge,
-                &job.thread_id,
-                &job.run_id,
-                &job.cancel,
-            ))
+            Some(self.resolve_or_issue_user_mcp_endpoint(&bridge, job))
         } else {
             let guard = self
                 .inner
@@ -4788,6 +4780,25 @@ impl RunEventSink for SchedulerEventSink {
                             .unwrap_or_else(|p| p.into_inner())
                             .clone()
                         {
+                            if let Some((lease, _)) = self
+                                .inner
+                                .user_mcp_leases
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .1
+                                .get(&self.thread_id)
+                            {
+                                lease.modify_context(|ctx| {
+                                    if ctx.run_id == self.run_id {
+                                        if let Some(plan) = plan_mode {
+                                            ctx.plan_mode = plan;
+                                        }
+                                        if let Some(mode) = permission_mode {
+                                            ctx.permission_mode = Some(mode);
+                                        }
+                                    }
+                                });
+                            }
                             bridge.update_thread_subroute_policy(
                                 &self.thread_id,
                                 permission_mode,
