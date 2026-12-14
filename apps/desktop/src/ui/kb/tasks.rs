@@ -1,5 +1,6 @@
 //! Cross-note Markdown tasks. A task belongs to a note revision, never to
 //! the row number on screen. Only the host can change a source checkbox.
+pub(super) mod source;
 mod view;
 pub(super) use view::{ICON_TASK, build};
 
@@ -13,10 +14,21 @@ use rune::{TextEdit, Tx};
 use std::time::{Duration, Instant};
 
 const PAGE: u32 = 40;
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) enum TaskAction {
+    #[default]
+    Checkbox,
+    Deadline {
+        before: Option<String>,
+        after: Option<String>,
+    },
+}
 
 #[derive(Default)]
 pub(super) struct TaskList {
     query: TextEdit,
+    folder: Option<String>,
+    picking: bool,
     filter: Filter,
     generation: u64,
     offsets: Vec<u32>,
@@ -26,27 +38,55 @@ pub(super) struct TaskList {
     error: Option<String>,
     read_error: Option<String>,
     pub(super) pending: Option<KbTaskSetCheckedParams>,
-    undo: Option<KbTaskSetCheckedParams>,
+    pending_action: TaskAction,
+    undo: Option<(KbTaskSetCheckedParams, TaskAction)>,
 }
 
-#[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
-enum Filter {
+#[derive(
+    Default, Debug, PartialEq, Eq, Clone, Copy, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub(super) enum Filter {
     #[default]
     Open,
+    Today,
+    Overdue,
     Done,
     All,
 }
 
 impl Filter {
+    pub(super) fn caption(self, query: &str) -> String {
+        let (folder, words) = source::parts(query);
+        [
+            Some(self.title()),
+            folder,
+            (!words.is_empty()).then_some(words),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
+    }
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Today => "今天",
+            Self::Overdue => "逾期",
+            Self::Open => "未完成",
+            Self::Done => "已完成",
+            Self::All => "全部待办",
+        }
+    }
     fn checked(self) -> Option<bool> {
         match self {
-            Self::Open => Some(false),
+            Self::Open | Self::Today | Self::Overdue => Some(false),
             Self::Done => Some(true),
             Self::All => None,
         }
     }
     fn total(self, page: &KbTaskListResult) -> u64 {
         match self {
+            Self::Today => page.due_today.unwrap_or_default(),
+            Self::Overdue => page.overdue.unwrap_or_default(),
             Self::Open => page.remaining,
             Self::Done => page.total.saturating_sub(page.remaining),
             Self::All => page.total,
@@ -55,6 +95,24 @@ impl Filter {
 }
 
 impl TaskList {
+    pub(super) fn tab_title(&self) -> String {
+        let query = self.joined_query();
+        if query.is_empty() && self.filter == Filter::Open {
+            "待办事项".to_owned()
+        } else {
+            self.filter.caption(&query)
+        }
+    }
+    pub(super) fn merge_key(&self) -> Option<(Filter, String, u32)> {
+        if self.pending.is_some()
+            || self.undo.is_some()
+            || self.error.is_some()
+            || self.query.preedit().is_some()
+        {
+            return None;
+        }
+        Some((self.filter, self.joined_query(), self.offset()))
+    }
     pub(super) fn invalidate_undo(
         &mut self,
         path: &str,
@@ -63,7 +121,7 @@ impl TaskList {
         deleted: bool,
     ) {
         if self.pending.is_none()
-            && self.undo.as_ref().is_some_and(|last| {
+            && self.undo.as_ref().is_some_and(|(last, _)| {
                 previous == Some(&last.rel_path)
                     || (last.rel_path == path && (deleted || last.base_revision < rev))
             })
@@ -77,6 +135,43 @@ impl TaskList {
 }
 
 impl DesktopState {
+    pub(super) fn kb_apply_task_filter(&mut self, filter: Filter, query: &str, tx: &mut Tx) {
+        let pane = self.kb.active_pane;
+        let (folder, words) = source::parts(query);
+        let matching = self.kb.panes[pane]
+            .tab_ids
+            .iter()
+            .find(|id| {
+                self.kb.tab_by_id(id).is_some_and(|tab| {
+                    Some(&tab.kb_id) == self.kb.active_kb_id.as_ref()
+                        && tab.tasks.as_ref().is_some_and(|list| {
+                            list.filter == filter
+                                && list.query.text.trim() == words
+                                && list.folder.as_deref() == folder
+                        })
+                })
+            })
+            .cloned();
+        if let Some(id) = matching {
+            self.kb_select_tab(pane, &id);
+        } else {
+            self.kb_open_tasks(pane);
+        }
+        let Some(id) = self.kb.focused_tab().map(|tab| tab.id.clone()) else {
+            return;
+        };
+        if let Some(list) = self.tasks_mut(&id) {
+            list.filter = filter;
+            list.folder = folder.map(str::to_owned);
+            list.picking = false;
+            list.query.replace_text(words);
+            list.offsets.clear();
+            list.page = None;
+            list.error = None;
+            self.kb_load_tasks(&id);
+            tx.scroll_to_instant(view::scroll_key(pane, &id), 0., 0.);
+        }
+    }
     fn tasks_mut(&mut self, id: &str) -> Option<&mut TaskList> {
         self.kb.tab_by_id_mut(id)?.tasks.as_deref_mut()
     }
@@ -95,10 +190,10 @@ impl DesktopState {
             tab_id: None,
             generation,
             params: KbTaskListParams {
-                today: Some(chrono::Local::now().date_naive().to_string()),
-                due: None,
                 kb_id: kb_id.clone(),
                 query: None,
+                today: Some(super::deadline::today().to_string()),
+                due: None,
                 checked: Some(false),
                 offset: None,
                 limit: Some(16),
@@ -121,19 +216,23 @@ impl DesktopState {
         list.generation = list.generation.wrapping_add(1);
         list.due = None;
         list.loading = true;
-        let query = list.query.text.trim();
+        let query = list.joined_query();
         let cmd = BridgeCommand::KbTaskList {
             host_id: tab.host_id.clone(),
             tab_id: Some(id.to_owned()),
             generation: list.generation,
             params: KbTaskListParams {
-                today: Some(chrono::Local::now().date_naive().to_string()),
-                due: None,
                 kb_id: tab.kb_id.clone(),
                 checked: list.filter.checked(),
+                today: Some(super::deadline::today().to_string()),
+                due: match list.filter {
+                    Filter::Today => Some("today".into()),
+                    Filter::Overdue => Some("overdue".into()),
+                    _ => None,
+                },
                 offset: Some(list.offset()),
                 limit: Some(PAGE),
-                query: (!query.is_empty()).then(|| query.to_owned()),
+                query: (!query.is_empty()).then_some(query),
             },
         };
         self.send_bridge(cmd);
@@ -152,6 +251,23 @@ impl DesktopState {
     pub(super) fn kb_poll_tasks(&mut self, tx: &mut Tx) {
         if self.nav != PrimaryNav::KnowledgeBase {
             return;
+        }
+        let day = super::deadline::today();
+        if self.kb.task_day != Some(day) {
+            if self.kb.task_day.replace(day).is_some()
+                && let Some(kb) = self.kb.active_kb_id.clone()
+            {
+                self.kb_load_task_overview(&kb);
+                self.kb_refresh_visible_tasks(&kb);
+            }
+            let now = chrono::Local::now();
+            let wake = day
+                .succ_opt()
+                .and_then(|d| d.and_hms_opt(0, 0, 1))
+                .and_then(|n| n.and_local_timezone(chrono::Local).earliest())
+                .and_then(|midnight| (midnight - now).to_std().ok())
+                .unwrap_or(Duration::from_secs(60));
+            tx.wake_after(wake);
         }
         for pane in 0..2 {
             let Some(tab) = self.kb.pane_active_tab(pane) else {
@@ -201,6 +317,13 @@ impl DesktopState {
         list.loading = false;
         list.read_error = None;
         match result {
+            Ok(page)
+                if &page.kb_id == kb_id
+                    && matches!(list.filter, Filter::Today | Filter::Overdue)
+                    && page.due_today.is_none() =>
+            {
+                list.read_error = Some("请升级主机以使用到期日筛选。".into());
+            }
             Ok(page) if &page.kb_id == kb_id => {
                 if page.items.is_empty() && list.offsets.pop().is_some() {
                     self.kb_load_tasks(id);
@@ -226,7 +349,12 @@ impl DesktopState {
             tx.scroll_to_instant(view::scroll_key(pane, id), 0., 0.);
         }
     }
-    fn kb_set_task_status(&mut self, id: &str, params: KbTaskSetCheckedParams) {
+    pub(super) fn kb_edit_task(
+        &mut self,
+        id: &str,
+        params: KbTaskSetCheckedParams,
+        action: TaskAction,
+    ) {
         let Some(tab) = self.kb.tab_by_id(id).filter(|t| t.kb_id == params.kb_id) else {
             return;
         };
@@ -248,12 +376,14 @@ impl DesktopState {
             return;
         }
         if blocked {
-            list.error = Some("来源笔记有尚未保存的更改，请先保存再勾选。".into());
+            list.error = Some("来源笔记有尚未保存的更改，请先保存再修改。".into());
             return;
         }
+        list.pending_action = action.clone();
         list.pending = Some(params.clone());
         list.error = None;
         self.send_bridge(BridgeCommand::KbTaskSet {
+            action,
             host_id: host,
             tab_id: id.to_owned(),
             params,
@@ -286,13 +416,30 @@ impl DesktopState {
             self.kb_load_tasks(id);
             return;
         };
-        let undoing = list.undo.as_ref() == Some(&params);
-        list.undo = (!undoing).then_some(KbTaskSetCheckedParams {
-            checked: !params.checked,
-            base_revision: saved.revision,
-            expected_sha256: saved.content_sha256,
-            ..params
-        });
+        let action = std::mem::take(&mut list.pending_action);
+        let undoing = list
+            .undo
+            .as_ref()
+            .is_some_and(|(previous, old)| previous == &params && old == &action);
+        let (checked, back) = match action {
+            TaskAction::Checkbox => (!params.checked, TaskAction::Checkbox),
+            TaskAction::Deadline { before, after } => (
+                params.checked,
+                TaskAction::Deadline {
+                    before: after,
+                    after: before,
+                },
+            ),
+        };
+        list.undo = (!undoing).then_some((
+            KbTaskSetCheckedParams {
+                checked,
+                base_revision: saved.revision,
+                expected_sha256: saved.content_sha256,
+                ..params
+            },
+            back,
+        ));
         self.kb_load_task_overview(&kb);
         if let Some(p) = close {
             self.kb_close_tab(p, id);

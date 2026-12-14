@@ -75,6 +75,13 @@ impl Trail {
             }
         }
     }
+    pub(super) fn redirect(&mut self, old: &str, new: &str) {
+        for mark in self.back.iter_mut().chain(&mut self.forward) {
+            if mark.id == old {
+                mark.id = new.to_owned();
+            }
+        }
+    }
     pub(super) fn forget(&mut self, id: &str) {
         self.back.retain(|m| m.id != id);
         self.forward.retain(|m| m.id != id);

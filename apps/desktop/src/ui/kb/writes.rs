@@ -235,6 +235,10 @@ impl DesktopState {
         let Some((intent, started)) = self.kb.pending_exit else {
             return mark_expired;
         };
+        if self.kb_blocked_capture_exit(tx) {
+            self.kb.pending_exit = None;
+            return true;
+        }
         let failed = self
             .kb
             .tabs
@@ -254,7 +258,8 @@ impl DesktopState {
             self.show_toast("尚有笔记未保存，已取消退出。请检查连接或处理版本冲突。");
             return true;
         }
-        if self.kb.tabs.iter().any(KbTabState::has_pending_changes)
+        if self.kb.local.saving()
+            || self.kb.tabs.iter().any(KbTabState::has_pending_changes)
             || self.kb.caches.values().any(|c| c.settings_pending != 0)
         {
             tx.wake_after(Duration::from_millis(150));
@@ -290,10 +295,7 @@ impl DesktopState {
             self.show_toast("正在创建模板笔记，请稍后再退出");
             return false;
         }
-        if self.kb.capture.has_draft() || self.kb.capture.busy {
-            self.kb.capture.open = true;
-            self.kb.capture.error = Some("退出前请保存这份记录，或确认丢弃草稿。".into());
-            tx.focus_when_shown("kb-capture-body", false);
+        if self.kb_blocked_capture_exit(tx) {
             return false;
         }
         if let Some(id) = self
@@ -345,7 +347,8 @@ impl DesktopState {
                 self.kb_save_tab_now(id);
             }
         }
-        if self.kb.tabs.iter().any(KbTabState::has_pending_changes)
+        if self.kb.local.saving()
+            || self.kb.tabs.iter().any(KbTabState::has_pending_changes)
             || self.kb.caches.values().any(|c| c.settings_pending != 0)
             || self.kb_await_layout(tx)
         {

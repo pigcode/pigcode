@@ -1002,7 +1002,8 @@ pub enum BridgeCommand {
     },
     KbCapture {
         host_id: HostId,
-        params: KbNoteCreateParams,
+        params: pigcode_protocol::kb::KbCaptureParams,
+        legacy_path: Option<String>,
     },
     KbNoteSaveCopy {
         host_id: HostId,
@@ -1086,6 +1087,7 @@ pub enum BridgeCommand {
         params: pigcode_protocol::kb::KbTaskListParams,
     },
     KbTaskSet {
+        action: crate::ui::kb::TaskAction,
         host_id: HostId,
         tab_id: String,
         params: pigcode_protocol::kb::KbTaskSetCheckedParams,
@@ -1172,6 +1174,12 @@ pub enum BridgeCommand {
 pub enum BridgeEvent {
     UiPrefsLoaded(DesktopUiPrefs),
     KbWorkspaceLoaded(Box<crate::ui::kb::WorkspacePrefs>),
+    KbLocalReady(Box<crate::ui::kb::local::LocalBook>),
+    KbLocalWritten {
+        autosave: bool,
+        seq: u64,
+        success: bool,
+    },
     KbWorkspaceSaved {
         seq: u64,
         saved: bool,
@@ -1862,8 +1870,11 @@ pub enum BridgeEvent {
         toast: Option<String>,
     },
     KbCaptured {
+        host_id: HostId,
         kb_id: KbId,
-        result: Result<Box<KbNoteDetail>, String>,
+        token: String,
+        probe: bool,
+        result: Result<Option<String>, String>,
     },
     KbNoteCopySaved {
         tab_id: String,
@@ -2265,6 +2276,9 @@ async fn run_bridge_actor(
         return;
     };
 
+    emitter.send(BridgeEvent::KbLocalReady(Box::new(
+        crate::ui::kb::local::LocalBook::open(&profile_dir, emitter.clone()),
+    )));
     emitter.send(BridgeEvent::LocalHostReady {
         host_id: local_host_id.clone(),
         lan_addr,
@@ -5319,11 +5333,51 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
         }
         BridgeCommand::KbCapture {
             host_id,
-            mut params,
+            params,
+            legacy_path,
         } => {
             let kb_id = params.kb_id.clone();
-            let result = create_unique_note(ctx, &host_id, &mut params).await;
-            ctx.emitter.send(BridgeEvent::KbCaptured { kb_id, result });
+            let probe = params.body.is_none();
+            let result = match dispatch_typed_detailed::<_, pigcode_protocol::kb::KbCaptureResult>(
+                ctx,
+                &host_id,
+                shared::KB_CAPTURE,
+                Some(&params),
+            )
+            .await
+            {
+                Ok(reply) => Ok(reply.rel_path),
+                Err(e) if e.code == Some(ErrorCode::MethodNotFound) => {
+                    // Only a first submission may fall back. An old host cannot
+                    // distinguish a lost reply from a request that never arrived.
+                    if let (Some(rel_path), Some(body)) = (legacy_path, params.body) {
+                        let mut note = KbNoteCreateParams {
+                            kb_id: kb_id.clone(),
+                            rel_path,
+                            body,
+                            title: None,
+                            note_type: None,
+                            properties: None,
+                            tags: Vec::new(),
+                            aliases: Vec::new(),
+                            source: None,
+                        };
+                        create_unique_note(ctx, &host_id, &mut note)
+                            .await
+                            .map(|n| Some(n.summary.rel_path))
+                    } else {
+                        Err("旧版主机无法确认上一次保存，请先核对收件箱。".into())
+                    }
+                }
+                Err(e) => Err(e.message),
+            };
+            ctx.emitter.send(BridgeEvent::KbCaptured {
+                host_id,
+                kb_id,
+                token: params.capture_id,
+                probe,
+                result,
+            });
         }
         BridgeCommand::KbNoteSaveCopy {
             host_id,
@@ -5765,14 +5819,26 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             host_id,
             tab_id,
             params,
+            action,
         } => {
-            let result = dispatch_typed::<_, pigcode_protocol::kb::KbTaskSetCheckedResult>(
-                ctx,
-                &host_id,
-                shared::KB_TASK_SET_CHECKED,
-                Some(&params),
-            )
-            .await;
+            use crate::ui::kb::TaskAction;
+            let result = match action {
+                TaskAction::Checkbox => {
+                    dispatch_typed(ctx, &host_id, shared::KB_TASK_SET_CHECKED, Some(&params)).await
+                }
+                TaskAction::Deadline { after, .. } => {
+                    dispatch_typed(
+                        ctx,
+                        &host_id,
+                        shared::KB_TASK_SET_DUE,
+                        Some(&pigcode_protocol::kb::KbTaskSetDueParams {
+                            target: params.clone(),
+                            due_date: after,
+                        }),
+                    )
+                    .await
+                }
+            };
             ctx.emitter.send(BridgeEvent::KbTaskSaved {
                 tab_id,
                 params,

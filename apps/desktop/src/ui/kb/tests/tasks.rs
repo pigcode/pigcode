@@ -192,3 +192,91 @@ fn overview_keeps_tasks_and_recent_notes_in_reach_at_each_pane_width() {
     rt.click("kb-home-tasks-0");
     assert!(wait_for(&mut rt, "kb-task-toggle-p0-0"));
 }
+
+#[test]
+fn a_calendar_edit_is_undoable_and_filters_and_reminders_follow_the_markdown() {
+    let root = tempfile::tempdir().unwrap();
+    let day = chrono::Local::now().date_naive();
+    let yesterday = day.pred_opt().unwrap();
+    let raw =
+        format!("- [ ] 复核说明 ^release\n- [ ] 往期账目 📅 {yesterday}\n- [x] 已处理 📅 {day}\n");
+    let (profile, mut rt, _) = writing::live_note(root.path(), "工作.md", &raw);
+    let contents = || std::fs::read_to_string(root.path().join("工作.md")).unwrap();
+    rt.click("kb-nav-tasks");
+    assert!(wait_for(&mut rt, "kb-task-toggle-p0-1"));
+    assert!(rt.find("kb-task-today-p0").is_some());
+    assert!(rt.find("kb-task-reminder-p0").is_some());
+    assert!(rt.find("kb-reminder-overdue").is_none());
+    rt.click("kb-task-reminder-p0");
+    paint(&mut rt);
+    rt.click("kb-task-date-p0-0");
+    paint(&mut rt);
+    assert!(rt.find("kb-deadline-picker").is_some());
+    rt.click("kb-date-today");
+    assert!(wait_for(&mut rt, "kb-task-undo-p0"));
+    assert_eq!(
+        contents(),
+        raw.replacen("复核说明", &format!("复核说明 📅 {day}"), 1)
+    );
+    rt.click("kb-task-today-p0");
+    assert!(wait_for(&mut rt, "kb-task-toggle-p0-0"));
+    assert!(rt.find("kb-task-toggle-p0-1").is_none());
+    rt.click("kb-task-undo-p0");
+    assert!(poll_until(&mut rt, WAIT, |_| contents() == raw));
+    assert!(wait_for(&mut rt, "kb-task-empty-today-p0"));
+    rt.click("kb-task-overdue-p0");
+    assert!(wait_for(&mut rt, "kb-task-toggle-p0-0"));
+    assert!(rt.accessibility_json().to_string().contains("往期账目"));
+    rt.click("kb-nav-overview");
+    assert!(wait_for(&mut rt, "kb-reminder-overdue"));
+    rt.click("kb-reminder-overdue");
+    assert!(wait_for(&mut rt, "kb-task-toggle-p0-0"));
+    rt.click("kb-nav-overview");
+    paint(&mut rt);
+    rt.click("kb-reminder-dismiss");
+    paint(&mut rt);
+    drop(rt);
+    let mut rt = live_kb_runtime_at(profile.path());
+    rt.update(|s, _| s.open_kb_workspace());
+    assert!(wait_for(&mut rt, "kb-nav-overview"));
+    rt.click("kb-nav-overview");
+    paint(&mut rt);
+    assert!(rt.find("kb-reminder-overdue").is_none());
+    rt.click("kb-nav-tasks");
+    assert!(wait_for(&mut rt, "kb-task-toggle-p0-1"));
+    rt.click("kb-task-date-p0-1");
+    paint(&mut rt);
+    rt.click("kb-date-clear");
+    assert!(wait_for(&mut rt, "kb-task-undo-p0"));
+    assert_eq!(contents(), raw.replacen(&format!(" 📅 {yesterday}"), "", 1));
+}
+
+#[test]
+fn choose_a_source_folder_without_typing_search_syntax() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("发布 资料")).unwrap();
+    std::fs::write(root.path().join("发布 资料/排期.md"), "- [ ] 核实对接时间").unwrap();
+    let (_p, mut rt, _) = writing::live_note(root.path(), "其他.md", "- [ ] 核实分组");
+    rt.click("kb-nav-tasks");
+    assert!(wait_for(&mut rt, "kb-task-toggle-p0-1"));
+    rt.click("kb-task-search-p0");
+    rt.paste("核实");
+    paint(&mut rt);
+    assert!(rt.find("kb-task-folder-p0").is_some());
+    rt.click("kb-task-folder-p0");
+    paint(&mut rt);
+    rt.click("kb-task-from-p0-发布 资料");
+    assert!(wait_for(&mut rt, "kb-task-match-p0-1"));
+    rt.click("kb-task-pin-p0");
+    paint(&mut rt);
+    assert!(
+        rt.accessibility_json()
+            .to_string()
+            .contains("打开搜索 未完成 · 发布 资料 · 核实")
+    );
+    rt.click("kb-task-folder-p0");
+    paint(&mut rt);
+    rt.click("kb-task-from-all-p0");
+    assert!(wait_for(&mut rt, "kb-task-match-p0-2"));
+    assert!(rt.accessibility_json().to_string().contains("核实分组"));
+}

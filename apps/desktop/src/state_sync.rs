@@ -3071,6 +3071,8 @@ impl DesktopState {
             | BridgeEvent::KbTreeLoaded { .. }
             | BridgeEvent::KbNoteLoaded { .. }
             | BridgeEvent::KbWorkspaceLoaded(_)
+            | BridgeEvent::KbLocalReady(_)
+            | BridgeEvent::KbLocalWritten { .. }
             | BridgeEvent::KbWorkspaceSaved { .. }
             | BridgeEvent::KbPageLoaded { .. }
             | BridgeEvent::KbNoteCreated { .. }

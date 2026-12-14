@@ -10,6 +10,12 @@ use crate::ui::icons;
 use crate::ui::settings::instant_interactive;
 use crate::ui::theme::PigcodeTheme;
 
+fn display_title(tab: &KbTabState) -> String {
+    tab.tasks
+        .as_ref()
+        .map_or_else(|| tab.title.clone(), |list| list.tab_title())
+}
+
 pub(super) fn build(
     state: &DesktopState,
     pane: usize,
@@ -100,7 +106,7 @@ fn picker(state: &DesktopState, pane: usize, t: &PigcodeTheme, layer: &mut Vec<E
                     .unwrap_or(&tab.rel_path)
                     .to_owned()
             } else {
-                tab.title.clone()
+                display_title(tab)
             };
             let label = if state.kb.active_kb_id.as_ref() != Some(&tab.kb_id)
                 && let Some(kb) = state.kb.kb_by_id(&tab.kb_id)
@@ -221,7 +227,7 @@ fn tab_item(
     let title = if note {
         filename_stem_from_rel_path(&tab.rel_path)
     } else {
-        tab.title.clone()
+        display_title(tab)
     };
     let kb = state.kb.kb_by_id(&tab.kb_id);
     let different = state.kb.active_kb_id.as_ref() != Some(&tab.kb_id);

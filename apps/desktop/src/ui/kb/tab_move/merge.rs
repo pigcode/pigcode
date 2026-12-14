@@ -1,0 +1,94 @@
+//! Collapsing a split keeps the user's reading position. A second copy
+//! with local edits, history or a different view is an independent tab.
+use crate::ui::kb::{
+    state::{KbTabKind, KbTabState, KbWorkspaceState},
+    tasks::Filter,
+};
+use pigcode_kb::ViewMode;
+use std::collections::HashMap;
+
+#[derive(PartialEq, Eq, Hash)]
+enum Page<'a> {
+    Note(&'a str, &'a str, u64, &'a str, ViewMode),
+    Tasks(Filter, String, u32),
+}
+
+fn replaceable(tab: &KbTabState) -> Option<Page<'_>> {
+    if tab.has_pending_changes()
+        || tab.save_error.is_some()
+        || tab.close_after_ack.is_some()
+        || tab.source_missing
+    {
+        return None;
+    }
+    match tab.kind {
+        KbTabKind::Note => {
+            let editor = &tab.editor;
+            if tab.inline_title_focused
+                || editor.find.open
+                || editor.active_table_cell.is_some()
+                || editor.doc.can_undo()
+                || editor.doc.can_redo()
+                || tab.content_sha256.is_empty()
+            {
+                return None;
+            }
+            Some(Page::Note(
+                &tab.note_key,
+                &tab.rel_path,
+                tab.revision,
+                &tab.content_sha256,
+                editor.view_mode,
+            ))
+        }
+        KbTabKind::Tasks => {
+            let (filter, query, offset) = tab.tasks.as_ref()?.merge_key()?;
+            Some(Page::Tasks(filter, query, offset))
+        }
+        _ => None,
+    }
+}
+
+impl KbWorkspaceState {
+    pub(in crate::ui::kb) fn merge_duplicate_tabs(&mut self, pane: usize) {
+        let group = &self.panes[pane];
+        if group.tab_ids.len() < 2 {
+            return;
+        }
+        let mut keep = HashMap::new();
+        let mut remove = HashMap::new();
+        let current = group.active_tab_id.as_ref();
+        // Visit the active document first. Its live editor, caret and
+        // highlight win even if its old pane was on the right.
+        for id in current
+            .into_iter()
+            .chain(group.tab_ids.iter().filter(|id| Some(*id) != current))
+        {
+            let Some(tab) = self.tab_by_id(id) else {
+                continue;
+            };
+            let Some(page) = replaceable(tab) else {
+                continue;
+            };
+            let retained = keep.entry((&tab.host_id, &tab.kb_id, page)).or_insert(id);
+            if *retained != id {
+                remove.insert(id.clone(), ((*retained).clone(), tab.pinned));
+            }
+        }
+        if remove.is_empty() {
+            return;
+        }
+        for (dropped, (id, pinned)) in &remove {
+            if *pinned && let Some(tab) = self.tab_by_id_mut(id) {
+                tab.pinned = true;
+            }
+            self.panes[pane].trail.redirect(dropped, id);
+        }
+        let group = &mut self.panes[pane];
+        group.tab_ids.retain(|id| !remove.contains_key(id));
+        group.trail.coalesce(group.active_tab_id.as_deref());
+        self.tabs.retain(|t| {
+            !remove.contains_key(&t.id) || self.panes[1 - pane].tab_ids.contains(&t.id)
+        });
+    }
+}

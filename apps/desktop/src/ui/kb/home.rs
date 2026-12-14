@@ -282,7 +282,9 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, width: f32, t: &Pigcode
             }
             actions = actions.child(shortcuts);
         }
-        content = content.child(actions);
+        content = content
+            .child(actions)
+            .children(super::capture::resume_button(state, pane, t));
         if let Some(cache) = cache
             && !cache.note_summaries.is_empty()
         {

@@ -389,6 +389,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     kb::quick_switcher::mount_kb_quick_switcher(state, &t, &mut layer);
     kb::distill_modal::mount_kb_distill_modal(state, &t, &mut layer);
     kb::capture::mount(state, &t, &mut layer);
+    kb::deadline::mount(state, &t, &mut layer);
     onboarding::mount_onboarding_modal(state, &t, &mut layer);
     mount_image_lightbox(state, &t, &mut layer);
     mount_automation_pip_capsule(state, &t, &mut layer);
@@ -937,6 +938,9 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
         ev.mods.ctrl
     };
 
+    if state.kb.deadline.is_some() {
+        return state.kb_deadline_key(ev, tx);
+    }
     if state.kb.capture.open {
         return state.kb_capture_key(ev, primary, tx);
     }

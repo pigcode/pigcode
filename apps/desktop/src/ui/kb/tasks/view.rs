@@ -1,6 +1,7 @@
 //! Note-grouped task list with one shared source of truth.
-use super::{Filter, TaskList};
+use super::{Filter, TaskAction, TaskList, source};
 use crate::state::DesktopState;
+use crate::ui::kb::deadline;
 use crate::ui::kb::{
     ICON_SPLIT_H,
     chrome::{self, control, toolbar_button},
@@ -49,6 +50,10 @@ fn search(tab: &KbTabState, list: &TaskList, pane: usize, t: &PigcodeTheme) -> E
                 return false;
             }
             match ev.key {
+                Key::Escape if list.picking => {
+                    list.picking = false;
+                    true
+                }
                 Key::Escape if !list.query.text.is_empty() => {
                     list.query.replace_text("");
                     s.kb_task_query_changed(pane, &id, tx);
@@ -80,6 +85,7 @@ fn search(tab: &KbTabState, list: &TaskList, pane: usize, t: &PigcodeTheme) -> E
                 .a11y_hidden(),
         )
         .child(el().min_w(0.).grow(1.).shrink().center_y().child(field))
+        .child(source::button(tab, list, pane, t))
         .children((!list.query.text.is_empty()).then(|| {
             toolbar_button(
                 format!("kb-task-clear-p{pane}"),
@@ -109,6 +115,8 @@ fn filters(tab: &KbTabState, list: &TaskList, pane: usize, compact: bool, t: &Pi
         .flex_wrap();
     for (value, key, title) in [
         (Filter::Open, "open", "未完成"),
+        (Filter::Today, "today", "今天"),
+        (Filter::Overdue, "overdue", "逾期"),
         (Filter::Done, "done", "已完成"),
         (Filter::All, "all", "全部"),
     ] {
@@ -156,7 +164,7 @@ fn filters(tab: &KbTabState, list: &TaskList, pane: usize, compact: bool, t: &Pi
 }
 
 pub(crate) fn build(
-    _state: &DesktopState,
+    state: &DesktopState,
     tab: &KbTabState,
     pane: usize,
     width: f32,
@@ -165,7 +173,7 @@ pub(crate) fn build(
     let Some(list) = tab.tasks.as_deref() else {
         return el();
     };
-    let compact = width < 550.;
+    let compact = width < 710.;
     let pad = if compact { 16. } else { 32. };
     let id = tab.id.clone();
     let retry = id.clone();
@@ -174,14 +182,14 @@ pub(crate) fn build(
     } else if list.pending.is_some() {
         "保存中…".to_owned()
     } else if let Some(page) = &list.page {
-        if list.query.text.trim().is_empty() {
+        if list.joined_query().is_empty() {
             format!(
                 "已完成 {} / {}",
                 page.total.saturating_sub(page.remaining),
                 page.total
             )
         } else {
-            format!("匹配 {} 项", page.total)
+            format!("匹配 {} 项", list.filter.total(page))
         }
     } else {
         String::new()
@@ -208,18 +216,41 @@ pub(crate) fn build(
                 .shrink()
                 .truncate(),
         )
-        .children(list.undo.clone().map(|params| {
+        .children(
+            (list.query.preedit().is_none()
+                && (!list.joined_query().is_empty() || list.filter != Filter::Open))
+                .then(|| {
+                    use crate::ui::kb::saved_search::{SavedSearch, View, pin};
+                    pin(
+                        state,
+                        format!("kb-task-pin-p{pane}"),
+                        SavedSearch {
+                            host: tab.host_id.clone(),
+                            kb: tab.kb_id.clone(),
+                            query: list.joined_query(),
+                            view: View::Tasks(list.filter),
+                        },
+                        t,
+                    )
+                }),
+        )
+        .child(deadline::bell(state, tab, pane, t))
+        .children(list.undo.clone().map(|(params, action)| {
             let undo = id.clone();
             toolbar_button(
                 format!("kb-task-undo-p{pane}"),
-                "撤销上次勾选",
+                if action == TaskAction::Checkbox {
+                    "撤销上次勾选"
+                } else {
+                    "撤销到期日修改"
+                },
                 &icons::UNDO,
                 false,
                 t,
             )
             .on_press_tx(move |s: &mut DesktopState, tx| {
                 s.kb_focus_pane(pane);
-                s.kb_set_task_status(&undo, params.clone());
+                s.kb_edit_task(&undo, params.clone(), action.clone());
                 tx.instant();
             })
         }))
@@ -279,7 +310,8 @@ pub(crate) fn build(
         .pb(48.)
         .gap(14.)
         .child(header)
-        .child(controls);
+        .child(controls)
+        .children(source::chooser(state, tab, list, pane, t));
     if let Some(error) = list.error.as_ref().or(list.read_error.as_ref()) {
         content = content.child(
             row()
@@ -310,10 +342,14 @@ pub(crate) fn build(
             .key(format!("kb-task-match-p{pane}-{}", page.total))
             .w_full();
         if page.items.is_empty() {
-            let label = if !list.query.text.trim().is_empty() {
+            let label = if !list.joined_query().is_empty() {
                 "没有匹配的待办"
             } else if page.total == 0 {
                 "还没有待办"
+            } else if list.filter == Filter::Today {
+                "今天没有到期的待办"
+            } else if list.filter == Filter::Overdue {
+                "没有逾期的待办"
             } else if list.filter == Filter::Done {
                 "还没有完成的待办"
             } else {
@@ -326,9 +362,21 @@ pub(crate) fn build(
                     .gap(10.)
                     .items_center()
                     .child(icon(&ICON_TASK, 24.).color(t.text_muted).a11y_hidden())
-                    .child(text(label).font(t.ty_ui_medium).color(t.text_primary))
+                    .child(
+                        text(label)
+                            .key(format!(
+                                "kb-task-empty-{}-p{pane}",
+                                match list.filter {
+                                    Filter::Today => "today",
+                                    Filter::Overdue => "overdue",
+                                    _ => "other",
+                                }
+                            ))
+                            .font(t.ty_ui_medium)
+                            .color(t.text_primary),
+                    )
                     .children(
-                        (page.total == 0 && list.query.text.trim().is_empty()).then(|| {
+                        (page.total == 0 && list.joined_query().is_empty()).then(|| {
                             text("在任意笔记中输入「- [ ] 任务内容」，保存后即可在这里查看。")
                                 .font(t.ty_caption)
                                 .color(t.text_secondary)
@@ -476,7 +524,7 @@ fn task_row(
             .child(chrome::task_mark(done, t))
             .on_press_tx(move |s: &mut DesktopState, tx| {
                 s.kb_focus_pane(pane);
-                s.kb_set_task_status(&id, params.clone());
+                s.kb_edit_task(&id, params.clone(), TaskAction::Checkbox);
                 tx.instant();
             }),
     );
@@ -546,5 +594,18 @@ fn task_row(
             },
         )
         .child(main)
+        .children(
+            list.page
+                .as_ref()
+                .is_some_and(|p| p.due_today.is_some())
+                .then(|| {
+                    let date = deadline::task_button(tab, pane, idx, item, t);
+                    if list.pending.is_some() || list.loading || list.read_error.is_some() {
+                        date.inert().aria_disabled(true)
+                    } else {
+                        date
+                    }
+                }),
+        )
         .child(open_beside)
 }

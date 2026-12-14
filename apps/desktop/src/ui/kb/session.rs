@@ -532,6 +532,10 @@ impl DesktopState {
         } else {
             split
         };
+        for pane in 0..2 {
+            self.kb.merge_duplicate_tabs(pane);
+            self.kb_sort_pinned(pane);
+        }
         self.kb_sync_focused_library();
         self.kb_refresh_inspector_for_focused();
     }

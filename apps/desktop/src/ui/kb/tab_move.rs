@@ -1,5 +1,6 @@
 //! Moving a tab only transfers its reference between pane lists. The original
 //! editor, undo stack, revision and pending save continue to belong to the tab.
+mod merge;
 use super::state::{KbPaneState, KbSplitMode};
 use crate::state::DesktopState;
 use crate::ui::theme::PigcodeTheme;
@@ -31,9 +32,10 @@ impl DesktopState {
         let dest = 1 - source;
         self.kb.panes[source].detach(id);
         self.kb.panes[dest].tab_ids.push(id.to_owned());
-        self.kb_sort_pinned(dest);
         self.kb.remap_pane_targets();
         self.kb_select_tab(dest, id);
+        self.kb.merge_duplicate_tabs(dest);
+        self.kb_sort_pinned(dest);
         if self.kb.panes[source].tab_ids.is_empty() {
             self.kb_set_split_mode(KbSplitMode::Single);
         }

@@ -1822,8 +1822,9 @@ impl DesktopState {
                 }
             }
             self.kb.active_pane = 0;
-            self.kb_sort_pinned(0);
             self.kb.panes[0].active_tab_id = focused;
+            self.kb.merge_duplicate_tabs(0);
+            self.kb_sort_pinned(0);
             self.kb.remap_pane_targets();
             self.kb_refresh_inspector_for_focused();
             return;
@@ -4109,6 +4110,26 @@ impl DesktopState {
     /// Handles KB-specific `BridgeEvent`s pushed from `HostBridge`. Returns `true` if handled.
     pub fn kb_apply_bridge_event(&mut self, event: BridgeEvent) -> Option<BridgeEvent> {
         match event {
+            BridgeEvent::KbLocalReady(local) => {
+                self.kb.local = local;
+                None
+            }
+            BridgeEvent::KbLocalWritten {
+                seq,
+                success,
+                autosave,
+            } => {
+                let warned = self.kb.local.error.is_some();
+                self.kb.local.acknowledge(seq, success, autosave);
+                if !warned
+                    && !self.kb.capture.open
+                    && let Some(error) = self.kb.local.error
+                {
+                    self.show_toast(error);
+                }
+                self.kb_dispatch_capture();
+                None
+            }
             BridgeEvent::KbWorkspaceLoaded(prefs) => {
                 self.kb.session.load(*prefs);
                 None
@@ -4146,6 +4167,7 @@ impl DesktopState {
                 self.store.set_host_kbs(&host_id, kbs.clone());
                 self.kb.kbs.retain(|k| k.host_id != host_id);
                 self.kb.kbs.extend(kbs);
+                self.kb_check_receipts(&host_id);
                 self.kb.kbs.sort_by(|a, b| {
                     let a_local = self.store.host(&a.host_id).is_some_and(|h| h.is_local);
                     let b_local = self.store.host(&b.host_id).is_some_and(|h| h.is_local);
@@ -4584,8 +4606,14 @@ impl DesktopState {
                 }
                 None
             }
-            BridgeEvent::KbCaptured { kb_id, result } => {
-                self.kb_capture_finished(&kb_id, result);
+            BridgeEvent::KbCaptured {
+                host_id,
+                kb_id,
+                token,
+                probe,
+                result,
+            } => {
+                self.kb_capture_finished(&host_id, &kb_id, &token, probe, result);
                 None
             }
             BridgeEvent::KbNoteCopySaved {

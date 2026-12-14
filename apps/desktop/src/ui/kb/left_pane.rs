@@ -36,6 +36,10 @@ pub fn build_kb_left_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
         .child(header)
         .child(hairline(t.hairline).w_full().a11y_hidden())
         .children(state.kb.active_kb().map(|kb| shortcuts(state, &kb.id, t)))
+        .children(
+            (state.kb.active_kb().is_none() && !state.kb.local.drafts().is_empty())
+                .then(|| super::capture::draft_button(state, t)),
+        )
         .child(body)
 }
 
@@ -115,45 +119,59 @@ fn shortcuts(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) -> El {
             t,
         ));
     }
-    links = links.child(super::chrome::control(
-        row()
-            .key("kb-nav-capture")
-            .role("button")
-            .label("快速记录")
-            .help("快速记录到收件箱")
-            .w_full()
-            .h(31.)
-            .px(9.)
-            .gap(8.)
-            .center_y()
-            .child(
-                icon(&icons::PENCIL, 14.)
-                    .color(t.text_secondary)
-                    .a11y_hidden(),
-            )
-            .child(
-                text("快速记录")
-                    .font(t.ty_ui)
-                    .color(t.text_body)
-                    .grow(1.)
-                    .min_w(0.)
-                    .truncate(),
-            )
-            .child(
-                text(if state.kb.capture.has_draft() {
-                    "草稿"
-                } else if cfg!(target_os = "macos") {
-                    "⇧⌘N"
+    links = links
+        .children(super::deadline::reminder(state, t))
+        .child(super::chrome::control(
+            row()
+                .key("kb-nav-capture")
+                .role("button")
+                .label("快速记录")
+                .help(if state.kb_active_capture_draft().is_some() {
+                    "继续当前知识库的草稿"
                 } else {
-                    "Ctrl ⇧ N"
+                    "快速记录笔记或待办"
                 })
-                .font(t.ty_small)
-                .color(t.text_muted),
-            )
-            .on_press_tx(|s: &mut DesktopState, tx| s.kb_open_capture(false, tx)),
-        false,
-        t,
-    ));
+                .w_full()
+                .h(31.)
+                .px(9.)
+                .gap(8.)
+                .center_y()
+                .child(
+                    icon(&icons::PENCIL, 14.)
+                        .color(t.text_secondary)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text("快速记录")
+                        .font(t.ty_ui)
+                        .color(t.text_body)
+                        .grow(1.)
+                        .min_w(0.)
+                        .truncate(),
+                )
+                .child(
+                    text(if state.kb_active_capture_draft().is_some() {
+                        "继续"
+                    } else if cfg!(target_os = "macos") {
+                        "⇧⌘N"
+                    } else {
+                        "Ctrl ⇧ N"
+                    })
+                    .key(if state.kb_active_capture_draft().is_some() {
+                        "kb-nav-draft"
+                    } else {
+                        "kb-nav-capture-shortcut"
+                    })
+                    .font(t.ty_small)
+                    .color(t.text_muted),
+                )
+                .on_press_tx(|s: &mut DesktopState, tx| s.kb_open_capture(false, tx)),
+            false,
+            t,
+        ));
+    if !state.kb.local.drafts().is_empty() {
+        links = links.child(super::capture::draft_button(state, t));
+    }
     links.child(
         el().px(6.)
             .pt(7.)
@@ -679,6 +697,7 @@ fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
+        .children(super::saved_search::sidebar(state, t))
         .child(build_bookmarks_section(state, &host_id, &kb_id, t))
         .child(build_views_section(state, &kb_id, t))
         .child(build_analysis_row(state, &kb_id, KbTabKind::GlobalGraph, t))
@@ -1213,7 +1232,7 @@ fn mount_kb_tree_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
 // Ultra-Quiet Collapsible Secondary Sections (Bookmarks / Tags / Trash)
 // ============================================================================
 
-fn build_collapsible_section_header(
+pub(super) fn build_collapsible_section_header(
     key: &'static str,
     label: &'static str,
     count: usize,
@@ -1254,6 +1273,7 @@ fn build_collapsible_section_header(
             .child(
                 icon(
                     match key {
+                        "kb-section-searches" => &icons::SEARCH,
                         "kb-section-bookmarks" => &icons::BOOKMARK,
                         "kb-section-views" => &ICON_TABLE,
                         "kb-section-tags" => &ICON_TAG,

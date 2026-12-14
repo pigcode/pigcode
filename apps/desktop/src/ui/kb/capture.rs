@@ -1,5 +1,6 @@
 //! In-app quick capture. The destination is bound when the overlay opens,
 //! so a suspended draft cannot silently switch libraries.
+mod drafts;
 use super::chrome::{self, toolbar_button};
 use crate::{
     host_bridge::BridgeCommand,
@@ -10,9 +11,11 @@ use crate::{
         theme::PigcodeTheme,
     },
 };
+use drafts::drafts;
+pub(super) use drafts::{draft_button, resume_button};
 use pigcode_protocol::{
     HostId,
-    kb::{KbId, KbNoteCreateParams, KbNoteDetail, KbSummary},
+    kb::{KbCaptureParams, KbId, KbSummary},
 };
 use rune::{
     Color, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, hairline, icon, row, text,
@@ -25,12 +28,21 @@ pub(crate) struct Capture {
     pub(super) busy: bool,
     pub(super) error: Option<String>,
     task: bool,
+    due_date: Option<String>,
     target: Option<(HostId, KbId)>,
     body: TextEdit,
     title: TextEdit,
     trigger: Option<String>,
     choosing: bool,
     discard: bool,
+    restored: bool,
+    // A content revision keeps its token through any number of reconnects.
+    token: String,
+    submitted: bool,
+    waiting_for_disk: bool,
+    first_submit: bool,
+    direct_save: bool,
+    browsing: bool,
 }
 
 impl Capture {
@@ -94,7 +106,7 @@ impl Capture {
             .filter(|s| !s.is_empty())
             .map(|line| {
                 let parsed = pigcode_kb::parse_body_blocks(line);
-                if parsed.first().is_some_and(|b| {
+                let task = if parsed.first().is_some_and(|b| {
                     matches!(
                         b.kind,
                         pigcode_kb::BlockKind::ListItem { task: Some(_), .. }
@@ -103,12 +115,26 @@ impl Capture {
                     line.to_owned()
                 } else {
                     format!("- [ ] {line}")
+                };
+                let Some(due) = self.due_date.as_deref() else {
+                    return task;
+                };
+                let label = pigcode_kb::parser::split_trailing_block_id(&task)
+                    .map_or(task.as_str(), |(s, _)| s);
+                if pigcode_kb::tasks::split_deadline(label).1.is_some() {
+                    task
+                } else {
+                    pigcode_kb::tasks::with_task_date(&task, Some(due))
                 }
             })
             .collect::<Vec<_>>()
             .join("\n")
     }
     fn hide(&mut self) {
+        if self.title.preedit().is_some() || self.body.preedit().is_some() {
+            self.error = Some("请先完成输入法选词。".into());
+            return;
+        }
         if self.busy {
             return;
         }
@@ -131,24 +157,214 @@ fn folder(kb: &KbSummary) -> &str {
 }
 
 impl DesktopState {
+    pub(super) fn kb_active_capture_draft(&self) -> Option<&super::local::Draft> {
+        let kb = self.kb.active_kb()?;
+        self.kb.local.draft(&kb.host_id, &kb.id)
+    }
+
+    fn kb_snapshot_capture(&mut self) {
+        self.kb_store_capture(None);
+    }
+    fn kb_store_capture(&mut self, prior: Option<(HostId, KbId)>) {
+        let d = &self.kb.capture;
+        let Some((host, kb)) = d.target.clone() else {
+            return;
+        };
+        if d.title.preedit().is_some() || d.body.preedit().is_some() || d.busy {
+            return;
+        }
+        if d.has_draft() {
+            let library = d
+                .destination(self)
+                .map(|k| k.name.clone())
+                .or_else(|| self.kb.local.draft(&host, &kb).map(|d| d.library.clone()))
+                .unwrap_or_default();
+            self.kb.local.place(
+                super::local::Draft {
+                    host,
+                    kb,
+                    library,
+                    token: d.token.clone(),
+                    submitted: d.submitted,
+                    title: d.title.text.clone(),
+                    body: d.body.text.clone(),
+                    task: d.task,
+                    due_date: d.due_date.clone(),
+                    anchor: d.body.anchor,
+                    focus: d.body.focus,
+                },
+                prior,
+            );
+        } else {
+            self.kb.local.remove(&host, &kb);
+        }
+    }
+    pub(super) fn kb_blocked_capture_exit(&mut self, tx: &mut Tx) -> bool {
+        let d = &self.kb.capture;
+        let local = &self.kb.local;
+        let mut reason = None;
+        if d.busy {
+            reason = Some("快速记录正在保存，请稍后退出。");
+        } else if d.body.preedit().is_some() || d.title.preedit().is_some() {
+            reason = Some("请先完成输入法选词，再关闭窗口。");
+        } else if !local.drafts().is_empty()
+            && (!local.autosave() || (!local.durable() && !local.saving()))
+        {
+            reason = Some(if local.autosave() {
+                "本机草稿尚未保存。请重试，或将内容保存为笔记再退出。"
+            } else {
+                "已关闭自动保存。退出前请将草稿保存为笔记或丢弃。"
+            });
+            if !d.has_draft()
+                && let Some(draft) = local.drafts().last()
+            {
+                self.kb_show_capture((draft.host.clone(), draft.kb.clone()), false, tx);
+            }
+        }
+        if let Some(reason) = reason {
+            self.kb.capture.open = true;
+            self.kb.capture.error = Some(reason.into());
+            tx.focus_when_shown("kb-capture-body", false);
+            return true;
+        }
+        false
+    }
+    pub(super) fn kb_set_capture_date(&mut self, due: Option<String>) {
+        if !self.kb.capture.open || !self.kb.capture.task || self.kb.capture.busy {
+            return;
+        }
+        self.kb.capture.due_date = due;
+        self.kb_capture_changed();
+    }
+    fn kb_capture_changed(&mut self) {
+        let d = &mut self.kb.capture;
+        if d.busy || d.body.preedit().is_some() || d.title.preedit().is_some() {
+            return;
+        }
+        if let Some((host, kb)) = d.target.as_ref()
+            && self.kb.local.draft(host, kb).is_none_or(|prior| {
+                prior.title != d.title.text
+                    || prior.body != d.body.text
+                    || prior.task != d.task
+                    || prior.due_date != d.due_date
+            })
+        {
+            d.error = None;
+            d.restored = false;
+            d.token = uuid::Uuid::new_v4().to_string();
+            d.submitted = false;
+        }
+        self.kb_snapshot_capture();
+    }
+
+    fn kb_discard_capture(&mut self) {
+        let local = &mut self.kb.local;
+        if local.autosave() && local.can_write() {
+            self.kb.capture.busy = true;
+            local.discard(&self.kb.capture.token);
+            self.kb_dispatch_capture();
+            return;
+        }
+        if let Some((host, kb)) = &self.kb.capture.target {
+            self.kb.local.remove(host, kb);
+        }
+        self.kb.capture = Capture::default();
+    }
+
     pub(crate) fn kb_open_capture(&mut self, as_task: bool, tx: &mut Tx) {
         if !self.kb_feature_enabled() {
             return;
         }
         self.kb.pending_exit = None;
-        if !self.kb.capture.has_draft() {
-            let Some(lib) = self.kb.active_kb().or_else(|| self.kb.kbs.first()) else {
+        let Some(lib) = self.kb.active_kb().or_else(|| self.kb.kbs.first()) else {
+            if !self.kb.local.drafts().is_empty() {
+                self.kb_open_drafts(tx);
+            } else {
                 self.open_kb_workspace();
                 self.show_toast("请先新建或挂载一个知识库");
-                return;
-            };
-            self.kb.capture = Capture {
-                task: as_task,
-                target: Some((lib.host_id.clone(), lib.id.clone())),
-                ..Default::default()
-            };
+            }
+            return;
+        };
+        self.kb_show_capture((lib.host_id.clone(), lib.id.clone()), as_task, tx);
+    }
+
+    pub(super) fn kb_open_drafts(&mut self, tx: &mut Tx) {
+        if self.kb.capture.busy {
+            return;
         }
-        self.kb.capture.trigger = tx.focused().map(str::to_owned);
+        self.kb.pending_exit = None;
+        self.kb.capture = Capture {
+            open: true,
+            browsing: true,
+            trigger: tx.focused().map(str::to_owned),
+            ..Default::default()
+        };
+        tx.instant();
+    }
+    fn kb_move_capture(&mut self, target: (HostId, KbId), tx: &mut Tx) {
+        if self.kb.capture.busy {
+            return;
+        }
+        self.kb.capture.choosing = false;
+        if self.kb.capture.target.as_ref() != Some(&target) {
+            if !self.kb.capture.has_draft() {
+                self.kb_show_capture(target, self.kb.capture.task, tx);
+                return;
+            }
+            if self.kb.local.draft(&target.0, &target.1).is_some() {
+                self.kb.capture.error =
+                    Some("目标库已有草稿。请先在「本机草稿」里处理那份记录。".into());
+                return;
+            }
+            if self.kb.capture.title.preedit().is_some() || self.kb.capture.body.preedit().is_some()
+            {
+                self.kb.capture.error = Some("请先完成输入法选词。".into());
+                return;
+            }
+            let prior = self.kb.capture.target.replace(target);
+            self.kb.capture.token = uuid::Uuid::new_v4().to_string();
+            self.kb.capture.submitted = false;
+            self.kb.capture.error = None;
+            self.kb_store_capture(prior);
+        }
+        tx.focus("kb-capture-body", false);
+        tx.instant();
+    }
+
+    pub(super) fn kb_show_capture(&mut self, target: (HostId, KbId), as_task: bool, tx: &mut Tx) {
+        if self.kb.capture.busy {
+            return;
+        }
+        let trigger = if self.kb.capture.open {
+            self.kb.capture.trigger.clone()
+        } else {
+            tx.focused().map(str::to_owned)
+        };
+        let mut d = Capture {
+            task: as_task,
+            token: uuid::Uuid::new_v4().to_string(),
+            target: Some(target.clone()),
+            ..Default::default()
+        };
+        if let Some(draft) = self.kb.local.draft(&target.0, &target.1) {
+            d.token = draft.token.clone();
+            d.submitted = draft.submitted;
+            d.task = draft.task;
+            d.due_date = draft.due_date.clone();
+            d.title.replace_text(draft.title.clone());
+            d.body.replace_text(draft.body.clone());
+            d.body.anchor = pigcode_kb::clamp_to_char_boundary(
+                &d.body.text,
+                draft.anchor.min(d.body.text.len()),
+            );
+            d.body.focus = pigcode_kb::clamp_to_char_boundary(
+                &d.body.text,
+                draft.focus.min(d.body.text.len()),
+            );
+            d.restored = self.kb.local.recovered(&draft.token);
+        }
+        self.kb.capture = d;
+        self.kb.capture.trigger = trigger;
         self.kb.capture.open = true;
         tx.focus_when_shown("kb-capture-body", false);
         tx.instant();
@@ -157,6 +373,9 @@ impl DesktopState {
         let d = &mut self.kb.capture;
         if d.body.preedit().is_some() || d.title.preedit().is_some() {
             return false;
+        }
+        if d.busy {
+            return true;
         }
         if ev.key == Key::Escape {
             if d.choosing {
@@ -168,6 +387,9 @@ impl DesktopState {
             }
             tx.instant();
             return true;
+        }
+        if d.browsing {
+            return false;
         }
         if primary && matches!(ev.key, Key::Enter | Key::Command('s' | 'S')) {
             self.kb_save_capture();
@@ -195,54 +417,173 @@ impl DesktopState {
             self.kb.capture.error = Some("请输入要保存的内容".into());
             return;
         }
-        let Some(kb) = d.destination(self) else {
+        if d.destination(self).is_none() {
             self.kb.capture.error = Some("原知识库暂时不可用，请检查连接或重新选择".into());
             return;
+        }
+        // If an earlier write failed, the user can explicitly choose the
+        // direct action shown alongside its warning. A new failure must not
+        // silently bypass the local commit barrier.
+        self.kb.capture.first_submit = !d.submitted;
+        self.kb.capture.direct_save = self.kb.local.error.is_some();
+        self.kb.capture.submitted = true;
+        // The submission token must reach disk before the note can exist.
+        self.kb_snapshot_capture();
+        let d = &mut self.kb.capture;
+        d.busy = true;
+        d.waiting_for_disk = true;
+        d.error = None;
+        d.choosing = false;
+        self.kb_dispatch_capture();
+    }
+
+    pub(super) fn kb_dispatch_capture(&mut self) {
+        let d = &self.kb.capture;
+        if self.kb.local.saving() {
+            return;
+        }
+        if d.busy && d.discard {
+            if self.kb.local.durable() {
+                self.kb.capture = Capture::default();
+            } else {
+                let d = &mut self.kb.capture;
+                d.busy = false;
+                d.discard = false;
+                d.error = Some("丢弃失败，已保留原草稿。请检查可用空间后再试。".into());
+            }
+            return;
+        }
+        if !d.waiting_for_disk {
+            return;
+        }
+        if self.kb.local.autosave() && !self.kb.local.durable() && !d.direct_save {
+            let d = &mut self.kb.capture;
+            d.busy = false;
+            d.waiting_for_disk = false;
+            d.submitted = !d.first_submit;
+            d.error = Some("尚未提交。请先重试本机保存，或选择直接存入知识库。".into());
+            return;
+        }
+        let Some(kb) = d.destination(self) else {
+            let d = &mut self.kb.capture;
+            d.busy = false;
+            d.waiting_for_disk = false;
+            d.error = Some("原知识库暂时不可用，草稿仍保留。".into());
+            return;
         };
-        let params = KbNoteCreateParams {
-            kb_id: kb.id.clone(),
-            rel_path: self.kb_next_note_path(&kb.id, folder(kb), &d.stem()),
-            title: None,
-            note_type: None,
-            body: d.contents(),
-            properties: None,
-            tags: Vec::new(),
-            aliases: Vec::new(),
-            source: None,
+        let stem = d.stem();
+        let command = BridgeCommand::KbCapture {
+            host_id: kb.host_id.clone(),
+            legacy_path: d
+                .first_submit
+                .then(|| self.kb_next_note_path(&kb.id, folder(kb), &stem)),
+            params: KbCaptureParams {
+                kb_id: kb.id.clone(),
+                capture_id: d.token.clone(),
+                stem: Some(stem),
+                body: Some(d.contents()),
+            },
         };
-        let host_id = kb.host_id.clone();
-        self.kb.capture.busy = true;
-        self.kb.capture.error = None;
-        self.kb.capture.choosing = false;
-        self.send_bridge(BridgeCommand::KbCapture { host_id, params });
+        self.kb.capture.waiting_for_disk = false;
+        self.send_bridge(command);
+    }
+
+    pub(super) fn kb_check_receipts(&self, host: &HostId) {
+        for draft in self
+            .kb
+            .local
+            .drafts()
+            .iter()
+            .filter(|d| d.submitted && &d.host == host)
+        {
+            if !self
+                .kb
+                .kbs
+                .iter()
+                .any(|k| k.id == draft.kb && k.host_id == draft.host)
+            {
+                continue;
+            }
+            self.send_bridge(BridgeCommand::KbCapture {
+                host_id: host.clone(),
+                legacy_path: None,
+                params: KbCaptureParams {
+                    kb_id: draft.kb.clone(),
+                    capture_id: draft.token.clone(),
+                    stem: None,
+                    body: None,
+                },
+            });
+        }
     }
 
     pub(super) fn kb_capture_finished(
         &mut self,
+        host: &HostId,
         id: &KbId,
-        result: Result<Box<KbNoteDetail>, String>,
+        token: &str,
+        probe: bool,
+        result: Result<Option<String>, String>,
     ) {
-        if !self.kb.capture.busy
-            || self
+        if self
+            .kb
+            .local
+            .draft(host, id)
+            .is_none_or(|draft| draft.token != token)
+        {
+            return;
+        }
+        let current = self.kb.capture.token == token
+            && self
                 .kb
                 .capture
                 .target
                 .as_ref()
-                .is_none_or(|(_, target)| target != id)
-        {
+                .is_some_and(|(h, k)| h == host && k == id);
+        if probe && current && (self.kb.capture.busy || self.kb.capture.open) {
             return;
         }
-        self.kb.capture.busy = false;
-        let note = match result {
-            Ok(note) => note,
-            Err(err) => {
-                self.kb.capture.error = Some(format!("未能保存，内容已保留。{err}"));
+        let path = match result {
+            Ok(Some(path)) => path,
+            _ if probe => return,
+            other => {
+                if current {
+                    let d = &mut self.kb.capture;
+                    d.busy = false;
+                    d.error = Some(format!(
+                        "未能确认保存，已保留内容。{}",
+                        other.err().unwrap_or_default()
+                    ));
+                }
                 return;
             }
         };
-        self.kb.capture = Capture::default();
-        let path = note.summary.rel_path;
-        self.show_toast(format!("已保存到「{path}」"));
+        let path = if self
+            .kb
+            .active_kb()
+            .is_some_and(|k| &k.id == id && &k.host_id == host)
+        {
+            path
+        } else if let Some(library) = self
+            .kb
+            .local
+            .draft(host, id)
+            .map(|d| d.library.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            format!("{library} / {path}")
+        } else {
+            path
+        };
+        self.kb.local.remove(host, id);
+        if current {
+            self.kb.capture = Capture::default();
+        }
+        self.show_toast(if probe {
+            format!("已确认上次的记录保存在「{path}」")
+        } else {
+            format!("已保存到「{path}」")
+        });
         self.kb_refresh_kb_contents(id);
         self.kb_refresh_visible_views(id);
     }
@@ -250,9 +591,14 @@ impl DesktopState {
 
 fn destination_picker(s: &DesktopState, t: &PigcodeTheme) -> El {
     let capture = &s.kb.capture;
-    let mut list = col().w_full().max_h(135.).gap(2.).scroll(ScrollSpec {
-        stick_bottom: false,
-    });
+    let mut list = col()
+        .key("kb-capture-destinations")
+        .w_full()
+        .max_h(135.)
+        .gap(2.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
     for (idx, kb) in s.kb.kbs.iter().enumerate() {
         let target = (kb.host_id.clone(), kb.id.clone());
         let selected = capture.target.as_ref() == Some(&target);
@@ -260,7 +606,11 @@ fn destination_picker(s: &DesktopState, t: &PigcodeTheme) -> El {
             .host_meta(&kb.host_id.0)
             .map(|h| h.name.as_str())
             .unwrap_or("主机");
-        let label = format!("{} · {host}", kb.name);
+        let label = if !selected && s.kb.local.draft(&kb.host_id, &kb.id).is_some() {
+            format!("{} · {host} · 已有草稿", kb.name)
+        } else {
+            format!("{} · {host}", kb.name)
+        };
         list = list.child(chrome::control(
             row()
                 .w_full()
@@ -291,11 +641,7 @@ fn destination_picker(s: &DesktopState, t: &PigcodeTheme) -> El {
                         .a11y_hidden()
                 }))
                 .on_press_tx(move |s: &mut DesktopState, tx| {
-                    s.kb.capture.target = Some(target.clone());
-                    s.kb.capture.choosing = false;
-                    s.kb.capture.error = None;
-                    tx.focus("kb-capture-body", false);
-                    tx.instant();
+                    s.kb_move_capture(target.clone(), tx);
                 }),
             selected,
             t,
@@ -307,6 +653,10 @@ fn destination_picker(s: &DesktopState, t: &PigcodeTheme) -> El {
 pub(crate) fn mount(s: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
     let d = &s.kb.capture;
     if !d.open {
+        return;
+    }
+    if d.browsing {
+        drafts(s, t, layer);
         return;
     }
     let dest = d.destination(s);
@@ -349,8 +699,11 @@ pub(crate) fn mount(s: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
                     t.text_secondary
                 }))
                 .on_press_tx(move |s: &mut DesktopState, tx| {
+                    if s.kb.capture.busy {
+                        return;
+                    }
                     s.kb.capture.task = task;
-                    s.kb.capture.error = None;
+                    s.kb_capture_changed();
                     tx.focus("kb-capture-body", false);
                     tx.instant();
                 }),
@@ -358,7 +711,54 @@ pub(crate) fn mount(s: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
             t,
         ));
     }
-    header = header.child(el().grow(1.)).child(
+    header = header.child(el().grow(1.));
+    if d.body.preedit().is_some() || d.title.preedit().is_some() {
+        header = header.child(
+            text("等待输入法确认")
+                .key("kb-capture-composing")
+                .font(t.ty_small)
+                .color(t.text_secondary),
+        );
+    } else if d.busy && d.discard {
+        header = header.child(
+            text("正在移除草稿…")
+                .font(t.ty_small)
+                .color(t.text_secondary),
+        );
+    } else if d.busy && !d.waiting_for_disk {
+        header = header.child(
+            text("提交中…")
+                .key("kb-capture-submitting")
+                .font(t.ty_small)
+                .color(t.text_secondary),
+        );
+    }
+    if !s.kb.local.autosave() && !d.busy {
+        header = header.child(
+            text("仅保留至本次退出")
+                .key("kb-capture-session-only")
+                .font(t.ty_small)
+                .color(t.text_secondary),
+        );
+    } else if d.has_draft() && !d.busy && (s.kb.local.durable() || s.kb.local.saving()) {
+        let (key, status) = if s.kb.local.saving() {
+            ("kb-capture-saving", "正在保存草稿…")
+        } else if d.restored {
+            ("kb-capture-saved", "已恢复本机草稿")
+        } else {
+            ("kb-capture-saved", "草稿已保存在本机")
+        };
+        header = header.child(
+            text(status)
+                .key(key)
+                .font(t.ty_small)
+                .color(t.text_secondary)
+                .shrink()
+                .min_w(0.)
+                .truncate(),
+        );
+    }
+    header = header.child(
         toolbar_button(
             "kb-capture-close",
             "收起并保留草稿",
@@ -377,6 +777,7 @@ pub(crate) fn mount(s: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
         .color(t.text_primary)
         .caret(t.text_primary, t.selection_bg)
         .on_edit(edit_access(|s: &mut DesktopState| &mut s.kb.capture.title))
+        .on_input_change(|s: &mut DesktopState, _| s.kb_capture_changed())
         .on_input_key(|s: &mut DesktopState, ev, tx| {
             if ev.key == Key::Enter && s.kb.capture.title.preedit().is_none() {
                 tx.focus("kb-capture-body", false);
@@ -401,7 +802,8 @@ pub(crate) fn mount(s: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
         .color(t.text_primary)
         .caret(t.text_primary, t.selection_bg)
         .on_edit(edit_access(|s: &mut DesktopState| &mut s.kb.capture.body))
-        .on_input_change(|s: &mut DesktopState, _| s.kb.capture.error = None)
+        .on_input_change(|s: &mut DesktopState, _| s.kb_capture_changed())
+        .on_input_selection(|s: &mut DesktopState, _| s.kb_capture_changed())
         .key("kb-capture-body")
         .autofocus();
     let destination = chrome::control(
@@ -445,7 +847,7 @@ pub(crate) fn mount(s: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
     if d.discard {
         footer = footer
             .child(
-                text("丢弃这份尚未保存的内容？")
+                text("丢弃这份草稿？")
                     .font(t.ty_caption)
                     .color(t.text_primary)
                     .grow(1.)
@@ -464,12 +866,16 @@ pub(crate) fn mount(s: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
                 "丢弃草稿",
                 t.danger,
                 t,
-                |s| s.kb.capture = Capture::default(),
+                |s| s.kb_discard_capture(),
             ));
     } else {
         footer = footer
             .child(destination)
             .child(el().grow(1.))
+            .children(
+                d.task
+                    .then(|| super::deadline::capture_button(d.due_date.clone(), t)),
+            )
             .children(d.has_draft().then(|| {
                 toolbar_button("kb-capture-discard", "丢弃草稿", &icons::TRASH, false, t)
                     .on_press(|s: &mut DesktopState| s.kb.capture.discard = true)
@@ -478,10 +884,12 @@ pub(crate) fn mount(s: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
                 "kb-capture-save",
                 if d.busy {
                     "保存中…"
+                } else if s.kb.local.error.is_some() {
+                    "直接存入知识库"
                 } else if cfg!(target_os = "macos") {
-                    "保存  ⌘↵"
+                    "存入知识库  ⌘↵"
                 } else {
-                    "保存  Ctrl ↵"
+                    "存入知识库  Ctrl ↵"
                 },
                 t,
                 |s| s.kb_save_capture(),
@@ -504,8 +912,31 @@ pub(crate) fn mount(s: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
                 })
                 .child(body),
         )
+        .children(s.kb.local.error.map(|error| {
+            row()
+                .key("kb-capture-storage-error")
+                .w_full()
+                .center_y()
+                .gap(8.)
+                .child(
+                    text(error)
+                        .font(t.ty_caption)
+                        .color(t.danger)
+                        .wrap_anywhere()
+                        .grow(1.)
+                        .shrink()
+                        .min_w(0.),
+                )
+                .children(s.kb.local.can_write().then(|| {
+                    quiet_text_btn("kb-capture-retry", "重试", t.text_secondary, t, |s| {
+                        s.kb.capture.error = None;
+                        s.kb.local.retry();
+                    })
+                }))
+        }))
         .children(d.error.as_ref().map(|e| {
             text(e.clone())
+                .key("kb-capture-error")
                 .font(t.ty_caption)
                 .color(t.danger)
                 .wrap_anywhere()
@@ -514,10 +945,22 @@ pub(crate) fn mount(s: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
         .children(d.choosing.then(|| destination_picker(s, t)))
         .child(hairline(t.hairline).w_full().a11y_hidden())
         .child(footer);
+    mount_card(s, t, layer, "kb-capture-card", "快速记录", inner);
+}
+
+fn mount_card(
+    s: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+    key: &'static str,
+    label: &'static str,
+    inner: El,
+) {
+    let d = &s.kb.capture;
     let mut card = col()
-        .key("kb-capture-card")
+        .key(key)
         .role("dialog")
-        .label("快速记录")
+        .label(label)
         .w(536.)
         .max_w(536.)
         .shrink()

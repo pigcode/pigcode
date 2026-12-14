@@ -1278,6 +1278,9 @@ pub struct KbWorkspaceState {
     // `⌘O` Quick Switcher
     pub quick_switcher: KbQuickSwitcherState,
     pub(crate) capture: super::capture::Capture,
+    pub(crate) deadline: Option<super::deadline::Deadline>,
+    pub(super) task_day: Option<chrono::NaiveDate>,
+    pub(super) local: Box<super::local::LocalBook>,
 
     // Local in-memory asset & embed caches (bounded LRU/FIFO by entry count and total bytes)
     pub asset_cache: HashMap<(KbId, String), KbCachedAsset>,
@@ -1349,6 +1352,9 @@ impl Default for KbWorkspaceState {
             approval_ui: KbApprovalUiState::default(),
             quick_switcher: KbQuickSwitcherState::default(),
             capture: Default::default(),
+            deadline: None,
+            task_day: None,
+            local: Default::default(),
             asset_cache: HashMap::new(),
             asset_cache_order: VecDeque::new(),
             asset_cache_bytes: 0,

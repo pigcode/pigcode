@@ -560,3 +560,99 @@ fn side_dividers_drag_step_and_reset_in_the_same_direction_as_the_pointer() {
         assert!((element_rect(&rt, key).unwrap()[2] - start).abs() < 1.);
     }
 }
+
+#[test]
+fn merging_two_clean_readers_of_one_file_keeps_the_focused_location_and_pin() {
+    let root = tempfile::tempdir().unwrap();
+    let (_p, mut rt, first) = writing::live_note(root.path(), "同一篇.md", &"正文\n\n".repeat(70));
+    rt.update(|s, _| {
+        s.kb.tab_by_id_mut(&first).unwrap().pinned = true;
+        s.kb_set_split_mode(KbSplitMode::Horizontal);
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(10), |s| s
+        .kb
+        .pane_active_tab(1)
+        .is_some()));
+    let second = rt.state.kb.pane_active_tab(1).unwrap().id.clone();
+    assert_ne!(first, second);
+    rt.update(|s, _| {
+        s.kb_focus_pane(1);
+        s.kb.pane_active_tab(1)
+            .unwrap()
+            .editor
+            .scroll_y_cell
+            .set(124.);
+        s.kb_set_split_mode(KbSplitMode::Single);
+        assert_eq!(s.kb.panes[0].tab_ids, vec![second.clone()]);
+        assert_eq!(s.kb.focused_tab().unwrap().id, second);
+        assert_eq!(s.kb.focused_tab().unwrap().editor.scroll_y_cell.get(), 124.);
+        assert!(s.kb.focused_tab().unwrap().pinned);
+        assert!(s.kb.tab_by_id(&first).is_none());
+        assert!(!s.kb.session.can_reopen());
+    });
+}
+
+#[test]
+fn merging_panes_never_drops_unsaved_edits_or_an_undo_history() {
+    let root = tempfile::tempdir().unwrap();
+    let (_p, mut rt, first) = writing::live_note(root.path(), "写作.md", "行首");
+    rt.update(|s, _| s.kb_set_split_mode(KbSplitMode::Horizontal));
+    assert!(poll_until(&mut rt, Duration::from_secs(10), |s| s
+        .kb
+        .pane_active_tab(1)
+        .is_some()));
+    let second = rt.state.kb.pane_active_tab(1).unwrap().id.clone();
+    rt.update(|s, tx| {
+        let block = s.kb.tab_by_id(&first).unwrap().editor.doc.blocks()[0].id;
+        s.kb_editor_focus_block_from_doc(0, &first, block, 6, 6, tx);
+    });
+    settle(&mut rt);
+    rt.paste("继续写");
+    settle(&mut rt);
+    rt.update(|s, _| {
+        assert!(s.kb.tab_by_id(&first).unwrap().dirty);
+        s.kb_focus_pane(1);
+        s.kb_set_split_mode(KbSplitMode::Single);
+        assert_eq!(s.kb.panes[0].tab_ids.len(), 2);
+        assert!(
+            s.kb.tab_by_id(&first)
+                .unwrap()
+                .editor
+                .active_edit
+                .text
+                .contains("继续写")
+        );
+        assert_eq!(s.kb.focused_tab().unwrap().id, second);
+    });
+}
+
+#[test]
+fn merged_task_pages_keep_different_filters_but_identical_lists_only_appear_once() {
+    use crate::ui::kb::tasks::Filter;
+    let root = tempfile::tempdir().unwrap();
+    let (_p, mut rt, _) = writing::live_note(root.path(), "计划.md", "- [ ] 发布验证\n- [x] 复查");
+    let mut special = String::new();
+    rt.update(|s, tx| {
+        s.kb_open_tasks(0);
+        s.kb_other_pane(0);
+        s.kb_focus_pane(1);
+        s.kb_apply_task_filter(Filter::Overdue, "path:收件箱/", tx);
+        special = s.kb.focused_tab().unwrap().id.clone();
+        s.kb_set_split_mode(KbSplitMode::Single);
+    });
+    settle(&mut rt);
+    assert!(
+        rt.accessibility_json()
+            .to_string()
+            .contains("标签页 逾期 · 收件箱")
+    );
+    rt.update(|s, tx| {
+        s.kb_open_tasks(0);
+        s.kb_apply_task_filter(Filter::Overdue, "path:收件箱/", tx);
+        assert_eq!(s.kb.focused_tab().unwrap().id, special);
+        s.kb_other_pane(0);
+        s.kb_open_tasks(1);
+        s.kb_set_split_mode(KbSplitMode::Single);
+        assert_eq!(s.kb.tabs.iter().filter(|t| t.tasks.is_some()).count(), 2);
+    });
+}

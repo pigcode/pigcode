@@ -613,7 +613,87 @@ fn build_writing_tab(state: &DesktopState, t: &PigcodeTheme) -> El {
             );
     }
 
-    let inbox = list;
+    let local = &state.kb.local;
+    let mut draft_switch = Switch::new(local.autosave())
+        .flat()
+        .label("在本机自动保存草稿")
+        .hide_label()
+        .on_toggle(|s: &mut DesktopState| {
+            let book = &mut s.kb.local;
+            if book.autosave() && !book.drafts().is_empty() {
+                book.confirm_off = true;
+            } else {
+                book.set_autosave(!book.autosave());
+            }
+        })
+        .build(&t.kit)
+        .key("kb-settings-draft-autosave");
+    if !local.can_write() {
+        draft_switch = draft_switch.inert().opacity(0.6);
+    }
+    let caption = if local.autosave() {
+        "加密保存在这台设备上，意外退出后可继续编辑。适用于所有知识库。"
+    } else {
+        "草稿仅保留在当前会话中，意外退出将丢失内容。"
+    };
+    let mut inbox = list
+        .child(hairline(t.hairline).w_full().a11y_hidden())
+        .child(kb_clean_row(
+            "在本机自动保存草稿",
+            Some(caption),
+            draft_switch,
+            t,
+        ));
+    if local.confirm_off && !local.drafts().is_empty() {
+        let explanation = format!(
+            "将移除本机已保存的 {} 份草稿。当前会话仍可继续编辑。",
+            local.drafts().len()
+        );
+        inbox = inbox
+            .child(hairline(t.hairline).w_full().a11y_hidden())
+            .child(kb_clean_row(
+                "关闭自动保存？",
+                Some(&explanation),
+                row()
+                    .center_y()
+                    .gap(6.)
+                    .child(quiet_text_btn(
+                        "kb-settings-draft-cancel-off",
+                        "取消",
+                        t.text_secondary,
+                        t,
+                        |s| s.kb.local.confirm_off = false,
+                    ))
+                    .child(quiet_text_btn(
+                        "kb-settings-draft-confirm-off",
+                        "确认关闭",
+                        t.danger,
+                        t,
+                        |s| s.kb.local.set_autosave(false),
+                    )),
+                t,
+            ));
+    }
+    if let Some(error) = local.error {
+        inbox = inbox
+            .child(hairline(t.hairline).w_full().a11y_hidden())
+            .child(kb_clean_row(
+                "本机存储异常",
+                Some(error),
+                if local.can_write() {
+                    quiet_text_btn(
+                        "kb-settings-draft-retry",
+                        "重试",
+                        t.text_secondary,
+                        t,
+                        |s| s.kb.local.retry(),
+                    )
+                } else {
+                    el()
+                },
+                t,
+            ));
+    }
     let list = col()
         .w_full()
         .key("kb-settings-files-group")
