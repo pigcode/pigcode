@@ -701,7 +701,7 @@ class _KbPocPageState extends State<KbPocPage> {
             else if (linkPrompt != null)
               KbLinkActionBar(
                 prompt: linkPrompt,
-                onJump: () => _controller.navigateToLink(linkPrompt.link.target),
+                onJump: () => _controller.navigateToLink(linkPrompt.link),
                 onEdit: () {
                   _controller.editPromptedLink();
                   _activateEditorFocus();

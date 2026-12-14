@@ -26,7 +26,7 @@ typedef EmbedImageBuilder = Widget Function(BuildContext context, String target)
 
 /// Top-level virtualized item widget rendering any [BlockNode] inside the
 /// `CustomScrollView + SliverList` block stream.
-class KbBlockItemWidget extends StatelessWidget {
+class KbBlockItemWidget extends StatefulWidget {
   const KbBlockItemWidget({
     super.key,
     required this.block,
@@ -53,7 +53,9 @@ class KbBlockItemWidget extends StatelessWidget {
   final ValueChanged<String>? onOpenEmbedNote;
 
   @override
-  Widget build(BuildContext context) {
+  State<KbBlockItemWidget> createState() => _KbBlockItemState();
+
+  Widget _render(BuildContext context) {
     final colors = PigcodeColors.of(context);
     final projection = controller.projectionForBlock(block);
     final activeSelection = controller.document.selectionRangeInBlock(block.id);
@@ -281,6 +283,52 @@ class KbBlockItemWidget extends StatelessWidget {
       padding: verticalPad,
       child: child,
     );
+  }
+}
+
+/// 只在当前可见的 Sliver 子项中保留渲染结果。光标闪烁或编辑其他段落时，
+/// 不必重复投影未变化的 Markdown。嵌入、表格和提示框有独立交互状态。
+class _KbBlockItemState extends State<KbBlockItemWidget> {
+  Widget? _inactive;
+  ViewMode? _mode;
+
+  @override
+  void didUpdateWidget(covariant KbBlockItemWidget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.block, widget.block) ||
+        !identical(oldWidget.controller, widget.controller) ||
+        !identical(oldWidget.registry, widget.registry) ||
+        oldWidget.onTapPosition != widget.onTapPosition ||
+        oldWidget.onLongPressPosition != widget.onLongPressPosition) {
+      _inactive = null;
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _inactive = null;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ctrl = widget.controller;
+    final block = widget.block;
+    final selection = ctrl.selection;
+    if (!selection.isCollapsed ||
+        selection.focus.blockId == block.id ||
+        ctrl.composingRangeForBlock(block.id) != null ||
+        block.kind == BlockKind.embedBlock ||
+        block.kind == BlockKind.callout ||
+        block.kind == BlockKind.table) {
+      _inactive = null;
+      return widget._render(context);
+    }
+    if (_mode != ctrl.mode) {
+      _mode = ctrl.mode;
+      _inactive = null;
+    }
+    return _inactive ??= widget._render(context);
   }
 }
 

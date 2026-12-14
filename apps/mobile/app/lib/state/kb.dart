@@ -717,7 +717,8 @@ final class KbLoadedAsset {
 
 /// One open note tab inside the Mobile KB multi-tab Live Preview editor.
 final class KbOpenTab {
-  const KbOpenTab({
+  KbOpenTab({
+    Object? editorSession,
     required this.kbId,
     required this.relPath,
     required this.note,
@@ -734,8 +735,10 @@ final class KbOpenTab {
     this.remotePendingRevision,
     this.editorReloadVersion = 0,
     this.lastSavedAt,
-  });
+  }) : editorSession = editorSession ?? Object();
 
+  /// 同一标签改名、保存或移动后继续使用原编辑会话，关闭再打开时重新创建。
+  final Object editorSession;
   final KbId kbId;
   final String relPath;
   final KbNoteDetail note;
@@ -798,6 +801,7 @@ final class KbOpenTab {
     DateTime? lastSavedAt,
   }) {
     return KbOpenTab(
+      editorSession: editorSession,
       kbId: kbId,
       relPath: relPath ?? this.relPath,
       note: note ?? this.note,
@@ -1934,6 +1938,7 @@ final class KbNotifier extends Notifier<KbState> {
         : pending?.noteType ?? detail.summary.noteType;
 
     final nextTab = KbOpenTab(
+      editorSession: existing?.editorSession,
       kbId: targetKbId,
       relPath: detail.summary.relPath,
       note: detail,

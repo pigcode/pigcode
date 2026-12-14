@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_protocol_dart/pigcode_protocol.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../app/theme.dart';
 import '../../core/formatters.dart';
@@ -21,6 +22,51 @@ import 'kb_browser_pane.dart';
 import 'kb_frontmatter_editor.dart';
 import 'kb_sheets.dart';
 import 'kb_template_sheet.dart';
+
+/// Markdown 文件路径相对当前笔记解析，禁止越过知识库根目录。
+String? kbMarkdownDestination(String source, String raw) {
+  String path;
+  try {
+    // Uri.decodeComponent requires ASCII input. Preserve literal Unicode
+    // alongside already escaped UTF-8 without applying a second decode.
+    final encoded = raw.trim().replaceAllMapped(
+      RegExp(r'[^\x00-\x7f]+'),
+      (match) => Uri.encodeComponent(match[0]!),
+    );
+    path = Uri.decodeComponent(encoded);
+  } on ArgumentError {
+    return null;
+  } on FormatException {
+    return null;
+  }
+  if (path.isEmpty ||
+      path.startsWith('//') ||
+      path.contains('\\') ||
+      path.contains('\x00') ||
+      path.endsWith('/')) {
+    return null;
+  }
+  final parts = path.startsWith('/')
+      ? <String>[]
+      : (source.split('/')..removeLast());
+  for (final segment in path.split('/')) {
+    if (segment.isEmpty || segment == '.') continue;
+    if (segment == '..') {
+      if (parts.isEmpty) return null;
+      parts.removeLast();
+    } else {
+      parts.add(segment);
+    }
+  }
+  if (parts.isEmpty ||
+      path.split('/').last == '..' ||
+      path.split('/').last == '.') {
+    return null;
+  }
+  final file = parts.join('/');
+  if (file.toLowerCase().endsWith('.md')) return file;
+  return parts.last.contains('.') ? null : '$file.md';
+}
 
 /// Match a complete heading or explicit paragraph id, never a partial title.
 int? kbAnchorBlockIndex(List<BlockNode> blocks, String anchor) {
@@ -160,7 +206,11 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
   Timer? _caretBlinkTimer;
   bool _caretVisible = true;
   bool _navTitleVisible = false;
-  bool _committingInlineTitle = false;
+  final _committingTitles = <Object>{};
+  // 缓冲区的生命期跟随打开的标签。即使两篇正文完全相同，也不能共用历史。
+  final _documents = Expando<DocumentBuffer>();
+  Object? _loadedSession;
+  late List<KbTreeNode> _catalogTree;
   String? _loadedTabKey;
   int _loadedReloadVersion = -1;
   bool _conflictSheetOpen = false;
@@ -178,6 +228,8 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
       wikilinkCatalog: kbState.wikilinkCatalog,
     );
     _loadedTabKey = initialTab?.key;
+    _loadedSession = initialTab?.editorSession;
+    _catalogTree = kbState.treeNodes;
     _loadedReloadVersion = initialTab?.editorReloadVersion ?? -1;
 
     _registry = BlockLayoutRegistry();
@@ -194,7 +246,7 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
 
     _controller.onSyncPlatformInput = _handleSyncPlatformInput;
     _controller.onDocumentEdited = _handleDocumentEdited;
-    _controller.onNavigateLink = _handleNavigateLink;
+    _controller.onNavigateLink = _handleProjectedLink;
     _controller.addListener(_onControllerChanged);
     _focusNode.addListener(_onFocusChanged);
     _inlineTitleFocusNode.addListener(_onInlineTitleFocusChanged);
@@ -236,39 +288,50 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
 
   void _syncActiveTabIfNeeded(KbState kbState) {
     final tab = kbState.activeTab;
-    _controller.setWikilinkCatalog(kbState.wikilinkCatalog);
-    if (tab == null) {
-      if (_loadedTabKey != null) {
-        _loadedTabKey = null;
-        _loadedReloadVersion = -1;
-        _controller.loadMarkdown('');
-        _inlineTitleController.text = '';
-        _navTitleVisible = false;
-      }
+    // 目录只在整棵树更新时重建一次。输入和光标闪烁不需要遍历全库。
+    if (!identical(_catalogTree, kbState.treeNodes)) {
+      _catalogTree = kbState.treeNodes;
+      _controller.setWikilinkCatalog(kbState.wikilinkCatalog);
+    }
+    final previous = _loadedSession;
+    final switched = !identical(previous, tab?.editorSession);
+    if (!switched &&
+        tab?.key == _loadedTabKey &&
+        (tab?.editorReloadVersion ?? -1) == _loadedReloadVersion) {
       return;
     }
-    final switchedTab = tab.key != _loadedTabKey;
-    if (switchedTab || tab.editorReloadVersion != _loadedReloadVersion) {
-      final previousKey = _loadedTabKey;
-      _loadedTabKey = tab.key;
-      _loadedReloadVersion = tab.editorReloadVersion;
-      final contentUnchanged =
-          previousKey != null &&
-          tab.workingRawContent == _controller.document.toMarkdown();
-      if (!contentUnchanged &&
-          (switchedTab ||
-              !_controller.document.tryUpdateFrontmatter(
-                tab.workingRawContent,
-              ))) {
-        _controller.loadMarkdown(tab.workingRawContent);
+
+    if (switched && previous != null) {
+      _documents[previous] = _controller.document;
+      if (_inlineTitleFocusNode.hasFocus) {
+        final draft = _inlineTitleController.text;
+        _inlineTitleFocusNode.unfocus();
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) unawaited(_saveTitle(previous, draft));
+        });
       }
-      if (!_inlineTitleFocusNode.hasFocus &&
-          _inlineTitleController.text != tab.title) {
-        _inlineTitleController.text = tab.title;
-      }
-      if (switchedTab && !contentUnchanged) {
-        _navTitleVisible = false;
-      }
+    }
+    _loadedSession = tab?.editorSession;
+    _loadedTabKey = tab?.key;
+    _loadedReloadVersion = tab?.editorReloadVersion ?? -1;
+    if (switched) _navTitleVisible = false;
+    if (tab == null) {
+      _controller.loadMarkdown('');
+      _inlineTitleController.clear();
+      return;
+    }
+    final doc = switched ? _documents[tab.editorSession] : _controller.document;
+    final raw = tab.workingRawContent;
+    if (doc == null ||
+        (doc.toMarkdown() != raw && !doc.tryUpdateFrontmatter(raw))) {
+      _controller.loadMarkdown(raw);
+    } else if (switched) {
+      _controller.loadDocument(doc);
+    }
+    if (switched) _documents[tab.editorSession] = null;
+    if ((switched || !_inlineTitleFocusNode.hasFocus) &&
+        _inlineTitleController.text != tab.title) {
+      _inlineTitleController.text = tab.title;
     }
   }
 
@@ -279,46 +342,42 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
   }
 
   Future<void> _commitInlineTitleRename() async {
-    if (_committingInlineTitle || !mounted) {
-      return;
-    }
-    final tab = ref.read(kbProvider).activeTab;
-    if (tab == null) {
-      return;
-    }
-    final raw = _inlineTitleController.text
-        .replaceAll('\n', ' ')
-        .replaceAll('\r', ' ')
-        .trim();
-    if (raw.isEmpty || raw == tab.title) {
-      if (_inlineTitleController.text != tab.title) {
-        _inlineTitleController.text = tab.title;
-      }
-      return;
-    }
-    _committingInlineTitle = true;
+    final session = _loadedSession;
+    if (!mounted || session == null) return;
+    await _saveTitle(session, _inlineTitleController.text);
+  }
+
+  Future<void> _saveTitle(Object session, String value) async {
+    final current = ref.read(kbProvider);
+    final tab = current.openTabs
+        .where((t) => identical(t.editorSession, session))
+        .firstOrNull;
+    if (tab == null || !_committingTitles.add(session)) return;
+    final raw = value.replaceAll('\n', ' ').replaceAll('\r', ' ').trim();
     try {
-      await ref.read(kbProvider.notifier).renameTabInlineTitle(tab.key, raw);
+      if (raw.isNotEmpty && raw != tab.title) {
+        await ref.read(kbProvider.notifier).renameTabInlineTitle(tab.key, raw);
+      }
     } finally {
-      _committingInlineTitle = false;
-      if (mounted) {
-        final latestTitle = ref.read(kbProvider).activeTab?.title ?? '';
-        if (!_inlineTitleFocusNode.hasFocus &&
-            _inlineTitleController.text != latestTitle) {
-          _inlineTitleController.text = latestTitle;
+      _committingTitles.remove(session);
+      if (mounted &&
+          identical(session, _loadedSession) &&
+          !_inlineTitleFocusNode.hasFocus) {
+        final active = ref.read(kbProvider).activeTab;
+        if (active != null &&
+            identical(active.editorSession, session) &&
+            _inlineTitleController.text != active.title) {
+          _inlineTitleController.text = active.title;
         }
       }
     }
   }
 
   void _handleInlineTitleSubmitted(String _) {
+    final session = _loadedSession;
     unawaited(_commitInlineTitleRename());
-    // EditableText.performAction(done) unfocuses after onSubmitted returns;
-    // claim body focus cleanly on the next frame so focus lands on line 1.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        _focusBodyStart();
-      }
+      if (mounted && identical(session, _loadedSession)) _focusBodyStart();
     });
   }
 
@@ -366,13 +425,141 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
 
   void _handleNavigateLink(String target) => unawaited(_followLink(target));
 
-  Future<void> _followLink(String target) async {
+  void _handleProjectedLink(ProjectedLink link) {
+    if (_controller.isComposing || !mounted) return;
+    switch (link.kind) {
+      case ProjectedLinkKind.tag:
+        unawaited(_showTagResults(link.target.replaceFirst(RegExp(r'^#'), '')));
+      case ProjectedLinkKind.external:
+        final uri = Uri.tryParse(link.target);
+        if (uri != null && (uri.hasScheme || uri.hasAuthority)) {
+          unawaited(_showWebLink(uri, link.target));
+        } else {
+          unawaited(_followLink(link.target, markdown: true));
+        }
+      case ProjectedLinkKind.wikilink:
+      case ProjectedLinkKind.embed:
+        _handleNavigateLink(link.target);
+    }
+  }
+
+  Future<void> _showTagResults(String tag) async {
+    final previous = ref.read(kbProvider);
+    final owner = previous.activeTab;
+    if (owner == null || tag.isEmpty) return;
+    final notifier = ref.read(kbProvider.notifier);
+    if (previous.activeKbId != owner.kbId) await notifier.selectKb(owner.kbId);
+    if (!mounted ||
+        ref.read(kbProvider).activeKbId != owner.kbId ||
+        ref.read(kbProvider).activeTabKey != owner.key) {
+      return;
+    }
+    FocusScope.of(context).unfocus();
+    unawaited(
+      notifier.searchNotes(
+        text: '',
+        tag: tag,
+        clearType: true,
+        clearFolder: true,
+      ),
+    );
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (ctx) => Padding(
+        padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(ctx).bottom),
+        child: FractionallySizedBox(
+          heightFactor: 0.82,
+          child: KbBrowserPane(
+            searchActive: true,
+            onSearchActiveChanged: (_) => Navigator.of(ctx).pop(),
+            onNoteOpened: (_, {autofocusInlineTitle = false}) =>
+                Navigator.of(ctx).pop(),
+          ),
+        ),
+      ),
+    );
+    if (!mounted || ref.read(kbProvider).activeKbId != owner.kbId) return;
+    notifier.clearSearch();
+    if (previous.activeKbId == owner.kbId &&
+        (previous.searchQueryText.isNotEmpty ||
+            previous.searchTagFilter != null ||
+            previous.searchFolderPrefix != null ||
+            previous.searchTypeFilter != null)) {
+      await notifier.searchNotes(
+        text: previous.searchQueryText,
+        tag: previous.searchTagFilter,
+        folderPrefix: previous.searchFolderPrefix,
+        noteType: previous.searchTypeFilter,
+      );
+    }
+  }
+
+  Future<void> _showWebLink(Uri uri, String address) async {
+    final canOpen =
+        uri.isScheme('https') && uri.host.isNotEmpty && uri.userInfo.isEmpty;
+    final open = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(canOpen ? '打开外部网页' : '外部链接'),
+        content: SingleChildScrollView(child: SelectableText(address)),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('复制链接'),
+          ),
+          if (canOpen)
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('用浏览器打开'),
+            ),
+        ],
+      ),
+    );
+    if (!mounted || open == null) return;
+    if (!open) {
+      await Clipboard.setData(ClipboardData(text: address));
+      return;
+    }
+    try {
+      if (await launchUrl(uri, mode: LaunchMode.externalApplication)) return;
+    } on Exception {
+      // Fall through to the same recovery message as a declined launch.
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('无法打开浏览器，可复制链接后重试。')));
+    }
+  }
+
+  Future<void> _followLink(String target, {bool markdown = false}) async {
     final notifier = ref.read(kbProvider.notifier);
     final source = ref.read(kbProvider).activeTab;
     if (source == null || _controller.isComposing) return;
-    final choices = notifier.wikilinkCandidates(target);
+    final choices = markdown
+        ? const <String>[]
+        : notifier.wikilinkCandidates(target);
     KbOpenTab? opened;
-    if (choices.length > 1) {
+    if (markdown && !target.startsWith('#')) {
+      final relative = kbMarkdownDestination(
+        source.relPath,
+        target.split('#').first,
+      );
+      if (relative != null) {
+        opened = await notifier.openNote(relative, kbId: source.kbId);
+      }
+      if (opened == null && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('未找到对应的 Markdown 笔记，请检查链接路径。')),
+        );
+      }
+    } else if (choices.length > 1) {
       final path = await showModalBottomSheet<String>(
         context: context,
         builder: (ctx) => SafeArea(
@@ -573,6 +760,7 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
     if (hitLink != null && _controller.mode != ViewMode.source) {
       final activeSel = _controller.document.selectionRangeInBlock(block.id);
       final alreadyEditing =
+          _controller.mode != ViewMode.reading &&
           activeSel != null &&
           hitLink.range.intersectsClosed(activeSel.start, activeSel.end);
       if (!alreadyEditing) {
@@ -1826,7 +2014,7 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
           else if (linkPrompt != null)
             KbLinkActionBar(
               prompt: linkPrompt,
-              onJump: () => _controller.navigateToLink(linkPrompt.link.target),
+              onJump: () => _controller.navigateToLink(linkPrompt.link),
               onEdit: () {
                 _controller.editPromptedLink();
                 _activateEditorFocus();

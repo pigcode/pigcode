@@ -258,7 +258,7 @@ class KbEditorController extends ChangeNotifier {
   ValueChanged<String>? onDocumentEdited;
 
   /// Optional callback invoked when the user jumps to a wikilink target.
-  ValueChanged<String>? onNavigateLink;
+  ValueChanged<ProjectedLink>? onNavigateLink;
 
   /// Updates the live `[[` wikilink autocomplete candidate catalog dynamically.
   void setWikilinkCatalog(List<CompletionItem> items) {
@@ -342,8 +342,12 @@ class KbEditorController extends ChangeNotifier {
 
   /// Replaces the entire loaded document (e.g. switching between sample note
   /// and 10,000-line benchmark document).
-  void loadMarkdown(String markdown) {
-    _document = DocumentBuffer.fromMarkdown(markdown);
+  void loadMarkdown(String markdown) =>
+      loadDocument(DocumentBuffer.fromMarkdown(markdown));
+
+  /// 恢复笔记自己的选区与撤销历史。输入法组合态和浮层只属于当前编辑器。
+  void loadDocument(DocumentBuffer document) {
+    _document = document;
     _clearComposingState();
     _completion = null;
     _linkPrompt = null;
@@ -769,7 +773,7 @@ class KbEditorController extends ChangeNotifier {
     required int tapOffsetUtf16,
   }) {
     if (_mode == ViewMode.reading) {
-      navigateToLink(link.target);
+      navigateToLink(link);
       return;
     }
     _linkPrompt = LinkActionPrompt(
@@ -780,11 +784,11 @@ class KbEditorController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void navigateToLink(String target) {
-    _lastNavigatedLink = target;
+  void navigateToLink(ProjectedLink link) {
+    _lastNavigatedLink = link.target;
     _linkPrompt = null;
     notifyListeners();
-    onNavigateLink?.call(target);
+    onNavigateLink?.call(link);
   }
 
   void editPromptedLink() {

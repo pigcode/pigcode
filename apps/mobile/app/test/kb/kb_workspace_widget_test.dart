@@ -6,6 +6,7 @@ import 'package:pigcode_mobile/app/theme.dart';
 import 'package:pigcode_mobile/core/image_attachment_picker.dart';
 import 'package:pigcode_mobile/features/kb/kb_editor_view.dart';
 import 'package:pigcode_mobile/features/kb/kb_workspace_page.dart';
+import 'package:pigcode_mobile/features/kb_poc/block_renderers.dart';
 import 'package:pigcode_mobile/features/kb_poc/document_model.dart';
 import 'package:pigcode_mobile/state/providers.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
@@ -15,6 +16,21 @@ import '../helpers/test_fixtures.dart';
 import 'kb_fake_host.dart';
 
 void main() {
+  test('Markdown 相对路径只在当前知识库内解析', () {
+    expect(
+      kbMarkdownDestination('工作/记录/今日.md', '../资料/Hello%20World.md'),
+      '工作/资料/Hello World.md',
+    );
+    expect(kbMarkdownDestination('工作/记录/今日.md', '/指南'), '指南.md');
+    expect(kbMarkdownDestination('工作/记录/今日.md', '../../../文档.md'), isNull);
+    expect(
+      kbMarkdownDestination('工作/记录/今日.md', '%2e%2e/%2e%2e/../文档.md'),
+      isNull,
+    );
+    expect(kbMarkdownDestination('今日.md', '未提供附件.pdf'), isNull);
+    expect(kbMarkdownDestination('今日.md', '%AB%zz'), isNull);
+  });
+
   test('knowledge links select exact headings and explicit paragraph ids', () {
     final doc = DocumentBuffer.fromMarkdown(
       '# 保存设置\n\n## 保存\n\n段落 ^item\n\n### 新 标题',
@@ -104,6 +120,181 @@ void main() {
         hostId: hostId,
       );
     }
+
+    testWidgets('切换文档后相同正文不能继承另一篇的撤销历史', (tester) async {
+      final h = await createWidgetHarness();
+      addTearDown(h.container.dispose);
+      final notifier = h.container.read(kbProvider.notifier);
+      final next = (await notifier.createNote(relPath: '乙.md', body: '相同正文'))!;
+      final first = (await notifier.createNote(relPath: '甲.md', body: '旧内容'))!;
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: h.container,
+          child: MaterialApp(
+            theme: PigcodeTheme.light(),
+            home: const KbNoteEditorPage(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      KbBlockItemWidget activeBlock() => tester.widget<KbBlockItemWidget>(
+        find.byType(KbBlockItemWidget).first,
+      );
+      final ctrl = activeBlock().controller;
+      ctrl.selectAll();
+      ctrl.replaceSelection('相同正文');
+      await tester.pump();
+      expect(ctrl.canUndo, isTrue);
+      expect(h.container.read(kbProvider).activeTab!.key, first.key);
+      notifier.activateTab(next.key);
+      await tester.pumpAndSettle();
+      expect(h.container.read(kbProvider).activeTab!.key, next.key);
+      expect(activeBlock().controller.undo(), isFalse);
+      expect(h.container.read(kbProvider).activeTab!.workingRawContent, '相同正文');
+      expect(h.server.notesByKb['kb_arch']!['乙.md']!.rawContent, '相同正文');
+      notifier.activateTab(first.key);
+      await tester.pumpAndSettle();
+      expect(activeBlock().controller.undo(), isTrue);
+      await tester.pumpAndSettle();
+      expect(h.container.read(kbProvider).activeTab!.workingRawContent, '旧内容');
+      expect(h.server.notesByKb['kb_arch']!['乙.md']!.rawContent, '相同正文');
+    });
+
+    testWidgets('切换文档时未提交的标题只能改动原来的笔记', (tester) async {
+      final h = await createWidgetHarness();
+      addTearDown(h.container.dispose);
+      final notifier = h.container.read(kbProvider.notifier);
+      final next = (await notifier.createNote(relPath: '乙.md', body: '乙正文'))!;
+      await notifier.createNote(relPath: '甲.md', body: '甲正文');
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: h.container,
+          child: MaterialApp(
+            theme: PigcodeTheme.light(),
+            home: const KbNoteEditorPage(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final field = find.byKey(const ValueKey('kb-inline-title'));
+      await tester.enterText(field, '甲改名');
+      await tester.pump();
+      notifier.activateTab(next.key);
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(field).controller!.text, '乙');
+      FocusManager.instance.primaryFocus?.unfocus();
+      await tester.pumpAndSettle();
+      final files = h.server.notesByKb['kb_arch']!;
+      expect(files['乙.md']?.rawContent, '乙正文');
+      expect(files['甲改名.md']?.rawContent, '甲正文');
+      expect(h.container.read(kbProvider).activeTabKey, next.key);
+    });
+
+    testWidgets('正常输入只更新活动段落，切换模式或扩大选区时重绘相关段落', (tester) async {
+      final h = await createWidgetHarness();
+      addTearDown(h.container.dispose);
+      final notifier = h.container.read(kbProvider.notifier);
+      await notifier.createNote(relPath: '逐段.md', body: '首行\n\n**第二段**');
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: h.container,
+          child: MaterialApp(
+            theme: PigcodeTheme.light(),
+            home: const KbNoteEditorPage(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final ctrl = tester
+          .widget<KbBlockItemWidget>(find.byType(KbBlockItemWidget).first)
+          .controller;
+      final last = ctrl.document.blocks.last;
+      Widget renderedLast() =>
+          tester.widget(find.byKey(ValueKey('kb-block-${last.id}')));
+      ctrl.setCaret(ctrl.document.blocks.first.id, 0);
+      await tester.pump();
+      final initial = renderedLast();
+      ctrl.replaceSelection('甲');
+      await tester.pump();
+      expect(identical(renderedLast(), initial), isTrue);
+      ctrl.setMode(ViewMode.source);
+      await tester.pump();
+      final source = renderedLast();
+      expect(identical(source, initial), isFalse);
+      ctrl.selectAll();
+      await tester.pump();
+      expect(identical(renderedLast(), source), isFalse);
+      expect(ctrl.copySelectedMarkdown(), '甲首行\n\n**第二段**');
+      await tester.pumpAndSettle();
+    });
+
+    testWidgets('手机链接按笔记相对路径、标签和网页类型分流', (tester) async {
+      final h = await createWidgetHarness();
+      addTearDown(h.container.dispose);
+      final notifier = h.container.read(kbProvider.notifier);
+      await notifier.createNote(relPath: '目标.md', body: '根目录同名内容');
+      await notifier.createNote(relPath: '资料/目标.md', body: '正确目标');
+      final source = (await notifier.createNote(
+        relPath: '资料/归档/来源.md',
+        body:
+            '查看 [上一级](../目标.md) 和 #storage 以及 [手册](https://example.org/docs)。',
+      ))!;
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: h.container,
+          child: MaterialApp(
+            theme: PigcodeTheme.light(),
+            home: const KbNoteEditorPage(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      Future<void> tapLink(String target) async {
+        final item = tester.widget<KbBlockItemWidget>(
+          find.byType(KbBlockItemWidget).first,
+        );
+        final link = item.controller
+            .projectionForBlock(item.block)
+            .links
+            .firstWhere((it) => it.target == target);
+        item.onTapPosition(
+          item.block,
+          DocPos(blockId: item.block.id, utf16Offset: link.range.start),
+          link,
+        );
+        await tester.pumpAndSettle();
+        final jump = find.byKey(const ValueKey('kb-link-action-jump'));
+        if (jump.evaluate().isNotEmpty) {
+          await tester.tap(jump);
+          await tester.pumpAndSettle();
+        }
+      }
+
+      await tapLink('../目标.md');
+      expect(h.container.read(kbProvider).activeTab?.relPath, '资料/目标.md');
+      notifier.activateTab(source.key);
+      await tester.pumpAndSettle();
+      final reads = h.server.invokedMethods
+          .where((m) => m == RpcMethods.kbNoteRead)
+          .length;
+      await tapLink('storage');
+      expect(
+        find.byKey(const ValueKey('kb-search-hit-engineering/架构决策.md')),
+        findsOneWidget,
+      );
+      expect(h.container.read(kbProvider).searchTagFilter, 'storage');
+      await tester.tap(find.byKey(const ValueKey('kb-search-close')));
+      await tester.pumpAndSettle();
+      await tapLink('https://example.org/docs');
+      expect(find.text('用浏览器打开'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(
+        h.server.invokedMethods.where((m) => m == RpcMethods.kbNoteRead).length,
+        reads,
+      );
+      expect(h.container.read(kbProvider).activeTabKey, source.key);
+    });
 
     testWidgets('empty library has one pairing action without a redundant offline strip',
         (tester) async {
