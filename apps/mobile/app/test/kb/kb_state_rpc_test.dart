@@ -1037,6 +1037,52 @@ void main() {
       },
     );
 
+    test('bookmarks and open tabs follow rename and remote rollback', () async {
+      final h = await createConnectedHarness();
+      addTearDown(h.container.dispose);
+      final notifier = h.container.read(kbProvider.notifier);
+      const from = 'engineering/架构决策.md';
+      const to = 'decisions/架构.md';
+      await notifier.openNote(from);
+      expect(h.container.read(kbProvider).isBookmarked(from), isTrue);
+
+      final renamed = await notifier.renameNote(
+        fromRelPath: from,
+        toRelPath: to,
+      );
+      expect(renamed, isNotNull);
+      final afterRename = h.container.read(kbProvider);
+      expect(afterRename.isBookmarked(from), isFalse);
+      expect(afterRename.isBookmarked(to), isTrue);
+      expect(afterRename.activeTab?.relPath, to);
+
+      // Plain Markdown may keep the same revision after restoring its old path.
+      final notes = h.server.notesByKb['kb_arch']!;
+      final restored = notes.remove(to)!..relPath = from;
+      notes[from] = restored;
+      h.server.bookmarksByKb['kb_arch'] = const [
+        KbBookmarkItem(kind: 'note', target: from, title: '架构决策'),
+      ];
+      h.latestTransport().deliverNotification(
+        RpcNotifications.kbNoteChanged,
+        KbNoteChangedParams(
+          actor: 'user_desktop',
+          kbId: 'kb_arch',
+          kind: KbNoteChangeKind.restored,
+          noteKey: restored.noteKey,
+          previousRelPath: to,
+          relPath: from,
+          revision: restored.revision,
+        ).toJson(),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      final afterRollback = h.container.read(kbProvider);
+      expect(afterRollback.isBookmarked(from), isTrue);
+      expect(afterRollback.isBookmarked(to), isFalse);
+      expect(afterRollback.activeTab?.relPath, from);
+      expect(afterRollback.findTab('kb_arch', to), isNull);
+    });
+
     test(
       'renameNote deduplicates pre-existing dirty/zombie tab with same target key & suppresses own rename echo while typing',
       () async {

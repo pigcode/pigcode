@@ -294,14 +294,7 @@ pub fn rename_note_with_refactor(
     }
 
     // Update bookmark entry if the renamed note was bookmarked.
-    let bookmarks = index.list_bookmarks()?;
-    if bookmarks.iter().any(|b| b == &old_rel) {
-        let updated_bm: Vec<String> = bookmarks
-            .into_iter()
-            .map(|b| if b == old_rel { new_rel.clone() } else { b })
-            .collect();
-        index.set_bookmarks(&updated_bm)?;
-    }
+    index.move_bookmark(&old_rel, &new_rel)?;
 
     Ok(RenameResult {
         note_key: new_moved_summary.note_key,

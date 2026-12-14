@@ -683,6 +683,23 @@ async fn kb_desktop_full_lifecycle_crud_refactor_conflict_views_graph_and_assets
     assert!(diff_res.unified_diff.contains("v2"));
     assert!(diff_res.snapshot_content.contains("本地目录为事实源"));
 
+    let bm_set: KbBookmarksSetResult = desktop_call(
+        &host,
+        shared::KB_BOOKMARKS_SET,
+        &KbBookmarksSetParams {
+            kb_id: kb_id.clone(),
+            items: vec![KbBookmarkItem {
+                target: "adr/0003-kb-format.md".to_owned(),
+                kind: "note".to_owned(),
+                title: Some("KB Format".to_owned()),
+                group: Some("Core".to_owned()),
+            }],
+        },
+    )
+    .await
+    .expect("kb.bookmarks.set");
+    assert_eq!(bm_set.items.len(), 1);
+
     let renamed: KbNoteRenameResult = desktop_call(
         &host,
         shared::KB_NOTE_RENAME,
@@ -707,6 +724,21 @@ async fn kb_desktop_full_lifecycle_crud_refactor_conflict_views_graph_and_assets
             .contains(&"engineering/overview.md".to_owned())
     );
     let batch_group_id = renamed.batch_group_id.clone().expect("batchGroupId");
+
+    let bm_list: KbBookmarksListResult = desktop_call(
+        &host,
+        shared::KB_BOOKMARKS_LIST,
+        &KbBookmarksListParams {
+            kb_id: kb_id.clone(),
+        },
+    )
+    .await
+    .expect("kb.bookmarks.list");
+    let mut moved_bookmark = bm_set.items[0].clone();
+    moved_bookmark
+        .target
+        .clone_from(&renamed.note.summary.rel_path);
+    assert_eq!(bm_list.items, vec![moved_bookmark]);
 
     let overview_after_rename: KbNoteReadResult = desktop_call(
         &host,
@@ -744,6 +776,17 @@ async fn kb_desktop_full_lifecycle_crud_refactor_conflict_views_graph_and_assets
     assert!(rolled_back.restored_count >= 2);
     assert!(kb_root.join("adr/0003-kb-format.md").is_file());
     assert!(!kb_root.join("decisions/0003-structured-kb.md").exists());
+
+    let bm_list: KbBookmarksListResult = desktop_call(
+        &host,
+        shared::KB_BOOKMARKS_LIST,
+        &KbBookmarksListParams {
+            kb_id: kb_id.clone(),
+        },
+    )
+    .await
+    .expect("kb.bookmarks.list");
+    assert_eq!(bm_list.items, bm_set.items);
 
     // 7. Links, Graph, Declarative DataView query, and Search.
     let backlinks: KbLinksBacklinksResult = desktop_call(
@@ -1004,33 +1047,6 @@ async fn kb_desktop_full_lifecycle_crud_refactor_conflict_views_graph_and_assets
     .await
     .expect("daily open 2");
     assert!(!daily2.created);
-
-    let bm_set: KbBookmarksSetResult = desktop_call(
-        &host,
-        shared::KB_BOOKMARKS_SET,
-        &KbBookmarksSetParams {
-            kb_id: kb_id.clone(),
-            items: vec![KbBookmarkItem {
-                target: "adr/0003-kb-format.md".to_owned(),
-                kind: "note".to_owned(),
-                title: Some("KB Format".to_owned()),
-                group: Some("Core".to_owned()),
-            }],
-        },
-    )
-    .await
-    .expect("kb.bookmarks.set");
-    assert_eq!(bm_set.items.len(), 1);
-    let bm_list: KbBookmarksListResult = desktop_call(
-        &host,
-        shared::KB_BOOKMARKS_LIST,
-        &KbBookmarksListParams {
-            kb_id: kb_id.clone(),
-        },
-    )
-    .await
-    .expect("kb.bookmarks.list");
-    assert_eq!(bm_list.items, bm_set.items);
 
     // Session distill preview + commit with provenance metadata.
     let thread = host

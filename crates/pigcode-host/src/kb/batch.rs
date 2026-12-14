@@ -315,6 +315,7 @@ pub struct ExtendedBatchRollback {
     pub restored_notes: Vec<(String, String, u64, String)>,
     pub removed_created_notes: Vec<(String, String, u64)>,
     pub removed_moved_paths: Vec<String>,
+    pub reversed_moves: Vec<(String, String)>,
     pub restored_schemas: Vec<SchemaRollbackRecord>,
 }
 
@@ -2055,6 +2056,7 @@ pub fn rollback_batch_on_engine(
         any_rolled_back = true;
         let res = engine.rollback_batch(child_bg, actor)?;
         out.removed_moved_paths.extend(res.removed_paths);
+        out.reversed_moves.extend(res.reversed_moves);
         for p in res.restored_paths {
             if !created_paths.contains(&p) && restored_path_set.insert(p.clone()) {
                 if let Ok(Some(sum)) = engine.index().get_note_summary_by_path(&p) {
@@ -2078,6 +2080,7 @@ pub fn rollback_batch_on_engine(
         any_rolled_back = true;
         let res = engine.rollback_batch(batch_group_id, actor)?;
         out.removed_moved_paths.extend(res.removed_paths);
+        out.reversed_moves.extend(res.reversed_moves);
         for p in res.restored_paths {
             if !created_paths.contains(&p) && restored_path_set.insert(p.clone()) {
                 if let Ok(Some(sum)) = engine.index().get_note_summary_by_path(&p) {

@@ -46,6 +46,32 @@ pub fn load_bookmarks(kb_data_dir: &Path) -> Result<Vec<KbBookmarkItem>, KbBookm
     }
 }
 
+/// Apply successful note moves in order so chained batch renames and their
+/// inverses keep user labels, groups and unrelated entries intact.
+pub(super) fn move_bookmarks<'a>(
+    data_dir: &Path,
+    moves: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<(), KbBookmarksError> {
+    let mut moves = moves.into_iter().peekable();
+    if moves.peek().is_none() {
+        return Ok(());
+    }
+    let mut items = load_bookmarks(data_dir)?;
+    let mut changed = false;
+    for (from, to) in moves {
+        for item in &mut items {
+            if matches!(item.kind.as_str(), "note" | "file") && item.target == from {
+                to.clone_into(&mut item.target);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        save_bookmarks(data_dir, &items)?;
+    }
+    Ok(())
+}
+
 /// Atomically persists a validated, deduplicated list of bookmarks to
 /// `<kb_data_dir>/bookmarks.json`.
 pub fn save_bookmarks(
@@ -122,6 +148,33 @@ pub fn save_bookmarks(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn chained_moves_preserve_bookmark_order_and_leave_non_note_targets_alone() {
+        let dir = TempDir::new().unwrap();
+        let note = KbBookmarkItem {
+            target: "a.md".into(),
+            kind: "note".into(),
+            title: Some("自定义名称".into()),
+            group: Some("项目".into()),
+        };
+        let view = KbBookmarkItem {
+            kind: "view".into(),
+            ..note.clone()
+        };
+        let duplicate = KbBookmarkItem {
+            target: "c.md".into(),
+            ..note.clone()
+        };
+        save_bookmarks(dir.path(), &[note.clone(), view.clone(), duplicate.clone()]).unwrap();
+        move_bookmarks(dir.path(), [("a.md", "b.md"), ("b.md", "c.md")]).unwrap();
+        assert_eq!(
+            load_bookmarks(dir.path()).unwrap(),
+            [duplicate, view.clone()]
+        );
+        move_bookmarks(dir.path(), [("c.md", "b.md"), ("b.md", "a.md")]).unwrap();
+        assert_eq!(load_bookmarks(dir.path()).unwrap(), [note, view]);
+    }
 
     #[test]
     fn bookmarks_roundtrip_dedupes_and_rejects_traversal() {

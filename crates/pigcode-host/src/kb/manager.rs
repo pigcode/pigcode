@@ -61,7 +61,7 @@ use super::batch::{
     preview_batch_ops_on_engine, preview_delete_on_engine, preview_rename_on_engine,
     preview_schema_op_on_engine, preview_write_note_on_engine, rollback_batch_on_engine,
 };
-use super::bookmarks::{KbBookmarksError, load_bookmarks, save_bookmarks};
+use super::bookmarks::{KbBookmarksError, load_bookmarks, move_bookmarks, save_bookmarks};
 use super::convert::{
     backlink_to_wire, data_view_from_wire, data_view_to_wire, diagnostic_to_wire,
     graph_result_to_wire, manifest_from_wire, note_detail_to_wire, note_source_to_value,
@@ -339,6 +339,17 @@ struct ManagedKb {
     root_path: PathBuf,
     data_dir: PathBuf,
     engine: Arc<Mutex<KbEngine>>,
+}
+
+/// Called under the same per-KB lock as explicit bookmark edits. A damaged
+/// preferences file must not turn an already committed rename into a failed RPC.
+fn sync_moved_bookmarks<'a>(
+    engine: &KbEngine,
+    moves: impl IntoIterator<Item = (&'a str, &'a str)>,
+) {
+    if let Err(err) = move_bookmarks(engine.data_dir(), moves) {
+        warn!(error = %err, "failed to update KB bookmarks after moving notes");
+    }
 }
 
 struct ManagerInner {
@@ -1802,6 +1813,7 @@ impl KnowledgeBaseManager {
             let rename_res = guard
                 .rename_note(&from_rel, &to_rel, update_links, &actor_owned)
                 .map_err(|err| map_engine_error(&kb_id_bg, Some(&mut guard), err))?;
+            sync_moved_bookmarks(&guard, [(from_rel.as_str(), to_rel.as_str())]);
             let moved_detail = guard
                 .read_note(&rename_res.new_rel_path)
                 .map_err(|err| map_engine_error(&kb_id_bg, None, err))?;
@@ -2151,6 +2163,12 @@ impl KnowledgeBaseManager {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(ref bg) = params.batch_group_id {
                 let res = rollback_batch_on_engine(&mut guard, bg, &actor_owned)?;
+                sync_moved_bookmarks(
+                    &guard,
+                    res.reversed_moves
+                        .iter()
+                        .map(|(from, to)| (from.as_str(), to.as_str())),
+                );
                 Ok::<_, EngineError>(RestoreOutcome::Batch(res))
             } else if let Some(ref snap_id) = params.snapshot_id {
                 let detail = guard.restore_snapshot(&snap_id.0, &actor_owned)?;
@@ -2201,11 +2219,16 @@ impl KnowledgeBaseManager {
                         self.suppress_write_sha(&kb_id, &rel_path, &sha);
                     }
                     paths.push(rel_path.clone());
+                    let previous_rel_path = res
+                        .reversed_moves
+                        .iter()
+                        .find(|(_, to)| to == &rel_path)
+                        .map(|(from, _)| from.clone());
                     self.emit_event(HostEvent::KbNoteChanged {
                         kb_id: kb_id.clone(),
                         note_key,
                         rel_path,
-                        previous_rel_path: None,
+                        previous_rel_path,
                         revision,
                         kind: KbNoteChangeKind::Restored,
                         actor: actor.to_owned(),
@@ -2960,12 +2983,15 @@ impl KnowledgeBaseManager {
         params: KbBookmarksListParams,
     ) -> Result<KbBookmarksListResult, KbManagerError> {
         let (_, managed) = self.resolve_managed(&params.kb_id).await?;
-        let data_dir = managed.data_dir.clone();
-        let items = tokio::task::spawn_blocking(move || load_bookmarks(&data_dir))
-            .await
-            .map_err(|err| {
-                KbManagerError::Internal(format!("bookmarks load join error: {err}"))
-            })??;
+        let items = tokio::task::spawn_blocking(move || {
+            let guard = managed
+                .engine
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            load_bookmarks(guard.data_dir())
+        })
+        .await
+        .map_err(|err| KbManagerError::Internal(format!("bookmarks load join error: {err}")))??;
         Ok(KbBookmarksListResult {
             kb_id: params.kb_id,
             items,
@@ -2977,13 +3003,16 @@ impl KnowledgeBaseManager {
         params: KbBookmarksSetParams,
     ) -> Result<KbBookmarksSetResult, KbManagerError> {
         let (_, managed) = self.resolve_managed(&params.kb_id).await?;
-        let data_dir = managed.data_dir.clone();
         let incoming = params.items;
-        let saved = tokio::task::spawn_blocking(move || save_bookmarks(&data_dir, &incoming))
-            .await
-            .map_err(|err| {
-                KbManagerError::Internal(format!("bookmarks save join error: {err}"))
-            })??;
+        let saved = tokio::task::spawn_blocking(move || {
+            let guard = managed
+                .engine
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            save_bookmarks(guard.data_dir(), &incoming)
+        })
+        .await
+        .map_err(|err| KbManagerError::Internal(format!("bookmarks save join error: {err}")))??;
         Ok(KbBookmarksSetResult {
             kb_id: params.kb_id,
             items: saved,
@@ -3333,7 +3362,7 @@ impl KnowledgeBaseManager {
             let mut guard = engine_arc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            execute_batch_ops_on_engine(
+            let result = execute_batch_ops_on_engine(
                 &kb_id_owned,
                 &mut guard,
                 &batch_group_id,
@@ -3341,7 +3370,14 @@ impl KnowledgeBaseManager {
                 &excluded_indices,
                 &actor_owned,
                 retention_days,
-            )
+            )?;
+            sync_moved_bookmarks(
+                &guard,
+                result.side_effects.note_events.iter().filter_map(|event| {
+                    Some((event.previous_rel_path.as_deref()?, event.rel_path.as_str()))
+                }),
+            );
+            Ok::<_, KbManagerError>(result)
         })
         .await
         .map_err(|err| KbManagerError::Internal(format!("KB execute_batch join error: {err}")))??;

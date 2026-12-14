@@ -4611,7 +4611,15 @@ impl DesktopState {
                 if self.kb.active_kb_id.as_ref() == Some(kb_id) {
                     self.kb_refresh_kb_contents(kb_id);
                 }
-                // Hot-reload any clean open tab whose revision is behind the incoming change!
+                // Both a rename and a history rollback can change the note path.
+                if let Some(previous) = previous_rel_path {
+                    for (host, id, path, title) in &mut self.kb.quick_switcher.recent {
+                        if host == host_id && id == kb_id && path == previous {
+                            path.clone_from(rel_path);
+                            *title = filename_stem_from_rel_path(rel_path);
+                        }
+                    }
+                }
                 let mut need_hot_reload = false;
                 for tb in &mut self.kb.tabs {
                     let matches_tab = tb.kb_id == *kb_id
@@ -4627,7 +4635,9 @@ impl DesktopState {
                         tb.save_error = Some("该笔记已在外部被删除或移入回收站".into());
                         continue;
                     }
-                    if *revision > tb.revision {
+                    let moved = previous_rel_path.as_ref() == Some(&tb.rel_path)
+                        && tb.rel_path != *rel_path;
+                    if *revision > tb.revision || moved {
                         if !tb.dirty && tb.save_in_flight_seq.is_none() {
                             tb.rel_path = rel_path.clone();
                             need_hot_reload = true;

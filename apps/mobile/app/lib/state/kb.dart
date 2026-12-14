@@ -1326,6 +1326,7 @@ final class KbNotifier extends Notifier<KbState> {
   int _boundSessionId = 0;
   int _attachGeneration = 0;
   int _searchGeneration = 0;
+  int _bookmarksGeneration = 0;
   KbId? _subscribedKbId;
   bool _disposed = false;
   Future<void>? _flushingDrafts;
@@ -1574,6 +1575,7 @@ final class KbNotifier extends Notifier<KbState> {
     _ownedRpcWrapper = null;
     _activeClient = null;
     ++_searchGeneration;
+    ++_bookmarksGeneration;
     _flushingDrafts = null;
     _inFlightOwnWrites.clear();
     _lastOwnWrittenRevision.clear();
@@ -1631,6 +1633,7 @@ final class KbNotifier extends Notifier<KbState> {
       if (state.activeKbId != nextActive) clearSearch();
       state = state.copyWith(
         kbs: List<KbSummary>.unmodifiable(sanitized),
+        bookmarks: state.activeKbId == nextActive ? null : const [],
         activeKbId: nextActive,
         clearActiveKbId: nextActive == null,
         isLoadingKbs: false,
@@ -1665,6 +1668,7 @@ final class KbNotifier extends Notifier<KbState> {
     if (!_disposed) {
       if (state.activeKbId != kbId) clearSearch();
       state = state.copyWith(
+        bookmarks: state.activeKbId == kbId ? null : const [],
         activeKbId: kbId,
         isLoadingTree: true,
         clearErrorMessage: true,
@@ -2968,68 +2972,65 @@ final class KbNotifier extends Notifier<KbState> {
           updateLinks: updateLinks,
         ),
       );
+      if (_disposed || !identical(client, _activeClient)) return res;
       await offlineCache.removeCachedNote(kbId, fromRelPath);
       await offlineCache.cacheNote(kbId, res.note);
+      if (_disposed || !identical(client, _activeClient)) return res;
 
-      if (!_disposed) {
-        final latestTab = state.findTab(kbId, fromRelPath);
-        if (latestTab != null) {
-          final oldKey = latestTab.key;
-          final hadPendingAutosave =
-              _autosaveTimers.remove(oldKey)?.isActive ?? false;
-          final renamedTab = latestTab.copyWith(
-            relPath: res.note.summary.relPath,
-            note: res.note,
-            workingRawContent: latestTab.isDirty
-                ? latestTab.workingRawContent
-                : res.note.rawContent,
-            editorReloadVersion: latestTab.isDirty
-                ? latestTab.editorReloadVersion
-                : latestTab.editorReloadVersion + 1,
-          );
-          if (renamedTab.key != oldKey) {
-            _autosaveTimers.remove(renamedTab.key)?.cancel();
-            _lastOwnWrittenRevision.remove(oldKey);
-            _inFlightOwnWrites.remove(oldKey);
-          }
-          // Overwrite (not max) so a recreated/renamed note at a lower revision
-          // than a previously deleted note with the same path stays accurate.
-          _lastOwnWrittenRevision[renamedTab.key] = res.note.summary.revision;
-          // Deduplicate any stale/zombie tab already carrying `renamedTab.key`
-          // so `openTabs` never holds duplicate keys with conflicting revisions.
-          final nextTabs = <KbOpenTab>[
-            for (final t in state.openTabs)
-              if (t.key == oldKey)
-                renamedTab
-              else if (t.key != renamedTab.key)
-                t,
-          ];
-          state = state.copyWith(
-            openTabs: List<KbOpenTab>.unmodifiable(nextTabs),
-            activeTabKey: state.activeTabKey == oldKey
-                ? renamedTab.key
-                : state.activeTabKey,
-          );
-          if (latestTab.isDirty || hadPendingAutosave) {
-            _scheduleAutosave(renamedTab.key);
-          }
+      final latestTab = state.findTab(kbId, fromRelPath);
+      if (latestTab != null) {
+        final oldKey = latestTab.key;
+        final pendingAutosave = _autosaveTimers.remove(oldKey);
+        final hadPendingAutosave = pendingAutosave?.isActive ?? false;
+        pendingAutosave?.cancel();
+        final renamedTab = latestTab.copyWith(
+          relPath: res.note.summary.relPath,
+          note: res.note,
+          workingRawContent: latestTab.isDirty
+              ? latestTab.workingRawContent
+              : res.note.rawContent,
+          editorReloadVersion: latestTab.isDirty
+              ? latestTab.editorReloadVersion
+              : latestTab.editorReloadVersion + 1,
+        );
+        if (renamedTab.key != oldKey) {
+          _autosaveTimers.remove(renamedTab.key)?.cancel();
+          _lastOwnWrittenRevision.remove(oldKey);
+          _inFlightOwnWrites.remove(oldKey);
+        }
+        // Overwrite (not max) so a recreated/renamed note at a lower revision
+        // than a previously deleted note with the same path stays accurate.
+        _lastOwnWrittenRevision[renamedTab.key] = res.note.summary.revision;
+        // Deduplicate any stale/zombie tab already carrying `renamedTab.key`
+        // so `openTabs` never holds duplicate keys with conflicting revisions.
+        final nextTabs = <KbOpenTab>[
+          for (final t in state.openTabs)
+            if (t.key == oldKey) renamedTab else if (t.key != renamedTab.key) t,
+        ];
+        state = state.copyWith(
+          openTabs: List<KbOpenTab>.unmodifiable(nextTabs),
+          activeTabKey: state.activeTabKey == oldKey
+              ? renamedTab.key
+              : state.activeTabKey,
+        );
+        if (latestTab.isDirty || hadPendingAutosave) {
+          _scheduleAutosave(renamedTab.key);
         }
       }
 
-      if (!_disposed) {
-        final backlinkMsg = res.updatedBacklinks > 0
-            ? '，已自动更新 ${res.updatedBacklinks} 处双链引用'
-            : '';
-        state = state.copyWith(
-          statusMessage: '已重命名为 ${res.note.summary.relPath}$backlinkMsg',
-        );
-      }
-      await refreshTree(kbId: kbId);
-      if (state.activeTab != null) {
+      final backlinkMsg = res.updatedBacklinks > 0
+          ? '，已自动更新 ${res.updatedBacklinks} 处双链引用'
+          : '';
+      state = state.copyWith(
+        statusMessage: '已重命名为 ${res.note.summary.relPath}$backlinkMsg',
+      );
+      await Future.wait([refreshTree(kbId: kbId), loadBookmarks(kbId: kbId)]);
+      if (!_disposed && state.activeTab != null) {
         unawaited(loadInspectorForActiveTab());
       }
       return res;
     } catch (err) {
+      if (_disposed || !identical(client, _activeClient)) return null;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(errorMessage: describeError(err));
@@ -3327,11 +3328,15 @@ final class KbNotifier extends Notifier<KbState> {
     if (targetKbId == null || client == null) {
       return;
     }
+    if (state.activeKbId != targetKbId) return;
+    final generation = ++_bookmarksGeneration;
     try {
       final res = await client.listBookmarks(
         KbBookmarksListParams(kbId: targetKbId),
       );
-      if (!_disposed && state.activeKbId == targetKbId) {
+      if (!_disposed &&
+          generation == _bookmarksGeneration &&
+          state.activeKbId == targetKbId) {
         state = state.copyWith(
           bookmarks: List<KbBookmarkItem>.unmodifiable(res.items),
         );
@@ -3356,7 +3361,10 @@ final class KbNotifier extends Notifier<KbState> {
       final res = await client.setBookmarks(
         KbBookmarksSetParams(kbId: kbId, items: nextItems),
       );
-      if (!_disposed && state.activeKbId == kbId) {
+      if (!_disposed &&
+          identical(client, _activeClient) &&
+          state.activeKbId == kbId) {
+        ++_bookmarksGeneration;
         state = state.copyWith(
           bookmarks: List<KbBookmarkItem>.unmodifiable(res.items),
           statusMessage: exists ? '已取消书签' : '已加入书签',
@@ -4430,7 +4438,11 @@ final class KbNotifier extends Notifier<KbState> {
   }
 
   Future<void> _handleNoteChanged(KbNoteChangedParams params) async {
+    final client = _activeClient;
+    final previousPath = params.previousRelPath;
+    final moved = previousPath != null && previousPath != params.relPath;
     if (state.activeKbId == params.kbId) {
+      if (moved) unawaited(loadBookmarks(kbId: params.kbId));
       unawaited(refreshTree(kbId: params.kbId));
       unawaited(_refreshTagsBestEffort(params.kbId));
     }
@@ -4468,21 +4480,14 @@ final class KbNotifier extends Notifier<KbState> {
       return;
     }
 
-    KbOpenTab? matched;
-    if (params.kind == KbNoteChangeKind.renamed &&
-        params.previousRelPath != null) {
-      matched = state.findTab(params.kbId, params.previousRelPath!);
+    // A rollback can move a path-based note back without raising its revision.
+    final movedTab = moved ? state.findTab(params.kbId, previousPath) : null;
+    if (moved && movedTab?.isDirty != true) {
+      await offlineCache.removeCachedNote(params.kbId, previousPath);
+      if (_disposed || !identical(client, _activeClient)) return;
     }
-    matched ??= state.findTab(params.kbId, params.relPath);
+    final matched = movedTab ?? state.findTab(params.kbId, params.relPath);
     if (matched == null) {
-      return;
-    }
-
-    final isAlreadyAtRenamedPath =
-        params.kind == KbNoteChangeKind.renamed &&
-        matched.relPath == params.relPath;
-    if (params.revision <= matched.baseRevision &&
-        (params.kind != KbNoteChangeKind.renamed || isAlreadyAtRenamedPath)) {
       return;
     }
 
@@ -4490,7 +4495,8 @@ final class KbNotifier extends Notifier<KbState> {
     // saves / renames / offline draft flushes so a stale "remote update" banner
     // never flashes immediately after our own write succeeds.
     final lastOwnRev = _lastOwnWrittenRevision[matched.key];
-    if (params.kind != KbNoteChangeKind.renamed || isAlreadyAtRenamedPath) {
+    if (movedTab == null) {
+      if (params.revision <= matched.baseRevision) return;
       if (lastOwnRev != null && params.revision <= lastOwnRev) {
         return;
       }
@@ -4513,7 +4519,6 @@ final class KbNotifier extends Notifier<KbState> {
     }
 
     // Clean tab -> seamless real-time hot-reload!
-    final client = _activeClient;
     if (client == null) {
       return;
     }
@@ -4521,8 +4526,9 @@ final class KbNotifier extends Notifier<KbState> {
       final read = await client.readNote(
         KbNoteReadParams(kbId: params.kbId, relPath: params.relPath),
       );
+      if (_disposed || !identical(client, _activeClient)) return;
       await offlineCache.cacheNote(params.kbId, read.note);
-      if (_disposed) {
+      if (_disposed || !identical(client, _activeClient)) {
         return;
       }
       final current = _tabByKey(matched.key);

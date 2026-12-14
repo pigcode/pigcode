@@ -457,6 +457,17 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
     );
 
     // 8. Inline Rename (`kb.note.rename`) -> backlink auto-refactor in `beta.md`!
+    rt.update(|s, _| {
+        s.kb_toggle_bookmark(kb_id.clone(), "alpha.md".into(), "Alpha".into());
+    });
+    let has_bookmark = |s: &DesktopState, path: &str| {
+        s.kb.caches
+            .get(&kb_id)
+            .is_some_and(|cache| cache.bookmarks.iter().any(|item| item.target == path))
+    };
+    assert!(poll_until(&mut rt, Duration::from_secs(10), |s| {
+        has_bookmark(s, "alpha.md")
+    }));
     let alpha_rev_pre_rename = rt.state.kb.tab_by_id(&alpha_tab_id).unwrap().revision;
     rt.update(|s, _| {
         s.kb_begin_rename(kb_id.clone(), "alpha.md".into(), Some(alpha_tab_id.clone()));
@@ -469,7 +480,8 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
         poll_until(&mut rt, Duration::from_secs(10), |s| {
             s.kb.tab_by_id(&alpha_tab_id).is_some_and(|t| {
                 t.rel_path == "adr/alpha-renamed.md" && t.revision > alpha_rev_pre_rename
-            })
+            }) && has_bookmark(s, "adr/alpha-renamed.md")
+                && !has_bookmark(s, "alpha.md")
         }),
         "inline rename must update open tab path and revision"
     );
@@ -564,6 +576,33 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
                 .any(|snap| snap.batch_group_id.is_some())
         }),
         "beta.md history timeline must expose RenameRefactor batch snapshot"
+    );
+
+    let rename_batch = rt
+        .state
+        .kb
+        .inspector
+        .history
+        .iter()
+        .find_map(|snap| snap.batch_group_id.clone())
+        .expect("rename batch");
+    rt.update(|s, _| {
+        s.kb_restore_history_snapshot(kb_id.clone(), None, Some(rename_batch));
+    });
+    assert!(
+        poll_until(&mut rt, Duration::from_secs(10), |s| {
+            has_bookmark(s, "alpha.md")
+                && !has_bookmark(s, "adr/alpha-renamed.md")
+                && s.kb
+                    .tab_by_id(&alpha_tab_id)
+                    .is_some_and(|t| t.rel_path == "alpha.md")
+                && s.kb
+                    .quick_switcher
+                    .recent
+                    .iter()
+                    .any(|(_, id, path, _)| id == &kb_id && path == "alpha.md")
+        }),
+        "rollback must restore the bookmark, open tab and recent entry"
     );
 
     // 10. Soft-delete to Trash (`kb.note.delete`), Trash list & Restore (`kb.note.restore`)!

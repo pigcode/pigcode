@@ -913,6 +913,18 @@ tags:
         note.title = newStem.split('/').last;
         note.revision += 1;
         kbNotes![p.toRelPath] = note;
+        bookmarksByKb[p.kbId] = [
+          for (final item in bookmarksByKb[p.kbId] ?? const <KbBookmarkItem>[])
+            if (item.kind == 'note' && item.target == p.fromRelPath)
+              KbBookmarkItem(
+                kind: item.kind,
+                target: p.toRelPath,
+                title: item.title,
+                group: item.group,
+              )
+            else
+              item,
+        ];
         var updatedBacklinks = 0;
         final affected = <String>[];
         if (p.updateLinks ?? true) {

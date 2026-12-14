@@ -727,6 +727,10 @@ fn rename_auto_refactor_collision_disambiguation_and_atomic_batch_rollback() {
     let ref_before_full = ref_note.content.clone();
     let target_before_full = target.content.clone();
 
+    let before = engine
+        .set_bookmarks(&["adr/old-name.md".into(), "notes/design.md".into()])
+        .unwrap();
+
     // Rename `adr/old-name.md` -> `adr/design.md` (COLLIDES with `notes/design.md`!)
     let rename = engine
         .rename_note("adr/old-name.md", "adr/design.md", None, "user_desktop")
@@ -760,11 +764,16 @@ fn rename_auto_refactor_collision_disambiguation_and_atomic_batch_rollback() {
     assert_eq!(engine.backlinks("adr/design.md").unwrap().len(), 5); // 4 body links + 1 relation
     assert_eq!(engine.backlinks("notes/design.md").unwrap().len(), 1);
 
+    assert_eq!(
+        engine.list_bookmarks().unwrap(),
+        ["adr/design.md", "notes/design.md"]
+    );
     // Atomic batch rollback restores EVERYTHING back to pre-rename byte-exact state!
     let rb = engine
         .rollback_batch(&rename.batch_group_id, "user_desktop")
         .unwrap();
     assert!(rb.removed_paths.contains(&"adr/design.md".to_string()));
+    assert_eq!(engine.list_bookmarks().unwrap(), before);
     assert!(!kb_dir.path().join("adr/design.md").exists());
     assert_eq!(
         fs::read_to_string(kb_dir.path().join("adr/old-name.md")).unwrap(),

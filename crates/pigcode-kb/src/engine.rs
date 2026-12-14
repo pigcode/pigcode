@@ -134,6 +134,9 @@ pub struct BatchRollbackResult {
     pub batch_group_id: String,
     pub restored_paths: Vec<String>,
     pub removed_paths: Vec<String>,
+    /// Moves applied by the rollback, in order (pre-rollback path, restored path).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reversed_moves: Vec<(String, String)>,
 }
 
 /// High-level facade operating on a single Knowledge Base (`kb_root` + isolated `data_dir`).
@@ -913,6 +916,7 @@ impl KbEngine {
 
         let mut restored_paths = Vec::new();
         let mut removed_paths = Vec::new();
+        let mut reversed_moves = Vec::new();
 
         // First collect any moved paths that need removal before writing restored files back.
         let mut payloads = Vec::with_capacity(snaps.len());
@@ -949,6 +953,7 @@ impl KbEngine {
                     fs::remove_file(&new_abs)?;
                 }
                 self.index.remove_note_by_path(&new_rel)?;
+                reversed_moves.push((new_rel.clone(), old_rel));
                 removed_paths.push(new_rel);
             }
         }
@@ -962,6 +967,7 @@ impl KbEngine {
                     fs::remove_file(&cur_abs)?;
                 }
                 self.index.remove_note_by_path(cur_rel)?;
+                reversed_moves.push((cur_rel.clone(), snap.rel_path.clone()));
                 removed_paths.push(cur_rel.clone());
             }
         }
@@ -980,10 +986,14 @@ impl KbEngine {
         let manifest = self.manifest()?;
         self.index.reindex_all(&self.kb_root, &manifest, false)?;
 
+        for (from, to) in &reversed_moves {
+            self.index.move_bookmark(from, to)?;
+        }
         Ok(BatchRollbackResult {
             batch_group_id: batch_group_id.to_string(),
             restored_paths,
             removed_paths,
+            reversed_moves,
         })
     }
 

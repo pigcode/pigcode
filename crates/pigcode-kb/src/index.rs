@@ -803,6 +803,15 @@ impl KbIndex {
         Ok(out)
     }
 
+    pub(crate) fn move_bookmark(&mut self, from: &str, to: &str) -> Result<(), EngineError> {
+        let mut items = self.list_bookmarks()?;
+        if let Some(item) = items.iter_mut().find(|path| *path == from) {
+            to.clone_into(item);
+            self.set_bookmarks(&items)?;
+        }
+        Ok(())
+    }
+
     pub fn set_bookmarks(&mut self, rel_paths: &[String]) -> Result<Vec<String>, EngineError> {
         let now = Utc::now().to_rfc3339();
         let tx = self.conn.unchecked_transaction()?;
