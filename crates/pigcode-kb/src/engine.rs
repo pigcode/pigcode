@@ -559,7 +559,24 @@ impl KbEngine {
             req.content
         };
 
-        atomic_write_text(&abs, &final_content)?;
+        // A conflict copy can carry the original id in the raw Markdown, in
+        // its property patch, or both. Give it its own identity before indexing.
+        let (frontmatter, separator, body) = YamlFrontmatter::split_markdown(&final_content);
+        let final_content = if let Some(mut fm) = frontmatter
+            && let Some(id) = fm.id()
+            && (id.starts_with("path:") || self.index.get_note_summary_by_key(id)?.is_some())
+        {
+            fm.set("id", Value::String(new_note_id()));
+            YamlFrontmatter::compose_markdown(Some(&fm), &separator, body)
+        } else {
+            final_content
+        };
+        atomic_write_checked(&abs, final_content.as_bytes(), || {
+            if abs.try_exists()? {
+                return Err(EngineError::AlreadyExists(rel_path.clone()));
+            }
+            Ok(())
+        })?;
         self.index
             .reindex_single_file(&self.kb_root, &rel_path, Some(1))?;
         self.read_note(&rel_path)

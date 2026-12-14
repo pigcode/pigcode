@@ -1733,3 +1733,94 @@ fn external_edit_before_watcher_rejects_stale_update_and_delete() {
         assert!(engine.list_trash().unwrap().is_empty());
     }
 }
+
+#[test]
+fn copying_a_structured_note_keeps_original_and_copy_independently_searchable() {
+    let root = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let mut engine = KbEngine::init_new(
+        root.path(),
+        data.path(),
+        &KbManifest::default_with_name("副本", ""),
+    )
+    .unwrap();
+    let original = engine
+        .create_note(CreateNoteRequest {
+            rel_path: "计划.md".into(),
+            content: "版本记录".into(),
+            properties: Some(json_map(json!({"status":"active"}))),
+            ..Default::default()
+        })
+        .unwrap();
+    let copy = engine
+        .create_note(CreateNoteRequest {
+            rel_path: "计划 (冲突).md".into(),
+            content: original.content.clone(),
+            properties: original.frontmatter.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(copy.note_id.is_some());
+    assert_ne!(original.note_id, copy.note_id);
+    assert_eq!(
+        engine.read_note(&original.note_key).unwrap().rel_path,
+        "计划.md"
+    );
+    assert_eq!(copy.frontmatter.unwrap()["status"], "active");
+
+    // An external file copy must be discoverable too. Index with a path key,
+    // without rewriting the user's YAML or evicting the original.
+    fs::write(root.path().join("外部副本.md"), &original.content).unwrap();
+    engine.reindex_all(true).unwrap();
+    let from_disk = engine.read_note("外部副本.md").unwrap();
+    assert_eq!(from_disk.content, original.content);
+    assert_ne!(from_disk.note_key, original.note_key);
+    assert_eq!(
+        engine.read_note(&original.note_key).unwrap().rel_path,
+        "计划.md"
+    );
+    let hits = engine
+        .search(&SearchQuery {
+            text: "版本记录".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(hits.len(), 3);
+}
+
+#[test]
+fn rebuilding_the_index_does_not_create_new_revisions_for_unchanged_files() {
+    let root = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let mut engine = KbEngine::init_new(
+        root.path(),
+        data.path(),
+        &KbManifest::default_with_name("重建", ""),
+    )
+    .unwrap();
+    let note = engine
+        .create_note(CreateNoteRequest {
+            rel_path: "笔记.md".into(),
+            content: "正文".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    engine.reindex_all(true).unwrap();
+    assert_eq!(engine.read_note("笔记.md").unwrap().revision, note.revision);
+    assert!(matches!(
+        engine.update_note_if_match(
+            UpdateNoteRequest {
+                rel_path: note.rel_path.clone(),
+                base_revision: Some(note.revision),
+                body: Some("覆盖".into()),
+                ..Default::default()
+            },
+            Some("different")
+        ),
+        Err(EngineError::Conflict(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(root.path().join("笔记.md")).unwrap(),
+        note.content
+    );
+}

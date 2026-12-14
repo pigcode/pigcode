@@ -377,7 +377,8 @@ impl KbIndex {
             }
 
             let prev = existing_notes.get(rel_path);
-            let next_rev = prev.map_or(1, |p| p.revision + 1);
+            // Rebuilding derived indexes must not invalidate an open editor.
+            let next_rev = prev.map_or(1, |p| p.revision + i64::from(p.content_sha256 != sha));
             upsert_single_note_in_tx(
                 &tx,
                 rel_path,
@@ -1262,7 +1263,22 @@ fn upsert_single_note_in_tx(
     let (fm_opt, _sep, body) = YamlFrontmatter::split_markdown(raw);
     let body_byte_offset = raw.len() - body.len();
 
-    let note_id = fm_opt.as_ref().and_then(|f| f.id().map(str::to_string));
+    // External copies can legitimately contain the same YAML id. Never
+    // delete a different file's index row. The copy keeps a path-based key
+    // without any edits to the user's Markdown.
+    let note_id = match fm_opt.as_ref().and_then(YamlFrontmatter::id) {
+        Some(id)
+            if !id.starts_with("path:")
+                && !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM notes WHERE note_key = ?1 AND rel_path <> ?2)",
+                    params![id, rel_path],
+                    |row| row.get::<_, bool>(0),
+                )? =>
+        {
+            Some(id.to_owned())
+        }
+        _ => None,
+    };
     let note_key = note_id
         .clone()
         .unwrap_or_else(|| format!("path:{rel_path}"));
