@@ -9,13 +9,11 @@
 
 use pigcode_kb::ViewMode;
 use pigcode_protocol::kb::KbPropertyDiagnostic;
-use rune::{
-    Color, El, Family, Key, TextStyle, Tx, col, edit_access, el, hairline, icon, row, text,
-    text_input,
-};
+use rune::{Color, El, Key, Tx, col, edit_access, el, hairline, icon, row, text, text_input};
 use rune_kit::{Placement, popover, scrim};
 use serde_json::Value;
 
+use super::chrome::{BAR_HEIGHT, toolbar_button};
 use crate::kb_poc::style::KbTheme;
 use crate::state::DesktopState;
 use crate::ui::icons;
@@ -79,13 +77,16 @@ fn build_editor_pane(
             KbTabKind::GlobalGraph => {
                 build_global_graph_center_view(state, pane_idx, tab, t, layer)
             }
-            KbTabKind::DataView { .. } => build_data_view_center(state, pane_idx, tab, t, layer),
+            KbTabKind::DataView { .. } => {
+                build_data_view_center(state, pane_idx, pane_width, tab, t, layer)
+            }
             KbTabKind::Note => {
                 let conflict_banner = tab
                     .conflict
                     .as_ref()
                     .map(|c| build_conflict_resolution_banner(&tab.id, c, t));
-                let prop_bar = build_frontmatter_property_bar(state, pane_idx, tab, t, layer);
+                let prop_bar =
+                    build_frontmatter_property_bar(state, pane_idx, pane_width, tab, t, layer);
                 let inline_title =
                     build_inline_title_header(pane_idx, tab, kb_t, t, prop_bar.is_some());
                 let mut doc_header = col().key(format!("kb-doc-header-p{pane_idx}")).w_full();
@@ -173,7 +174,7 @@ fn build_editor_pane(
 }
 
 // ============================================================================
-// Borderless 34px Obsidian Top Strip (1-Tab Breadcrumb / Borderless Multi-Tabs + 4 Icons)
+// Pane toolbar
 // ============================================================================
 
 fn build_pane_tab_bar(
@@ -183,226 +184,8 @@ fn build_pane_tab_bar(
     layer: &mut Vec<El>,
     pane_width: f32,
 ) -> El {
-    let cursor = t.interactive_cursor();
-    let pane = &state.kb.panes[pane_idx];
-    let is_focused_pane = state.kb.active_pane == pane_idx;
     let active_tab = state.kb.pane_active_tab(pane_idx);
-    let ty_strip = TextStyle::new(12.5, 420.0).family(Family::Sans).lh(18.0);
-
-    let mut tabs_row = row()
-        .key(format!("kb-tab-strip-{pane_idx}"))
-        .role("tablist")
-        .label(format!("分屏 {} 笔记路径与标签栏", pane_idx + 1))
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .h_full()
-        .center_y();
-    if pane.tab_ids.len() > 1 {
-        tabs_row = tabs_row.scroll_x();
-    }
-
-    if pane.tab_ids.len() == 1 {
-        // Single tab open: Obsidian-style flush muted breadcrumb (ZERO grey pill box!).
-        if let Some(tid) = pane.tab_ids.first()
-            && let Some(tab) = state.kb.tab_by_id(tid)
-        {
-            let is_cross_kb = state.kb.active_kb_id.as_ref() != Some(&tab.kb_id);
-            let cross_kb_name = if is_cross_kb {
-                state.kb.kb_by_id(&tab.kb_id).map(|k| k.name.clone())
-            } else {
-                None
-            };
-            let status_dot = tab_status_dot(tab, t);
-            let stem = match tab.kind {
-                KbTabKind::Note => filename_stem_from_rel_path(&tab.rel_path),
-                KbTabKind::GlobalGraph | KbTabKind::DataView { .. } => tab.title.clone(),
-            };
-            let folder_part = if tab.kind == KbTabKind::Note {
-                tab.rel_path
-                    .rsplit_once('/')
-                    .map(|(dir, _)| dir.replace('/', " / "))
-                    .filter(|d| !d.is_empty())
-            } else {
-                None
-            };
-
-            let tid_sel = tid.clone();
-            let mut crumb = row()
-                .key(format!("kb-crumb-p{pane_idx}-{tid}"))
-                .role("tab")
-                .checked(true)
-                .help(tab.rel_path.clone())
-                .label(format!("当前笔记 {stem}"))
-                .cursor(cursor)
-                .h_full()
-                .px(4.0)
-                .gap(5.0)
-                .center_y()
-                .shrink()
-                .min_w(0.0)
-                .on_press(move |s: &mut DesktopState| {
-                    s.kb.pane_more_menu_open = None;
-                    s.kb_select_tab(pane_idx, &tid_sel);
-                });
-
-            if let Some(kb_name) = cross_kb_name {
-                crumb = crumb
-                    .child(
-                        text(kb_name)
-                            .font(ty_strip)
-                            .color(t.text_muted)
-                            .max_w(110.0)
-                            .truncate(),
-                    )
-                    .child(text("/").font(ty_strip).color(t.text_muted.alpha(0.55)));
-            }
-            if let Some(folder) = folder_part {
-                crumb = crumb
-                    .child(
-                        text(folder)
-                            .font(ty_strip)
-                            .color(t.text_muted)
-                            .max_w(160.0)
-                            .truncate(),
-                    )
-                    .child(text("/").font(ty_strip).color(t.text_muted.alpha(0.55)));
-            }
-            crumb = crumb
-                .child(
-                    text(stem)
-                        .font(ty_strip)
-                        .color(t.text_secondary)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
-                )
-                .children(
-                    status_dot
-                        .map(|col_dot| el().size(5.0, 5.0).radius(2.5).fill(col_dot).a11y_hidden()),
-                );
-            tabs_row = tabs_row.child(crumb);
-        }
-    } else {
-        // 2+ tabs open: clean borderless text tabs separated by thin 0.5px hairlines (ZERO grey pills!).
-        for (idx, tid) in pane.tab_ids.iter().enumerate() {
-            let Some(tab) = state.kb.tab_by_id(tid) else {
-                continue;
-            };
-            if idx > 0 {
-                tabs_row = tabs_row.child(el().h(14.0).w(0.5).fill(t.hairline).a11y_hidden());
-            }
-            let active = pane.active_tab_id.as_deref() == Some(tid.as_str());
-            let is_cross_kb = state.kb.active_kb_id.as_ref() != Some(&tab.kb_id);
-            let cross_kb_name = if is_cross_kb {
-                state.kb.kb_by_id(&tab.kb_id).map(|k| k.name.clone())
-            } else {
-                None
-            };
-            let stem = match tab.kind {
-                KbTabKind::Note => filename_stem_from_rel_path(&tab.rel_path),
-                KbTabKind::GlobalGraph | KbTabKind::DataView { .. } => tab.title.clone(),
-            };
-            let status_dot = tab_status_dot(tab, t);
-
-            let tid_sel = tid.clone();
-            let tid_pin = tid.clone();
-            let tid_close = tid.clone();
-
-            let label_row = row()
-                .grow(1.0)
-                .px(10.0)
-                .gap(5.0)
-                .center_y()
-                .min_w(0.0)
-                .children(tab.pinned.then(|| {
-                    instant_interactive(
-                        el().key(format!("kb-tab-pin-p{pane_idx}-{tid}"))
-                            .role("button")
-                            .label(format!("取消钉选 {stem}"))
-                            .help("取消钉选")
-                            .cursor(cursor)
-                            .size(15.0, 15.0)
-                            .radius(4.0)
-                            .center()
-                            .hover(t.hover)
-                            .on_press(move |s: &mut DesktopState| {
-                                s.kb_toggle_pin_tab(pane_idx, &tid_pin);
-                            })
-                            .child(icon(&icons::PIN, 10.0).color(t.text_muted).a11y_hidden()),
-                    )
-                }))
-                .children(cross_kb_name.map(|kb_name| {
-                    text(format!("{kb_name} /"))
-                        .font(t.ty_small)
-                        .color(t.text_muted)
-                        .max_w(64.0)
-                        .truncate()
-                }))
-                .child(
-                    text(stem.clone())
-                        .font(ty_strip)
-                        .color(if active { t.text_primary } else { t.text_muted })
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
-                )
-                .children(
-                    status_dot
-                        .map(|col_dot| el().size(5.0, 5.0).radius(2.5).fill(col_dot).a11y_hidden()),
-                )
-                .children((!tab.pinned).then(|| {
-                    instant_interactive(
-                        el().key(format!("kb-tab-close-p{pane_idx}-{tid}"))
-                            .role("button")
-                            .label(format!("关闭标签页 {stem}"))
-                            .cursor(cursor)
-                            .size(15.0, 15.0)
-                            .radius(4.0)
-                            .center()
-                            .hover(t.hover)
-                            .on_press(move |s: &mut DesktopState| {
-                                s.kb_close_tab(pane_idx, &tid_close);
-                            })
-                            .child(icon(&icons::CLOSE, 9.5).color(t.text_muted).a11y_hidden()),
-                    )
-                }));
-
-            let indicator = el()
-                .w_full()
-                .h(1.5)
-                .fill(if active {
-                    t.text_primary
-                        .alpha(if is_focused_pane { 0.85 } else { 0.35 })
-                } else {
-                    Color::TRANSPARENT
-                })
-                .a11y_hidden();
-
-            let mut tab_el = instant_interactive(
-                col()
-                    .key(format!("kb-tab-p{pane_idx}-{tid}"))
-                    .role("tab")
-                    .checked(active)
-                    .label(format!("标签页 {stem}"))
-                    .cursor(cursor)
-                    .h_full()
-                    .max_w(208.0)
-                    .on_press(move |s: &mut DesktopState| {
-                        s.kb.pane_more_menu_open = None;
-                        s.kb_select_tab(pane_idx, &tid_sel);
-                    })
-                    .child(label_row)
-                    .child(indicator),
-            );
-            if !active {
-                tab_el = tab_el.hover(t.hover.alpha(0.55));
-            }
-            tabs_row = tabs_row.child(tab_el);
-        }
-    }
-
-    // ONLY 4 whisper-quiet 22×22 muted icons on primary pane 0 (3 on secondary pane 1)
+    let tabs_row = super::tab_strip::build(state, pane_idx, pane_width, t);
     let mut actions = row().gap(2.0).center_y();
 
     // 1. Reading / Live-Preview 1-click toggle icon (only on Markdown note tabs)
@@ -431,89 +214,48 @@ fn build_pane_tab_bar(
                         .color(color)
                         .mr(7.),
                 )
-                .child(instant_interactive(
-                    el().key(format!("kb-btn-find-p{pane_idx}"))
-                        .role("button")
-                        .label("在笔记内查找")
-                        .help(if cfg!(target_os = "macos") {
-                            "在笔记内查找 (⌘F)"
-                        } else {
-                            "在笔记内查找 (Ctrl+F)"
-                        })
-                        .cursor(cursor)
-                        .size(26., 26.)
-                        .radius(6.)
-                        .center()
-                        .fill(if tab.editor.find.open {
-                            t.selected
-                        } else {
-                            Color::TRANSPARENT
-                        })
-                        .hover(if tab.editor.find.open {
-                            t.selected
-                        } else {
-                            t.hover
-                        })
-                        .on_press_tx(move |s: &mut DesktopState, tx| {
-                            s.kb_open_find(pane_idx, tx);
-                        })
-                        .child(
-                            icon(&icons::SEARCH, 14.)
-                                .color(t.text_secondary)
-                                .a11y_hidden(),
-                        ),
-                ));
-        }
-        let is_reading = tab.editor.view_mode == ViewMode::Reading;
-        let tid_mode = tab.id.clone();
-        let mode_label = if is_reading {
-            "返回实时预览编辑"
-        } else {
-            "切换阅读模式"
-        };
-        let mut mode_btn = instant_interactive(
-            el().key(format!("kb-btn-mode-toggle-p{pane_idx}"))
-                .role("button")
-                .label(mode_label)
-                .help(mode_label)
-                .cursor(cursor)
-                .size(26.0, 26.0)
-                .radius(5.0)
-                .center()
-                .fill(if is_reading {
-                    t.selected
-                } else {
-                    Color::TRANSPARENT
-                })
-                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
-                    let next = if is_reading {
-                        ViewMode::LivePreview
-                    } else {
-                        ViewMode::Reading
-                    };
-                    s.kb_editor_set_view_mode(pane_idx, &tid_mode, next, tx);
-                })
                 .child(
-                    icon(
-                        if is_reading {
-                            &icons::PENCIL
-                        } else {
-                            &icons::EYE
-                        },
-                        13.0,
+                    toolbar_button(
+                        format!("kb-btn-find-p{pane_idx}"),
+                        "在笔记内查找",
+                        &icons::SEARCH,
+                        tab.editor.find.open,
+                        t,
                     )
-                    .color(if is_reading {
-                        t.text_primary
+                    .help(if cfg!(target_os = "macos") {
+                        "在笔记内查找 (⌘F)"
                     } else {
-                        t.text_muted
+                        "在笔记内查找 (Ctrl+F)"
                     })
-                    .a11y_hidden(),
-                ),
-        );
-        if !is_reading {
-            mode_btn = mode_btn.hover(t.hover).press(t.selected);
+                    .on_press_tx(move |s: &mut DesktopState, tx| {
+                        s.kb_open_find(pane_idx, tx);
+                    }),
+                );
         }
-        actions = actions.child(mode_btn);
+        let reading = tab.editor.view_mode == ViewMode::Reading;
+        let tid = tab.id.clone();
+        let (label, glyph) = if reading {
+            ("返回实时预览编辑", &icons::PENCIL)
+        } else {
+            ("切换阅读模式", &icons::EYE)
+        };
+        actions = actions.child(
+            toolbar_button(
+                format!("kb-btn-mode-toggle-p{pane_idx}"),
+                label,
+                glyph,
+                reading,
+                t,
+            )
+            .on_press_tx(move |s: &mut DesktopState, tx| {
+                let mode = if reading {
+                    ViewMode::LivePreview
+                } else {
+                    ViewMode::Reading
+                };
+                s.kb_editor_set_view_mode(pane_idx, &tid, mode, tx);
+            }),
+        );
     }
 
     // 2. Split pane toggle & 3. Right inspector toggle (on primary pane 0)
@@ -562,65 +304,48 @@ fn build_pane_tab_bar(
             ));
     }
 
-    // 4. Quiet `⋯` More menu popover (Add Property, Source mode, Bookmark, Pin, Rename, History, Quick Switch, Save, Trash)
     let more_open = state.kb.pane_more_menu_open == Some(pane_idx);
+    let confirming = active_tab
+        .and_then(|tab| tab.data_view.as_ref())
+        .is_some_and(|dv| dv.confirming_deletion);
     let more_trigger_key = format!("kb-btn-more-p{pane_idx}");
-    let mut more_btn = instant_interactive(
-        el().key(more_trigger_key.clone())
-            .role("button")
-            .label("更多笔记操作")
-            .help("添加属性、源码模式、书签、重命名、版本历史与更多")
-            .cursor(cursor)
-            .size(26.0, 26.0)
-            .radius(5.0)
-            .center()
-            .fill(if more_open {
-                t.selected
-            } else {
-                Color::TRANSPARENT
-            })
-            .on_press(move |s: &mut DesktopState| {
-                s.kb.kb_switcher_open = false;
-                s.kb.left_more_menu_open = false;
-                s.kb.tree_context_menu = None;
-                s.kb.pane_more_menu_open = if s.kb.pane_more_menu_open == Some(pane_idx) {
-                    None
-                } else {
-                    Some(pane_idx)
-                };
-            })
-            .child(
-                icon(&ICON_MORE_HORIZONTAL, 13.5)
-                    .color(if more_open {
-                        t.text_primary
-                    } else {
-                        t.text_muted
-                    })
-                    .a11y_hidden(),
-            ),
+    let more_label = match active_tab.map(|tab| &tab.kind) {
+        Some(KbTabKind::Note) => "更多笔记操作",
+        Some(KbTabKind::DataView { .. }) => "更多视图操作",
+        Some(KbTabKind::GlobalGraph) => "更多图谱操作",
+        None => "更多分屏操作",
+    };
+    actions = actions.child(
+        toolbar_button(
+            more_trigger_key.clone(),
+            more_label,
+            &ICON_MORE_HORIZONTAL,
+            more_open || confirming,
+            t,
+        )
+        .on_press_tx(move |s: &mut DesktopState, tx| {
+            tx.instant();
+            s.kb.kb_switcher_open = false;
+            s.kb.left_more_menu_open = false;
+            s.kb.tree_context_menu = None;
+            s.kb.pane_more_menu_open = (!more_open).then_some(pane_idx);
+        }),
     );
-    if !more_open {
-        more_btn = more_btn.hover(t.hover).press(t.selected);
-    }
-    actions = actions.child(more_btn);
-
     if pane_idx == 1 {
-        actions = actions.child(instant_interactive(
-            el().key("kb-btn-close-split-pane")
-                .role("button")
-                .label("关闭分屏窗格")
-                .help("关闭分屏")
-                .cursor(cursor)
-                .size(26.0, 26.0)
-                .radius(5.0)
-                .center()
-                .hover(t.hover)
-                .on_press(|s: &mut DesktopState| {
-                    s.kb.pane_more_menu_open = None;
-                    s.kb_set_split_mode(KbSplitMode::Single);
-                })
-                .child(icon(&icons::CLOSE, 11.5).color(t.text_muted).a11y_hidden()),
-        ));
+        actions = actions.child(
+            toolbar_button(
+                "kb-btn-close-split-pane",
+                "关闭分屏窗格",
+                &icons::CLOSE,
+                false,
+                t,
+            )
+            .on_press_tx(|s: &mut DesktopState, tx| {
+                tx.instant();
+                s.kb.pane_more_menu_open = None;
+                s.kb_set_split_mode(KbSplitMode::Single);
+            }),
+        );
     }
 
     if more_open {
@@ -630,24 +355,12 @@ fn build_pane_tab_bar(
     row()
         .key(format!("kb-pane-tabbar-{pane_idx}"))
         .w_full()
-        .h(40.0)
-        .px(12.0)
-        .gap(6.0)
+        .h(BAR_HEIGHT)
+        .px(8.)
+        .gap(8.)
         .center_y()
         .child(tabs_row)
         .child(actions)
-}
-
-fn tab_status_dot(tab: &KbTabState, t: &PigcodeTheme) -> Option<Color> {
-    if tab.conflict.is_some() || (tab.save_error.is_some() && tab.dirty_since.is_none()) {
-        Some(t.danger)
-    } else if tab.save_in_flight_seq.is_some() {
-        Some(t.text_muted)
-    } else if tab.dirty {
-        Some(t.warning)
-    } else {
-        None
-    }
 }
 
 fn pane_icon_btn(
@@ -658,31 +371,11 @@ fn pane_icon_btn(
     t: &PigcodeTheme,
     on_press: fn(&mut DesktopState),
 ) -> El {
-    let mut b = instant_interactive(
-        el().key(key)
-            .role("button")
-            .label(label)
-            .help(label)
-            .cursor(t.interactive_cursor())
-            .size(26.0, 26.0)
-            .radius(5.0)
-            .center()
-            .fill(if active {
-                t.selected
-            } else {
-                Color::TRANSPARENT
-            })
-            .on_press(on_press)
-            .child(
-                icon(glyph, 13.0)
-                    .color(if active { t.text_primary } else { t.text_muted })
-                    .a11y_hidden(),
-            ),
-    );
-    if !active {
-        b = b.hover(t.hover).press(t.selected);
-    }
-    b
+    // Reflow the document once. A cross-fade overlays two sets of text.
+    toolbar_button(key, label, glyph, active, t).on_press_tx(move |s: &mut DesktopState, tx| {
+        tx.instant();
+        on_press(s);
+    })
 }
 
 fn mount_pane_more_popover(
@@ -693,296 +386,49 @@ fn mount_pane_more_popover(
     t: &PigcodeTheme,
     layer: &mut Vec<El>,
 ) {
-    let cursor = t.interactive_cursor();
+    use super::chrome::menu_item;
+    let item = |key: &str, label, glyph| {
+        menu_item(format!("kb-menu-{key}-p{pane_idx}"), label, glyph, false, t)
+    };
+    let shortcut = |mac, other| {
+        text(if cfg!(target_os = "macos") {
+            mac
+        } else {
+            other
+        })
+        .font(t.ty_small)
+        .color(t.text_muted)
+    };
+    let divider = || {
+        el().py(3.)
+            .child(hairline(t.hairline).w_full().a11y_hidden())
+    };
     let mut menu_col = col()
         .key(format!("kb-pane-more-popover-p{pane_idx}"))
-        .w(208.0)
-        .padding(6.0)
-        .gap(2.0);
-
-    if let Some(tab) = active_tab
-        && tab.kind == KbTabKind::Note
-    {
+        .role("menu")
+        .label("更多操作")
+        .w(222.)
+        .padding(6.)
+        .gap(2.);
+    let note = active_tab.filter(|tab| tab.kind == KbTabKind::Note);
+    if let Some(tab) = note {
         let is_source = tab.editor.view_mode == ViewMode::Source;
-        let is_bookmarked = state
+        let bookmarked = state
             .kb
             .caches
             .get(&tab.kb_id)
-            .is_some_and(|c| c.bookmarks.iter().any(|b| b.target == tab.rel_path));
-        let is_pinned = tab.pinned;
-
-        let tid_src = tab.id.clone();
-        let tid_pin = tab.id.clone();
-        let tid_save = tab.id.clone();
-        let tid_send = tab.id.clone();
-        let kid_bm = tab.kb_id.clone();
-        let rel_bm = tab.rel_path.clone();
-        let title_bm = tab.title.clone();
-        let tid_ren = tab.id.clone();
-        let kid_del = tab.kb_id.clone();
-        let rel_del = tab.rel_path.clone();
-
-        // Add Property (lets users add YAML properties on plain notes where the bar is 0px invisible)
-        menu_col = menu_col.child(instant_interactive(
-            row()
-                .key(format!("kb-menu-add-prop-p{pane_idx}"))
-                .role("menuitem")
-                .label("添加属性")
-                .cursor(cursor)
-                .w_full()
-                .h(30.0)
-                .px(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(6.0)
-                .hover(t.hover)
-                .press(t.selected)
-                .on_press(move |s: &mut DesktopState| {
-                    s.kb_start_add_property(pane_idx);
-                })
-                .child(
-                    icon(&icons::PLUS, 13.0)
-                        .color(t.text_secondary)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text("添加属性")
-                        .font(t.ty_caption)
-                        .color(t.text_primary)
-                        .grow(1.0),
-                ),
-        ));
-
-        // Source mode toggle
-        menu_col = menu_col.child(instant_interactive(
-            row()
-                .key(format!("kb-menu-source-p{pane_idx}"))
-                .role("menuitem")
-                .label("切换源码模式")
-                .cursor(cursor)
-                .w_full()
-                .h(30.0)
-                .px(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(6.0)
-                .hover(t.hover)
-                .press(t.selected)
-                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+            .is_some_and(|cache| cache.bookmarks.iter().any(|b| b.target == tab.rel_path));
+        let (kb, path, title) = (tab.kb_id.clone(), tab.rel_path.clone(), tab.title.clone());
+        let rename = tab.id.clone();
+        let save = tab.id.clone();
+        let source = tab.id.clone();
+        let send = tab.id.clone();
+        menu_col = menu_col
+            .child(item("rename", "重命名", &icons::PENCIL).on_press_tx(
+                move |s: &mut DesktopState, tx| {
                     s.kb.pane_more_menu_open = None;
-                    let next = if is_source {
-                        ViewMode::LivePreview
-                    } else {
-                        ViewMode::Source
-                    };
-                    s.kb_editor_set_view_mode(pane_idx, &tid_src, next, tx);
-                })
-                .child(
-                    icon(&icons::CODE, 13.0)
-                        .color(t.text_secondary)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text("源码模式")
-                        .font(t.ty_caption)
-                        .color(t.text_primary)
-                        .grow(1.0),
-                )
-                .children(is_source.then(|| {
-                    icon(&icons::CHECK, 12.0)
-                        .color(t.text_primary)
-                        .a11y_hidden()
-                })),
-        ));
-
-        // Bookmark toggle
-        menu_col = menu_col.child(instant_interactive(
-            row()
-                .key(format!("kb-menu-bookmark-p{pane_idx}"))
-                .role("menuitem")
-                .label(if is_bookmarked {
-                    "取消书签"
-                } else {
-                    "切换书签"
-                })
-                .cursor(cursor)
-                .w_full()
-                .h(30.0)
-                .px(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(6.0)
-                .hover(t.hover)
-                .press(t.selected)
-                .on_press(move |s: &mut DesktopState| {
-                    s.kb.pane_more_menu_open = None;
-                    s.kb_toggle_bookmark(kid_bm.clone(), rel_bm.clone(), title_bm.clone());
-                })
-                .child(
-                    icon(
-                        if is_bookmarked {
-                            &icons::BOOKMARK_FILLED
-                        } else {
-                            &icons::BOOKMARK
-                        },
-                        13.0,
-                    )
-                    .color(t.text_secondary)
-                    .a11y_hidden(),
-                )
-                .child(
-                    text(if is_bookmarked {
-                        "取消书签"
-                    } else {
-                        "切换书签"
-                    })
-                    .font(t.ty_caption)
-                    .color(t.text_primary)
-                    .grow(1.0),
-                ),
-        ));
-
-        // Pin / unpin tab
-        menu_col = menu_col.child(instant_interactive(
-            row()
-                .key(format!("kb-menu-pin-p{pane_idx}"))
-                .role("menuitem")
-                .label(if is_pinned {
-                    "取消钉选标签页"
-                } else {
-                    "钉选标签页"
-                })
-                .cursor(cursor)
-                .w_full()
-                .h(30.0)
-                .px(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(6.0)
-                .hover(t.hover)
-                .press(t.selected)
-                .on_press(move |s: &mut DesktopState| {
-                    s.kb.pane_more_menu_open = None;
-                    s.kb_toggle_pin_tab(pane_idx, &tid_pin);
-                })
-                .child(
-                    icon(&icons::PIN, 13.0)
-                        .color(t.text_secondary)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(if is_pinned {
-                        "取消钉选标签页"
-                    } else {
-                        "钉选标签页"
-                    })
-                    .font(t.ty_caption)
-                    .color(t.text_primary)
-                    .grow(1.0),
-                ),
-        ));
-
-        // Vertical split option
-        let is_vsplit = state.kb.split_mode == KbSplitMode::Vertical;
-        menu_col = menu_col.child(instant_interactive(
-            row()
-                .key(format!("kb-menu-vsplit-p{pane_idx}"))
-                .role("menuitem")
-                .label(if is_vsplit {
-                    "关闭上下分屏"
-                } else {
-                    "上下分屏"
-                })
-                .cursor(cursor)
-                .w_full()
-                .h(30.0)
-                .px(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(6.0)
-                .hover(t.hover)
-                .press(t.selected)
-                .on_press(move |s: &mut DesktopState| {
-                    s.kb.pane_more_menu_open = None;
-                    let next = if s.kb.split_mode == KbSplitMode::Vertical {
-                        KbSplitMode::Single
-                    } else {
-                        KbSplitMode::Vertical
-                    };
-                    s.kb_set_split_mode(next);
-                })
-                .child(
-                    icon(&ICON_SPLIT_V, 13.0)
-                        .color(t.text_secondary)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(if is_vsplit {
-                        "关闭上下分屏"
-                    } else {
-                        "上下分屏"
-                    })
-                    .font(t.ty_caption)
-                    .color(t.text_primary)
-                    .grow(1.0),
-                ),
-        ));
-
-        menu_col = menu_col.child(
-            el().py(3.0)
-                .child(hairline(t.hairline).w_full().a11y_hidden()),
-        );
-
-        // Send to Thread (Slice 6: opens Home Composer with @note:<title> chip attached)
-        menu_col = menu_col.child(instant_interactive(
-            row()
-                .key("kb-menu-send-to-thread")
-                .role("menuitem")
-                .label("发送到会话")
-                .cursor(cursor)
-                .w_full()
-                .h(30.0)
-                .px(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(6.0)
-                .hover(t.hover)
-                .press(t.selected)
-                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
-                    s.kb.pane_more_menu_open = None;
-                    s.kb_send_tab_to_thread(&tid_send, tx);
-                })
-                .child(
-                    icon(&icons::ARROW_UP, 12.5)
-                        .color(t.text_secondary)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text("发送到会话")
-                        .font(t.ty_caption)
-                        .color(t.text_primary)
-                        .grow(1.0),
-                ),
-        ));
-
-        // Rename (focuses Editable Inline Title directly in place!)
-        menu_col = menu_col.child(instant_interactive(
-            row()
-                .key(format!("kb-menu-rename-p{pane_idx}"))
-                .role("menuitem")
-                .label("重命名")
-                .cursor(cursor)
-                .w_full()
-                .h(30.0)
-                .px(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(6.0)
-                .hover(t.hover)
-                .press(t.selected)
-                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
-                    s.kb.pane_more_menu_open = None;
-                    if let Some(tb) = s.kb.tab_by_id_mut(&tid_ren) {
+                    s.kb.active_pane = pane_idx;
+                    if let Some(tb) = s.kb.tab_by_id_mut(&rename) {
                         if tb.editor.view_mode == ViewMode::Reading {
                             tb.editor.view_mode = ViewMode::LivePreview;
                         }
@@ -992,240 +438,185 @@ fn mount_pane_more_popover(
                         tb.inline_title_edit.focused = true;
                     }
                     tx.focus(format!("kb-inline-title-p{pane_idx}"), false);
-                })
-                .child(
-                    icon(&icons::PENCIL, 13.0)
-                        .color(t.text_secondary)
-                        .a11y_hidden(),
+                },
+            ))
+            .child(item("add-prop", "添加属性", &icons::PLUS).on_press_tx(
+                move |s: &mut DesktopState, tx| {
+                    tx.instant();
+                    s.kb_start_add_property(pane_idx);
+                },
+            ))
+            .child(
+                item(
+                    "bookmark",
+                    if bookmarked {
+                        "取消书签"
+                    } else {
+                        "添加书签"
+                    },
+                    if bookmarked {
+                        &icons::BOOKMARK_FILLED
+                    } else {
+                        &icons::BOOKMARK
+                    },
                 )
-                .child(
-                    text("重命名")
-                        .font(t.ty_caption)
-                        .color(t.text_primary)
-                        .grow(1.0),
-                ),
-        ));
-
-        // Version History
-        menu_col = menu_col.child(instant_interactive(
-            row()
-                .key(format!("kb-menu-history-p{pane_idx}"))
-                .role("menuitem")
-                .label("版本历史")
-                .cursor(cursor)
-                .w_full()
-                .h(30.0)
-                .px(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(6.0)
-                .hover(t.hover)
-                .press(t.selected)
                 .on_press(move |s: &mut DesktopState| {
+                    s.kb.pane_more_menu_open = None;
+                    s.kb_toggle_bookmark(kb.clone(), path.clone(), title.clone());
+                }),
+            )
+            .child(
+                menu_item(
+                    "kb-menu-send-to-thread",
+                    "发送到会话",
+                    &icons::ARROW_UP,
+                    false,
+                    t,
+                )
+                .on_press_tx(move |s: &mut DesktopState, tx| {
+                    s.kb.pane_more_menu_open = None;
+                    s.kb_send_tab_to_thread(&send, tx);
+                }),
+            )
+            .child(divider())
+            .child(
+                item("source", "源码模式", &icons::CODE)
+                    .checked(is_source)
+                    .children(
+                        is_source
+                            .then(|| icon(&icons::CHECK, 12.).color(t.text_primary).a11y_hidden()),
+                    )
+                    .on_press_tx(move |s: &mut DesktopState, tx| {
+                        s.kb.pane_more_menu_open = None;
+                        let next = if is_source {
+                            ViewMode::LivePreview
+                        } else {
+                            ViewMode::Source
+                        };
+                        s.kb_editor_set_view_mode(pane_idx, &source, next, tx);
+                    }),
+            )
+            .child(
+                item("find", "在笔记中查找", &icons::SEARCH)
+                    .child(shortcut("⌘F", "Ctrl+F"))
+                    .on_press_tx(move |s: &mut DesktopState, tx| {
+                        s.kb.pane_more_menu_open = None;
+                        s.kb_open_find(pane_idx, tx);
+                    }),
+            )
+            .child(
+                item("save", "立即保存", &icons::CHECK)
+                    .child(shortcut("⌘S", "Ctrl+S"))
+                    .on_press(move |s: &mut DesktopState| {
+                        s.kb.pane_more_menu_open = None;
+                        s.kb_save_tab_now(&save);
+                    }),
+            )
+            .child(item("history", "版本历史", &icons::CLOCK).on_press_tx(
+                move |s: &mut DesktopState, tx| {
+                    tx.instant();
                     s.kb.pane_more_menu_open = None;
                     s.kb.active_pane = pane_idx;
                     s.kb.inspector.open = true;
                     s.kb.inspector.tab = KbInspectorTab::History;
                     s.kb_refresh_inspector_for_focused();
-                })
-                .child(
-                    icon(&icons::CLOCK, 13.0)
-                        .color(t.text_secondary)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text("版本历史")
-                        .font(t.ty_caption)
-                        .color(t.text_primary)
-                        .grow(1.0),
-                ),
-        ));
-
-        // Quick Switcher (⌘O)
-        let qo_shortcut = if cfg!(target_os = "macos") {
-            "⌘O"
+                },
+            ))
+            .child(divider());
+    }
+    if let Some(tab) = active_tab {
+        if let KbTabKind::DataView { .. } = &tab.kind {
+            let refresh = tab.id.clone();
+            menu_col = menu_col
+                .child(item("refresh-view", "刷新视图", &icons::REFRESH).on_press(
+                    move |s: &mut DesktopState| {
+                        s.kb.pane_more_menu_open = None;
+                        s.kb_data_view_requery(&refresh);
+                    },
+                ))
+                .child(divider());
+        }
+        let pin = tab.id.clone();
+        let label = if tab.pinned {
+            "取消钉选标签页"
         } else {
-            "Ctrl+O"
+            "钉选标签页"
         };
-        menu_col = menu_col.child(instant_interactive(
-            row()
-                .key(format!("kb-menu-quick-switch-p{pane_idx}"))
-                .role("menuitem")
-                .label("快速切换 (⌘O)")
-                .cursor(cursor)
-                .w_full()
-                .h(30.0)
-                .px(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(6.0)
-                .hover(t.hover)
-                .press(t.selected)
-                .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
-                    s.kb.pane_more_menu_open = None;
-                    s.kb_open_quick_switcher(tx);
-                })
-                .child(
-                    icon(&icons::SEARCH, 13.0)
-                        .color(t.text_secondary)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text("快速切换")
-                        .font(t.ty_caption)
-                        .color(t.text_primary)
-                        .grow(1.0),
-                )
-                .child(text(qo_shortcut).font(t.ty_small).color(t.text_muted)),
+        menu_col = menu_col.child(item("pin", label, &icons::PIN).on_press_tx(
+            move |s: &mut DesktopState, tx| {
+                tx.instant();
+                s.kb.pane_more_menu_open = None;
+                s.kb_toggle_pin_tab(pane_idx, &pin);
+                super::tab_strip::reveal(s, pane_idx, tx);
+            },
         ));
-
-        menu_col = menu_col.child(instant_interactive(
-            row()
-                .key(format!("kb-menu-find-p{pane_idx}"))
-                .role("menuitem")
-                .label("在当前笔记中查找")
-                .cursor(cursor)
-                .w_full()
-                .h(30.0)
-                .px(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(6.0)
-                .hover(t.hover)
-                .press(t.selected)
+    }
+    let vertical = state.kb.split_mode == KbSplitMode::Vertical;
+    menu_col = menu_col
+        .child(
+            item(
+                "vsplit",
+                if vertical {
+                    "关闭上下分屏"
+                } else {
+                    "上下分屏"
+                },
+                &ICON_SPLIT_V,
+            )
+            .on_press_tx(move |s: &mut DesktopState, tx| {
+                tx.instant();
+                s.kb.pane_more_menu_open = None;
+                s.kb_set_split_mode(if vertical {
+                    KbSplitMode::Single
+                } else {
+                    KbSplitMode::Vertical
+                });
+            }),
+        )
+        .child(
+            item("quick-switch", "快速切换", &icons::SEARCH)
+                .child(shortcut("⌘O", "Ctrl+O"))
                 .on_press_tx(move |s: &mut DesktopState, tx| {
                     s.kb.pane_more_menu_open = None;
-                    s.kb_open_find(pane_idx, tx);
-                })
-                .child(
-                    icon(&icons::SEARCH, 13.0)
-                        .color(t.text_secondary)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text("在笔记中查找")
-                        .font(t.ty_caption)
-                        .color(t.text_primary)
-                        .grow(1.0),
-                )
-                .child(
-                    text(if cfg!(target_os = "macos") {
-                        "⌘F"
-                    } else {
-                        "Ctrl+F"
-                    })
-                    .font(t.ty_small)
-                    .color(t.text_muted),
-                ),
-        ));
-
-        // Immediate save (⌘S)
-        let save_shortcut = if cfg!(target_os = "macos") {
-            "⌘S"
-        } else {
-            "Ctrl+S"
-        };
-        menu_col = menu_col.child(instant_interactive(
-            row()
-                .key(format!("kb-menu-save-p{pane_idx}"))
-                .role("menuitem")
-                .label("立即保存 (⌘S)")
-                .cursor(cursor)
-                .w_full()
-                .h(30.0)
-                .px(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(6.0)
-                .hover(t.hover)
-                .press(t.selected)
-                .on_press(move |s: &mut DesktopState| {
-                    s.kb.pane_more_menu_open = None;
-                    s.kb_save_tab_now(&tid_save);
-                })
-                .child(
-                    icon(&icons::CHECK, 13.0)
-                        .color(t.text_secondary)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text("立即保存")
-                        .font(t.ty_caption)
-                        .color(t.text_primary)
-                        .grow(1.0),
-                )
-                .child(text(save_shortcut).font(t.ty_small).color(t.text_muted)),
-        ));
-
-        menu_col = menu_col.child(
-            el().py(3.0)
-                .child(hairline(t.hairline).w_full().a11y_hidden()),
-        );
-
-        // Move to Trash
-        menu_col = menu_col.child(instant_interactive(
-            row()
-                .key(format!("kb-menu-delete-p{pane_idx}"))
-                .role("menuitem")
-                .label("移入回收站")
-                .cursor(cursor)
-                .w_full()
-                .h(30.0)
-                .px(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(6.0)
-                .hover(t.hover)
-                .press(t.selected)
-                .on_press(move |s: &mut DesktopState| {
-                    s.kb.pane_more_menu_open = None;
-                    s.kb_delete_note(kid_del.clone(), rel_del.clone());
-                })
-                .child(icon(&ICON_TRASH, 13.0).color(t.danger).a11y_hidden())
-                .child(
-                    text("移入回收站")
-                        .font(t.ty_caption)
-                        .color(t.danger)
-                        .grow(1.0),
-                ),
-        ));
-    } else {
-        let qo_shortcut = if cfg!(target_os = "macos") {
-            "⌘O"
-        } else {
-            "Ctrl+O"
-        };
-        menu_col = menu_col.child(instant_interactive(
-            row()
-                .key(format!("kb-menu-quick-switch-p{pane_idx}"))
-                .role("menuitem")
-                .label("快速切换 (⌘O)")
-                .cursor(cursor)
-                .w_full()
-                .h(30.0)
-                .px(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(6.0)
-                .hover(t.hover)
-                .press(t.selected)
-                .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
-                    s.kb.pane_more_menu_open = None;
+                    s.kb.active_pane = pane_idx;
                     s.kb_open_quick_switcher(tx);
-                })
-                .child(
-                    icon(&icons::SEARCH, 13.0)
-                        .color(t.text_secondary)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text("快速切换")
-                        .font(t.ty_caption)
-                        .color(t.text_primary)
-                        .grow(1.0),
-                )
-                .child(text(qo_shortcut).font(t.ty_small).color(t.text_muted)),
-        ));
+                }),
+        );
+    if let Some(tab) = note {
+        let (kb, path) = (tab.kb_id.clone(), tab.rel_path.clone());
+        menu_col = menu_col.child(divider()).child(
+            menu_item(
+                format!("kb-menu-delete-p{pane_idx}"),
+                "移入回收站",
+                &ICON_TRASH,
+                true,
+                t,
+            )
+            .on_press(move |s: &mut DesktopState| {
+                s.kb.pane_more_menu_open = None;
+                s.kb_delete_note(kb.clone(), path.clone());
+            }),
+        );
+    } else if let Some(tab) = active_tab
+        && matches!(tab.kind, KbTabKind::DataView { slug: Some(_) })
+        && tab.data_view.is_some()
+    {
+        let id = tab.id.clone();
+        menu_col = menu_col.child(divider()).child(
+            menu_item("kb-dv-delete-view-btn", "删除此视图…", &ICON_TRASH, true, t).on_press_tx(
+                move |s: &mut DesktopState, tx| {
+                    tx.instant();
+                    s.kb.pane_more_menu_open = None;
+                    if let Some(dv) =
+                        s.kb.tab_by_id_mut(&id)
+                            .and_then(|tab| tab.data_view.as_mut())
+                    {
+                        dv.dismiss_menus();
+                        dv.confirming_deletion = true;
+                    }
+                },
+            ),
+        );
     }
 
     layer.push(
@@ -1234,7 +625,7 @@ fn mount_pane_more_popover(
         })
         .fill(Color::TRANSPARENT),
     );
-    let surface = popover::raised(&t.kit, menu_col, 10.0).on_press(|_: &mut DesktopState| {});
+    let surface = super::chrome::menu(menu_col, t);
     layer.push(popover::anchored(
         &t.kit,
         surface,
@@ -1333,7 +724,7 @@ fn build_inline_title_header(
     has_prop_bar: bool,
 ) -> El {
     let title_key = format!("kb-inline-title-p{pane_idx}");
-    let bottom_gap = if has_prop_bar { 6.0 } else { 18.0 };
+    let bottom_gap = if has_prop_bar { 5.0 } else { 18.0 };
 
     if tab.editor.view_mode == ViewMode::Reading {
         return el().w_full().mb(bottom_gap).child(
@@ -1437,6 +828,7 @@ fn build_inline_title_header(
 fn build_frontmatter_property_bar(
     state: &DesktopState,
     pane_idx: usize,
+    pane_width: f32,
     tab: &KbTabState,
     t: &PigcodeTheme,
     layer: &mut Vec<El>,
@@ -1621,7 +1013,7 @@ fn build_frontmatter_property_bar(
             })
             .fill(Color::TRANSPARENT),
         );
-        let surface = popover::raised(&t.kit, menu_col, 10.0).on_press(|_: &mut DesktopState| {});
+        let surface = super::chrome::menu(menu_col, t);
         layer.push(popover::anchored(
             &t.kit,
             surface,
@@ -1632,10 +1024,71 @@ fn build_frontmatter_property_bar(
     }
 
     if !expanded {
-        // Whisper-quiet borderless inline disclosure line BELOW the Inline Title.
+        // Show only explicitly authored metadata, never body tags. The
+        // disclosure remains the one entry point for editing all properties.
+        let tags = display_props
+            .iter()
+            .find(|(key, _, _)| key.as_str() == "tags")
+            .and_then(|(_, value, _)| value.as_array());
+        let visible_tags = if pane_width >= 570. {
+            2
+        } else if pane_width >= 420. {
+            1
+        } else {
+            0
+        };
+        let mut listed_tags = std::collections::HashSet::new();
+        let previews = tags
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|tag| tag.trim().trim_start_matches('#').trim_start())
+            .filter(|tag| !tag.is_empty() && listed_tags.insert(*tag))
+            .take(visible_tags)
+            .map(|tag| {
+                let kb_id = tab.kb_id.clone();
+                let label = format!("#{tag}");
+                let tag = tag.to_owned();
+                super::chrome::control(
+                    el().key(format!("kb-prop-tag-p{pane_idx}-{tag}"))
+                        .role("button")
+                        .label(format!("搜索标签 {label}"))
+                        .h(23.)
+                        .px(6.)
+                        .max_w(148.)
+                        .min_w(0.)
+                        .shrink()
+                        .center()
+                        .on_press_tx(move |s: &mut DesktopState, tx| {
+                            tx.instant();
+                            s.kb.active_pane = pane_idx;
+                            s.kb_follow_note_link(
+                                &kb_id,
+                                &tag,
+                                pane_idx,
+                                false,
+                                pigcode_kb::LinkKind::Tag,
+                                false,
+                            );
+                        })
+                        .child(
+                            text(label.clone())
+                                .help_when_truncated(label)
+                                .font(t.ty_caption)
+                                .color(t.text_secondary)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.),
+                        ),
+                    false,
+                    t,
+                )
+            });
         let trigger_text = if let Some(name) = collapsed_type {
             format!("{name} · {} 项属性", display_props.len())
-        } else if display_props.is_empty() {
+        } else if display_props.is_empty()
+            || (display_props.len() == 1 && visible_tags > 0 && tags.is_some_and(|v| !v.is_empty()))
+        {
             "属性".to_owned()
         } else {
             format!("属性 · {}", display_props.len())
@@ -1646,7 +1099,7 @@ fn build_frontmatter_property_bar(
                 .role("region")
                 .label("YAML Frontmatter 属性折叠栏")
                 .w_full()
-                .mb(14.0)
+                .mb(10.)
                 .center_y()
                 .child(instant_interactive(
                     row()
@@ -1663,13 +1116,16 @@ fn build_frontmatter_property_bar(
                             "展开笔记属性"
                         })
                         .cursor(cursor)
-                        .h(24.0)
-                        .pr(6.0)
-                        .gap(5.0)
+                        .h(24.)
+                        .shrink()
+                        .min_w(0.)
+                        .pr(7.)
+                        .gap(5.)
                         .radius(6.0)
                         .center_y()
                         .hover(t.hover)
-                        .on_press(move |s: &mut DesktopState| {
+                        .on_press_tx(move |s: &mut DesktopState, tx| {
+                            tx.instant();
                             if let Some(tb) = s.kb.tab_by_id_mut(&tid_toggle) {
                                 tb.editor.frontmatter_expanded = true;
                             }
@@ -1679,14 +1135,22 @@ fn build_frontmatter_property_bar(
                                 .color(t.text_muted)
                                 .a11y_hidden(),
                         )
-                        .child(text(trigger_text).font(t.ty_small).color(t.text_muted))
+                        .child(
+                            text(trigger_text)
+                                .font(t.ty_caption)
+                                .color(t.text_secondary)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.),
+                        )
                         .children((diag_count > 0).then(|| {
                             el().size(5.5, 5.5)
                                 .radius(3.0)
                                 .fill(t.warning)
                                 .a11y_hidden()
                         })),
-                )),
+                ))
+                .children(previews),
         );
     }
 
@@ -1709,7 +1173,8 @@ fn build_frontmatter_property_bar(
                 .radius(6.0)
                 .center_y()
                 .hover(t.hover)
-                .on_press(move |s: &mut DesktopState| {
+                .on_press_tx(move |s: &mut DesktopState, tx| {
+                    tx.instant();
                     if let Some(tb) = s.kb.tab_by_id_mut(&tid_toggle) {
                         tb.editor.frontmatter_expanded = false;
                     }
@@ -1721,7 +1186,7 @@ fn build_frontmatter_property_bar(
                 )
                 .child(
                     text(format!("属性 · {}", display_props.len()))
-                        .font(t.ty_small)
+                        .font(t.ty_caption)
                         .color(t.text_secondary),
                 )
                 .children((diag_count > 0).then(|| {

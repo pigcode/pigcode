@@ -331,7 +331,7 @@ pub(super) fn option_picker(
             })
             .fill(Color::TRANSPARENT),
         );
-        let pop = popover::raised(&t.kit, menu, 10.).on_press(|_: &mut DesktopState| {});
+        let pop = super::chrome::menu(menu, t);
         layer.push(popover::anchored(
             &t.kit,
             pop,

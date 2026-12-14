@@ -13,6 +13,7 @@
 pub mod approval_card;
 mod board_drag;
 pub mod center_pane;
+mod chrome;
 pub mod data_view;
 pub mod distill_modal;
 pub mod editor;
@@ -29,6 +30,7 @@ pub mod quick_switcher;
 pub mod settings_panel;
 pub mod state;
 pub mod sync;
+mod tab_strip;
 mod view_edits;
 mod writes;
 pub(crate) use writes::ExitIntent;

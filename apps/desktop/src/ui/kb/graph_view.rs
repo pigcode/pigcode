@@ -990,7 +990,7 @@ fn mount_global_graph_filter_popover(
         })
         .fill(Color::TRANSPARENT),
     );
-    let surface = popover::raised(&t.kit, menu, 10.0).on_press(|_: &mut DesktopState| {});
+    let surface = super::chrome::menu(menu, t);
     layer.push(popover::anchored(
         &t.kit,
         surface,

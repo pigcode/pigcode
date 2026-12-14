@@ -9,6 +9,7 @@
 use pigcode_protocol::kb::KbSnapshotReason;
 use rune::{Color, El, ScrollSpec, Tx, col, el, hairline, icon, row, text};
 
+use super::chrome::{BAR_HEIGHT, toolbar_button};
 use crate::host_bridge::format_relative_timestamp;
 use crate::state::DesktopState;
 use crate::ui::icons;
@@ -19,13 +20,12 @@ use crate::ui::settings::instant_interactive;
 use crate::ui::theme::PigcodeTheme;
 
 pub fn build_kb_right_inspector(state: &DesktopState, t: &PigcodeTheme) -> El {
-    let cursor = t.interactive_cursor();
     let mut tab_bar = row()
         .key("kb-inspector-tabs")
         .role("tablist")
         .label("知识库上下文检查器")
         .w_full()
-        .h(40.0)
+        .h(BAR_HEIGHT)
         .px(8.0)
         .gap(2.0)
         .center_y();
@@ -39,68 +39,58 @@ pub fn build_kb_right_inspector(state: &DesktopState, t: &PigcodeTheme) -> El {
             KbInspectorTab::History => &icons::CLOCK,
             KbInspectorTab::Graph => &ICON_GRAPH,
         };
-        let mut pill = instant_interactive(
-            el().key(format!("kb-insp-tab-{tab:?}"))
-                .role("tab")
-                .checked(active)
-                .label(tab.label())
-                .help(tab.label())
-                .cursor(cursor)
-                .grow(1.0)
-                .h(24.0)
-                .center()
-                .radius(6.0)
-                .fill(if active {
-                    t.selected
-                } else {
-                    Color::TRANSPARENT
-                })
-                .on_press(move |s: &mut DesktopState| {
-                    s.kb.inspector.tab = tab;
-                    if tab == KbInspectorTab::Graph {
-                        s.kb_refresh_local_graph_for_focused();
-                    } else if matches!(
-                        tab,
-                        KbInspectorTab::Backlinks
-                            | KbInspectorTab::Outlinks
-                            | KbInspectorTab::History
-                    ) {
-                        s.kb_refresh_inspector_for_focused();
-                    }
-                })
-                .child(
-                    icon(glyph, 13.5)
-                        .color(if active { t.text_primary } else { t.text_muted })
-                        .a11y_hidden(),
-                ),
-        );
-        if !active {
-            pill = pill.hover(t.hover).press(t.selected);
-        }
+        let pill = toolbar_button(
+            format!("kb-insp-tab-{tab:?}"),
+            tab.label(),
+            glyph,
+            active,
+            t,
+        )
+        .role("tab")
+        .checked(active)
+        .on_press_tx(move |s: &mut DesktopState, tx| {
+            tx.instant();
+            s.kb.inspector.tab = tab;
+            if tab == KbInspectorTab::Graph {
+                s.kb_refresh_local_graph_for_focused();
+            } else if matches!(
+                tab,
+                KbInspectorTab::Backlinks | KbInspectorTab::Outlinks | KbInspectorTab::History
+            ) {
+                s.kb_refresh_inspector_for_focused();
+            }
+        });
         tab_bar = tab_bar.child(pill);
     }
 
-    tab_bar = tab_bar.child(instant_interactive(
-        el().key("kb-inspector-close")
-            .role("button")
-            .label("收起右侧检查器")
-            .help("收起检查器")
-            .cursor(cursor)
-            .size(24.0, 24.0)
-            .radius(5.0)
-            .center()
-            .hover(t.hover)
-            .on_press(|s: &mut DesktopState| {
-                s.kb.inspector.open = false;
-            })
-            .child(icon(&icons::CLOSE, 12.0).color(t.text_muted).a11y_hidden()),
-    ));
+    tab_bar = tab_bar.child(el().grow(1.)).child(
+        toolbar_button(
+            "kb-inspector-close",
+            "收起右侧检查器",
+            &icons::CLOSE,
+            false,
+            t,
+        )
+        .on_press_tx(|s: &mut DesktopState, tx| {
+            tx.instant();
+            s.kb.inspector.open = false;
+        }),
+    );
 
-    let body = if !state
+    let note = state
         .kb
         .focused_tab()
-        .is_some_and(|tb| tb.kind == KbTabKind::Note)
-    {
+        .filter(|tab| tab.kind == KbTabKind::Note);
+    let inspector = &state.kb.inspector;
+    let count = note
+        .and(match inspector.tab {
+            KbInspectorTab::Backlinks => Some(inspector.backlinks.len()),
+            KbInspectorTab::Outlinks => Some(inspector.outlinks.len()),
+            KbInspectorTab::History if !inspector.history_loading => Some(inspector.history.len()),
+            _ => None,
+        })
+        .filter(|n| *n > 0);
+    let body = if note.is_none() {
         inspector_empty(
             "尚未打开笔记",
             "从左侧目录树打开任意笔记后，将在此展示反向链接、正向出链、大纲、版本历史与局部图谱。",
@@ -126,11 +116,24 @@ pub fn build_kb_right_inspector(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(tab_bar)
         .child(hairline(t.hairline).w_full().a11y_hidden())
         .child(
-            el().px(18.).pt(14.).pb(4.).child(
-                text(state.kb.inspector.tab.label())
-                    .font(t.ty_ui_medium)
-                    .color(t.text_primary),
-            ),
+            row()
+                .w_full()
+                .px(18.)
+                .pt(14.)
+                .pb(5.)
+                .gap(7.)
+                .center_y()
+                .child(
+                    text(inspector.tab.label())
+                        .font(t.ty_ui_medium)
+                        .color(t.text_primary),
+                )
+                .children(count.map(|n| {
+                    text(n.to_string())
+                        .key("kb-inspector-count")
+                        .font(t.ty_caption)
+                        .color(t.text_secondary)
+                })),
         )
         .child(body)
 }
@@ -174,13 +177,21 @@ fn build_backlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
         let hid = host_id.clone();
         let kid = kb_id.clone();
         let src_path = bl.source_rel_path.clone();
-        let line_hint = bl.line_no.map(|l| format!("L{l}")).unwrap_or_default();
+        let folder = src_path
+            .rsplit_once('/')
+            .map(|(dir, _)| dir.replace('/', " / "))
+            .unwrap_or_else(|| "根目录".to_owned());
+        let source = bl
+            .line_no
+            .map(|l| format!("{folder}  ·  第 {l} 行"))
+            .unwrap_or(folder);
 
         list = list.child(instant_interactive(
             col()
                 .key(format!("kb-backlink-item-{idx}"))
                 .role("button")
                 .label(format!("跳转到反链笔记 {}", bl.source_title))
+                .help(src_path.clone())
                 .cursor(cursor)
                 .w_full()
                 .px(6.0)
@@ -190,7 +201,8 @@ fn build_backlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .fill(Color::TRANSPARENT)
                 .hover(t.hover)
                 .press(t.selected)
-                .on_press(move |s: &mut DesktopState| {
+                .on_press_tx(move |s: &mut DesktopState, tx| {
+                    tx.instant();
                     let pane = s.kb.active_pane;
                     s.kb_open_note(hid.clone(), kid.clone(), src_path.clone(), pane, true, None);
                 })
@@ -200,32 +212,35 @@ fn build_backlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                         .gap(6.0)
                         .center_y()
                         .child(
+                            icon(&icons::FILE_TEXT, 13.)
+                                .color(t.text_secondary)
+                                .a11y_hidden(),
+                        )
+                        .child(
                             text(bl.source_title.clone())
-                                .font(t.ty_caption)
+                                .font(t.ty_ui_medium)
                                 .color(t.text_primary)
                                 .truncate()
-                                .grow(1.0)
+                                .grow(1.)
                                 .shrink()
-                                .min_w(0.0),
-                        )
-                        .children(
-                            (!line_hint.is_empty())
-                                .then(|| text(line_hint).font(t.ty_small).color(t.text_muted)),
+                                .min_w(0.),
                         ),
                 )
-                .child(
-                    text(bl.source_rel_path.clone())
-                        .font(t.ty_small)
-                        .color(t.text_muted)
-                        .truncate(),
+                .children(
+                    bl.context_snippet
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|snip| {
+                            text(super::chrome::excerpt(snip))
+                                .key(format!("kb-backlink-preview-{idx}"))
+                                .font(t.ty_caption)
+                                .color(t.text_secondary)
+                                .w_full()
+                                .wrap_anywhere()
+                                .max_lines(3)
+                        }),
                 )
-                .children(bl.context_snippet.as_ref().map(|snip| {
-                    text(snip.clone())
-                        .font(t.ty_caption)
-                        .color(t.text_secondary)
-                        .w_full()
-                        .wrap()
-                })),
+                .child(text(source).font(t.ty_small).color(t.text_muted).truncate()),
         ));
     }
     list
@@ -244,7 +259,7 @@ fn build_outlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
     if outlinks.is_empty() {
         return inspector_empty(
             "暂无出链",
-            "在正文中键入 `[[` 插入双链引用后，出链目标与幽灵节点将显示在这里。",
+            "在正文输入 [[ 链接其他笔记，就能在这里看到它们。",
             t,
         );
     }
@@ -305,7 +320,8 @@ fn build_outlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .radius(6.0)
                 .hover(t.hover)
                 .press(t.selected)
-                .on_press(move |s: &mut DesktopState| {
+                .on_press_tx(move |s: &mut DesktopState, tx| {
+                    tx.instant();
                     let pane = s.kb.active_pane;
                     if missing_file {
                         s.kb_follow_note_link(
@@ -340,7 +356,7 @@ fn build_outlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                         .gap(1.0)
                         .child(
                             text(label)
-                                .font(t.ty_caption)
+                                .font(t.ty_ui_medium)
                                 .color(if is_ghost {
                                     t.text_secondary
                                 } else {

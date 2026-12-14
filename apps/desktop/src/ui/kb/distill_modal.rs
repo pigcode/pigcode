@@ -384,7 +384,7 @@ pub fn mount_kb_distill_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             })
             .fill(Color::TRANSPARENT),
         );
-        let surface = popover::raised(&t.kit, menu, 10.0).on_press(|_: &mut DesktopState| {});
+        let surface = super::chrome::menu(menu, t);
         layer.push(popover::anchored(
             &t.kit,
             surface,
@@ -485,7 +485,7 @@ pub fn mount_kb_distill_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             })
             .fill(Color::TRANSPARENT),
         );
-        let surface = popover::raised(&t.kit, menu, 10.0).on_press(|_: &mut DesktopState| {});
+        let surface = super::chrome::menu(menu, t);
         layer.push(popover::anchored(
             &t.kit,
             surface,

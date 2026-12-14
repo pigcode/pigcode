@@ -37,6 +37,7 @@ use crate::ui::theme::PigcodeTheme;
 pub fn build_data_view_center(
     state: &DesktopState,
     pane_idx: usize,
+    pane_width: f32,
     tab: &KbTabState,
     t: &PigcodeTheme,
     layer: &mut Vec<El>,
@@ -53,121 +54,77 @@ pub fn build_data_view_center(
     let kb_id = tab.kb_id.clone();
     let cursor = t.interactive_cursor();
 
-    // Whisper-quiet single-row 36px control strip (`表格 | 卡片 | 看板` + 筛选 + 排序 + `+ 新建`)
-    let tid_layout = tab_id.clone();
-    let layout_choice = build_inline_choice_pill(
-        "kb-dv-layout",
-        &[
-            ("表格", KbViewLayout::Table),
-            ("卡片", KbViewLayout::Card),
-            ("看板", KbViewLayout::Board),
-        ],
-        dv.view.layout,
-        t,
-        move |s, next_layout| {
-            s.kb_data_view_set_layout(&tid_layout, next_layout);
-        },
-    );
-
-    let filter_active = !dv.view.source.note_types.is_empty()
-        || !dv.view.source.tags.is_empty()
+    let layout_choice = layout_switcher(tab, dv.view.layout, pane_idx, pane_width, t);
+    let source = &dv.view.source;
+    let filtered = !source.note_types.is_empty()
+        || !source.tags.is_empty()
+        || source.folder_prefix.is_some()
+        || dv.view.filter.is_some()
         || !dv.filter_text.text.trim().is_empty();
     let filter_trigger_key = format!("kb-dv-filter-btn-p{pane_idx}");
-    let tid_fbtn = tab_id.clone();
-    let mut filter_btn = instant_interactive(
-        row()
-            .key(filter_trigger_key.clone())
-            .role("button")
-            .label("筛选数据视图")
-            .cursor(cursor)
-            .h(24.0)
-            .px(8.0)
-            .gap(4.0)
-            .radius(6.0)
-            .center_y()
-            .fill(if dv.filter_popover_open || filter_active {
-                t.selected
-            } else {
-                Color::TRANSPARENT
-            })
-            .on_press(move |s: &mut DesktopState| {
-                if let Some(tb) = s.kb.tab_by_id_mut(&tid_fbtn)
-                    && let Some(d) = tb.data_view.as_mut()
-                {
-                    let open = !d.filter_popover_open;
-                    d.dismiss_menus();
-                    d.filter_popover_open = open;
-                }
-            })
-            .child(
-                text(if filter_active {
-                    "筛选 · 已启用"
-                } else {
-                    "筛选"
-                })
-                .font(t.ty_small)
-                .color(if dv.filter_popover_open || filter_active {
-                    t.text_primary
-                } else {
-                    t.text_muted
-                }),
-            )
-            .child(
-                icon(&icons::CHEVRON_DOWN, 10.0)
-                    .color(t.text_muted)
-                    .a11y_hidden(),
-            ),
-    );
-    if !dv.filter_popover_open && !filter_active {
-        filter_btn = filter_btn.hover(t.hover).press(t.selected);
-    }
-
     let sort_trigger_key = format!("kb-dv-sort-btn-p{pane_idx}");
-    let tid_sbtn = tab_id.clone();
-    let mut sort_btn = instant_interactive(
-        row()
-            .key(sort_trigger_key.clone())
-            .role("button")
-            .label("排序数据视图")
-            .cursor(cursor)
-            .h(24.0)
-            .px(8.0)
-            .gap(4.0)
-            .radius(6.0)
-            .center_y()
-            .fill(if dv.sort_popover_open {
-                t.selected
-            } else {
-                Color::TRANSPARENT
-            })
-            .on_press(move |s: &mut DesktopState| {
-                if let Some(tb) = s.kb.tab_by_id_mut(&tid_sbtn)
-                    && let Some(d) = tb.data_view.as_mut()
-                {
-                    let open = !d.sort_popover_open;
-                    d.dismiss_menus();
-                    d.sort_popover_open = open;
-                }
-            })
-            .child(
-                text("排序")
-                    .font(t.ty_small)
-                    .color(if dv.sort_popover_open {
-                        t.text_primary
-                    } else {
-                        t.text_muted
-                    }),
-            )
-            .child(
-                icon(&icons::CHEVRON_DOWN, 10.0)
-                    .color(t.text_muted)
-                    .a11y_hidden(),
-            ),
-    );
-    if !dv.sort_popover_open {
-        sort_btn = sort_btn.hover(t.hover).press(t.selected);
-    }
+    let sort_icon = if dv
+        .view
+        .sort
+        .first()
+        .is_some_and(|sort| sort.dir == KbSortDirection::Desc)
+    {
+        &icons::ARROW_DOWN
+    } else {
+        &icons::ARROW_UP
+    };
+    let filter_id = tab_id.clone();
+    let compact = pane_width < 470.;
+    let filter_btn = view_menu_button(
+        &filter_trigger_key,
+        "筛选",
+        &icons::SLIDERS,
+        dv.filter_popover_open,
+        filtered,
+        compact,
+        t,
+    )
+    .help(if filtered {
+        "调整当前筛选条件"
+    } else {
+        "筛选数据视图"
+    })
+    .on_press_tx(move |s: &mut DesktopState, tx| {
+        tx.instant();
+        if let Some(d) =
+            s.kb.tab_by_id_mut(&filter_id)
+                .and_then(|tab| tab.data_view.as_mut())
+        {
+            let open = !d.filter_popover_open;
+            d.dismiss_menus();
+            d.filter_popover_open = open;
+        }
+    });
+    let sort_id = tab_id.clone();
+    let sort_btn = view_menu_button(
+        &sort_trigger_key,
+        "排序",
+        sort_icon,
+        dv.sort_popover_open,
+        false,
+        compact,
+        t,
+    )
+    .on_press_tx(move |s: &mut DesktopState, tx| {
+        tx.instant();
+        if let Some(d) =
+            s.kb.tab_by_id_mut(&sort_id)
+                .and_then(|tab| tab.data_view.as_mut())
+        {
+            let open = !d.sort_popover_open;
+            d.dismiss_menus();
+            d.sort_popover_open = open;
+        }
+    });
 
+    if dv.confirming_deletion {
+        mount_view_deletion(tab, dv, pane_idx, t, layer);
+    }
     if dv.filter_popover_open {
         mount_dv_filter_popover(state, &kb_id, &tab_id, dv, &filter_trigger_key, t, layer);
     }
@@ -221,8 +178,12 @@ pub fn build_data_view_center(
         )
     } else {
         match dv.view.layout {
-            KbViewLayout::Table => build_table_layout(state, pane_idx, tab, dv, &schema_fields, t),
-            KbViewLayout::Card => build_card_layout(pane_idx, tab, dv, &schema_fields, t),
+            KbViewLayout::Table => {
+                build_table_layout(pane_width, pane_idx, tab, dv, &schema_fields, t)
+            }
+            KbViewLayout::Card => {
+                build_card_layout(pane_idx, pane_width, tab, dv, &schema_fields, t)
+            }
             KbViewLayout::Board => build_board_layout(pane_idx, tab, dv, &schema_fields, t, layer),
         }
     };
@@ -235,24 +196,24 @@ pub fn build_data_view_center(
             .role("button")
             .label("新建匹配该视图的笔记")
             .cursor(cursor)
-            .h(24.0)
-            .px(9.0)
-            .gap(4.0)
-            .radius(12.0)
+            .h(26.)
+            .px(10.)
+            .gap(4.)
+            .radius(13.)
             .center_y()
             .fill(t.primary_bg)
             .on_press(move |s: &mut DesktopState| {
                 s.kb_data_view_create_matching_note(&tid_new, pane_idx);
             })
-            .child(icon(&icons::PLUS, 11.0).color(t.primary_fg).a11y_hidden())
-            .child(text("新建").font(t.ty_small).color(t.primary_fg)),
+            .child(icon(&icons::PLUS, 12.).color(t.primary_fg).a11y_hidden())
+            .child(text("新建").font(t.ty_caption).color(t.primary_fg)),
     );
 
     let toolbar = row()
         .key(format!("kb-dv-toolbar-p{pane_idx}"))
         .w_full()
-        .min_h(44.0)
-        .px(12.0)
+        .min_h(44.)
+        .px(14.)
         .py(6.0)
         .gaps(6.0, 8.0)
         .flex_wrap()
@@ -302,6 +263,103 @@ pub fn build_data_view_center(
         .children(view_write_notice(tab, pane_idx, &schema_fields, t))
         .child(hairline(t.hairline).w_full().a11y_hidden())
         .child(body)
+}
+
+fn layout_switcher(
+    tab: &KbTabState,
+    current: KbViewLayout,
+    pane: usize,
+    width: f32,
+    t: &PigcodeTheme,
+) -> El {
+    let key = if pane == 0 {
+        "kb-dv-layout".to_owned()
+    } else {
+        format!("kb-dv-layout-p{pane}")
+    };
+    let mut strip = row()
+        .key(key.clone())
+        .role("tablist")
+        .label("视图布局")
+        .gap(2.)
+        .center_y();
+    for (i, (name, layout)) in [
+        ("表格", KbViewLayout::Table),
+        ("卡片", KbViewLayout::Card),
+        ("看板", KbViewLayout::Board),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = tab.id.clone();
+        let selected = current == layout;
+        let color = if selected {
+            t.text_primary
+        } else {
+            t.text_secondary
+        };
+        let item = row()
+            .key(format!("{key}-{i}"))
+            .role("tab")
+            .checked(selected)
+            .label(name)
+            .h(super::chrome::CONTROL_HEIGHT)
+            .px(9.)
+            .gap(5.)
+            .center_y()
+            .children((width >= 750.).then(|| {
+                icon(super::chrome::view_icon(layout), 13.)
+                    .color(color)
+                    .a11y_hidden()
+            }))
+            .child(text(name).font(t.ty_caption).color(color))
+            .on_press_tx(move |s: &mut DesktopState, tx| {
+                tx.instant();
+                if !selected {
+                    s.kb_data_view_set_layout(&id, layout);
+                }
+            });
+        strip = strip.child(super::chrome::control(item, selected, t));
+    }
+    strip
+}
+
+fn view_menu_button(
+    key: &str,
+    label: &str,
+    glyph: &'static rune::Icon,
+    open: bool,
+    marked: bool,
+    compact: bool,
+    t: &PigcodeTheme,
+) -> El {
+    let color = if open || marked {
+        t.text_primary
+    } else {
+        t.text_secondary
+    };
+    let name = format!("{label}数据视图");
+    super::chrome::control(
+        row()
+            .key(key.to_owned())
+            .role("button")
+            .label(name.clone())
+            .help(name)
+            .h(super::chrome::CONTROL_HEIGHT)
+            .px(7.)
+            .gap(5.)
+            .center_y()
+            .child(icon(glyph, 13.).color(color).a11y_hidden())
+            .children((!compact).then(|| text(label.to_owned()).font(t.ty_caption).color(color)))
+            .children(marked.then(|| {
+                el().size(5., 5.)
+                    .radius(2.5)
+                    .fill(t.text_primary)
+                    .a11y_hidden()
+            })),
+        open,
+        t,
+    )
 }
 
 fn view_setting_actions(
@@ -419,8 +477,56 @@ fn view_write_notice(
 // Layout 1: Table (`表格`) — virtualized rows (1,000+ smooth) + inline editing
 // ============================================================================
 
+const TABLE_PADDING: f32 = 16.;
+const TABLE_GAP: f32 = 12.;
+
+// Compute once per view, before virtualization. In a horizontal scroll
+// container, intrinsic sizing would let the longest filename push even
+// a five-column table off screen. Use the same measurements for every row.
+fn table_columns(
+    keys: Vec<String>,
+    fields: &BTreeMap<String, KbFieldDef>,
+    pane_width: f32,
+) -> (Vec<(String, f32)>, f32) {
+    let chrome = 2. * TABLE_PADDING + TABLE_GAP * keys.len().saturating_sub(1) as f32;
+    let mut columns: Vec<_> = keys
+        .into_iter()
+        .map(|key| {
+            let width = if key == "$title" {
+                0.
+            } else {
+                column_width(&key, fields)
+            };
+            (key, width)
+        })
+        .collect();
+    let titles = columns.iter().filter(|(key, _)| key == "$title").count() as f32;
+    let preferred = columns.iter().map(|(_, w)| *w).sum::<f32>();
+    let ratio = ((pane_width - chrome - 208. * titles) / preferred.max(1.)).clamp(0.76, 1.);
+    let mut total = chrome;
+    for (key, width) in &mut columns {
+        if key != "$title" {
+            let minimum = if matches!(key.as_str(), "$updated_at" | "$created_at") {
+                80.
+            } else {
+                64.
+            };
+            *width = (*width * ratio).floor().max(minimum);
+            total += *width;
+        }
+    }
+    let title_width = ((pane_width - total) / titles.max(1.)).floor().max(172.);
+    for (key, width) in &mut columns {
+        if key == "$title" {
+            *width = title_width;
+            total += title_width;
+        }
+    }
+    (columns, total.max(pane_width))
+}
+
 fn build_table_layout(
-    state: &DesktopState,
+    pane_width: f32,
     pane_idx: usize,
     tab: &KbTabState,
     dv: &KbDataViewTabState,
@@ -461,16 +567,17 @@ fn build_table_layout(
     let cursor = t.interactive_cursor();
     let tab_id = tab.id.clone();
 
+    let (columns, table_width) = table_columns(columns, schema_fields, pane_width);
     // Header row (clickable column headers toggle asc/desc sort)
     let mut header = row()
         .key(format!("kb-dv-table-head-p{pane_idx}"))
         .w_full()
         .h(32.0)
-        .px(16.0)
-        .gap(12.0)
+        .px(TABLE_PADDING)
+        .gap(TABLE_GAP)
         .center_y();
 
-    for col_key in &columns {
+    for (col_key, width) in &columns {
         let label = column_display_label(col_key, schema_fields);
         let sort_dir = dv
             .view
@@ -483,12 +590,12 @@ fn build_table_layout(
             Some(KbSortDirection::Desc) => " ↓",
             None => "",
         };
-        let is_title = col_key == "$title";
         let tid_sort = tab_id.clone();
         let ck_sort = col_key.clone();
 
-        let mut cell = instant_interactive(
+        let cell = instant_interactive(
             row()
+                .w(*width)
                 .key(format!("kb-dv-th-p{pane_idx}-{col_key}"))
                 .role("button")
                 .label(format!("按 {label} 排序"))
@@ -512,11 +619,6 @@ fn build_table_layout(
                         .truncate(),
                 ),
         );
-        if is_title {
-            cell = cell.grow(1.6).shrink().min_w(160.0);
-        } else {
-            cell = cell.w(column_width(col_key, schema_fields));
-        }
         header = header.child(cell);
     }
 
@@ -524,14 +626,16 @@ fn build_table_layout(
     let row_count = filtered_rows.len();
     let t_row = t.clone();
     let tid_rows = tab_id.clone();
-    let cols_for_rows = columns.clone();
     let fields_for_rows = schema_fields.clone();
     let query_text = dv.filter_text.text.clone();
     let rows_version = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         row_count.hash(&mut h);
-        columns.hash(&mut h);
+        for (key, width) in &columns {
+            key.hash(&mut h);
+            width.to_bits().hash(&mut h);
+        }
         query_text.hash(&mut h);
         dv.editing_cell
             .as_ref()
@@ -592,7 +696,7 @@ fn build_table_layout(
                             tb,
                             d,
                             row_data,
-                            &cols_for_rows,
+                            &columns,
                             &fields_for_rows,
                             &t_row,
                         )
@@ -602,19 +706,6 @@ fn build_table_layout(
                 .virtual_overscan(1.0, 0.5),
         );
 
-    let _ = state;
-    let min_width = 32.
-        + 12. * columns.len().saturating_sub(1) as f32
-        + columns
-            .iter()
-            .map(|key| {
-                if key == "$title" {
-                    190.
-                } else {
-                    column_width(key, schema_fields)
-                }
-            })
-            .sum::<f32>();
     let table = row()
         .key(format!("kb-dv-table-p{pane_idx}"))
         .w_full()
@@ -623,10 +714,10 @@ fn build_table_layout(
         .min_w(0.)
         .min_h(0.)
         .scroll_x()
+        .scroll_edge_fade(12.)
         .child(
             col()
-                .w_full()
-                .min_w(min_width)
+                .w(table_width)
                 .h_full()
                 .child(header)
                 .child(hairline(t.hairline).w_full().a11y_hidden())
@@ -640,14 +731,18 @@ fn build_table_row_el(
     tab: &KbTabState,
     dv: &KbDataViewTabState,
     row_data: &KbViewRow,
-    columns: &[String],
+    columns: &[(String, f32)],
     schema_fields: &BTreeMap<String, KbFieldDef>,
     t: &PigcodeTheme,
 ) -> El {
-    let cursor = t.interactive_cursor();
-    let mut r = row().w_full().h(37.5).px(16.0).gap(12.0).center_y();
+    let mut r = row()
+        .w_full()
+        .h(37.5)
+        .px(TABLE_PADDING)
+        .gap(TABLE_GAP)
+        .center_y();
 
-    for col_key in columns {
+    for (col_key, width) in columns {
         let cell = build_table_cell_el(
             pane_idx,
             tab,
@@ -655,7 +750,7 @@ fn build_table_row_el(
             row_data,
             col_key,
             schema_fields,
-            cursor,
+            *width,
             t,
         );
         r = r.child(cell);
@@ -675,9 +770,15 @@ fn build_table_cell_el(
     row_data: &KbViewRow,
     col_key: &str,
     schema_fields: &BTreeMap<String, KbFieldDef>,
-    cursor: rune::Cursor,
+    w: f32,
     t: &PigcodeTheme,
 ) -> El {
+    let cursor = t.interactive_cursor();
+    let prefix = if pane_idx == 0 {
+        "kb-dv-cell"
+    } else {
+        "kb-dv-cell-p1"
+    };
     let rel_path = row_data.note.rel_path.clone();
     let rev = row_data.note.revision;
     let host_id = tab.host_id.clone();
@@ -689,20 +790,19 @@ fn build_table_cell_el(
         let rel_open = rel_path.clone();
         return instant_interactive(
             row()
-                .key(format!("kb-dv-cell-title-{rel_path}"))
+                .key(format!("{prefix}-title-{rel_path}"))
                 .role("button")
                 .label(format!("打开笔记 {title}"))
                 .cursor(cursor)
-                .grow(1.6)
-                .shrink()
-                .min_w(160.0)
+                .w(w)
                 .h(28.0)
                 .px(4.0)
                 .gap(6.0)
                 .radius(5.0)
                 .center_y()
                 .hover(t.hover)
-                .on_press(move |s: &mut DesktopState| {
+                .on_press_tx(move |s: &mut DesktopState, tx| {
+                    tx.instant();
                     s.kb_open_note(
                         host_id.clone(),
                         kb_id.clone(),
@@ -719,6 +819,7 @@ fn build_table_cell_el(
                 )
                 .child(
                     text(title)
+                        .help_when_truncated(rel_path)
                         .font(t.ty_caption)
                         .color(t.text_primary)
                         .truncate()
@@ -728,7 +829,6 @@ fn build_table_cell_el(
         );
     }
 
-    let w = column_width(col_key, schema_fields);
     let val = row_data.values.get(col_key);
 
     // Computed meta columns (`$folder`, `$updated_at`, `$tags`, `$backlinks`, etc.) are read-only.
@@ -759,9 +859,12 @@ fn build_table_cell_el(
             _ => val.map_or_else(|| "—".into(), format_cell_value),
         };
         return el().w(w).px(4.0).center_y().child(
-            text(display)
+            text(display.clone())
+                .help_when_truncated(display)
                 .font(t.ty_small)
-                .color(t.text_muted)
+                .color(t.text_secondary)
+                .shrink()
+                .min_w(0.)
                 .truncate(),
         );
     }
@@ -779,7 +882,7 @@ fn build_table_cell_el(
         let checked = val.and_then(Value::as_bool).unwrap_or(false);
         let col_owned = col_key.to_owned();
         return row().w(w).px(4.0).center_y().child(instant_interactive(
-            el().key(format!("kb-dv-cell-bool-{rel_path}-{col_key}"))
+            el().key(format!("{prefix}-bool-{rel_path}-{col_key}"))
                 .role("checkbox")
                 .label(format!("切换字段 {column_name}"))
                 .checked(checked)
@@ -835,7 +938,7 @@ fn build_table_cell_el(
                     current_val.to_owned()
                 }
             });
-        let cell_key = format!("kb-dv-cell-sel-{rel_path}-{col_key}");
+        let cell_key = format!("{prefix}-sel-{rel_path}-{col_key}");
         let anchor = cell_key.clone();
         let opts: Vec<(String, String)> = fdef
             .options
@@ -903,11 +1006,11 @@ fn build_table_cell_el(
         let tid_blur = tab_id.clone();
         let blur_path = rel_path.clone();
         let blur_column = col_key.to_owned();
-        let input_key = format!("kb-dv-cell-input-{rel_path}-{col_key}");
+        let input_key = format!("{prefix}-input-{rel_path}-{col_key}");
         let edit_path = rel_path.clone();
         let edit_column = col_key.to_owned();
         return el()
-            .key(format!("kb-dv-cell-edit-{rel_path}-{col_key}"))
+            .key(format!("{prefix}-edit-{rel_path}-{col_key}"))
             .w(w)
             .h(26.0)
             .px(6.0)
@@ -986,7 +1089,7 @@ fn build_table_cell_el(
     let original = val.cloned();
     instant_interactive(
         row()
-            .key(format!("kb-dv-cell-{rel_path}-{col_key}"))
+            .key(format!("{prefix}-{rel_path}-{col_key}"))
             .role("button")
             .label(format!("编辑字段 {column_name}：{display}"))
             .cursor(cursor)
@@ -1017,8 +1120,11 @@ fn build_table_cell_el(
                 }
             })
             .child(
-                text(display)
+                text(display.clone())
+                    .help_when_truncated(display)
                     .font(t.ty_small)
+                    .shrink()
+                    .min_w(0.)
                     .color(if val.is_none() {
                         t.text_muted
                     } else {
@@ -1035,6 +1141,7 @@ fn build_table_cell_el(
 
 fn build_card_layout(
     pane_idx: usize,
+    pane_width: f32,
     tab: &KbTabState,
     dv: &KbDataViewTabState,
     schema_fields: &BTreeMap<String, KbFieldDef>,
@@ -1049,14 +1156,16 @@ fn build_card_layout(
     }
 
     let cursor = t.interactive_cursor();
-    let cols_per_row = 3usize;
+    // Use the editor pane, not the whole window. An open inspector or
+    // a split editor should leave enough room to read the title.
+    let cols_per_row = (((pane_width - 20.) / 258.).floor() as usize).clamp(1, 4);
     let mut grid = col()
         .key(format!("kb-dv-cards-p{pane_idx}"))
         .w_full()
         .grow(1.0)
         .shrink()
         .min_h(0.0)
-        .px(20.0)
+        .px(16.)
         .py(16.0)
         .gap(12.0)
         .scroll(ScrollSpec {
@@ -1097,7 +1206,15 @@ fn build_card_layout(
                 }
                 let formatted = format_cell_value_with_schema(k, v, schema_fields);
                 if !formatted.is_empty() {
-                    chips.push((formatted, false));
+                    let label = column_display_label(k, schema_fields);
+                    chips.push((
+                        if label == *k || k == "status" {
+                            formatted
+                        } else {
+                            format!("{label} {formatted}")
+                        },
+                        false,
+                    ));
                 }
             }
             for tg in &row_data.note.tags {
@@ -1107,7 +1224,7 @@ fn build_card_layout(
                 }
             }
 
-            let mut props_row = row().w_full().gap(5.0).flex_wrap();
+            let mut props_row = row().w_full().gap(5.0).flex_wrap().center_y();
             let max_visible_chips = 4usize;
             let overflow_count = chips.len().saturating_sub(max_visible_chips);
             for (label_txt, is_tag) in chips.into_iter().take(max_visible_chips) {
@@ -1115,16 +1232,16 @@ fn build_card_layout(
                     el().px(6.0)
                         .py(2.0)
                         .max_w(132.0)
-                        .radius(4.0)
-                        .fill(t.field_bg)
+                        .radius(5.)
+                        .fill(if is_tag {
+                            Color::TRANSPARENT
+                        } else {
+                            t.field_bg
+                        })
                         .child(
                             text(label_txt)
                                 .font(t.ty_small)
-                                .color(if is_tag {
-                                    t.text_muted
-                                } else {
-                                    t.text_secondary
-                                })
+                                .color(t.text_secondary)
                                 .truncate(),
                         ),
                 );
@@ -1144,11 +1261,13 @@ fn build_card_layout(
                     .key(format!("kb-dv-card-p{pane_idx}-{rel_path}"))
                     .role("button")
                     .label(format!("打开笔记卡片 {title}"))
+                    .description(rel_path.clone())
                     .cursor(cursor)
-                    .grow(1.0)
+                    .w(0.)
+                    .grow(1.)
                     .shrink()
                     .min_w(0.0)
-                    .min_h(104.0)
+                    .min_h(112.)
                     .padding(14.0)
                     .gap(8.0)
                     .radius(8.0)
@@ -1157,7 +1276,8 @@ fn build_card_layout(
                     .border(0.5, t.hairline)
                     .hover(t.hover)
                     .press(t.selected)
-                    .on_press(move |s: &mut DesktopState| {
+                    .on_press_tx(move |s: &mut DesktopState, tx| {
+                        tx.instant();
                         s.kb_open_note(
                             hid.clone(),
                             kid.clone(),
@@ -1169,9 +1289,13 @@ fn build_card_layout(
                     })
                     .child(
                         text(title)
+                            .key(format!("kb-card-title-{pane_idx}-{rel_path}"))
+                            .help_when_truncated(rel_path.clone())
+                            .w_full()
                             .font(t.ty_ui_medium)
                             .color(t.text_primary)
-                            .truncate(),
+                            .wrap_anywhere()
+                            .max_lines(2),
                     )
                     .child(
                         text(meta_line)
@@ -1179,6 +1303,7 @@ fn build_card_layout(
                             .color(t.text_muted)
                             .truncate(),
                     )
+                    .child(el().grow(1.))
                     .child(props_row),
             ));
         }
@@ -1186,7 +1311,8 @@ fn build_card_layout(
         for pad in chunk.len()..cols_per_row {
             r = r.child(
                 el().key(format!("kb-dv-card-pad-{chunk_idx}-{pad}"))
-                    .grow(1.0)
+                    .w(0.)
+                    .grow(1.)
                     .shrink()
                     .min_w(0.0),
             );
@@ -1388,7 +1514,8 @@ fn build_board_layout(
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0)
-                        .on_press(move |s: &mut DesktopState| {
+                        .on_press_tx(move |s: &mut DesktopState, tx| {
+                            tx.instant();
                             s.kb_open_note(
                                 hid.clone(),
                                 kid.clone(),
@@ -1619,7 +1746,7 @@ fn mount_board_move_popover(
         })
         .fill(Color::TRANSPARENT),
     );
-    let surface = popover::raised(&t.kit, menu, 10.0).on_press(|_: &mut DesktopState| {});
+    let surface = super::chrome::menu(menu, t);
     layer.push(popover::anchored(
         &t.kit,
         surface,
@@ -1754,85 +1881,6 @@ fn mount_dv_filter_popover(
         menu = menu.child(r);
     }
 
-    if dv.view.slug != "__all__" && !dv.view.slug.is_empty() {
-        let tid_del = tab_id.to_owned();
-        menu = menu.child(
-            el().py(2.)
-                .child(hairline(t.hairline).w_full().a11y_hidden()),
-        );
-        if dv.confirming_deletion {
-            let slug_del = dv.view.slug.clone();
-            let tid_cancel = tab_id.to_owned();
-            menu = menu
-                .child(
-                    text(format!("删除视图「{}」？笔记会保留。", dv.view.name))
-                        .font(t.ty_caption)
-                        .color(t.text_secondary)
-                        .wrap_anywhere()
-                        .max_lines(3),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .child(el().grow(1.))
-                        .child(
-                            quiet_text_btn(
-                                "kb-dv-delete-view-cancel",
-                                "取消",
-                                t.text_secondary,
-                                t,
-                                move |s| {
-                                    if let Some(d) =
-                                        s.kb.tab_by_id_mut(&tid_cancel)
-                                            .and_then(|t| t.data_view.as_mut())
-                                    {
-                                        d.dismiss_menus();
-                                    }
-                                },
-                            )
-                            .focusable(true)
-                            .on_mount(|_: &mut DesktopState, tx| {
-                                tx.focus("kb-dv-delete-view-cancel", false);
-                            }),
-                        )
-                        .child(quiet_text_btn(
-                            "kb-dv-delete-view-confirm",
-                            "确认删除",
-                            t.danger,
-                            t,
-                            move |s| {
-                                if let Some(d) =
-                                    s.kb.tab_by_id_mut(&tid_del)
-                                        .and_then(|t| t.data_view.as_mut())
-                                {
-                                    d.dismiss_menus();
-                                }
-                                s.kb_delete_data_view(&slug_del, Some(&tid_del));
-                            },
-                        )),
-                );
-        } else {
-            menu = menu.child(
-                quiet_text_btn(
-                    "kb-dv-delete-view-btn",
-                    "删除此视图…",
-                    t.danger,
-                    t,
-                    move |s| {
-                        if let Some(d) =
-                            s.kb.tab_by_id_mut(&tid_del)
-                                .and_then(|t| t.data_view.as_mut())
-                        {
-                            d.confirming_deletion = true;
-                        }
-                    },
-                )
-                .w_full(),
-            );
-        }
-    }
-
     let tid_scrim = tab_id.to_owned();
     layer.push(
         scrim::<DesktopState>("kb-dv-filter-scrim", move |s| {
@@ -1844,13 +1892,96 @@ fn mount_dv_filter_popover(
         })
         .fill(Color::TRANSPARENT),
     );
-    let surface = popover::raised(&t.kit, menu, 10.0).on_press(|_: &mut DesktopState| {});
+    let surface = super::chrome::menu(menu, t);
     layer.push(popover::anchored(
         &t.kit,
         surface,
         trigger_key,
         Placement::BottomEnd,
         4.0,
+    ));
+}
+
+// Keep deletion out of the filter menu. Confirmation is scoped to the exact
+// saved view and closes independently of both the filter and the pane menu.
+fn mount_view_deletion(
+    tab: &KbTabState,
+    dv: &KbDataViewTabState,
+    pane: usize,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) {
+    let super::state::KbTabKind::DataView { slug: Some(slug) } = &tab.kind else {
+        return;
+    };
+    let slug = slug.clone();
+    let tab_id = tab.id.clone();
+    let dismiss = move |s: &mut DesktopState| {
+        if let Some(d) =
+            s.kb.tab_by_id_mut(&tab_id)
+                .and_then(|tb| tb.data_view.as_mut())
+        {
+            d.dismiss_menus();
+        }
+    };
+    let confirm = dismiss.clone();
+    let id = tab.id.clone();
+    let cancel = quiet_text_btn(
+        "kb-dv-delete-view-cancel",
+        "取消",
+        t.text_secondary,
+        t,
+        dismiss.clone(),
+    )
+    .focusable(true)
+    .on_mount(|_: &mut DesktopState, tx| {
+        tx.focus("kb-dv-delete-view-cancel", false);
+    });
+    let delete = quiet_text_btn(
+        "kb-dv-delete-view-confirm",
+        "确认删除",
+        t.danger,
+        t,
+        move |s| {
+            confirm(s);
+            s.kb_delete_data_view(&slug, Some(&id));
+        },
+    );
+    let content = col()
+        .key("kb-dv-delete-view-popover")
+        .role("dialog")
+        .label("确认删除视图")
+        .w(248.)
+        .padding(12.)
+        .gap(6.)
+        .child(
+            text(format!("删除视图「{}」？", dv.view.name))
+                .font(t.ty_ui_medium)
+                .color(t.text_primary)
+                .wrap_anywhere()
+                .max_lines(3),
+        )
+        .child(
+            text("所有笔记都会保留。")
+                .font(t.ty_caption)
+                .color(t.text_secondary),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(4.)
+                .child(el().grow(1.))
+                .child(cancel)
+                .child(delete),
+        );
+    layer.push(scrim::<DesktopState>("kb-dv-delete-view-scrim", dismiss).fill(Color::TRANSPARENT));
+    layer.push(popover::anchored(
+        &t.kit,
+        super::chrome::menu(content, t),
+        &format!("kb-btn-more-p{pane}"),
+        Placement::BottomEnd,
+        4.,
     ));
 }
 
@@ -1933,7 +2064,7 @@ fn mount_dv_sort_popover(
         })
         .fill(Color::TRANSPARENT),
     );
-    let surface = popover::raised(&t.kit, menu, 10.0).on_press(|_: &mut DesktopState| {});
+    let surface = super::chrome::menu(menu, t);
     layer.push(popover::anchored(
         &t.kit,
         surface,
@@ -2006,7 +2137,7 @@ fn mount_dv_select_cell_popover(
         })
         .fill(Color::TRANSPARENT),
     );
-    let surface = popover::raised(&t.kit, menu, 10.0).on_press(|_: &mut DesktopState| {});
+    let surface = super::chrome::menu(menu, t);
     layer.push(popover::anchored(
         &t.kit,
         surface,

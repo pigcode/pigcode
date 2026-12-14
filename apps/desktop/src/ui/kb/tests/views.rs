@@ -281,8 +281,17 @@ fn deleting_saved_views_requires_confirmation_and_escape_resets_it() {
     let original = state.kb.focused_tab().unwrap().id.clone();
     let mut rt = Runtime::new(state, view, (1360., 860.), Env::new(true, 1.));
     rt.frame(0.);
+    rt.click("kb-dv-filter-btn-p0");
+    rt.frame(0.);
+    assert!(rt.find("kb-dv-filter-popover").is_some());
+    assert!(rt.find("kb-dv-delete-view-btn").is_none());
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(0.);
     for attempt in 0..3 {
-        rt.click("kb-dv-filter-btn-p0");
+        rt.click("kb-btn-more-p0");
         rt.frame(0.);
         assert!(rt.find("kb-dv-delete-view-confirm").is_none());
         rt.click("kb-dv-delete-view-btn");
@@ -300,7 +309,7 @@ fn deleting_saved_views_requires_confirmation_and_escape_resets_it() {
                 rt.click("kb-dv-delete-view-cancel");
                 rt.frame(0.);
             }
-            assert!(rt.find("kb-dv-filter-popover").is_none());
+            assert!(rt.find("kb-dv-delete-view-confirm").is_none());
         } else if attempt == 0 {
             rt.key(KeyEvent {
                 key: Key::Escape,
@@ -308,7 +317,7 @@ fn deleting_saved_views_requires_confirmation_and_escape_resets_it() {
             });
             rt.frame(0.);
             assert!(
-                rt.find("kb-dv-filter-popover").is_none(),
+                rt.find("kb-dv-delete-view-confirm").is_none(),
                 "Esc closes confirmation"
             );
         }

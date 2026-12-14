@@ -425,6 +425,7 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                 row()
                     .key(format!("kb-qs-item-{idx}"))
                     .role("option")
+                    .checked(active)
                     .label(format!(
                         "{} {} ({})",
                         entry.kind.label(),
@@ -433,18 +434,19 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                     ))
                     .cursor(cursor)
                     .w_full()
-                    .min_h(38.0)
+                    .min_h(44.)
                     .px(10.0)
                     .py(5.0)
                     .gap(8.0)
                     .center_y()
                     .radius(8.0)
                     .fill(if active {
-                        t.selected
+                        t.surface_active
                     } else {
                         Color::TRANSPARENT
                     })
-                    .on_press(move |s: &mut DesktopState| {
+                    .on_press_tx(move |s: &mut DesktopState, tx| {
+                        tx.instant();
                         open_result(s, hid.clone(), kid.clone(), rel.clone(), kind.clone());
                     })
                     .child(
@@ -468,7 +470,7 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                             .gap(1.0)
                             .child(
                                 text(entry.title)
-                                    .font(t.ty_ui)
+                                    .font(if active { t.ty_ui_medium } else { t.ty_ui })
                                     .color(t.text_primary)
                                     .truncate(),
                             )
@@ -477,7 +479,11 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                                     Some(snippet)
                                         if !snippet.is_empty() && snippet != entry.rel_path =>
                                     {
-                                        format!("{}  ·  {snippet}", entry.rel_path)
+                                        format!(
+                                            "{}  ·  {}",
+                                            entry.rel_path,
+                                            super::chrome::excerpt(&snippet)
+                                        )
                                     }
                                     _ => entry.rel_path,
                                 })
@@ -492,14 +498,18 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                             .fill(dot.color(t.dark))
                             .a11y_hidden()
                     }))
-                    .child(
+                    .children(qs.scope_all_kbs.then(|| {
                         el().px(5.0).py(1.0).radius(4.0).fill(t.field_bg).child(
                             text(entry.kb_name)
                                 .font(t.ty_small)
                                 .color(t.text_secondary)
                                 .max_w(100.0)
                                 .truncate(),
-                        ),
+                        )
+                    }))
+                    .children(
+                        (active && !qs.scope_all_kbs)
+                            .then(|| text("↵").font(t.ty_ui).color(t.text_muted).a11y_hidden()),
                     ),
             );
             if !active {

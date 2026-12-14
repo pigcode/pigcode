@@ -199,6 +199,58 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El
         }
         content = content.child(actions);
         if let Some(cache) = cache
+            && !cache.views.is_empty()
+        {
+            let mut shortcuts = row()
+                .key(format!("kb-home-views-{pane}"))
+                .w_full()
+                .pt(8.)
+                .gap(5.)
+                .flex_wrap()
+                .center_y();
+            for view in cache.views.iter().take(3) {
+                let slug = view.slug.clone();
+                let name = view.name.clone();
+                shortcuts = shortcuts.child(super::chrome::control(
+                    row()
+                        .key(format!("kb-home-view-{pane}-{slug}"))
+                        .role("button")
+                        .label(format!("打开数据视图 {name}"))
+                        .h(30.)
+                        .max_w(214.)
+                        .px(8.)
+                        .gap(6.)
+                        .center_y()
+                        .on_press_tx(move |s: &mut DesktopState, tx| {
+                            tx.instant();
+                            s.kb_open_data_view(Some(slug.clone()), pane);
+                        })
+                        .child(
+                            icon(super::chrome::view_icon(view.layout), 14.)
+                                .color(t.text_secondary)
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text(name.clone())
+                                .help_when_truncated(name)
+                                .font(t.ty_ui)
+                                .color(t.text_primary)
+                                .shrink()
+                                .min_w(0.)
+                                .truncate(),
+                        )
+                        .child(
+                            icon(&icons::CHEVRON_RIGHT, 10.)
+                                .color(t.text_muted)
+                                .a11y_hidden(),
+                        ),
+                    false,
+                    t,
+                ));
+            }
+            content = content.child(shortcuts);
+        }
+        if let Some(cache) = cache
             && !cache.note_summaries.is_empty()
         {
             let recent: Vec<_> = state
@@ -227,29 +279,60 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El
             let mut list = col()
                 .key(format!("kb-home-list-{pane}"))
                 .w_full()
-                .pt(14.)
+                .pt(6.)
                 .gap(3.)
+                .child(hairline(t.hairline).w_full().a11y_hidden())
                 .child(
-                    el().px(8.).pb(7.).child(
-                        text(if recent.is_empty() {
-                            "笔记"
-                        } else {
-                            "继续阅读"
-                        })
-                        .font(t.ty_caption)
-                        .color(t.text_muted),
-                    ),
+                    row()
+                        .w_full()
+                        .pt(9.)
+                        .pb(3.)
+                        .pl(8.)
+                        .center_y()
+                        .child(
+                            text(if recent.is_empty() {
+                                "笔记"
+                            } else {
+                                "继续阅读"
+                            })
+                            .font(t.ty_caption)
+                            .color(t.text_secondary),
+                        )
+                        .child(el().grow(1.))
+                        .child(super::chrome::control(
+                            row()
+                                .key(format!("kb-home-all-{pane}"))
+                                .role("button")
+                                .label("查看全部笔记")
+                                .px(8.)
+                                .h(26.)
+                                .center_y()
+                                .gap(4.)
+                                .on_press_tx(move |s: &mut DesktopState, tx| {
+                                    tx.instant();
+                                    s.kb_open_data_view(None, pane);
+                                })
+                                .child(text("全部笔记").font(t.ty_caption).color(t.text_secondary))
+                                .child(
+                                    icon(&icons::CHEVRON_RIGHT, 10.)
+                                        .color(t.text_muted)
+                                        .a11y_hidden(),
+                                ),
+                            false,
+                            t,
+                        )),
                 );
             for note in items.into_iter().take(5) {
                 let path = note.rel_path.clone();
                 let (host, id) = (kb.host_id.clone(), kb.id.clone());
                 let stem = filename_stem_from_rel_path(&path);
+                let title_hint = path.clone();
                 list = list.child(instant_interactive(
                     row()
                         .key(format!("kb-home-item-{pane}-{path}"))
                         .role("button")
                         .label(format!("打开 {path}"))
-                        .help(path.clone())
+                        .description(path.clone())
                         .cursor(t.interactive_cursor())
                         .w_full()
                         .min_h(39.)
@@ -259,7 +342,8 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El
                         .center_y()
                         .radius(7.)
                         .hover(t.hover)
-                        .on_press(move |s: &mut DesktopState| {
+                        .on_press_tx(move |s: &mut DesktopState, tx| {
+                            tx.instant();
                             s.kb_open_note(
                                 host.clone(),
                                 id.clone(),
@@ -276,6 +360,7 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El
                         )
                         .child(
                             text(stem)
+                                .help_when_truncated(title_hint)
                                 .font(t.ty_ui)
                                 .color(t.text_primary)
                                 .grow(1.)

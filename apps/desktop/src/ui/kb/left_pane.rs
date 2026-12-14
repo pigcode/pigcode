@@ -16,6 +16,7 @@ use rune::{
 };
 use rune_kit::{Menu, MenuItem, Placement, popover, scrim};
 
+use super::chrome::{BAR_HEIGHT, control, toolbar_button};
 use crate::host_bridge::format_relative_timestamp;
 use crate::state::DesktopState;
 use crate::ui::icons;
@@ -63,7 +64,7 @@ fn build_left_header_row(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
             )
         },
     );
-    let mut trigger = instant_interactive(
+    let trigger = control(
         row()
             .key("kb-switcher-trigger")
             .role("button")
@@ -78,7 +79,6 @@ fn build_left_header_row(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
             .gap(4.0)
             .center_y()
             .radius(6.0)
-            .fill(if open { t.selected } else { Color::TRANSPARENT })
             .on_press(|s: &mut DesktopState| {
                 s.kb.left_more_menu_open = false;
                 s.kb.kb_switcher_open = !s.kb.kb_switcher_open;
@@ -102,97 +102,52 @@ fn build_left_header_row(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
                     .color(t.text_muted)
                     .a11y_hidden(),
             ),
-    );
-    if !open {
-        trigger = trigger.hover(t.hover).press(t.selected);
-    }
-
-    let search_btn = instant_interactive(
-        el().key("kb-search-notes")
-            .role("button")
-            .label("搜索知识库笔记")
-            .help(if cfg!(target_os = "macos") {
-                "搜索笔记 (⌘O)"
-            } else {
-                "搜索笔记 (Ctrl+O)"
-            })
-            .cursor(cursor)
-            .size(24.0, 24.0)
-            .radius(6.0)
-            .center()
-            .hover(t.hover)
-            .press(t.selected)
-            .on_press_tx(|s: &mut DesktopState, tx| {
-                s.kb.left_more_menu_open = false;
-                s.kb.kb_switcher_open = false;
-                s.kb.tree_context_menu = None;
-                s.kb_open_quick_switcher(tx);
-            })
-            .child(
-                icon(&icons::SEARCH, 13.5)
-                    .color(t.text_secondary)
-                    .a11y_hidden(),
-            ),
+        open,
+        t,
     );
 
-    let new_note_btn = instant_interactive(
-        el().key("kb-action-new-note")
-            .role("button")
-            .label("新建笔记")
-            .help(if cfg!(target_os = "macos") {
-                "新建空白笔记 (⌘N)"
-            } else {
-                "新建空白笔记 (Ctrl+N)"
-            })
-            .cursor(cursor)
-            .size(24.0, 24.0)
-            .radius(6.0)
-            .center()
-            .hover(t.hover)
-            .press(t.selected)
-            .on_press(|s: &mut DesktopState| {
-                s.kb.left_more_menu_open = false;
-                s.kb.tree_context_menu = None;
-                s.kb_create_blank_note(String::new());
-            })
-            .child(
-                icon(&icons::PLUS, 13.5)
-                    .color(t.text_secondary)
-                    .a11y_hidden(),
-            ),
-    );
-
-    let mut more_btn = instant_interactive(
-        el().key("kb-left-more-btn")
-            .role("button")
-            .label("更多知识库操作")
-            .help("新建目录、今日日记、设置与刷新")
-            .cursor(cursor)
-            .size(24.0, 24.0)
-            .radius(6.0)
-            .center()
-            .fill(if more_open {
-                t.selected
-            } else {
-                Color::TRANSPARENT
-            })
-            .on_press(|s: &mut DesktopState| {
-                s.kb.kb_switcher_open = false;
-                s.kb.left_more_menu_open = !s.kb.left_more_menu_open;
-            })
-            .child(
-                icon(&ICON_MORE_HORIZONTAL, 14.0)
-                    .color(if more_open {
-                        t.text_primary
-                    } else {
-                        t.text_secondary
-                    })
-                    .a11y_hidden(),
-            ),
-    );
-    if !more_open {
-        more_btn = more_btn.hover(t.hover).press(t.selected);
-    }
+    let search_btn = toolbar_button(
+        "kb-search-notes",
+        "搜索知识库笔记",
+        &icons::SEARCH,
+        false,
+        t,
+    )
+    .help(if cfg!(target_os = "macos") {
+        "搜索笔记 (⌘O)"
+    } else {
+        "搜索笔记 (Ctrl+O)"
+    })
+    .on_press_tx(|s: &mut DesktopState, tx| {
+        s.kb.left_more_menu_open = false;
+        s.kb.kb_switcher_open = false;
+        s.kb.tree_context_menu = None;
+        s.kb_open_quick_switcher(tx);
+    });
+    let new_note_btn = toolbar_button("kb-action-new-note", "新建笔记", &icons::PLUS, false, t)
+        .help(if cfg!(target_os = "macos") {
+            "新建空白笔记 (⌘N)"
+        } else {
+            "新建空白笔记 (Ctrl+N)"
+        })
+        .on_press_tx(|s: &mut DesktopState, tx| {
+            tx.instant();
+            s.kb.left_more_menu_open = false;
+            s.kb.tree_context_menu = None;
+            s.kb_create_blank_note(String::new());
+        });
+    let more_btn = toolbar_button(
+        "kb-left-more-btn",
+        "更多知识库操作",
+        &ICON_MORE_HORIZONTAL,
+        more_open,
+        t,
+    )
+    .help("新建目录、今日日记、设置与刷新")
+    .on_press(|s: &mut DesktopState| {
+        s.kb.kb_switcher_open = false;
+        s.kb.left_more_menu_open = !s.kb.left_more_menu_open;
+    });
 
     if more_open {
         let menu_col = col()
@@ -288,7 +243,7 @@ fn build_left_header_row(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
             })
             .fill(Color::TRANSPARENT),
         );
-        let surface = popover::raised(&t.kit, menu_col, 10.0).on_press(|_: &mut DesktopState| {});
+        let surface = super::chrome::menu(menu_col, t);
         layer.push(popover::anchored(
             &t.kit,
             surface,
@@ -452,7 +407,7 @@ fn build_left_header_row(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
             })
             .fill(Color::TRANSPARENT),
         );
-        let surface = popover::raised(&t.kit, menu_col, 10.0).on_press(|_: &mut DesktopState| {});
+        let surface = super::chrome::menu(menu_col, t);
         layer.push(popover::anchored(
             &t.kit,
             surface,
@@ -465,8 +420,8 @@ fn build_left_header_row(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     row()
         .key("kb-left-header")
         .w_full()
-        .h(40.0)
-        .px(8.0)
+        .h(BAR_HEIGHT)
+        .px(8.)
         .gap(2.0)
         .center_y()
         .child(trigger)
@@ -482,24 +437,7 @@ fn switcher_action_row(
     t: &PigcodeTheme,
     on_press: fn(&mut DesktopState),
 ) -> El {
-    instant_interactive(
-        row()
-            .key(key)
-            .role("menuitem")
-            .label(label)
-            .cursor(t.interactive_cursor())
-            .w_full()
-            .h(30.0)
-            .px(8.0)
-            .gap(8.0)
-            .center_y()
-            .radius(6.0)
-            .hover(t.hover)
-            .press(t.selected)
-            .on_press(on_press)
-            .child(icon(glyph, 13.0).color(t.text_secondary).a11y_hidden())
-            .child(text(label).font(t.ty_caption).color(t.text_primary)),
-    )
+    super::chrome::menu_item(key, label, glyph, false, t).on_press(on_press)
 }
 
 // ============================================================================
@@ -586,13 +524,13 @@ fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme) -> El {
         list = list.children(rows);
     }
 
-    // Generous breathing space separating the file tree from ultra-quiet collapsible sections.
+    // Keep the library tools visually distinct from the folder hierarchy.
     list = list
         .child(
             el().key("kb-sections-divider")
                 .w_full()
-                .pt(20.0)
-                .pb(6.0)
+                .pt(12.)
+                .pb(9.)
                 .px(6.0)
                 .child(hairline(t.hairline).w_full().a11y_hidden()),
         )
@@ -789,7 +727,7 @@ fn append_tree_node(
                     .role("button")
                     .label(format!("打开笔记 {display_title}"))
                     .checked(selected)
-                    .help(node.rel_path.clone())
+                    .description(node.rel_path.clone())
                     .cursor(cursor)
                     .w_full()
                     .h(31.0)
@@ -799,11 +737,12 @@ fn append_tree_node(
                     .center_y()
                     .radius(6.0)
                     .fill(if selected {
-                        t.selected
+                        t.surface_active
                     } else {
                         Color::TRANSPARENT
                     })
-                    .on_press(move |s: &mut DesktopState| {
+                    .on_press_tx(move |s: &mut DesktopState, tx| {
+                        tx.instant();
                         s.kb.tree_context_menu = None;
                         let pane = s.kb.active_pane;
                         s.kb_open_note(
@@ -837,7 +776,8 @@ fn append_tree_node(
                     )
                     .child(
                         text(display_title)
-                            .font(t.ty_ui)
+                            .help_when_truncated(node.rel_path.clone())
+                            .font(if selected { t.ty_ui_medium } else { t.ty_ui })
                             .color(if selected {
                                 t.text_primary
                             } else {
@@ -1018,7 +958,10 @@ fn build_collapsible_section_header(
             .radius(6.0)
             .hover(t.hover)
             .press(t.selected)
-            .on_press(on_press)
+            .on_press_tx(move |s: &mut DesktopState, tx| {
+                tx.instant();
+                on_press(s);
+            })
             .child(
                 icon(
                     if expanded {
@@ -1044,12 +987,19 @@ fn build_collapsible_section_header(
                 .color(t.text_muted)
                 .a11y_hidden(),
             )
-            .child(text(label).font(t.ty_ui).color(t.text_secondary).grow(1.0))
-            .children((count > 0).then(|| {
-                text(count.to_string())
-                    .font(t.ty_small)
-                    .color(t.text_muted.alpha(0.7))
-            })),
+            .child(
+                text(label)
+                    .font(if expanded { t.ty_ui_medium } else { t.ty_ui })
+                    .color(if expanded {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .grow(1.0),
+            )
+            .children(
+                (count > 0).then(|| text(count.to_string()).font(t.ty_small).color(t.text_muted)),
+            ),
     )
 }
 
@@ -1119,7 +1069,8 @@ fn build_bookmarks_section(
                 .radius(6.0)
                 .hover(t.hover)
                 .press(t.selected)
-                .on_press(move |s: &mut DesktopState| {
+                .on_press_tx(move |s: &mut DesktopState, tx| {
+                    tx.instant();
                     let pane = s.kb.active_pane;
                     s.kb_open_note(hid.clone(), kid.clone(), target.clone(), pane, false, None);
                 })
@@ -1168,7 +1119,6 @@ fn build_views_section(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) -> 
         .map(|c| c.views.as_slice())
         .unwrap_or(&[]);
     let expanded = state.kb.sidebar_views_open;
-    let cursor = t.interactive_cursor();
 
     let mut section = col().key("kb-section-views-wrap").w_full().gap(1.0).child(
         build_collapsible_section_header(
@@ -1195,135 +1145,110 @@ fn build_views_section(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) -> 
         }
     });
 
-    // Built-in default "全部笔记" ad-hoc Data View
-    let all_active = focused_view_slug == Some(None);
-    let mut all_row = instant_interactive(
-        row()
-            .key("kb-view-item-all")
+    let default = (None, "全部笔记", &super::ICON_TABLE);
+    let saved = views.iter().map(|v| {
+        (
+            Some(v.slug.as_str()),
+            v.name.as_str(),
+            super::chrome::view_icon(v.layout),
+        )
+    });
+    for (slug, name, glyph) in std::iter::once(default).chain(saved) {
+        let selected = focused_view_slug == Some(slug);
+        let key = format!("kb-view-item-{}", slug.unwrap_or("all"));
+        let label = if slug.is_none() {
+            format!("打开视图 {name}")
+        } else {
+            format!("打开数据视图 {name}")
+        };
+        let slug = slug.map(str::to_owned);
+        let row = row()
+            .key(key)
             .role("button")
-            .label("打开视图 全部笔记")
-            .cursor(cursor)
+            .label(label)
+            .checked(selected)
             .w_full()
-            .h(26.0)
-            .pl(20.0)
-            .pr(8.0)
-            .gap(6.0)
+            .h(29.)
+            .pl(26.)
+            .pr(8.)
+            .gap(7.)
             .center_y()
-            .radius(6.0)
-            .fill(if all_active {
-                t.selected
-            } else {
-                Color::TRANSPARENT
+            .on_press_tx(move |s: &mut DesktopState, tx| {
+                tx.instant();
+                s.kb_open_data_view(slug.clone(), s.kb.active_pane);
             })
-            .on_press(|s: &mut DesktopState| {
-                let pane = s.kb.active_pane;
-                s.kb_open_data_view(None, pane);
-            })
-            .child(icon(&ICON_TABLE, 11.5).color(t.text_muted).a11y_hidden())
             .child(
-                text("全部笔记")
-                    .font(t.ty_caption)
-                    .color(if all_active {
+                icon(glyph, 13.)
+                    .color(if selected {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .a11y_hidden(),
+            )
+            .child(
+                text(name.to_owned())
+                    .help_when_truncated(name.to_owned())
+                    .font(if selected { t.ty_ui_medium } else { t.ty_ui })
+                    .color(if selected {
                         t.text_primary
                     } else {
                         t.text_secondary
                     })
                     .truncate()
-                    .grow(1.0)
+                    .grow(1.)
                     .shrink()
-                    .min_w(0.0),
-            ),
-    );
-    if !all_active {
-        all_row = all_row.hover(t.hover).press(t.selected);
+                    .min_w(0.),
+            );
+        section = section.child(control(row, selected, t));
     }
-    section = section.child(all_row);
-
-    for v in views {
-        let active = focused_view_slug == Some(Some(v.slug.as_str()));
-        let slug = v.slug.clone();
-        let mut item = instant_interactive(
+    let action = |key: &'static str,
+                  label: &'static str,
+                  help: &'static str,
+                  icon_ref: &'static rune::Icon,
+                  cb: fn(&mut DesktopState)| {
+        control(
             row()
-                .key(format!("kb-view-item-{}", v.slug))
+                .key(key)
                 .role("button")
-                .label(format!("打开数据视图 {}", v.name))
-                .cursor(cursor)
-                .w_full()
-                .h(26.0)
-                .pl(20.0)
-                .pr(8.0)
-                .gap(6.0)
+                .label(help)
+                .help(help)
+                .h(25.)
+                .px(5.)
+                .gap(4.)
                 .center_y()
-                .radius(6.0)
-                .fill(if active {
-                    t.selected
-                } else {
-                    Color::TRANSPARENT
-                })
-                .on_press(move |s: &mut DesktopState| {
-                    let pane = s.kb.active_pane;
-                    s.kb_open_data_view(Some(slug.clone()), pane);
-                })
-                .child(icon(&ICON_TABLE, 11.5).color(t.text_muted).a11y_hidden())
-                .child(
-                    text(v.name.clone())
-                        .font(t.ty_caption)
-                        .color(if active {
-                            t.text_primary
-                        } else {
-                            t.text_secondary
-                        })
-                        .truncate()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0),
-                ),
-        );
-        if !active {
-            item = item.hover(t.hover).press(t.selected);
-        }
-        section = section.child(item);
-    }
-
-    // Quiet inline actions: + 新建视图 / 管理笔记类型
-    section = section.child(
+                .on_press(cb)
+                .child(icon(icon_ref, 12.).color(t.text_secondary).a11y_hidden())
+                .child(text(label).font(t.ty_caption).color(t.text_secondary)),
+            false,
+            t,
+        )
+    };
+    section.child(
         row()
             .key("kb-views-footer-actions")
             .w_full()
-            .pl(20.0)
-            .pr(8.0)
-            .py(3.0)
-            .gap(10.0)
+            .pl(20.)
+            .pr(4.)
+            .py(3.)
+            .gap(4.)
+            .flex_wrap()
             .center_y()
-            .child(instant_interactive(
-                el().key("kb-views-create-btn")
-                    .role("button")
-                    .label("新建数据视图")
-                    .cursor(cursor)
-                    .px(4.0)
-                    .h(20.0)
-                    .radius(4.0)
-                    .center()
-                    .hover(t.hover)
-                    .on_press(|s: &mut DesktopState| s.kb_open_create_view_modal())
-                    .child(text("+ 新建视图").font(t.ty_small).color(t.text_muted)),
+            .child(action(
+                "kb-views-create-btn",
+                "新建视图",
+                "新建数据视图",
+                &icons::PLUS,
+                DesktopState::kb_open_create_view_modal,
             ))
-            .child(instant_interactive(
-                el().key("kb-views-manage-types-btn")
-                    .role("button")
-                    .label("管理笔记类型")
-                    .cursor(cursor)
-                    .px(4.0)
-                    .h(20.0)
-                    .radius(4.0)
-                    .center()
-                    .hover(t.hover)
-                    .on_press(|s: &mut DesktopState| s.kb_open_manage_types_modal())
-                    .child(text("笔记类型").font(t.ty_small).color(t.text_muted)),
+            .child(action(
+                "kb-views-manage-types-btn",
+                "笔记类型",
+                "管理笔记类型",
+                &icons::SLIDERS,
+                DesktopState::kb_open_manage_types_modal,
             )),
-    );
-
-    section
+    )
 }
 
 fn build_global_graph_row(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) -> El {
@@ -1348,7 +1273,8 @@ fn build_global_graph_row(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) 
             } else {
                 Color::TRANSPARENT
             })
-            .on_press(|s: &mut DesktopState| {
+            .on_press_tx(|s: &mut DesktopState, tx| {
+                tx.instant();
                 let pane = s.kb.active_pane;
                 s.kb_open_global_graph(pane);
             })
@@ -1538,7 +1464,8 @@ fn build_tags_section(
                     .radius(6.0)
                     .hover(t.hover)
                     .press(t.selected)
-                    .on_press(move |s: &mut DesktopState| {
+                    .on_press_tx(move |s: &mut DesktopState, tx| {
+                        tx.instant();
                         let pane = s.kb.active_pane;
                         s.kb_open_note(
                             hid.clone(),

@@ -255,6 +255,7 @@ pub struct KbDataViewTabState {
 impl KbDataViewTabState {
     pub(crate) fn dismiss_menus(&mut self) -> bool {
         let was_open = self.filter_popover_open
+            || self.confirming_deletion
             || self.sort_popover_open
             || self.select_popover.is_some()
             || self.board_move_menu.is_some();
