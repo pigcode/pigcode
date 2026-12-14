@@ -803,6 +803,18 @@ impl KbIndex {
         Ok(out)
     }
 
+    /// Carry the history of an explicitly edited or moved note across path-key
+    /// changes. The original path and bytes of every snapshot remain intact.
+    pub(crate) fn retarget_history(&self, from: &str, to: &str) -> Result<(), EngineError> {
+        if from != to && (from.starts_with("path:") || to.starts_with("path:")) {
+            self.conn.execute(
+                "UPDATE note_snapshots SET note_key = ?1 WHERE note_key = ?2",
+                params![to, from],
+            )?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn move_bookmark(&mut self, from: &str, to: &str) -> Result<(), EngineError> {
         let mut items = self.list_bookmarks()?;
         if let Some(item) = items.iter_mut().find(|path| *path == from) {

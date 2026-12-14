@@ -4227,10 +4227,12 @@ impl DesktopState {
                 }
                 self.kb_refresh_kb_contents(&kb_id);
                 self.kb_refresh_inspector_for_focused();
-                self.show_toast(format!(
-                    "已回滚 {} 篇笔记（回滚前已自动备份）",
-                    result.restored_count
-                ));
+                let backup = if result.backup_batch_group_id.is_some() {
+                    "，已备份回滚前的内容"
+                } else {
+                    ""
+                };
+                self.show_toast(format!("已恢复 {} 项{backup}", result.restored_count));
                 None
             }
             BridgeEvent::KbSearchLoaded {

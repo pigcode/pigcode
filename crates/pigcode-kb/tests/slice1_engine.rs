@@ -805,6 +805,230 @@ fn rename_auto_refactor_collision_disambiguation_and_atomic_batch_rollback() {
 }
 
 #[test]
+fn rollback_backup_recovers_post_rename_edits_and_links_even_without_ids() {
+    for stable_id in [false, true] {
+        let root = TempDir::new().unwrap();
+        let data = TempDir::new().unwrap();
+        let mut engine = KbEngine::init_new(
+            root.path(),
+            data.path(),
+            &KbManifest::default_with_name("回滚备份", ""),
+        )
+        .unwrap();
+        let original = engine
+            .create_note(CreateNoteRequest {
+                rel_path: "old.md".into(),
+                content: "原始内容".into(),
+                note_type: stable_id.then(|| "adr".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        engine
+            .create_note(CreateNoteRequest {
+                rel_path: "related.md".into(),
+                content: "参见 [[old]]".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        engine.set_bookmarks(&["old.md".into()]).unwrap();
+        let rename = engine
+            .rename_note("old.md", "new.md", None, "user_desktop")
+            .unwrap();
+        let renamed = engine.read_note("new.md").unwrap();
+        assert!(
+            engine
+                .list_history("new.md", 10)
+                .unwrap()
+                .iter()
+                .any(|snap| snap.batch_group_id.as_ref() == Some(&rename.batch_group_id))
+        );
+        let later = format!("{}\n新写的段落", renamed.content);
+        fs::write(root.path().join("new.md"), &later).unwrap();
+        let rollback = engine
+            .rollback_batch(&rename.batch_group_id, "user_desktop")
+            .unwrap();
+        let backup = rollback.backup_batch_group_id.expect("backup");
+        assert_ne!(backup, rename.batch_group_id);
+        assert!(
+            engine
+                .list_history("old.md", 10)
+                .unwrap()
+                .iter()
+                .any(|snap| snap.batch_group_id.as_ref() == Some(&backup))
+        );
+        assert_eq!(
+            engine.read_note("old.md").unwrap().content,
+            original.content
+        );
+        assert_eq!(engine.list_bookmarks().unwrap(), ["old.md"]);
+        assert_eq!(
+            engine.read_note("related.md").unwrap().content,
+            "参见 [[old]]"
+        );
+        let before_redo = engine.read_note("old.md").unwrap().revision;
+        assert!(before_redo > renamed.revision);
+
+        engine.rollback_batch(&backup, "user_desktop").unwrap();
+        let recovered = engine.read_note("new.md").unwrap();
+        assert_eq!(recovered.content, later);
+        assert!(recovered.revision > before_redo);
+        assert!(!root.path().join("old.md").exists());
+        assert_eq!(
+            engine.read_note("related.md").unwrap().content,
+            "参见 [[new]]"
+        );
+        assert_eq!(engine.list_bookmarks().unwrap(), ["new.md"]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn move_and_restore_preserve_private_note_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let mut engine = KbEngine::init_new(
+        root.path(),
+        data.path(),
+        &KbManifest::default_with_name("权限", ""),
+    )
+    .unwrap();
+    engine
+        .create_note(CreateNoteRequest {
+            rel_path: "related.md".into(),
+            content: "参考".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    engine
+        .create_note(CreateNoteRequest {
+            rel_path: "private.md".into(),
+            content: "[参考](related.md)".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let old_path = root.path().join("private.md");
+    let new_path = root.path().join("folder/private.md");
+    fs::set_permissions(&old_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let renamed = engine
+        .rename_note(
+            "private.md",
+            "folder/private.md",
+            Some(true),
+            "user_desktop",
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&new_path).unwrap(),
+        "[参考](../related.md)"
+    );
+    assert_eq!(
+        fs::metadata(&new_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    engine
+        .rollback_batch(&renamed.batch_group_id, "user_desktop")
+        .unwrap();
+    assert_eq!(
+        fs::metadata(&old_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn first_property_edit_keeps_plain_markdown_history_available_for_undo_and_redo() {
+    let root = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let mut engine = KbEngine::init_new(
+        root.path(),
+        data.path(),
+        &KbManifest::default_with_name("历史", ""),
+    )
+    .unwrap();
+    let first = engine
+        .create_note(CreateNoteRequest {
+            rel_path: "plain.md".into(),
+            content: "普通文本".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let structured = engine
+        .update_note(UpdateNoteRequest {
+            rel_path: first.rel_path.clone(),
+            properties_patch: Some(json_map(json!({"owner": "张三"}))),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_ne!(structured.note_key, first.note_key);
+    let history = engine.list_history(&structured.note_key, 10).unwrap();
+    assert_eq!(history.len(), 1);
+    let plain = engine
+        .restore_snapshot(&history[0].id, "user_desktop")
+        .unwrap();
+    assert_eq!(plain.content, first.content);
+    let redo = engine.list_history(&plain.note_key, 10).unwrap();
+    assert_eq!(redo.len(), 2);
+    assert_eq!(
+        engine
+            .restore_snapshot(&redo[0].id, "user_desktop")
+            .unwrap()
+            .content,
+        structured.content
+    );
+}
+
+#[test]
+fn rollback_never_overwrites_a_reused_path_or_removes_the_moved_note() {
+    for stable_id in [false, true] {
+        for entire_batch in [false, true] {
+            let root = TempDir::new().unwrap();
+            let data = TempDir::new().unwrap();
+            let mut engine = KbEngine::init_new(
+                root.path(),
+                data.path(),
+                &KbManifest::default_with_name("重名保护", ""),
+            )
+            .unwrap();
+            let note = engine
+                .create_note(CreateNoteRequest {
+                    rel_path: "old.md".into(),
+                    content: "原始内容".into(),
+                    note_type: stable_id.then(|| "adr".to_owned()),
+                    ..Default::default()
+                })
+                .unwrap();
+            let rename = engine
+                .rename_note("old.md", "new.md", None, "user_desktop")
+                .unwrap();
+            let snapshots = engine.list_batch_history(&rename.batch_group_id).unwrap();
+            // An external editor can reuse the path before the filesystem watcher runs.
+            fs::write(root.path().join("old.md"), "另外一篇笔记").unwrap();
+            let result = if entire_batch {
+                engine
+                    .rollback_batch(&rename.batch_group_id, "user_desktop")
+                    .map(|_| ())
+            } else {
+                engine
+                    .restore_snapshot(&snapshots[0].id, "user_desktop")
+                    .map(|_| ())
+            };
+            assert!(
+                matches!(result, Err(EngineError::AlreadyExists(_))),
+                "occupied destination, stable_id={stable_id}, entire_batch={entire_batch}: {result:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(root.path().join("old.md")).unwrap(),
+                "另外一篇笔记"
+            );
+            assert_eq!(
+                fs::read_to_string(root.path().join("new.md")).unwrap(),
+                note.content
+            );
+        }
+    }
+}
+
+#[test]
 fn optimistic_concurrency_snapshots_diff_trash_daily_templates_and_assets() {
     let kb_dir = TempDir::new().unwrap();
     let data_dir = TempDir::new().unwrap();

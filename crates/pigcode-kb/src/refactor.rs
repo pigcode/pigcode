@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::error::EngineError;
 use crate::index::{KbIndex, stem_of_rel_path, strip_md_ext};
-use crate::meta::atomic_write_text;
+use crate::meta::{atomic_write_like, atomic_write_text};
 use crate::snapshots::{SnapshotReason, SnapshotStore};
 use crate::ulid::{
     folder_of_rel_path, new_batch_group_id, normalize_user_rel_path, resolve_path_within_root,
@@ -242,7 +242,12 @@ pub fn rename_note_with_refactor(
     if moved_content_after == moved_content_before {
         fs::rename(&old_abs, &new_abs)?;
     } else {
-        atomic_write_text(&new_abs, &moved_content_after)?;
+        atomic_write_like(&new_abs, &old_abs, moved_content_after.as_bytes(), || {
+            if new_abs.try_exists()? {
+                return Err(EngineError::AlreadyExists(new_rel.clone()));
+            }
+            Ok(())
+        })?;
         fs::remove_file(&old_abs)?;
     }
 
@@ -294,6 +299,7 @@ pub fn rename_note_with_refactor(
     }
 
     // Update bookmark entry if the renamed note was bookmarked.
+    index.retarget_history(&moved_key, &new_moved_summary.note_key)?;
     index.move_bookmark(&old_rel, &new_rel)?;
 
     Ok(RenameResult {

@@ -312,6 +312,7 @@ struct BatchRollbackManifest {
 /// Outcome of rolling back a `batch_group_id` (notes, created files, moves, and schemas).
 #[derive(Debug, Default)]
 pub struct ExtendedBatchRollback {
+    pub backup_batch_group_id: Option<String>,
     pub restored_notes: Vec<(String, String, u64, String)>,
     pub removed_created_notes: Vec<(String, String, u64)>,
     pub removed_moved_paths: Vec<String>,
@@ -2079,6 +2080,13 @@ pub fn rollback_batch_on_engine(
     if !snaps.is_empty() {
         any_rolled_back = true;
         let res = engine.rollback_batch(batch_group_id, actor)?;
+        // A note-only backup cannot undo unrelated schema or file operations.
+        if manifest.child_batch_group_ids.is_empty()
+            && manifest.created_paths.is_empty()
+            && manifest.schema_backups.is_empty()
+        {
+            out.backup_batch_group_id = res.backup_batch_group_id;
+        }
         out.removed_moved_paths.extend(res.removed_paths);
         out.reversed_moves.extend(res.reversed_moves);
         for p in res.restored_paths {

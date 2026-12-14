@@ -692,6 +692,19 @@ pub(crate) fn atomic_write_checked(
     bytes: &[u8],
     verify: impl FnOnce() -> Result<(), EngineError>,
 ) -> Result<(), EngineError> {
+    atomic_write_like(path, path, bytes, verify)
+}
+
+/// When a rewrite also moves the note, its permissions belong to the source
+/// file. Set them on the temporary file before writing any private content.
+pub(crate) fn atomic_write_like(
+    path: &Path,
+    permissions_from: &Path,
+    bytes: &[u8],
+    verify: impl FnOnce() -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    #[cfg(not(unix))]
+    let _ = permissions_from;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -701,7 +714,7 @@ pub(crate) fn atomic_write_checked(
     let mut tmp = fs::File::create_new(&tmp_path)?;
     let result = (|| {
         #[cfg(unix)]
-        if let Ok(meta) = fs::symlink_metadata(path)
+        if let Ok(meta) = fs::symlink_metadata(permissions_from)
             && meta.is_file()
         {
             use std::os::unix::fs::PermissionsExt;

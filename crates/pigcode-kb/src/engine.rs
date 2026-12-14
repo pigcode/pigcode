@@ -9,6 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local, NaiveDate, Utc};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -23,7 +24,7 @@ use crate::index::{
 };
 use crate::meta::{
     DataViewDef, KbManifest, MetaStore, NoteTypeSchema, TemplateDef, atomic_write_bytes,
-    atomic_write_checked, atomic_write_text,
+    atomic_write_checked, atomic_write_like,
 };
 use crate::model::BlockKind;
 use crate::parser::parse_body_blocks;
@@ -33,8 +34,8 @@ use crate::snapshots::{
     unified_diff,
 };
 use crate::ulid::{
-    folder_of_rel_path, new_note_id, normalize_folder_prefix, normalize_user_rel_path,
-    resolve_path_within_root,
+    folder_of_rel_path, new_batch_group_id, new_note_id, normalize_folder_prefix,
+    normalize_user_rel_path, resolve_path_within_root,
 };
 use crate::views::{ViewQueryOptions, ViewQueryResult, execute_data_view};
 use crate::yaml_fm::{PropertyDiagnostic, YamlFrontmatter};
@@ -137,6 +138,21 @@ pub struct BatchRollbackResult {
     /// Moves applied by the rollback, in order (pre-rollback path, restored path).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reversed_moves: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_batch_group_id: Option<String>,
+}
+
+struct RestorePlan {
+    snapshot: SnapshotSummary,
+    content: String,
+    source: String,
+    current: Option<(NoteSummary, String)>,
+}
+
+impl RestorePlan {
+    fn moved(&self) -> bool {
+        self.source != self.snapshot.rel_path
+    }
 }
 
 /// High-level facade operating on a single Knowledge Base (`kb_root` + isolated `data_dir`).
@@ -657,11 +673,14 @@ impl KbEngine {
         atomic_write_checked(&abs, working.as_bytes(), || {
             self.verify_original(&current_summary, &current_content)
         })?;
-        self.index.reindex_single_file(
+        if let Some(updated) = self.index.reindex_single_file(
             &self.kb_root,
             &rel_path,
             Some(current_summary.revision + 1),
-        )?;
+        )? {
+            self.index
+                .retarget_history(&current_summary.note_key, &updated.note_key)?;
+        }
         self.read_note(&rel_path)
     }
 
@@ -837,75 +856,151 @@ impl KbEngine {
         })
     }
 
-    /// Restores a single note from `snapshot_id` (saving a `Manual` pre-rollback snapshot if
-    /// current content differs) and reindexes.
+    /// Restore one note and retain the previous path for callers that track open tabs.
+    pub fn restore_snapshot_with_move(
+        &mut self,
+        snapshot_id: &str,
+        actor: &str,
+    ) -> Result<(NoteDetail, Option<String>), EngineError> {
+        let plan = self.plan_restore(snapshot_id)?;
+        let previous = plan.moved().then(|| plan.source.clone());
+        // A move needs an inverse path record even for an individual snapshot.
+        let group = previous.as_ref().map(|_| new_batch_group_id());
+        self.back_up_restore(&plan, actor, group.as_deref())?;
+        self.apply_restore(&plan)?;
+        Ok((self.read_note(&plan.snapshot.rel_path)?, previous))
+    }
+
+    /// Restore one note, preserving a snapshot of any changed contents.
     pub fn restore_snapshot(
         &mut self,
         snapshot_id: &str,
         actor: &str,
     ) -> Result<NoteDetail, EngineError> {
-        let (snap, snap_text) = self.snapshots.read_content(&self.index, snapshot_id)?;
-        let actor = if actor.is_empty() {
-            "user_desktop"
-        } else {
-            actor
-        };
-
-        // If the note currently lives at a different path (e.g. after rename), relocate it back.
-        let current_summary = self.index.get_note_summary_by_key(&snap.note_key)?;
-        if let Some(cur) = &current_summary
-            && cur.rel_path != snap.rel_path
-        {
-            if let Ok(cur_abs) = resolve_path_within_root(&self.kb_root, &cur.rel_path)
-                && cur_abs.is_file()
-            {
-                let cur_text = fs::read_to_string(&cur_abs)?;
-                self.snapshots.capture(
-                    &self.index,
-                    &cur.note_key,
-                    &cur.rel_path,
-                    cur.revision,
-                    SnapshotReason::Manual,
-                    actor,
-                    None,
-                    &cur_text,
-                )?;
-                fs::remove_file(&cur_abs)?;
-                self.index.remove_note_by_path(&cur.rel_path)?;
-            }
-        } else if let Some(cur) = &current_summary
-            && let Ok(cur_abs) = resolve_path_within_root(&self.kb_root, &cur.rel_path)
-            && cur_abs.is_file()
-        {
-            let cur_text = fs::read_to_string(&cur_abs)?;
-            if cur_text != snap_text {
-                self.snapshots.capture(
-                    &self.index,
-                    &cur.note_key,
-                    &cur.rel_path,
-                    cur.revision,
-                    SnapshotReason::Manual,
-                    actor,
-                    None,
-                    &cur_text,
-                )?;
-            }
-        }
-
-        let target_abs = resolve_path_within_root(&self.kb_root, &snap.rel_path)?;
-        atomic_write_text(&target_abs, &snap_text)?;
-        let next_rev = current_summary.map_or(snap.revision + 1, |c| c.revision + 1);
-        self.index
-            .reindex_single_file(&self.kb_root, &snap.rel_path, Some(next_rev))?;
-        self.read_note(&snap.rel_path)
+        self.restore_snapshot_with_move(snapshot_id, actor)
+            .map(|(note, _)| note)
     }
 
-    /// Atomically rolls back every note captured under `batch_group_id` (including moving any
-    /// renamed note back to its pre-rename `rel_path` and restoring all refactored backlink files).
+    /// Resolve both sides before any destructive change. A path-only note loses
+    /// its old key on rename, so consult the recorded move even for single undo.
+    fn plan_restore(&mut self, id: &str) -> Result<RestorePlan, EngineError> {
+        let (snapshot, content) = self.snapshots.read_content(&self.index, id)?;
+        let target = &snapshot.rel_path;
+        let target_abs = resolve_path_within_root(&self.kb_root, target)?;
+        let mut source = None;
+        if let Some(group) = &snapshot.batch_group_id {
+            source = self.index.conn().query_row(
+                "SELECT new_rel_path FROM snapshot_batch_moves WHERE batch_group_id = ?1 AND old_rel_path = ?2",
+                rusqlite::params![group, target], |row| row.get::<_, String>(0),
+            ).optional()?;
+        }
+        if let Some(location) = self.index.get_note_summary_by_key(&snapshot.note_key)?
+            && location.rel_path != *target
+        {
+            // Stable IDs can survive several subsequent renames. Never remove
+            // a different note now occupying an intermediate destination.
+            source = Some(location.rel_path);
+        }
+        let source = source.unwrap_or_else(|| target.clone());
+        if source != *target && target_abs.try_exists()? {
+            return Err(EngineError::AlreadyExists(target.clone()));
+        }
+        let source_abs = resolve_path_within_root(&self.kb_root, &source)?;
+        let current = if source_abs.try_exists()? {
+            let (summary, text) = self.checked_note(&source_abs, &source, None, None)?;
+            if !snapshot.note_key.starts_with("path:") && summary.note_key != snapshot.note_key {
+                return Err(EngineError::AlreadyExists(source));
+            }
+            Some((summary, text))
+        } else {
+            None
+        };
+        Ok(RestorePlan {
+            snapshot,
+            content,
+            source,
+            current,
+        })
+    }
+
+    fn back_up_restore(
+        &self,
+        plan: &RestorePlan,
+        actor: &str,
+        group: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let Some((summary, content)) = &plan.current else {
+            return Ok(());
+        };
+        if !plan.moved() && *content == plan.content {
+            return Ok(());
+        }
+        self.snapshots.capture(
+            &self.index,
+            &summary.note_key,
+            &plan.source,
+            summary.revision,
+            SnapshotReason::Manual,
+            if actor.is_empty() {
+                "user_desktop"
+            } else {
+                actor
+            },
+            group,
+            content,
+        )?;
+        if plan.moved()
+            && let Some(group) = group
+        {
+            self.index.conn().execute(
+                "INSERT INTO snapshot_batch_moves (batch_group_id, old_rel_path, new_rel_path) VALUES (?1, ?2, ?3)",
+                rusqlite::params![group, plan.source, plan.snapshot.rel_path],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn apply_restore(&mut self, plan: &RestorePlan) -> Result<(), EngineError> {
+        let target = &plan.snapshot.rel_path;
+        let abs = resolve_path_within_root(&self.kb_root, target)?;
+        let source = resolve_path_within_root(&self.kb_root, &plan.source)?;
+        let mut revision = plan.snapshot.revision;
+        atomic_write_like(&abs, &source, plan.content.as_bytes(), || {
+            if (plan.moved() || plan.current.is_none()) && abs.try_exists()? {
+                return Err(EngineError::AlreadyExists(target.clone()));
+            }
+            if let Some((summary, content)) = &plan.current {
+                self.verify_original(summary, content)?;
+                revision = revision.max(summary.revision);
+            }
+            Ok(())
+        })?;
+        // The new file has been written successfully. Only now retire the
+        // moved copy, and only if it still contains the bytes we backed up.
+        if plan.moved() {
+            if let Some((summary, content)) = &plan.current {
+                self.verify_original(summary, content)?;
+                fs::remove_file(&source)?;
+            }
+            self.index.remove_note_by_path(&plan.source)?;
+            self.index.move_bookmark(&plan.source, target)?;
+        }
+        if let Some(updated) =
+            self.index
+                .reindex_single_file(&self.kb_root, target, Some(revision + 1))?
+        {
+            self.index
+                .retarget_history(&plan.snapshot.note_key, &updated.note_key)?;
+        }
+        Ok(())
+    }
+
+    /// Preflight the entire group, capture its current contents, then restore
+    /// the moved note and refactored backlinks under their original paths.
     pub fn rollback_batch(
         &mut self,
         batch_group_id: &str,
-        _actor: &str,
+        actor: &str,
     ) -> Result<BatchRollbackResult, EngineError> {
         let snaps = self.snapshots.list_for_batch(&self.index, batch_group_id)?;
         if snaps.is_empty() {
@@ -913,87 +1008,47 @@ impl KbEngine {
                 "batch snapshot group {batch_group_id}"
             )));
         }
+        let plans = snaps
+            .iter()
+            .map(|snap| self.plan_restore(&snap.id))
+            .collect::<Result<Vec<_>, _>>()?;
+        // Only advertise a reversible backup if every original exists. A
+        // create/delete batch also needs its host-side file manifest.
+        let backup_batch_group_id = (plans
+            .iter()
+            .all(|plan| plan.current.is_some() && plan.snapshot.revision > 0)
+            && plans.iter().any(|plan| {
+                plan.moved()
+                    || plan
+                        .current
+                        .as_ref()
+                        .is_some_and(|(_, text)| *text != plan.content)
+            }))
+        .then(new_batch_group_id);
+        for plan in &plans {
+            self.back_up_restore(plan, actor, backup_batch_group_id.as_deref())?;
+        }
 
-        let mut restored_paths = Vec::new();
+        let mut restored_paths = Vec::with_capacity(plans.len());
         let mut removed_paths = Vec::new();
         let mut reversed_moves = Vec::new();
-
-        // First collect any moved paths that need removal before writing restored files back.
-        let mut payloads = Vec::with_capacity(snaps.len());
-        for snap in &snaps {
-            let (_, text) = self.snapshots.read_content(&self.index, &snap.id)?;
-            // Locate where this note currently sits (by note_key or note_id if moved).
-            let current_loc = self
-                .index
-                .get_note_summary_by_key(&snap.note_key)?
-                .map(|s| (s.rel_path, s.revision));
-            payloads.push((snap.clone(), text, current_loc));
-        }
-
-        // Remove any moved destinations recorded in `snapshot_batch_moves` (handles both ID-backed
-        // and zero-intrusion plain ID-less renamed notes) as well as any live `note_key` relocations.
-        let batch_moves: Vec<(String, String)> = {
-            let mut stmt = self.index.conn().prepare(
-                "SELECT old_rel_path, new_rel_path FROM snapshot_batch_moves WHERE batch_group_id = ?1",
-            )?;
-            let rows = stmt.query_map(rusqlite::params![batch_group_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r?);
+        for plan in plans {
+            self.apply_restore(&plan)?;
+            if plan.moved() {
+                removed_paths.push(plan.source.clone());
+                reversed_moves.push((plan.source, plan.snapshot.rel_path.clone()));
             }
-            out
-        };
-        let mut removed_set = std::collections::HashSet::new();
-        for (old_rel, new_rel) in batch_moves {
-            if new_rel != old_rel && removed_set.insert(new_rel.clone()) {
-                let new_abs = resolve_path_within_root(&self.kb_root, &new_rel)?;
-                if new_abs.is_file() {
-                    fs::remove_file(&new_abs)?;
-                }
-                self.index.remove_note_by_path(&new_rel)?;
-                reversed_moves.push((new_rel.clone(), old_rel));
-                removed_paths.push(new_rel);
-            }
+            restored_paths.push(plan.snapshot.rel_path);
         }
-        for (snap, _, current_loc) in &payloads {
-            if let Some((cur_rel, _)) = current_loc
-                && cur_rel != &snap.rel_path
-                && removed_set.insert(cur_rel.clone())
-            {
-                let cur_abs = resolve_path_within_root(&self.kb_root, cur_rel)?;
-                if cur_abs.is_file() {
-                    fs::remove_file(&cur_abs)?;
-                }
-                self.index.remove_note_by_path(cur_rel)?;
-                reversed_moves.push((cur_rel.clone(), snap.rel_path.clone()));
-                removed_paths.push(cur_rel.clone());
-            }
-        }
-
-        // Write every snapshot payload back to its original `rel_path` and reindex.
-        for (snap, text, current_loc) in payloads {
-            let target_abs = resolve_path_within_root(&self.kb_root, &snap.rel_path)?;
-            atomic_write_text(&target_abs, &text)?;
-            let next_rev = current_loc.map_or(snap.revision + 1, |(_, r)| r + 1);
-            self.index
-                .reindex_single_file(&self.kb_root, &snap.rel_path, Some(next_rev))?;
-            restored_paths.push(snap.rel_path);
-        }
-
-        // Ensure all link targets across the restored group are cleanly resolved.
         let manifest = self.manifest()?;
         self.index.reindex_all(&self.kb_root, &manifest, false)?;
 
-        for (from, to) in &reversed_moves {
-            self.index.move_bookmark(from, to)?;
-        }
         Ok(BatchRollbackResult {
             batch_group_id: batch_group_id.to_string(),
             restored_paths,
             removed_paths,
             reversed_moves,
+            backup_batch_group_id,
         })
     }
 

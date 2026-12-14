@@ -768,12 +768,41 @@ async fn kb_desktop_full_lifecycle_crud_refactor_conflict_views_graph_and_assets
         &KbHistoryRestoreParams {
             kb_id: kb_id.clone(),
             snapshot_id: None,
-            batch_group_id: Some(batch_group_id),
+            batch_group_id: Some(batch_group_id.clone()),
         },
     )
     .await
     .expect("batch rollback");
     assert!(rolled_back.restored_count >= 2);
+    let backup = rolled_back
+        .backup_batch_group_id
+        .expect("pre-rollback backup");
+    assert_ne!(backup, batch_group_id);
+    let backup_list: KbHistoryListResult = desktop_call(
+        &host,
+        shared::KB_HISTORY_LIST,
+        &KbHistoryListParams {
+            kb_id: kb_id.clone(),
+            note_key: None,
+            rel_path: None,
+            batch_group_id: Some(backup),
+            limit: None,
+        },
+    )
+    .await
+    .expect("list backup group");
+    assert!(
+        backup_list
+            .snapshots
+            .iter()
+            .any(|s| s.rel_path == "decisions/0003-structured-kb.md")
+    );
+    assert!(
+        backup_list
+            .snapshots
+            .iter()
+            .any(|s| s.rel_path == "engineering/overview.md")
+    );
     assert!(kb_root.join("adr/0003-kb-format.md").is_file());
     assert!(!kb_root.join("decisions/0003-structured-kb.md").exists());
 

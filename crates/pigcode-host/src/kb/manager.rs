@@ -2153,7 +2153,7 @@ impl KnowledgeBaseManager {
         let engine_arc = Arc::clone(&managed.engine);
 
         enum RestoreOutcome {
-            Single(Box<KbNoteDetail>),
+            Single(Box<KbNoteDetail>, Option<String>),
             Batch(ExtendedBatchRollback),
         }
 
@@ -2171,11 +2171,15 @@ impl KnowledgeBaseManager {
                 );
                 Ok::<_, EngineError>(RestoreOutcome::Batch(res))
             } else if let Some(ref snap_id) = params.snapshot_id {
-                let detail = guard.restore_snapshot(&snap_id.0, &actor_owned)?;
-                Ok(RestoreOutcome::Single(Box::new(note_detail_to_wire(
-                    guard.index(),
-                    detail,
-                ))))
+                let (detail, previous) =
+                    guard.restore_snapshot_with_move(&snap_id.0, &actor_owned)?;
+                if let Some(from) = previous.as_deref() {
+                    sync_moved_bookmarks(&guard, [(from, detail.rel_path.as_str())]);
+                }
+                Ok(RestoreOutcome::Single(
+                    Box::new(note_detail_to_wire(guard.index(), detail)),
+                    previous,
+                ))
             } else {
                 Err(EngineError::InvalidQuery(
                     "kb.history.restore requires snapshotId or batchGroupId".to_owned(),
@@ -2187,13 +2191,16 @@ impl KnowledgeBaseManager {
         .map_err(|err| map_engine_error(&kb_id, None, err))?;
 
         match outcome {
-            RestoreOutcome::Single(note) => {
+            RestoreOutcome::Single(note, previous_rel_path) => {
+                if let Some(from) = &previous_rel_path {
+                    self.suppress_delete(&kb_id, from);
+                }
                 self.suppress_write_sha(&kb_id, &note.summary.rel_path, &note.content_sha256);
                 self.emit_event(HostEvent::KbNoteChanged {
                     kb_id,
                     note_key: note.summary.note_key.clone(),
                     rel_path: note.summary.rel_path.clone(),
-                    previous_rel_path: None,
+                    previous_rel_path,
                     revision: note.summary.revision,
                     kind: KbNoteChangeKind::Restored,
                     actor: actor.to_owned(),
@@ -2266,7 +2273,7 @@ impl KnowledgeBaseManager {
                 Ok(KbHistoryRestoreResult {
                     restored_count: paths.len() as u64,
                     restored_paths: paths,
-                    backup_batch_group_id: batch_group_id_for_event,
+                    backup_batch_group_id: res.backup_batch_group_id,
                 })
             }
         }
