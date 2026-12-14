@@ -657,3 +657,51 @@ fn unclassified_board_group_represents_no_value_and_folder_move_targets_the_root
     );
     assert!(!dir.path().join("(uncategorized)").exists());
 }
+
+#[test]
+fn board_new_note_follows_type_folder_template_and_focuses_a_unique_title() {
+    let root = tempfile::tempdir().unwrap();
+    let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/knowledge-base/.pigcode-kb");
+    let meta = root.path().join(".pigcode-kb");
+    for path in [
+        "manifest.json",
+        "types/task.json",
+        "templates/task.md",
+        "views/release-board.json",
+    ] {
+        let dest = meta.join(path);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::copy(example.join(path), dest).unwrap();
+    }
+    let folder = root.path().join("任务");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("未命名.md"), "已有内容").unwrap();
+    let (_profile, mut rt, _) = live_note(root.path(), "首页.md", "从这里开始");
+    let kb = rt.state.kb.active_kb_id.clone().unwrap();
+    assert!(poll_until(&mut rt, Duration::from_secs(6), |s| {
+        let c = &s.kb.caches[&kb];
+        c.note_types.len() == 1 && c.views.len() == 1 && c.total_notes == 2
+    }));
+    rt.update(|s, _| s.kb_open_data_view(Some("release-board".into()), 0));
+    assert!(poll_until(&mut rt, Duration::from_secs(5), |s| {
+        view_result(s).is_some()
+    }));
+    rt.click("kb-dv-new-note-p0");
+    assert!(poll_until(&mut rt, Duration::from_secs(5), |s| s
+        .kb
+        .focused_tab()
+        .is_some_and(|t| t.note_type.as_deref() == Some("task"))));
+    let tab = rt.state.kb.focused_tab().unwrap();
+    assert_eq!(tab.rel_path, "任务/未命名 2.md");
+    assert_eq!(tab.properties.get("status"), Some(&Value::from("todo")));
+    assert_eq!(tab.properties.get("priority"), Some(&Value::from(2)));
+    assert!(tab.tags.iter().any(|tag| tag == "发布/检查"));
+    assert_eq!(tab.inline_title_edit.selected(), "未命名 2");
+    let data = std::fs::read_to_string(folder.join("未命名 2.md")).unwrap();
+    assert!(data.contains("要解决的问题") && !data.contains("{{date}}"));
+    assert_eq!(
+        std::fs::read_to_string(folder.join("未命名.md")).unwrap(),
+        "已有内容"
+    );
+}

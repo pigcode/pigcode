@@ -823,19 +823,10 @@ impl DesktopState {
         }
     }
 
-    /// Immediately creates a blank Obsidian-style note (`未命名.md`, deduplicating `未命名 2.md`,
-    /// `未命名 3.md`, ...) with completely empty body (zero YAML boilerplate, zero `# Title`, zero
-    /// blocking modal) and schedules automatic focus onto its Editable Inline Title.
-    pub fn kb_create_blank_note(&mut self, folder_prefix: String) {
-        let Some(kb) = self.kb.active_kb().cloned() else {
-            self.show_toast("请先创建或选择一个知识库");
-            return;
-        };
-        let pane_idx = self.kb.active_pane.min(1);
-        let prefix = folder_prefix.trim().trim_matches('/');
-
+    fn kb_next_note_path(&self, kb_id: &KbId, folder: &str, stem: &str) -> String {
+        let prefix = folder.trim().trim_matches('/');
         let mut existing: HashSet<String> = HashSet::new();
-        if let Some(cache) = self.kb.caches.get(&kb.id) {
+        if let Some(cache) = self.kb.caches.get(kb_id) {
             fn collect_tree_paths(nodes: &[KbTreeNode], out: &mut HashSet<String>) {
                 for n in nodes {
                     if n.kind == KbTreeNodeKind::Note {
@@ -850,17 +841,22 @@ impl DesktopState {
             }
         }
         for tb in &self.kb.tabs {
-            if tb.kb_id == kb.id {
+            if &tb.kb_id == kb_id {
                 existing.insert(tb.rel_path.to_lowercase());
             }
         }
 
+        if let Some((kb, path)) = &self.kb.pending_new_blank_note_rel
+            && kb == kb_id
+        {
+            existing.insert(path.to_lowercase());
+        }
         let mut suffix_idx = 1usize;
-        let rel_path = loop {
+        loop {
             let file_part = if suffix_idx == 1 {
-                "未命名.md".to_owned()
+                format!("{stem}.md")
             } else {
-                format!("未命名 {suffix_idx}.md")
+                format!("{stem} {suffix_idx}.md")
             };
             let candidate = if prefix.is_empty() {
                 file_part
@@ -871,7 +867,21 @@ impl DesktopState {
                 break candidate;
             }
             suffix_idx += 1;
+        }
+    }
+
+    /// Immediately creates a blank Obsidian-style note (`未命名.md`, deduplicating `未命名 2.md`,
+    /// `未命名 3.md`, ...) with completely empty body (zero YAML boilerplate, zero `# Title`, zero
+    /// blocking modal) and schedules automatic focus onto its Editable Inline Title.
+    pub fn kb_create_blank_note(&mut self, folder_prefix: String) {
+        let Some(kb) = self.kb.active_kb().cloned() else {
+            self.show_toast("请先创建或选择一个知识库");
+            return;
         };
+        let pane_idx = self.kb.active_pane.min(1);
+        let prefix = folder_prefix.trim().trim_matches('/');
+
+        let rel_path = self.kb_next_note_path(&kb.id, prefix, "未命名");
 
         if !prefix.is_empty() {
             self.kb
@@ -1082,19 +1092,40 @@ impl DesktopState {
         });
     }
 
+    fn kb_template_destination(&self, kb_id: &KbId, slug: &str, title: &str) -> String {
+        let folder = self
+            .kb
+            .caches
+            .get(kb_id)
+            .and_then(|c| {
+                c.note_types
+                    .iter()
+                    .find(|nt| nt.default_template.as_deref() == Some(slug))
+            })
+            .and_then(|nt| nt.default_folder.as_deref())
+            .unwrap_or_default();
+        let clean = strip_md_ext(title.trim()).replace(['/', '\\', ':'], " ");
+        let stem = clean.trim().trim_matches('.').trim();
+        self.kb_next_note_path(kb_id, folder, if stem.is_empty() { "未命名" } else { stem })
+    }
+
     pub fn kb_apply_template_slug(&mut self, slug: &str, pane_idx: usize) {
-        let Some(kb) = self.kb.active_kb().cloned() else {
+        let Some((host_id, kb_id)) = self
+            .kb
+            .pane_active_tab(pane_idx)
+            .map(|t| (t.host_id.clone(), t.kb_id.clone()))
+        else {
             return;
         };
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-        let target_rel_path = format!("{slug}-{stamp}.md");
+        let target_rel_path = self.kb_template_destination(&kb_id, slug, "");
+        self.kb.pending_new_blank_note_rel = Some((kb_id.clone(), target_rel_path.clone()));
         self.send_bridge(BridgeCommand::KbTemplateApply {
-            host_id: kb.host_id,
+            host_id,
             params: KbTemplateApplyParams {
-                kb_id: kb.id,
+                kb_id,
                 slug: slug.to_owned(),
+                title: Some(filename_stem_from_rel_path(&target_rel_path)),
                 target_rel_path,
-                title: None,
                 variables: None,
                 create_note: Some(true),
             },
@@ -2347,51 +2378,33 @@ impl DesktopState {
             return;
         };
 
-        let mut props: BTreeMap<String, Value> = BTreeMap::new();
-        let mut resolved_folder = folder_prefix.unwrap_or_default();
-        if let Some(nt_slug) = &note_type
-            && let Some(cache) = self.kb.caches.get(&kb_id)
-            && let Some(nt) = cache.note_types.iter().find(|t| &t.slug == nt_slug)
-        {
-            if resolved_folder.is_empty()
-                && let Some(df) = &nt.default_folder
-            {
-                resolved_folder = df.clone();
-            }
-            for f in &nt.fields {
-                if let Some(def) = &f.default_value {
-                    props.insert(f.key.clone(), def.clone());
-                } else if f.kind == KbFieldKind::Select
-                    && let Some(first_opt) = f.options.first()
-                {
-                    props.insert(f.key.clone(), Value::String(first_opt.value.clone()));
-                }
-            }
-        }
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-        let name_stem = match &note_type {
-            Some(slug) => format!("{slug}-{stamp}"),
-            None => format!("未命名-{stamp}"),
-        };
-        let rel_path = if resolved_folder.trim().is_empty() {
-            format!("{name_stem}.md")
-        } else {
-            format!(
-                "{}/{name_stem}.md",
-                resolved_folder.trim().trim_matches('/')
-            )
-        };
-
+        let default_folder = note_type.as_deref().and_then(|slug| {
+            self.kb
+                .caches
+                .get(&kb_id)?
+                .note_types
+                .iter()
+                .find(|nt| nt.slug == slug)?
+                .default_folder
+                .as_deref()
+        });
+        let folder = folder_prefix
+            .as_deref()
+            .filter(|f| !f.trim().is_empty())
+            .or(default_folder)
+            .unwrap_or("");
+        let rel_path = self.kb_next_note_path(&kb_id, folder, "未命名");
         if self.live_mode {
+            self.kb.pending_new_blank_note_rel = Some((kb_id.clone(), rel_path.clone()));
             self.send_bridge(BridgeCommand::KbNoteCreate {
                 host_id,
                 params: KbNoteCreateParams {
                     kb_id,
                     rel_path,
-                    title: Some(name_stem),
+                    title: None,
                     note_type,
                     body: String::new(),
-                    properties: (!props.is_empty()).then_some(props),
+                    properties: None,
                     tags,
                     aliases: Vec::new(),
                     source: None,
@@ -2777,11 +2790,8 @@ impl DesktopState {
             .cloned();
         let d = &mut self.kb.template_apply_draft;
         d.selected_slug = Some(slug.to_owned());
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M");
-        d.target_rel_path.replace_text(format!("{slug}-{stamp}.md"));
         d.extra_vars.clear();
         if let Some(tpl) = tpl_opt {
-            d.title.replace_text(tpl.name.clone());
             for var in &tpl.variables {
                 if !matches!(
                     var.as_str(),
@@ -2810,16 +2820,17 @@ impl DesktopState {
             .trim()
             .trim_matches('/')
             .to_owned();
+        let requested_title = self.kb.template_apply_draft.title.text.trim();
+        let auto_title = target_rel_path.is_empty() && requested_title.is_empty();
         if target_rel_path.is_empty() {
-            let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-            target_rel_path = format!("{slug}-{stamp}.md");
-        }
-        if !target_rel_path.ends_with(".md") {
+            target_rel_path = self.kb_template_destination(&kb.id, &slug, requested_title);
+        } else if !target_rel_path.to_ascii_lowercase().ends_with(".md") {
             target_rel_path.push_str(".md");
         }
-        let title = {
-            let t = self.kb.template_apply_draft.title.text.trim().to_owned();
-            (!t.is_empty()).then_some(t)
+        let title = if requested_title.is_empty() {
+            Some(filename_stem_from_rel_path(&target_rel_path))
+        } else {
+            Some(requested_title.to_owned())
         };
         let mut vars = BTreeMap::new();
         for (k, ed) in &self.kb.template_apply_draft.extra_vars {
@@ -2831,6 +2842,9 @@ impl DesktopState {
         let pane_idx = self.kb.active_pane.min(1);
         self.kb.manage_modal = None;
         if self.live_mode {
+            if auto_title {
+                self.kb.pending_new_blank_note_rel = Some((kb.id.clone(), target_rel_path.clone()));
+            }
             self.send_bridge(BridgeCommand::KbTemplateApply {
                 host_id: kb.host_id,
                 params: KbTemplateApplyParams {
@@ -4010,6 +4024,22 @@ impl DesktopState {
                 if let Some(anchor) = focus_anchor {
                     self.kb_reveal_anchor(self.kb.active_pane, &anchor);
                 }
+                None
+            }
+            BridgeEvent::KbNoteCreateFailed {
+                kb_id,
+                rel_path,
+                error,
+            } => {
+                if self
+                    .kb
+                    .pending_new_blank_note_rel
+                    .as_ref()
+                    .is_some_and(|(kb, path)| *kb == kb_id && *path == rel_path)
+                {
+                    self.kb.pending_new_blank_note_rel = None;
+                }
+                self.show_toast(error);
                 None
             }
             BridgeEvent::KbNoteCreated {

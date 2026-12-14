@@ -913,6 +913,36 @@ void main() {
       },
     );
 
+    test('从视图新建笔记遵守类型目录，显式目录优先，名称自动避让', () async {
+      final h = await createConnectedHarness();
+      addTearDown(h.container.dispose);
+      final notifier = h.container.read(kbProvider.notifier);
+      h.server.typesByKb['kb_arch'] = const <KbNoteType>[
+        KbNoteType(
+          name: '发布任务',
+          slug: 'task',
+          schemaVersion: 1,
+          defaultFolder: '任务',
+          defaultTemplate: 'task',
+        ),
+      ];
+      await notifier.selectKb('kb_arch', forceReload: true);
+      final first = await notifier.createBlankNote(
+        noteType: 'task',
+        tags: const ['发布'],
+      );
+      expect(first?.relPath, '任务/未命名.md');
+      expect(h.server.lastNoteCreateParams?['noteType'], 'task');
+      expect(h.server.lastNoteCreateParams?['tags'], ['发布']);
+      final second = await notifier.createBlankNote(noteType: 'task');
+      expect(second?.relPath, '任务/未命名 2.md');
+      final override = await notifier.createBlankNote(
+        noteType: 'task',
+        folderPrefix: '工作/在办',
+      );
+      expect(override?.relPath, '工作/在办/未命名.md');
+    });
+
     test(
       'createBlankNote deduplicates 未命名.md with empty body & zero YAML, and renameTabInlineTitle refactors backlinks cleanly',
       () async {

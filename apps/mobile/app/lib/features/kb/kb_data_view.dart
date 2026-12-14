@@ -382,22 +382,11 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
         : null;
     final tags = _view.source.tags;
 
-    KbOpenTab? tab;
-    if (noteType == null && tags.isEmpty) {
-      tab = await notifier.createBlankNote(folderPrefix: folder);
-    } else {
-      final baseName =
-          '未命名-${DateTime.now().millisecondsSinceEpoch % 10000}.md';
-      final relPath = (folder != null && folder.trim().isNotEmpty)
-          ? '${folder.trim().replaceAll(RegExp(r'/+$'), '')}/$baseName'
-          : baseName;
-      tab = await notifier.createNote(
-        relPath: relPath,
-        body: '',
-        noteType: noteType,
-        tags: tags,
-      );
-    }
+    final tab = await notifier.createBlankNote(
+      folderPrefix: folder,
+      noteType: noteType,
+      tags: tags,
+    );
     if (tab != null && mounted) {
       await Navigator.of(context).push<void>(
         MaterialPageRoute<void>(

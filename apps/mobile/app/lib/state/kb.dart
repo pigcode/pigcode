@@ -2930,11 +2930,26 @@ final class KbNotifier extends Notifier<KbState> {
     }
   }
 
-  /// Creates an Obsidian-style blank note (`未命名.md`, deduplicating
-  /// `未命名 2.md`, `未命名 3.md`, ...) with completely empty body and zero
-  /// YAML boilerplate, opening it immediately for Inline Title editing.
-  Future<KbOpenTab?> createBlankNote({String? folderPrefix}) async {
-    final existing = <String>{};
+  /// 普通笔记从空白正文开始。视图新建时，主机可按类型填入默认模板。
+  /// 文件名从「未命名」起自动避让，并打开标题编辑。
+  Future<KbOpenTab?> createBlankNote({
+    String? folderPrefix,
+    String? noteType,
+    List<String> tags = const <String>[],
+  }) async {
+    final existing = <String>{
+      for (final tab in state.openTabs)
+        if (tab.kbId == state.activeKbId) tab.relPath.toLowerCase(),
+    };
+    if (noteType != null &&
+        (folderPrefix == null || folderPrefix.trim().isEmpty)) {
+      for (final type in state.noteTypes) {
+        if (type.slug == noteType) {
+          folderPrefix = type.defaultFolder;
+          break;
+        }
+      }
+    }
     void collect(List<KbTreeNode> nodes) {
       for (final node in nodes) {
         if (node.kind == KbTreeNodeKind.note) {
@@ -2966,7 +2981,7 @@ final class KbNotifier extends Notifier<KbState> {
       idx += 1;
       candidate = buildCandidate(idx);
     }
-    return createNote(relPath: candidate, body: '');
+    return createNote(relPath: candidate, noteType: noteType, tags: tags);
   }
 
   /// Commits an Inline Title edit on [tabKey] via `kb.note.rename` keeping the

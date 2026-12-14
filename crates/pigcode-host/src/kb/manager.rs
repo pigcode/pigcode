@@ -355,6 +355,70 @@ fn sync_moved_bookmarks<'a>(
     }
 }
 
+/// Only an explicit, empty typed note from a client asks for the type's
+/// defaults. Preserve authored content and never change approved batch plans.
+fn apply_blank_note_defaults(
+    engine: &KbEngine,
+    mut request: CreateNoteRequest,
+) -> Result<CreateNoteRequest, EngineError> {
+    let Some(slug) = request
+        .note_type
+        .as_deref()
+        .filter(|_| request.content.is_empty())
+    else {
+        return Ok(request);
+    };
+    let Some(schema) = pigcode_kb::MetaStore::read_type(engine.kb_root(), slug)? else {
+        return Ok(request);
+    };
+    if let Some(template) = schema
+        .default_template
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+    {
+        let tpl = engine.read_template(template)?.ok_or_else(|| {
+            EngineError::NotFound(format!("未找到默认模板「{template}」，请检查笔记类型设置"))
+        })?;
+        request.content = render_template(
+            &tpl.content,
+            &TemplateVars {
+                title: Some(pigcode_kb::stem_of_rel_path(&request.rel_path).into()),
+                ..Default::default()
+            },
+        );
+    }
+    let (header, _, _) = pigcode_kb::YamlFrontmatter::split_markdown(&request.content);
+    let props = request.properties.get_or_insert_with(Map::new);
+    for field in schema.fields {
+        if props.contains_key(&field.key)
+            || header
+                .as_ref()
+                .is_some_and(|fm| fm.get(&field.key).is_some())
+        {
+            continue;
+        }
+        if let Some(value) = field.default {
+            props.insert(field.key, value);
+        } else if field.kind == pigcode_kb::FieldKind::Select
+            && field.required
+            && let Some(option) = field.options.first()
+        {
+            props.insert(field.key, Value::String(option.value.clone()));
+        }
+    }
+    // The source tags are constraints on a view. Merge them with the template.
+    if let Some(header) = header
+        && let Some(Value::Array(tags)) = props.get_mut("tags")
+    {
+        for tag in header.tags() {
+            if !tags.iter().any(|v| v.as_str() == Some(&tag)) {
+                tags.push(Value::String(tag));
+            }
+        }
+    }
+    Ok(request)
+}
+
 struct ManagerInner {
     profile_dir: PathBuf,
     storage: StorageHandle,
@@ -1682,6 +1746,7 @@ impl KnowledgeBaseManager {
             let mut guard = engine_arc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let req = apply_blank_note_defaults(&guard, req)?;
             let detail = guard.create_note(req)?;
             Ok::<_, EngineError>(note_detail_to_wire(guard.index(), detail))
         })

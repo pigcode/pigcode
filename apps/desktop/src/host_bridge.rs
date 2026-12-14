@@ -1771,6 +1771,11 @@ pub enum BridgeEvent {
         is_hot_reload: bool,
         is_embed_preview: bool,
     },
+    KbNoteCreateFailed {
+        kb_id: KbId,
+        rel_path: String,
+        error: String,
+    },
     KbNoteCreated {
         host_id: HostId,
         kb_id: KbId,
@@ -5152,9 +5157,11 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                         toast: Some(format!("已新建笔记「{title}」")),
                     });
                 }
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("新建笔记失败: {err}"))),
+                Err(err) => ctx.emitter.send(BridgeEvent::KbNoteCreateFailed {
+                    kb_id,
+                    rel_path: params.rel_path,
+                    error: format!("新建笔记失败：{err}"),
+                }),
             }
         }
         BridgeCommand::KbNoteSaveCopy {
@@ -5757,9 +5764,11 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                         });
                     }
                 }
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("应用模板失败: {err}"))),
+                Err(err) => ctx.emitter.send(BridgeEvent::KbNoteCreateFailed {
+                    kb_id,
+                    rel_path: params.target_rel_path,
+                    error: format!("应用模板失败：{err}"),
+                }),
             }
         }
         BridgeCommand::KbDailyOpen {

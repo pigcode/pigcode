@@ -174,17 +174,18 @@ pub fn completion_candidates_for_tab(state: &DesktopState, tab_id: &str) -> Vec<
             let mut out: Vec<KbPopupItem> = Vec::new();
             // 1. Live KB templates from `.pigcode-kb/templates/` (`kb.template.list`).
             if let Some(cache) = state.kb.caches.get(&tab.kb_id) {
+                let query = q.strip_prefix("tpl:").unwrap_or(&q);
                 for tpl in &cache.templates {
-                    if q.is_empty()
-                        || tpl.slug.to_lowercase().contains(&q)
-                        || tpl.name.to_lowercase().contains(&q)
+                    if query.is_empty()
+                        || tpl.slug.to_lowercase().contains(query)
+                        || tpl.name.to_lowercase().contains(query)
                     {
                         out.push(KbPopupItem {
                             id: format!("kb-tpl:{}", tpl.slug),
                             title: format!("/tpl:{} · {}", tpl.slug, tpl.name),
                             subtitle: format!("知识库模板 · {}", tpl.rel_path),
                             badge: "库模板",
-                            insert_text: format!("__KB_TEMPLATE__:{}", tpl.slug),
+                            insert_text: String::new(),
                             is_wikilink: false,
                         });
                     }
@@ -2376,24 +2377,12 @@ impl DesktopState {
             return false;
         };
 
-        // If user selected a live KB template (`/tpl:<slug>`), dispatch `kb.template.apply`!
-        if let Some(slug) = item.insert_text.strip_prefix("__KB_TEMPLATE__:") {
-            let slug = slug.to_owned();
-            // Remove `/...` trigger text first.
-            let sel = DocSelection::new(
-                DocPos::new(bid, trigger.replace_range.start),
-                DocPos::new(bid, trigger.replace_range.end),
-            );
-            if let Some(tb) = self.kb.tab_by_id_mut(tab_id) {
-                drop(tb.editor.doc.replace_selection(sel, ""));
-                tb.editor.popup_armed = false;
-                tb.editor.bump_structure();
-            }
-            self.kb_apply_template_slug(&slug, pane_idx);
-            return true;
-        }
-
-        let insert = if item.is_wikilink {
+        // A template creates a new note. Remove its command through the
+        // ordinary edit path so the active input and document stay in sync.
+        let template = item.id.strip_prefix("kb-tpl:");
+        let insert = if template.is_some() {
+            String::new()
+        } else if item.is_wikilink {
             format!("{} ", item.insert_text)
         } else {
             item.insert_text.clone()
@@ -2426,6 +2415,9 @@ impl DesktopState {
                 pos.utf8_offset,
                 tx,
             );
+            if let Some(slug) = template {
+                self.kb_apply_template_slug(slug, pane_idx);
+            }
             return true;
         }
         false

@@ -568,3 +568,62 @@ fn relative_markdown_uses_the_source_folder_even_with_a_matching_root_path() {
         .focused_tab()
         .is_some_and(|t| t.rel_path == "资料/入门.md")));
 }
+
+#[test]
+fn templates_use_the_entered_title_as_filename_and_keep_slash_commands_out_of_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let folder = path.join(".pigcode-kb/templates");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("check.md"), "标题 {{title}}\n\n- [ ] 复测").unwrap();
+    let (_profile, mut rt, id) = live_note(path, "原笔记.md", "");
+    let kb = rt.state.kb.active_kb_id.clone().unwrap();
+    assert!(poll_until(&mut rt, Duration::from_secs(5), |s| !s
+        .kb
+        .caches[&kb]
+        .templates
+        .is_empty()));
+    rt.update(|s, _| {
+        s.kb_open_apply_template_modal();
+        s.kb_select_template_for_apply("check");
+        s.kb.template_apply_draft.title.replace_text("iOS 复测");
+        s.kb_submit_apply_template();
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(4), |s| s
+        .kb
+        .focused_tab()
+        .is_some_and(|t| t.rel_path == "iOS 复测.md")));
+    assert!(
+        std::fs::read_to_string(path.join("iOS 复测.md"))
+            .unwrap()
+            .contains("标题 iOS 复测")
+    );
+    rt.update(|s, tx| {
+        s.kb_select_tab(0, &id);
+        let bid = s.kb.focused_tab().unwrap().editor.doc.blocks()[0].id;
+        s.kb_editor_focus_block_from_doc(0, &id, bid, 0, 0, tx);
+    });
+    rt.frame(0.);
+    rt.paste("/check");
+    rt.frame(0.);
+    rt.update(|s, tx| {
+        s.kb.tab_by_id_mut(&id).unwrap().editor.popup_armed = true;
+        let choices = crate::ui::kb::editor::completion_candidates_for_tab(s, &id);
+        let n = choices
+            .iter()
+            .position(|it| it.id == "kb-tpl:check")
+            .unwrap();
+        assert!(s.kb_accept_completion_candidate(0, &id, n, tx));
+        s.kb_save_tab_now(&id);
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(4), |s| s
+        .kb
+        .focused_tab()
+        .is_some_and(|t| t.rel_path == "未命名.md")
+        && !s.kb.tab_by_id(&id).unwrap().dirty));
+    assert_eq!(std::fs::read_to_string(path.join("原笔记.md")).unwrap(), "");
+    assert_eq!(
+        rt.state.kb.tab_by_id(&id).unwrap().editor.active_edit.text,
+        ""
+    );
+}
