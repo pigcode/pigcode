@@ -2243,7 +2243,7 @@ impl DesktopState {
         else {
             return;
         };
-        if !dv.patches.is_empty() || dv.editing_cell.is_some() {
+        if !dv.patches.is_empty() || dv.editing_cell.is_some() || dv.board_drag.is_some() {
             dv.refresh_after_edit = true;
             return;
         }
@@ -6007,6 +6007,7 @@ tags:
             refresh_after_edit: false,
             select_popover: None,
             board_move_menu: None,
+            board_drag: None,
         });
         self.kb.tabs.push(dv_tab);
         self.kb.panes[0].tab_ids.push("kbtab-dataview".into());

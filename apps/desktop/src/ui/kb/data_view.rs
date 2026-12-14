@@ -1181,6 +1181,14 @@ fn build_board_layout(
             }
         }
     }
+    if group_field == "$folder" && !columns.is_empty() && !columns.iter().any(|c| c.key.is_none()) {
+        columns.push(Cow::Owned(KbViewGroup {
+            key: None,
+            label: "根目录".into(),
+            total_count: 0,
+            rows: Vec::new(),
+        }));
+    }
     if columns.is_empty() {
         return (
             empty_view_placeholder("暂无分组列，请先在笔记中设置状态或文件夹", t),
@@ -1209,6 +1217,9 @@ fn build_board_layout(
     }
 
     let cursor = t.interactive_cursor();
+    if let Some(drag) = &dv.board_drag {
+        layer.push(drag.preview(pane_idx, t));
+    }
     let mut board_row = row()
         .key(format!("kb-dv-board-p{pane_idx}"))
         .w_full()
@@ -1218,7 +1229,8 @@ fn build_board_layout(
         .px(16.0)
         .py(14.0)
         .gap(12.0)
-        .scroll_x();
+        .scroll_x()
+        .scroll_drag_auto_scroll(rune::DragAutoScroll::new(40., 620.).on_pointer_drag(true));
 
     let mut visible = 0;
     for (col_idx, grp) in columns.iter().enumerate() {
@@ -1282,7 +1294,20 @@ fn build_board_layout(
             let move_anchor = move_key.clone();
             let cur_key = grp.key.clone();
 
+            let source = super::board_drag::Card {
+                pane: pane_idx,
+                tab_id: tab.id.clone(),
+                path: rel_path.clone(),
+                revision: rev,
+                field: group_field.clone(),
+                origin: cur_key.clone(),
+            };
+            let moving = dv
+                .board_drag
+                .as_ref()
+                .is_some_and(|drag| drag.path == rel_path);
             let mut card = col()
+                .opacity(if moving { 0.50 } else { 1. })
                 .key(format!("kb-dv-board-card-p{pane_idx}-{rel_path}"))
                 .w_full()
                 .padding(12.0)
@@ -1299,7 +1324,7 @@ fn build_board_layout(
                     el().key(format!("kb-dv-board-open-p{pane_idx}-{rel_path}"))
                         .role("button")
                         .label(format!("打开看板卡片 {title}"))
-                        .help(title.clone())
+                        .help(format!("{title} · 单击打开，拖到其他分组可移动"))
                         .cursor(cursor)
                         .w(0.)
                         .grow(1.0)
@@ -1395,12 +1420,30 @@ fn build_board_layout(
                 }
                 card = card.child(tags_r);
             }
-            cards_col = cards_col.child(card);
+            cards_col = cards_col.child(source.draggable(card));
         }
-
+        let highlighted = dv
+            .board_drag
+            .as_ref()
+            .and_then(|d| d.target.as_ref())
+            .is_some_and(|dest| dest.key == grp.key);
         board_row = board_row.child(
             col()
                 .key(format!("kb-dv-board-col-p{pane_idx}-{col_idx}"))
+                .on_press(move |s: &mut DesktopState| s.kb.active_pane = pane_idx)
+                .data(super::board_drag::Column {
+                    tab_id: tab.id.clone(),
+                    key: grp.key.clone(),
+                    label: grp.label.clone(),
+                })
+                .border(
+                    1.,
+                    if highlighted {
+                        t.focus_border
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
                 .w(264.0)
                 .grow(1.0)
                 .shrink()
@@ -1409,7 +1452,11 @@ fn build_board_layout(
                 .h_full()
                 .padding(8.0)
                 .radius(8.0)
-                .fill(t.field_bg.alpha(if t.dark { 0.45 } else { 0.55 }))
+                .fill(if highlighted {
+                    t.selected
+                } else {
+                    t.field_bg.alpha(if t.dark { 0.45 } else { 0.55 })
+                })
                 .child(col_header)
                 .child(hairline(t.hairline).w_full().a11y_hidden())
                 .child(cards_col),
@@ -2620,6 +2667,7 @@ fn group_rows_locally(
                     .and_then(|f| f.options.iter().find(|o| o.value == *v))
                     .map(|o| o.label.clone())
                     .unwrap_or_else(|| v.clone()),
+                None if group_field == "$folder" => "根目录".into(),
                 None => "未分类".into(),
             };
             let count = bucket.len() as u64;

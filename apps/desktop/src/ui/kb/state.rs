@@ -246,6 +246,7 @@ pub struct KbDataViewTabState {
     pub select_popover: Option<KbDataViewSelectPopover>,
     /// Active Board column move menu: `(rel_path, revision, current_group_key, anchor_key)`.
     pub board_move_menu: Option<(String, u64, Option<String>, String)>,
+    pub(super) board_drag: Option<super::board_drag::CardDrag>,
 }
 
 impl KbDataViewTabState {
@@ -888,6 +889,7 @@ impl KbTabState {
                 refresh_after_edit: false,
                 select_popover: None,
                 board_move_menu: None,
+                board_drag: None,
             }),
         }
     }

@@ -533,3 +533,127 @@ fn sidebar_index_refresh_starts_a_real_reconciliation_and_updates_visible_views(
             && view_result(s).is_some_and(|v| v.rows.iter().any(|r| r.note.rel_path == "新到.md"))
     }));
 }
+
+#[test]
+fn board_drag_updates_only_the_dropped_note_and_cancellation_never_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = "---\nstatus: 初稿\npriority: 2\n---\n保留正文";
+    let second = "---\nstatus: 审核\n---\n目标不能被修改";
+    let path = dir.path().join("文案.md");
+    let target = dir.path().join("测试.md");
+    std::fs::write(&target, second).unwrap();
+    let (_p, mut rt, _) = live_note(dir.path(), "文案.md", first);
+    rt.update(|s, _| s.kb_open_data_view(None, 0));
+    assert!(poll_until(&mut rt, Duration::from_secs(5), |s| {
+        view_result(s).is_some()
+    }));
+    let id = rt.state.kb.focused_tab().unwrap().id.clone();
+    rt.update(|s, _| {
+        let tab = s.kb.tab_by_id_mut(&id).unwrap();
+        tab.data_view.as_mut().unwrap().view.group_by = Some("status".into());
+        s.kb_data_view_set_layout(&id, KbViewLayout::Board);
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(5), |s| {
+        view_result(s).is_some_and(|r| r.groups.len() == 2)
+    }));
+    let (x, y) = rt.find("kb-dv-board-open-p0-文案.md").unwrap();
+    let (dx, dy) = rt.find("kb-dv-board-open-p0-测试.md").unwrap();
+    for pass in 0..5 {
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + (dx - x) * 0.25, y);
+        rt.frame(0.);
+        rt.pointer_move(dx, dy);
+        rt.frame(0.);
+        assert!(
+            rt.find("kb-board-drag-preview-0").is_some(),
+            "visible feedback over another card"
+        );
+        if pass == 0 {
+            rt.cancel_pointer();
+        } else if pass == 1 {
+            rt.pointer_move(60., 64.);
+            rt.pointer_up(60., 64.);
+        } else if pass == 2 {
+            rt.pointer_move(x, y);
+            rt.pointer_up(x, y);
+        } else if pass == 3 {
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
+            rt.frame(0.);
+            assert!(
+                rt.find("kb-board-drag-preview-0").is_none(),
+                "escape cancels the gesture"
+            );
+            rt.pointer_up(dx, dy);
+        } else {
+            rt.pointer_up(dx, dy);
+        }
+        rt.frame(0.);
+        assert!(rt.find("kb-board-drag-preview-0").is_none());
+        assert_eq!(rt.state.kb.focused_tab().unwrap().id, id);
+        if pass < 4 {
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+            assert!(
+                rt.state
+                    .kb
+                    .focused_tab()
+                    .unwrap()
+                    .save_in_flight_seq
+                    .is_none()
+            );
+        }
+    }
+    assert!(poll_until(&mut rt, Duration::from_secs(5), |s| {
+        view_result(s).is_some_and(|r| {
+            r.groups
+                .iter()
+                .any(|g| g.key.as_deref() == Some("审核") && g.rows.len() == 2)
+        })
+    }));
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        written.contains("审核") && written.contains("priority: 2") && written.contains("保留正文")
+    );
+    assert_eq!(std::fs::read_to_string(target).unwrap(), second);
+}
+
+#[test]
+fn unclassified_board_group_represents_no_value_and_folder_move_targets_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("待整理");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("草稿.md"), "保留文件内容").unwrap();
+    let (_profile, mut rt, _) = live_note(dir.path(), "首页.md", "指向 [[待整理/草稿]]。");
+    rt.update(|s, _| s.kb_open_data_view(None, 0));
+    assert!(poll_until(&mut rt, Duration::from_secs(5), |s| {
+        view_result(s).is_some()
+    }));
+    let id = rt.state.kb.focused_tab().unwrap().id.clone();
+    rt.update(|s, _| {
+        let dv = s.kb.tab_by_id_mut(&id).unwrap().data_view.as_mut().unwrap();
+        dv.view.group_by = Some("$folder".into());
+        s.kb_data_view_set_layout(&id, KbViewLayout::Board);
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(5), |s| {
+        view_result(s).is_some_and(|r| r.groups.len() == 2)
+    }));
+    let root = view_result(&rt.state)
+        .unwrap()
+        .groups
+        .iter()
+        .position(|g| g.key.is_none() && g.label == "根目录")
+        .expect("root column must not be a literal folder name");
+    rt.click("kb-dv-board-move-p0-待整理/草稿.md");
+    rt.frame(0.);
+    rt.click(&format!("kb-dv-board-move-opt-{root}"));
+    assert!(poll_until(&mut rt, Duration::from_secs(5), |s| {
+        view_result(s).is_some_and(|r| r.rows.iter().any(|row| row.note.rel_path == "草稿.md"))
+    }));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("草稿.md")).unwrap(),
+        "保留文件内容"
+    );
+    assert!(!dir.path().join("(uncategorized)").exists());
+}

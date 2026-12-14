@@ -721,7 +721,9 @@ fn build_groups(
             Some(Value::String(s)) if !s.trim().is_empty() => s,
             Some(Value::Number(n)) => n.to_string(),
             Some(Value::Bool(b)) => b.to_string(),
-            _ => "(uncategorized)".to_string(),
+            // The wire layer maps an empty key to None. A display label
+            // must never leak into the user's property value or folder name.
+            _ => String::new(),
         };
         let (count, items) = buckets.entry(key).or_default();
         *count += 1;
@@ -742,8 +744,12 @@ fn build_groups(
         });
     }
     for (k, (total_count, items)) in buckets {
-        let label = if k == "(uncategorized)" {
-            "未分类".to_string()
+        let label = if k.is_empty() {
+            if group_field == "$folder" {
+                "根目录".to_string()
+            } else {
+                "未分类".to_string()
+            }
         } else {
             k.clone()
         };

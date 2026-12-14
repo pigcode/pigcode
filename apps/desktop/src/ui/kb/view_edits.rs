@@ -267,7 +267,7 @@ impl DesktopState {
         self.kb_send_next_patch(id);
     }
 
-    fn kb_finish_view_edits(&mut self, id: &str) {
+    pub(super) fn kb_finish_view_edits(&mut self, id: &str) {
         let Some(tab) = self.kb.tab_by_id_mut(id) else {
             return;
         };
