@@ -118,7 +118,7 @@ fn resolved_targets_reserved_internal_dir(canonical_root: &Path, resolved: &Path
     rel.components().any(|comp| match comp {
         Component::Normal(seg) => {
             let s = seg.to_string_lossy();
-            s.eq_ignore_ascii_case(".git") || s.eq_ignore_ascii_case(".pigcode-kb")
+            pigcode_kb::is_reserved_internal_path(&s)
         }
         _ => false,
     })
@@ -225,9 +225,7 @@ pub fn resolve_confined_existing_path(
 /// on any path segment (case-insensitively).
 #[must_use]
 pub fn is_reserved_internal_rel_path(normalized_rel_path: &str) -> bool {
-    normalized_rel_path
-        .split('/')
-        .any(|seg| seg.eq_ignore_ascii_case(".pigcode-kb") || seg.eq_ignore_ascii_case(".git"))
+    pigcode_kb::is_reserved_internal_path(normalized_rel_path)
 }
 
 #[cfg(test)]

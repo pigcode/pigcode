@@ -757,11 +757,7 @@ pub(crate) fn atomic_write_like(
 /// Checks whether a POSIX relative path matches any ignore glob pattern (supports `**`, `*`, `?`).
 /// Always ignores `.pigcode-kb` and `.git` internal metadata directories.
 pub fn should_ignore_rel_path(rel_path: &str, ignore_globs: &[String]) -> bool {
-    if rel_path == META_DIR_NAME
-        || rel_path.starts_with(&format!("{META_DIR_NAME}/"))
-        || rel_path == ".git"
-        || rel_path.starts_with(".git/")
-    {
+    if crate::ulid::is_reserved_internal_path(rel_path) {
         return true;
     }
     ignore_globs.iter().any(|pat| {

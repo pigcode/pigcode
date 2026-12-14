@@ -2189,3 +2189,38 @@ fn rename_splices_relative_links_and_self_links_in_one_pass() {
         "[外链](../other.md) + [[new]] + [本页](new.md)"
     );
 }
+
+#[test]
+fn private_formats_are_not_indexed_even_with_custom_ignore_globs() {
+    let root = tempfile::tempdir().unwrap();
+    let private = tempfile::tempdir().unwrap();
+    let mut manifest = KbManifest::default_with_name("本地目录", "");
+    manifest.ignore_globs = vec!["temporary/**".into()];
+    let mut engine = KbEngine::init_new(root.path(), private.path(), &manifest).unwrap();
+    std::fs::create_dir_all(root.path().join("nested/.Obsidian")).unwrap();
+    std::fs::write(root.path().join("nested/.Obsidian/history.md"), "hidden").unwrap();
+    std::fs::write(root.path().join("nested/work.BASE"), "not an asset").unwrap();
+    let bytes = vec![7u8; 256 * 1024 + 137];
+    std::fs::write(root.path().join("nested/media.bin"), &bytes).unwrap();
+    engine.reindex_all(true).unwrap();
+    assert!(engine.list_notes(None).unwrap().is_empty());
+    let assets = engine.list_assets().unwrap();
+    assert_eq!(assets.len(), 1);
+    assert_eq!(assets[0].rel_path, "nested/media.bin");
+    assert_eq!(assets[0].byte_size, bytes.len() as i64);
+    assert!(engine.read_asset_bytes("nested/work.BASE").is_err());
+    assert!(engine.read_note("nested/.Obsidian/history.md").is_err());
+    assert!(engine.reindex_file("nested/work.BASE").is_err());
+    assert!(engine.list_notes(None).unwrap().is_empty());
+}
+
+#[test]
+fn disabled_daily_notes_do_not_create_files() {
+    let root = tempfile::tempdir().unwrap();
+    let private = tempfile::tempdir().unwrap();
+    let mut manifest = KbManifest::default_with_name("本地目录", "");
+    manifest.daily_notes.enabled = false;
+    let mut engine = KbEngine::init_new(root.path(), private.path(), &manifest).unwrap();
+    assert!(engine.open_daily_note(None, None, "user_desktop").is_err());
+    assert!(!root.path().join("daily").exists());
+}

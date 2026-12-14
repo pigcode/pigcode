@@ -160,10 +160,10 @@ impl EchoSuppressor {
 
         let matches_self = match expected {
             ExpectedDiskState::Deleted => !abs_path.exists(),
-            ExpectedDiskState::Sha256(expected_hex) => match fs::read(abs_path) {
-                Ok(bytes) => sha256_hex(&bytes) == expected_hex,
-                Err(_) => false,
-            },
+            ExpectedDiskState::Sha256(expected_hex) => {
+                pigcode_kb::index::hash_file_sha256(abs_path)
+                    .is_ok_and(|actual| actual == expected_hex)
+            }
         };
 
         if !matches_self {
@@ -610,6 +610,9 @@ pub fn should_ignore_rel_path(rel_path: &str, custom_globs: &[String]) -> bool {
         return false;
     }
 
+    if pigcode_kb::is_reserved_internal_path(rel_path) {
+        return true;
+    }
     for pattern in DEFAULT_KB_IGNORE_GLOBS {
         if simple_glob_match(pattern, rel_path) {
             return true;

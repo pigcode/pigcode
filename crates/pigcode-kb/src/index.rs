@@ -411,8 +411,7 @@ impl KbIndex {
             {
                 continue;
             }
-            let bytes = fs::read(abs)?;
-            let sha = sha256_hex(&bytes);
+            let sha = hash_file_sha256(abs)?;
             let mime = guess_mime_type(rel_path);
             tx.execute(
                 "INSERT INTO assets (rel_path, mime_type, byte_size, sha256, mtime_ms)
@@ -559,8 +558,7 @@ impl KbIndex {
         let meta = fs::metadata(&abs)?;
         let mtime_ms = system_time_to_ms(meta.modified().ok());
         let byte_size = meta.len() as i64;
-        let bytes = fs::read(&abs)?;
-        let sha = sha256_hex(&bytes);
+        let sha = hash_file_sha256(&abs)?;
         let mime = guess_mime_type(rel_path).to_string();
         self.conn.execute(
             "INSERT INTO assets (rel_path, mime_type, byte_size, sha256, mtime_ms)
@@ -2149,6 +2147,22 @@ fn load_existing_assets_in_tx(
 // ---------------------------------------------------------------------------
 // Text, Path, Hashing & Search Scoring Helpers
 // ---------------------------------------------------------------------------
+
+/// Computes streaming lowercase hex SHA-256 of a file without loading large binaries into RAM.
+pub fn hash_file_sha256(path: &Path) -> Result<String, std::io::Error> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();

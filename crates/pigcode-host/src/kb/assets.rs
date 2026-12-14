@@ -10,11 +10,11 @@ use std::sync::Mutex;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+pub use pigcode_kb::index::hash_file_sha256;
 use pigcode_protocol::kb::{
     KB_ASSET_MAX_CHUNK_BYTES as PROTOCOL_MAX_CHUNK_BYTES, KbAssetReadChunkResult, KbAssetSummary,
     KbAssetUploadChunkResult,
 };
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -421,21 +421,6 @@ fn commit_staged_file(staging_path: &Path, target_path: &Path) -> Result<(), std
     }
     let _removed = fs::remove_file(staging_path);
     Ok(())
-}
-
-/// Computes streaming lowercase hex SHA-256 of a file without loading large binaries into RAM.
-pub fn hash_file_sha256(path: &Path) -> Result<String, std::io::Error> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Infers a canonical MIME type from a relative asset path extension.

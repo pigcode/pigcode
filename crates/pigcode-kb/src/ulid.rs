@@ -186,11 +186,16 @@ pub fn normalize_rel_path(input: &str) -> Result<String, EngineError> {
 }
 
 /// Returns `true` if any path segment targets a reserved internal metadata directory
-/// (`.git` or `.pigcode-kb`, case-insensitively to protect case-insensitive filesystems).
+/// or an external vault's private format. Custom ignore globs cannot opt in.
 pub fn is_reserved_internal_path(clean_rel_path: &str) -> bool {
-    clean_rel_path
-        .split('/')
-        .any(|seg| seg.eq_ignore_ascii_case(".git") || seg.eq_ignore_ascii_case(".pigcode-kb"))
+    clean_rel_path.split('/').any(|seg| {
+        seg.eq_ignore_ascii_case(".git")
+            || seg.eq_ignore_ascii_case(".pigcode-kb")
+            || seg.eq_ignore_ascii_case(".obsidian")
+            || seg
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("base"))
+    })
 }
 
 /// Normalizes a user-facing note, asset, bookmark, rename, or trash-restore path, strictly
@@ -233,7 +238,7 @@ fn path_targets_reserved_internal_dir(canon_root: &Path, resolved: &Path) -> boo
     rel.components().any(|comp| match comp {
         Component::Normal(seg) => {
             let s = seg.to_string_lossy();
-            s.eq_ignore_ascii_case(".git") || s.eq_ignore_ascii_case(".pigcode-kb")
+            is_reserved_internal_path(&s)
         }
         _ => false,
     })
