@@ -1833,6 +1833,7 @@ pub enum BridgeEvent {
         tab_id: String,
         request_seq: u64,
         sent_raw: String,
+        sent_properties: Option<std::collections::BTreeMap<String, Value>>,
         note: Box<KbNoteDetail>,
     },
     KbNoteUpdated {
@@ -5293,6 +5294,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                             tab_id,
                             request_seq,
                             sent_raw: params.body,
+                            sent_properties: params.properties,
                             note: Box::new(res.note),
                         });
                         break;

@@ -199,7 +199,7 @@ fn status_dot(tab: &KbTabState, t: &PigcodeTheme) -> Option<Color> {
         Some(t.danger)
     } else if tab.save_in_flight_seq.is_some() {
         Some(t.text_muted)
-    } else if tab.dirty {
+    } else if tab.dirty || tab.has_property_draft() {
         Some(t.warning)
     } else {
         None
@@ -358,7 +358,7 @@ fn tab_item(
             text(title.clone())
                 .key(format!("kb-tab-title-p{pane}-{id}"))
                 .help_when_truncated(path)
-                .font(if emphasized { t.ty_ui_medium } else { t.ty_ui })
+                .font(t.ty_ui)
                 .color(foreground)
                 .truncate()
                 .shrink()

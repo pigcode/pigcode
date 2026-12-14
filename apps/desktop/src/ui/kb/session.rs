@@ -96,11 +96,9 @@ impl Workspace {
         if let Some((host, id)) = &self.library
             && kb.kb_by_id(id).is_some_and(|k| &k.host_id == host)
         {
-            kb.caches
-                .entry(id.clone())
-                .or_default()
-                .expanded_folders
-                .extend(self.expanded.iter().cloned());
+            let cache = kb.caches.entry(id.clone()).or_default();
+            cache.restored_folders = true;
+            cache.expanded_folders = self.expanded.iter().cloned().collect();
         }
     }
 }

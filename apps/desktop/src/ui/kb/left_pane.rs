@@ -809,7 +809,7 @@ fn append_tree_node(
                     .child(
                         text(display_title)
                             .help_when_truncated(node.rel_path.clone())
-                            .font(if selected { t.ty_ui_medium } else { t.ty_ui })
+                            .font(t.ty_ui)
                             .color(if selected {
                                 t.text_primary
                             } else {
@@ -1045,7 +1045,7 @@ fn build_collapsible_section_header(
             )
             .child(
                 text(label)
-                    .font(if expanded { t.ty_ui_medium } else { t.ty_ui })
+                    .font(t.ty_ui)
                     .color(if expanded {
                         t.text_primary
                     } else {
@@ -1290,7 +1290,7 @@ fn build_views_section(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) -> 
             .child(
                 text(name.to_owned())
                     .help_when_truncated(name.to_owned())
-                    .font(if selected { t.ty_ui_medium } else { t.ty_ui })
+                    .font(t.ty_ui)
                     .color(if selected {
                         t.text_primary
                     } else {

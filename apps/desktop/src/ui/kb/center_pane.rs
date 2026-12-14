@@ -120,45 +120,12 @@ fn build_editor_pane(
                         .child(banner)
                         .child(hairline(t.hairline).w_full().a11y_hidden());
                 }
-                if let Some(error) = &tab.save_error
-                    && tab.conflict.is_none()
-                    && tab.dirty
-                    && tab.dirty_since.is_none()
+                if tab.conflict.is_none()
                     && tab.save_in_flight_seq.is_none()
+                    && (tab.source_missing
+                        || (tab.dirty && tab.save_error.is_some() && tab.dirty_since.is_none()))
                 {
-                    let id = tab.id.clone();
-                    pane_col = pane_col.child(
-                        row()
-                            .w_full()
-                            .px(14.0)
-                            .py(6.0)
-                            .gap(8.0)
-                            .center_y()
-                            .role("alert")
-                            .label("笔记未保存")
-                            .child(
-                                icon(&icons::ALERT_CIRCLE, 14.0)
-                                    .color(t.danger)
-                                    .a11y_hidden(),
-                            )
-                            .child(
-                                text(format!("未保存 · {error}"))
-                                    .font(t.ty_caption)
-                                    .color(t.text_primary)
-                                    .grow(1.0)
-                                    .shrink()
-                                    .min_w(0.0)
-                                    .truncate(),
-                            )
-                            .child(pill_secondary_btn(
-                                format!("kb-retry-save-{id}"),
-                                "重试保存",
-                                None,
-                                false,
-                                t,
-                                move |s| s.kb_save_tab_now(&id),
-                            )),
-                    );
+                    pane_col = pane_col.child(save_failure(tab, pane_width, t));
                 }
                 pane_col.child(editor)
             }
@@ -206,6 +173,96 @@ fn build_editor_pane(
     })
 }
 
+fn save_failure(tab: &KbTabState, width: f32, t: &PigcodeTheme) -> El {
+    let id = tab.id.clone();
+    let retry = id.clone();
+    let copy = id.clone();
+    let rescue = id.clone();
+    let message = if tab.source_missing {
+        "原文件已被移动或删除".to_owned()
+    } else {
+        format!(
+            "未保存 · {}",
+            tab.save_error.as_deref().unwrap_or("写入失败")
+        )
+    };
+    let warning = row()
+        .center_y()
+        .gap(7.)
+        .min_w(0.)
+        .shrink()
+        .child(
+            icon(&icons::ALERT_CIRCLE, 14.)
+                .color(t.danger)
+                .a11y_hidden(),
+        )
+        .child(
+            text(message.clone())
+                .font(t.ty_caption)
+                .color(t.text_primary)
+                .help_when_truncated(message)
+                .shrink()
+                .min_w(0.)
+                .truncate(),
+        );
+    let actions = row()
+        .center_y()
+        .gap(6.)
+        .flex_wrap()
+        .child(
+            toolbar_button(
+                format!("kb-copy-raw-{id}"),
+                "复制笔记 Markdown",
+                &icons::COPY,
+                false,
+                t,
+            )
+            .on_press_tx(move |s: &mut DesktopState, tx| {
+                if let Some(tab) = s.kb.tab_by_id(&copy) {
+                    tx.copy(tab.editor.current_raw_markdown());
+                    s.show_toast("已复制笔记正文和已有属性");
+                }
+            }),
+        )
+        .children(tab.dirty.then(|| {
+            pill_secondary_btn(
+                format!("kb-retry-save-{id}"),
+                "重试",
+                None,
+                false,
+                t,
+                move |s| s.kb_save_tab_now(&retry),
+            )
+        }))
+        .child(pill_secondary_btn(
+            format!("kb-recover-copy-{id}"),
+            "另存副本",
+            None,
+            false,
+            t,
+            move |s| s.kb_save_copy(&rescue),
+        ));
+    let root = if width < 510. {
+        col()
+            .gap(6.)
+            .child(warning.w_full())
+            .child(actions.w_full())
+    } else {
+        row()
+            .gap(10.)
+            .center_y()
+            .child(warning.grow(1.))
+            .child(actions)
+    };
+    root.key(format!("kb-save-error-{id}"))
+        .w_full()
+        .px(13.)
+        .py(6.)
+        .role("alert")
+        .label("原文件不可用或写入失败")
+        .fill(t.danger.alpha(0.05))
+}
+
 // ============================================================================
 // Pane toolbar
 // ============================================================================
@@ -234,13 +291,15 @@ fn build_pane_tab_bar(
         if (state.kb.split_mode == KbSplitMode::Single || zoomed) && pane_width >= 500. {
             let (status, color) = if tab.conflict.is_some() {
                 ("有冲突", t.danger)
+            } else if tab.source_missing {
+                ("原文件不可用", t.danger)
             } else if tab.save_error.is_some() && tab.dirty {
                 ("未保存", t.danger)
             } else if tab.renaming() {
                 ("改名中…", t.text_secondary)
             } else if tab.save_in_flight_seq.is_some() {
                 ("保存中…", t.text_secondary)
-            } else if tab.dirty {
+            } else if tab.has_property_draft() || tab.dirty {
                 ("待保存", t.text_secondary)
             } else {
                 ("已保存", t.text_muted)
@@ -913,7 +972,7 @@ fn build_conflict_resolution_banner(
                     None,
                     false,
                     t,
-                    move |s| s.kb_resolve_conflict_save_copy(&tid_copy),
+                    move |s| s.kb_save_copy(&tid_copy),
                 )),
         )
 }
@@ -1416,8 +1475,15 @@ fn build_frontmatter_property_bar(
                     .hover(t.hover)
                     .on_press_tx(move |s: &mut DesktopState, tx| {
                         s.kb.active_pane = pane_idx;
-                        if let Some(tb) = s.kb.pane_active_tab_mut(pane_idx) {
-                            tb.prop_draft.adding_open = !tb.prop_draft.adding_open;
+                        let Some(tab) = s.kb.pane_active_tab(pane_idx) else {
+                            return;
+                        };
+                        let (id, was_open) = (tab.id.clone(), tab.prop_draft.adding_open);
+                        if !s.kb_finish_property_inputs(&id) {
+                            return;
+                        }
+                        if let Some(tb) = s.kb.tab_by_id_mut(&id) {
+                            tb.prop_draft.adding_open = !was_open;
                             if tb.prop_draft.adding_open {
                                 tx.focus_when_shown("kb-prop-add-key-input", false);
                             }
@@ -1567,7 +1633,13 @@ fn build_frontmatter_property_bar(
                     .hover(t.hover)
                     .on_press_tx(move |s: &mut DesktopState, tx| {
                         s.kb.active_pane = pane_idx;
-                        if let Some(tab) = s.kb.pane_active_tab_mut(pane_idx) {
+                        let Some(id) = s.kb.pane_active_tab(pane_idx).map(|t| t.id.clone()) else {
+                            return;
+                        };
+                        if !s.kb_finish_property_inputs(&id) {
+                            return;
+                        }
+                        if let Some(tab) = s.kb.tab_by_id_mut(&id) {
                             tab.prop_draft.editing_key = Some(key_owned.clone());
                             tab.prop_draft
                                 .editing_val

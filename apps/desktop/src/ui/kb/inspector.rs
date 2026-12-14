@@ -622,8 +622,16 @@ fn build_outline_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                         .gap(5.0)
                         .center_y()
                         .radius(5.0)
-                        .hover(t.hover)
-                        .press(t.selected)
+                        .hover(if selected {
+                            Color::TRANSPARENT
+                        } else {
+                            t.hover
+                        })
+                        .press(if selected {
+                            Color::TRANSPARENT
+                        } else {
+                            t.selected
+                        })
                         .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
                             s.kb_jump_to_heading(ord, tx);
                         })
@@ -642,7 +650,7 @@ fn build_outline_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                         .child(
                             text(label.to_owned())
                                 .help_when_truncated(label.to_owned())
-                                .font(if selected { t.ty_ui_medium } else { t.ty_ui })
+                                .font(t.ty_ui)
                                 .color(if selected {
                                     t.text_primary
                                 } else {

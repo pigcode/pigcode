@@ -107,12 +107,8 @@ fn visit<'a>(nodes: &'a [KbTreeNode], visitor: &mut impl FnMut(&'a KbTreeNode)) 
 /// Markdown paths are relative to the source note. A file in a sibling
 /// folder with the same stem must never shadow an exact relative path.
 pub(super) fn resolve_markdown(cache: &KbDataCache, source: &str, path: &str) -> Target {
-    let folder = if path.starts_with('/') {
-        ""
-    } else {
-        source.rsplit_once('/').map_or("", |(dir, _)| dir)
-    };
-    let Some(relative) = pigcode_kb::index::resolve_relative_posix(folder, path) else {
+    let folder = source.rsplit_once('/').map_or("", |(parent, _)| parent);
+    let Some(relative) = pigcode_kb::index::resolve_markdown_path(folder, path) else {
         return Target::Missing;
     };
     resolve_in_cache(cache, &relative, false)

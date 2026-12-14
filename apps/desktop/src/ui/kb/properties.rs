@@ -98,25 +98,48 @@ pub(super) fn parse_value(
     Ok(Value::String(text.to_owned()))
 }
 
+impl super::state::KbTabState {
+    pub(super) fn has_property_draft(&self) -> bool {
+        let draft = &self.prop_draft;
+        (draft.adding_open
+            && (!draft.adding_key.text.is_empty()
+                || !draft.adding_val.text.is_empty()
+                || draft.adding_key.preedit().is_some()
+                || draft.adding_val.preedit().is_some()))
+            || draft.editing_key.as_ref().is_some_and(|key| {
+                draft.editing_val.preedit().is_some()
+                    || draft.editing_val.text
+                        != display_value(
+                            self.pending_properties
+                                .get(key)
+                                .or_else(|| self.properties.get(key))
+                                .unwrap_or(&Value::Null),
+                        )
+            })
+    }
+}
+
 impl DesktopState {
-    pub(super) fn kb_submit_property(&mut self, tab_id: &str, editing: Option<&str>) {
+    /// Validate and stage without dispatching: a single host update must
+    /// carry the current body and all pending property edits together.
+    fn kb_stage_property(&mut self, tab_id: &str, editing: Option<&str>) -> bool {
         let Some(tab) = self.kb.tab_by_id(tab_id) else {
-            return;
+            return false;
         };
         let d = &tab.prop_draft;
         let (key, edit) = if let Some(key) = editing {
             if d.editing_key.as_deref() != Some(key) {
-                return;
+                return false;
             }
             (key, &d.editing_val)
         } else {
             if !d.adding_open || d.adding_key.preedit().is_some() {
-                return;
+                return false;
             }
             (d.adding_key.text.trim(), &d.adding_val)
         };
         if edit.preedit().is_some() {
-            return;
+            return false;
         }
         if key.is_empty()
             || key.starts_with(['-', '?', '$'])
@@ -125,7 +148,7 @@ impl DesktopState {
             || is_internal_kb_property(key)
         {
             self.show_toast("请使用有效的属性名称，避开系统保留字段");
-            return;
+            return false;
         }
         let old = tab
             .pending_properties
@@ -133,7 +156,7 @@ impl DesktopState {
             .or_else(|| tab.properties.get(key));
         if editing.is_none() && old.is_some() {
             self.show_toast("已有同名属性，请点击原属性的值进行编辑");
-            return;
+            return false;
         }
         let schema = self
             .kb
@@ -150,11 +173,11 @@ impl DesktopState {
             Ok(value) if !value.is_null() || editing.is_some() => value,
             Ok(_) => {
                 self.show_toast("请填写属性值");
-                return;
+                return false;
             }
             Err(msg) => {
                 self.show_toast(msg);
-                return;
+                return false;
             }
         };
         let changed = Some(&parsed) != old;
@@ -164,11 +187,59 @@ impl DesktopState {
                 tab.prop_draft.editing_key = None;
             } else {
                 tab.prop_draft.adding_open = false;
+                tab.prop_draft.adding_key = Default::default();
+                tab.prop_draft.adding_val = Default::default();
             }
         }
-        if changed {
-            self.kb_patch_note_property(tab_id, key, parsed);
+        if changed && let Some(tab) = self.kb.tab_by_id_mut(tab_id) {
+            tab.pending_properties.insert(key, parsed);
+            tab.dirty = true;
+            tab.close_after_ack = None;
         }
+        true
+    }
+
+    pub(super) fn kb_submit_property(&mut self, tab_id: &str, editing: Option<&str>) {
+        if self.kb_stage_property(tab_id, editing) {
+            self.kb_save_tab_now(tab_id);
+        }
+    }
+
+    pub(super) fn kb_stage_property_inputs(&mut self, id: &str) -> bool {
+        let Some(tab) = self.kb.tab_by_id(id) else {
+            return false;
+        };
+        let d = &tab.prop_draft;
+        if d.editing_val.preedit().is_some()
+            || d.adding_key.preedit().is_some()
+            || d.adding_val.preedit().is_some()
+        {
+            self.show_toast("请先完成输入法选词");
+            return false;
+        }
+        let adding =
+            d.adding_open && (!d.adding_key.text.is_empty() || !d.adding_val.text.is_empty());
+        let key = d.editing_key.clone();
+        if let Some(key) = key
+            && !self.kb_stage_property(id, Some(&key))
+        {
+            return false;
+        }
+        !adding || self.kb_stage_property(id, None)
+    }
+
+    pub(super) fn kb_finish_property_inputs(&mut self, id: &str) -> bool {
+        if !self.kb_stage_property_inputs(id) {
+            return false;
+        }
+        if self
+            .kb
+            .tab_by_id(id)
+            .is_some_and(|t| !t.pending_properties.is_empty())
+        {
+            self.kb_save_tab_now(id);
+        }
+        true
     }
 }
 

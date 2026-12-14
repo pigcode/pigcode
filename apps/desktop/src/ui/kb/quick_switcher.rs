@@ -518,7 +518,7 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                             .gap(1.0)
                             .child(
                                 text(entry.title)
-                                    .font(if active { t.ty_ui_medium } else { t.ty_ui })
+                                    .font(t.ty_ui)
                                     .color(t.text_primary)
                                     .truncate(),
                             )

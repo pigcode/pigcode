@@ -770,6 +770,7 @@ pub struct KbTabState {
     pub next_save_seq: u64,
     pub last_saved_at: Option<String>,
     pub save_error: Option<String>,
+    pub(super) source_missing: bool,
     pub conflict: Option<KbConflictState>,
     pub editor: KbNoteEditorState,
     /// Interactive global graph state when `kind == KbTabKind::GlobalGraph`.
@@ -817,6 +818,7 @@ impl KbTabState {
             next_save_seq: 1,
             last_saved_at: Some(detail.summary.updated_at),
             save_error: None,
+            source_missing: false,
             conflict: None,
             editor,
             graph: None,
@@ -863,6 +865,7 @@ impl KbTabState {
             next_save_seq: 1,
             last_saved_at: None,
             save_error: None,
+            source_missing: false,
             conflict: None,
             editor: KbNoteEditorState::from_markdown(""),
             graph: None,
@@ -958,6 +961,7 @@ impl KbTabState {
         self.anchors = detail.anchors;
         self.last_saved_at = Some(detail.summary.updated_at);
         self.save_error = None;
+        self.source_missing = false;
         self.conflict = None;
         if reload_editor {
             self.editor.reload_markdown(&detail.raw_content);
@@ -984,6 +988,7 @@ pub struct KbDataCache {
     pub reindexing: bool,
     pub total_notes: u64,
     pub expanded_folders: HashSet<String>,
+    pub(super) restored_folders: bool,
     pub note_summaries: Vec<KbNoteSummary>,
     pub index_generation: u64,
     pub index_pages: BTreeMap<String, KbNoteSummary>,

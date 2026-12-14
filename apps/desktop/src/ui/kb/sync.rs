@@ -1117,6 +1117,11 @@ impl DesktopState {
     /// input row (used from `⋯` -> `添加属性` so plain notes stay 0px clean until needed).
     pub fn kb_start_add_property(&mut self, pane_idx: usize) {
         self.kb.active_pane = pane_idx.min(1);
+        if let Some(id) = self.kb.pane_active_tab(pane_idx).map(|t| t.id.clone())
+            && !self.kb_finish_property_inputs(&id)
+        {
+            return;
+        }
         self.kb.pane_more_menu_open = None;
         if let Some(tb) = self.kb.pane_active_tab_mut(pane_idx.min(1)) {
             if tb.editor.view_mode == ViewMode::Reading {
@@ -1331,7 +1336,11 @@ impl DesktopState {
             .get(&kb_id)
             .map(|c| c.bookmarks.clone())
             .unwrap_or_default();
-        if let Some(idx) = items.iter().position(|b| b.target == rel_path) {
+        let changed_note = Some(rel_path.clone());
+        if let Some(idx) = items
+            .iter()
+            .position(|b| b.kind == "note" && b.target == rel_path)
+        {
             items.remove(idx);
         } else {
             items.push(KbBookmarkItem {
@@ -1343,7 +1352,11 @@ impl DesktopState {
         }
         self.send_bridge(BridgeCommand::KbBookmarksSet {
             host_id,
-            params: KbBookmarksSetParams { kb_id, items },
+            params: KbBookmarksSetParams {
+                kb_id,
+                items,
+                changed_note,
+            },
         });
     }
 
@@ -1433,6 +1446,13 @@ impl DesktopState {
             Some((p, a)) => (p.trim(), Some(a.trim().to_owned())),
             None => (without_alias, None),
         };
+        let anchor_opt = anchor_opt.map(|anchor| {
+            if kind == LinkKind::External {
+                pigcode_kb::parser::percent_decode(&anchor)
+            } else {
+                anchor
+            }
+        });
         if path_part.is_empty() {
             if beside && let Some(tab) = self.kb.pane_active_tab(pane_idx) {
                 let path = tab.rel_path.clone();
@@ -1803,6 +1823,12 @@ impl DesktopState {
             self.show_toast("请先完成输入法选词");
             return false;
         }
+        if !self.kb_stage_property_inputs(tab_id) {
+            if let Some(tab) = self.kb.tab_by_id_mut(tab_id) {
+                tab.editor.frontmatter_expanded = true;
+            }
+            return false;
+        }
         self.kb_editor_flush_table_cell(tab_id);
         if self.kb_editor_sync_active_to_doc(tab_id) {
             self.kb_mark_tab_dirty(tab_id);
@@ -1909,16 +1935,24 @@ impl DesktopState {
     }
 
     /// Hold on to both versions until the host confirms the copy was created.
-    pub fn kb_resolve_conflict_save_copy(&mut self, tab_id: &str) {
-        if !self.kb_prepare_note_save(tab_id) {
+    pub fn kb_save_copy(&mut self, tab_id: &str) {
+        if !self.kb.tab_by_id(tab_id).is_some_and(|tab| {
+            tab.conflict.is_some() || tab.source_missing || tab.save_error.is_some()
+        }) || !self.kb_prepare_note_save(tab_id)
+        {
             return;
         }
         let Some(tb) = self.kb.tab_by_id_mut(tab_id) else {
             return;
         };
-        if tb.conflict.is_none() || tb.save_in_flight_seq.is_some() {
+        if tb.save_in_flight_seq.is_some() || tb.renaming() {
             return;
         }
+        let reason = if tb.conflict.is_some() {
+            "冲突"
+        } else {
+            "恢复"
+        };
         let stem = strip_md_ext(&tb.rel_path);
         let stamp = chrono::Local::now().format("%Y-%m-%d %H-%M");
         let seq = tb.next_save_seq;
@@ -1931,7 +1965,7 @@ impl DesktopState {
             request_seq: seq,
             params: KbNoteCreateParams {
                 kb_id: tb.kb_id.clone(),
-                rel_path: format!("{stem} (冲突 {stamp}).md"),
+                rel_path: format!("{stem} ({reason} {stamp}).md"),
                 title: None,
                 note_type: None,
                 body: tb.editor.current_raw_markdown(),
@@ -4133,7 +4167,9 @@ impl DesktopState {
                 total_notes,
             } => {
                 let cache = self.kb.caches.entry(kb_id.clone()).or_default();
-                let first_load = cache.tree.is_empty() && cache.expanded_folders.is_empty();
+                let first_load = !cache.tree_loaded
+                    && !cache.restored_folders
+                    && cache.expanded_folders.is_empty();
                 cache.tree = root;
                 cache.total_notes = total_notes;
                 cache.tree_loaded = true;
@@ -4202,6 +4238,7 @@ impl DesktopState {
                                 && (tb.rel_path == detail.summary.rel_path
                                     || tb.note_key == detail.summary.note_key)
                                 && !tb.dirty
+                                && !tb.has_property_draft()
                                 && tb.revision <= detail.summary.revision
                                 && tb.save_in_flight_seq.is_none()
                         })
@@ -4290,6 +4327,7 @@ impl DesktopState {
                 tab_id,
                 request_seq,
                 sent_raw,
+                sent_properties,
                 note,
             } => {
                 let tab = self
@@ -4299,9 +4337,39 @@ impl DesktopState {
                 tab.save_in_flight_seq = None;
                 let host = tab.host_id.clone();
                 let kb_id = tab.kb_id.clone();
+                let copied_props = tab.pending_properties.iter().all(|(key, val)| {
+                    sent_properties.as_ref().and_then(|p| p.get(key)) == Some(val)
+                });
                 let untouched = tab.editor.current_raw_markdown() == sent_raw
-                    && tab.editor.active_edit.preedit().is_none();
-                if untouched && let Some(conflict) = tab.conflict.take() {
+                    && tab.editor.active_edit.preedit().is_none()
+                    && tab.editor.active_table_cell.is_none()
+                    && copied_props
+                    && !tab.has_property_draft();
+                if tab.conflict.is_none() {
+                    // Rebind the failing tab only after the new file exists. A
+                    // keystroke while creating the copy must update the copy.
+                    let path = note.summary.rel_path.clone();
+                    let close = tab.close_after_ack.take();
+                    if let Some(patch) = sent_properties {
+                        tab.pending_properties
+                            .retain(|key, val| patch.get(key) != Some(val));
+                    }
+                    let newer = !untouched;
+                    tab.editor.doc.sync_frontmatter(&note.raw_content);
+                    tab.apply_saved_detail(*note, false);
+                    tab.inline_title_edit.replace_text(tab.title.clone());
+                    tab.dirty = newer;
+                    tab.dirty_since = newer.then(Instant::now);
+                    tab.save_after_ack = false;
+                    self.kb_reveal_note_in_tree(&kb_id, &path);
+                    self.kb_refresh_inspector_for_focused();
+                    if newer {
+                        self.kb_save_tab_now(&tab_id);
+                    } else if let Some(pane) = close {
+                        self.kb_close_tab(pane, &tab_id);
+                    }
+                    self.show_toast(format!("已另存为「{path}」，后续编辑保存在副本中"));
+                } else if untouched && let Some(conflict) = tab.conflict.take() {
                     tab.pending_properties.clear();
                     tab.apply_saved_detail(conflict.detail.remote_note, true);
                     self.kb_mount_note_in_pane(
@@ -4965,6 +5033,19 @@ impl DesktopState {
             HostEvent::KbChanged {
                 kb_id, kind, kb, ..
             } => {
+                if *kind == KbChangeKind::Updated
+                    && kb.is_none()
+                    && self
+                        .kb
+                        .kb_by_id(kb_id)
+                        .is_some_and(|owner| &owner.host_id == host_id)
+                {
+                    self.send_bridge(BridgeCommand::KbBookmarksList {
+                        host_id: host_id.clone(),
+                        kb_id: kb_id.clone(),
+                    });
+                    return;
+                }
                 if *kind == KbChangeKind::Unregistered {
                     self.kb.kbs.retain(|k| &k.id != kb_id);
                     self.kb.caches.remove(kb_id);
@@ -5027,15 +5108,20 @@ impl DesktopState {
                         continue;
                     }
                     if *kind == KbNoteChangeKind::Deleted {
-                        tb.save_error = Some("该笔记已在外部被删除或移入回收站".into());
+                        tb.source_missing = true;
+                        tb.save_error = Some("原文件已被移走或删除，可以另存当前内容".into());
                         continue;
                     }
                     let moved = previous_rel_path.as_ref() == Some(&tb.rel_path)
                         && tb.rel_path != *rel_path;
                     if *revision > tb.revision || moved {
-                        if !tb.dirty && tb.save_in_flight_seq.is_none() {
+                        if !tb.dirty && !tb.has_property_draft() && tb.save_in_flight_seq.is_none()
+                        {
                             tb.rel_path = rel_path.clone();
                             need_hot_reload = true;
+                        } else if moved {
+                            tb.source_missing = true;
+                            tb.save_error = Some("原文件已改名，另存副本可保留当前修改".into());
                         } else {
                             tb.save_error =
                                 Some(format!("远端已更新至 rev.{revision}（保存时将提示合并）"));

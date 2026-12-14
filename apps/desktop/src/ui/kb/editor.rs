@@ -2511,6 +2511,9 @@ impl DesktopState {
         {
             return;
         }
+        if !self.kb_finish_property_inputs(tab_id) {
+            return;
+        }
         self.kb_editor_flush_table_cell(tab_id);
         if self.kb_editor_sync_active_to_doc(tab_id) {
             self.kb_mark_tab_dirty(tab_id);

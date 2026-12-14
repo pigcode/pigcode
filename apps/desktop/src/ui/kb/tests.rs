@@ -443,7 +443,7 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
     });
     // Verify 另存为冲突副本 creates conflict copy on disk AND preserves remote in original!
     rt.update(|s, _| {
-        s.kb_resolve_conflict_save_copy(&alpha_tab_id);
+        s.kb_save_copy(&alpha_tab_id);
         let tb = s.kb.tab_by_id(&alpha_tab_id).unwrap();
         assert!(tb.conflict.is_some() && tb.dirty);
         assert!(
@@ -3381,6 +3381,7 @@ mod chrome;
 mod link_check;
 mod navigation;
 mod recovery;
+mod safety;
 mod session;
 mod split;
 mod views;
