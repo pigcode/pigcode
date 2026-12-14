@@ -74,10 +74,7 @@ final class FakeKbNoteRecord {
 }
 
 final class FakeKbSnapshotRecord {
-  FakeKbSnapshotRecord({
-    required this.summary,
-    required this.content,
-  });
+  FakeKbSnapshotRecord({required this.summary, required this.content});
 
   final KbSnapshotSummary summary;
   final String content;
@@ -102,6 +99,8 @@ final class FakeKbHostServer {
   bool emitOwnEchoOnUpdate = false;
   String? failAssetUploadMessage;
 
+  final captureReceipts = <(KbId, String), String>{};
+  bool loseCaptureReply = false;
   final List<KbSummary> kbs = <KbSummary>[];
   final Map<KbId, Map<String, FakeKbNoteRecord>> notesByKb =
       <KbId, Map<String, FakeKbNoteRecord>>{};
@@ -177,11 +176,7 @@ final class FakeKbHostServer {
               KbSelectOption(label: '已废弃', value: 'deprecated'),
             ],
           ),
-          KbFieldDef(
-            key: 'owner',
-            kind: KbFieldKind.text,
-            label: '负责人',
-          ),
+          KbFieldDef(key: 'owner', kind: KbFieldKind.text, label: '负责人'),
           KbFieldDef(
             key: 'reviewed_at',
             kind: KbFieldKind.datetime,
@@ -347,9 +342,15 @@ tags:
           ).toJson(),
         );
       case RpcMethods.projectList:
-        t.respondSuccess(req.id, const ProjectListResult(projects: <ProjectSummary>[]).toJson());
+        t.respondSuccess(
+          req.id,
+          const ProjectListResult(projects: <ProjectSummary>[]).toJson(),
+        );
       case RpcMethods.threadList:
-        t.respondSuccess(req.id, const ThreadListResult(threads: <ThreadSummary>[]).toJson());
+        t.respondSuccess(
+          req.id,
+          const ThreadListResult(threads: <ThreadSummary>[]).toJson(),
+        );
       case RpcMethods.threadDraftOptions:
         t.respondSuccess(
           req.id,
@@ -381,7 +382,11 @@ tags:
           req.id,
           KbTreeResult(
             kbId: p.kbId,
-            root: _buildTree(notes, assets, includeAssets: p.includeAssets ?? false),
+            root: _buildTree(
+              notes,
+              assets,
+              includeAssets: p.includeAssets ?? false,
+            ),
             totalNotes: notes.length,
           ).toJson(),
         );
@@ -448,9 +453,11 @@ tags:
         );
       case RpcMethods.kbViewQuery:
         final p = KbViewQueryParams.fromJson(params);
-        final viewDef = p.inlineView ??
+        final viewDef =
+            p.inlineView ??
             viewsByKb[p.kbId]?.where((v) => v.slug == p.slug).firstOrNull;
-        final notes = notesByKb[p.kbId]?.values.toList() ?? <FakeKbNoteRecord>[];
+        final notes =
+            notesByKb[p.kbId]?.values.toList() ?? <FakeKbNoteRecord>[];
         final filtered = notes.where((n) {
           if (viewDef == null) return true;
           if (viewDef.source.noteTypes.isNotEmpty &&
@@ -536,7 +543,8 @@ tags:
               isGhost: true,
             ),
         ];
-        final center = kbNotes[p.relPath]?.noteKey ??
+        final center =
+            kbNotes[p.relPath]?.noteKey ??
             (graphNodes.isNotEmpty ? graphNodes.first.id : null);
         final graphEdges = <KbGraphEdge>[
           if (graphNodes.length >= 2)
@@ -623,8 +631,8 @@ tags:
         );
       case RpcMethods.kbTemplateApply:
         final p = KbTemplateApplyParams.fromJson(params);
-        final rawBody = templateBodiesByKb[p.kbId]?[p.slug] ??
-            '# {{title}}\n\n模板正文内容。';
+        final rawBody =
+            templateBodiesByKb[p.kbId]?[p.slug] ?? '# {{title}}\n\n模板正文内容。';
         var rendered = rawBody.replaceAll(
           '{{title}}',
           p.title ?? kbFilenameStem(p.targetRelPath),
@@ -698,9 +706,7 @@ tags:
           title: kbFilenameStem(p.relPath),
           noteType: p.noteType,
           tags: p.tags,
-          properties: <String, Object?>{
-            'source': p.source.toJson(),
-          },
+          properties: <String, Object?>{'source': p.source.toJson()},
           rawContent: p.body,
           revision: 1,
         );
@@ -712,7 +718,7 @@ tags:
       case RpcMethods.kbTaskList:
         final p = KbTaskListParams.fromJson(params);
         final all = <KbTaskItem>[];
-        final words = p.query?.toLowerCase() ?? '';
+        final words = p.query ?? '';
         final notes = notesByKb[p.kbId]?.values.toList() ?? [];
         notes.sort((a, b) => a.relPath.compareTo(b.relPath));
         for (final n in notes) {
@@ -724,16 +730,17 @@ tags:
             final label = b.source
                 .substring(b.metadata.taskBracketEndUtf16)
                 .trim();
-            if (!label.toLowerCase().contains(words) &&
-                !n.relPath.toLowerCase().contains(words)) {
+            if (!kbTaskMatches(words, n.relPath, label)) {
               continue;
             }
+            final parsed = kbReadTaskDate(label);
             all.add(
               KbTaskItem(
                 blockIndex: i,
                 checked: b.metadata.taskChecked!,
                 contentSha256: kbSha256Utf8(n.rawContent),
-                label: label,
+                label: parsed.label,
+                dueDate: parsed.dueDate,
                 line: i + 1,
                 relPath: n.relPath,
                 revision: n.revision,
@@ -743,21 +750,24 @@ tags:
         }
         final offset = p.offset ?? 0;
         final limit = p.limit ?? 40;
-        final matches = all
-            .where((item) => p.checked == null || p.checked == item.checked)
-            .toList();
         t.respondSuccess(
           req.id,
-          KbTaskListResult(
+          kbTaskPage(
+            items: all,
             kbId: p.kbId,
-            items: matches.skip(offset).take(limit).toList(),
-            remaining: all.where((i) => !i.checked).length,
-            total: all.length,
-            nextOffset: offset + limit < matches.length ? offset + limit : null,
+            offset: offset,
+            limit: limit,
+            today: p.today ?? '2026-12-07',
+            due: p.due,
+            checked: p.checked,
           ).toJson(),
         );
+      case RpcMethods.kbTaskSetDue:
       case RpcMethods.kbTaskSetChecked:
-        final p = KbTaskSetCheckedParams.fromJson(params);
+        final deadline = req.method == RpcMethods.kbTaskSetDue
+            ? KbTaskSetDueParams.fromJson(params)
+            : null;
+        final p = deadline?.target ?? KbTaskSetCheckedParams.fromJson(params);
         final n = notesByKb[p.kbId]?[p.relPath];
         if (n == null ||
             n.revision != p.baseRevision ||
@@ -771,10 +781,22 @@ tags:
         }
         final doc = DocumentBuffer.fromMarkdown(n.rawContent);
         final b = doc.blocks[p.blockIndex];
-        if (b.metadata.taskChecked != p.checked) {
-          doc.toggleTaskCheckbox(b.id);
+        if (deadline != null) {
+          n.rawContent = doc.blocks
+              .map(
+                (block) =>
+                    (block.id == b.id
+                        ? kbWithTaskDate(block.source, deadline.dueDate)
+                        : block.source) +
+                    block.separatorAfter,
+              )
+              .join();
+        } else {
+          if (b.metadata.taskChecked != p.checked) {
+            doc.toggleTaskCheckbox(b.id);
+          }
+          n.rawContent = doc.toMarkdown();
         }
-        n.rawContent = doc.toMarkdown();
         n.revision += 1;
         t.respondSuccess(
           req.id,
@@ -837,7 +859,42 @@ tags:
           );
           return;
         }
-        t.respondSuccess(req.id, KbNoteReadResult(note: note.toDetail()).toJson());
+        t.respondSuccess(
+          req.id,
+          KbNoteReadResult(note: note.toDetail()).toJson(),
+        );
+      case RpcMethods.kbCapture:
+        final p = KbCaptureParams.fromJson(params);
+        final key = (p.kbId, p.captureId);
+        var path = captureReceipts[key];
+        if (path == null && p.stem != null && p.body != null) {
+          final notes = notesByKb.putIfAbsent(p.kbId, () => {});
+          final dir = kbs.firstWhere((k) => k.id == p.kbId).inboxDir ?? 'inbox';
+          final prefix = dir.isEmpty ? '' : '$dir/';
+          final stem = p.stem!;
+          var fresh = '$prefix$stem.md';
+          for (var i = 2; notes.containsKey(fresh); i++) {
+            fresh = '$prefix$stem $i.md';
+          }
+          path = fresh;
+          notes[path] = FakeKbNoteRecord(
+            kbId: p.kbId,
+            relPath: path,
+            title: kbFilenameStem(path),
+            rawContent: p.body!,
+          );
+          captureReceipts[key] = path;
+          if (loseCaptureReply) {
+            loseCaptureReply = false;
+            t.respondFailure(
+              req.id,
+              code: ErrorCode.conflict,
+              message: 'ack lost',
+            );
+            return;
+          }
+        }
+        t.respondSuccess(req.id, KbCaptureResult(relPath: path).toJson());
       case RpcMethods.kbNoteCreate:
         lastNoteCreateParams = Map<String, Object?>.of(params);
         final p = KbNoteCreateParams.fromJson(params);
@@ -971,7 +1028,10 @@ tags:
         }
         t.respondSuccess(
           req.id,
-          KbNoteUpdateResult(note: note.toDetail(), snapshotId: snapId).toJson(),
+          KbNoteUpdateResult(
+            note: note.toDetail(),
+            snapshotId: snapId,
+          ).toJson(),
         );
       case RpcMethods.kbNoteRename:
         final p = KbNoteRenameParams.fromJson(params);
@@ -1071,8 +1131,10 @@ tags:
         }
         final targetPath = p.targetRelPath ?? restored.relPath;
         restored.relPath = targetPath;
-        notesByKb.putIfAbsent(p.kbId, () => <String, FakeKbNoteRecord>{})[targetPath] =
-            restored;
+        notesByKb.putIfAbsent(
+          p.kbId,
+          () => <String, FakeKbNoteRecord>{},
+        )[targetPath] = restored;
         t.respondSuccess(
           req.id,
           KbNoteRestoreResult(
@@ -1144,7 +1206,8 @@ tags:
         final targetPath = p.relPath ?? '';
         final targetStem = targetPath.replaceAll('.md', '');
         final backlinks = <KbBacklinkItem>[];
-        for (final other in (notesByKb[p.kbId]?.values ?? const <FakeKbNoteRecord>[])) {
+        for (final other
+            in (notesByKb[p.kbId]?.values ?? const <FakeKbNoteRecord>[])) {
           if (other.relPath != targetPath &&
               other.rawContent.contains('[[$targetStem')) {
             backlinks.add(
@@ -1173,8 +1236,9 @@ tags:
         final note = notesByKb[p.kbId]?[p.relPath];
         final outlinks = <KbOutlinkItem>[];
         if (note != null) {
-          final matches = RegExp(r'\[\[([^\]|]+)(?:\|([^\]]+))?\]\]')
-              .allMatches(note.rawContent);
+          final matches = RegExp(
+            r'\[\[([^\]|]+)(?:\|([^\]]+))?\]\]',
+          ).allMatches(note.rawContent);
           for (final m in matches) {
             final raw = m.group(1)!;
             final alias = m.group(2);
@@ -1204,7 +1268,8 @@ tags:
         );
       case RpcMethods.kbHistoryList:
         final p = KbHistoryListParams.fromJson(params);
-        final snaps = historyByKb[p.kbId]?[p.relPath] ?? const <FakeKbSnapshotRecord>[];
+        final snaps =
+            historyByKb[p.kbId]?[p.relPath] ?? const <FakeKbSnapshotRecord>[];
         t.respondSuccess(
           req.id,
           KbHistoryListResult(
@@ -1355,7 +1420,9 @@ tags:
         final sha = kbSha256Hex(data);
         final summary = KbAssetSummary(
           byteSize: data.length,
-          mimeType: p.relPath.endsWith('.png') ? 'image/png' : 'application/octet-stream',
+          mimeType: p.relPath.endsWith('.png')
+              ? 'image/png'
+              : 'application/octet-stream',
           relPath: p.relPath,
           sha256: sha,
         );

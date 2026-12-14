@@ -49,6 +49,7 @@ void main() {
         },
       );
 
+      var uuidSequence = 0;
       final container = ProviderContainer(
         overrides: <Override>[
           secureStoreProvider.overrideWithValue(store),
@@ -59,7 +60,10 @@ void main() {
           clockProvider.overrideWithValue(
             () => fixedClock ?? DateTime(2026, 12, 7, 14, 5),
           ),
-          uuidGeneratorProvider.overrideWithValue(() => 'uuid-kb-test-001'),
+          uuidGeneratorProvider.overrideWithValue(
+            () =>
+                '00000000-0000-4000-8000-${(++uuidSequence).toString().padLeft(12, '0')}',
+          ),
         ],
       );
 
@@ -132,6 +136,66 @@ void main() {
         h.container.read(kbProvider).activeTab!.workingRawContent,
         '保留这份本地草稿',
       );
+    });
+
+    test('主机已落盘但回执丢失时，只核对原提交编号，保留之后编辑的版本', () async {
+      final h = await createConnectedHarness();
+      addTearDown(h.container.dispose);
+      final n = h.container.read(kbProvider.notifier);
+      final lib = h.container.read(kbProvider).activeKb!;
+      final book = h.container.read(kbPersonalProvider);
+      await book.ready;
+      void edit(String text, {bool submit = false}) => book.edit(
+        lib,
+        title: '丢回执',
+        body: text,
+        tasks: false,
+        anchor: 0,
+        focus: 0,
+        submit: submit,
+      );
+      edit('原文', submit: true);
+      expect(await book.flush(), isTrue);
+      final first = book.draft(lib)!;
+      h.server.loseCaptureReply = true;
+      await expectLater(
+        n.saveCapture(
+          lib,
+          title: first.title,
+          text: first.body,
+          tasks: false,
+          captureId: first.token,
+        ),
+        throwsA(isA<RpcRemoteException>()),
+      );
+      expect(h.server.captureReceipts.length, 1);
+      final path = await n.reconcileCapture(lib);
+      expect(path, '归档/收件箱/丢回执.md');
+      expect(book.draft(lib), isNull);
+      expect(
+        await n.saveCapture(
+          lib,
+          title: first.title,
+          text: first.body,
+          tasks: false,
+          captureId: first.token,
+          firstAttempt: false,
+        ),
+        path,
+      );
+      expect(
+        h.server.notesByKb[lib.id]!.keys.where((p) => p.contains('丢回执')),
+        hasLength(1),
+      );
+      edit('另一次记录', submit: true);
+      final next = book.draft(lib)!;
+      final pending = n.reconcileCapture(lib);
+      edit('已经补充了内容');
+      expect(await pending, isNull);
+      expect(book.draft(lib)!.token, isNot(next.token));
+      expect(book.draft(lib)!.body, '已经补充了内容');
+      expect(await n.reconcileCapture(lib), isNull);
+      expect(h.server.captureReceipts.length, 1);
     });
 
     test('速记使用原主机的收件箱，避免重名，不打开新标签或串到新库', () async {

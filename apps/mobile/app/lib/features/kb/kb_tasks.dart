@@ -5,10 +5,19 @@ import 'package:pigcode_transport/pigcode_transport.dart';
 import '../../app/theme.dart';
 import '../../core/formatters.dart';
 import '../../state/kb.dart';
+import '../../state/providers.dart' show clockProvider;
 import 'kb_capture.dart';
+import 'kb_deadline.dart';
+import 'kb_saved_search.dart';
 
 class KbTasksPage extends ConsumerStatefulWidget {
-  const KbTasksPage({super.key, required this.library, required this.onOpen});
+  const KbTasksPage({
+    super.key,
+    required this.library,
+    required this.onOpen,
+    this.initial,
+  });
+  final KbSavedSearch? initial;
   final Future<void> Function(KbTaskItem item) onOpen;
   final KbSummary library;
   @override
@@ -33,6 +42,11 @@ class _KbTasksPageState extends ConsumerState<KbTasksPage> {
   final _scroll = ScrollController();
   Timer? _debounce;
   bool? _filter = false;
+  String? _due, _folder;
+  String get _query => _folder == null
+      ? _search.text.trim()
+      : 'path:"$_folder/" ${_search.text.trim()}'.trimRight();
+  ({String? value})? _undoDate;
   KbTaskListResult? _page;
   String? _error;
   bool _loading = true;
@@ -45,6 +59,12 @@ class _KbTasksPageState extends ConsumerState<KbTasksPage> {
   @override
   void initState() {
     super.initState();
+    if (widget.initial case final value?) {
+      _filter = value.checked;
+      _search.text = value.text;
+      _due = value.due;
+      _folder = value.folder;
+    }
     unawaited(_load());
   }
 
@@ -95,7 +115,8 @@ class _KbTasksPageState extends ConsumerState<KbTasksPage> {
           .queryTasks(
             widget.library,
             checked: _filter,
-            query: _search.text,
+            due: _due,
+            query: _query,
             offset: before?.nextOffset ?? 0,
           );
       if (!mounted || _generation != generation) {
@@ -113,6 +134,8 @@ class _KbTasksPageState extends ConsumerState<KbTasksPage> {
         _page = KbTaskListResult(
           kbId: next.kbId,
           total: next.total,
+          dueToday: next.dueToday,
+          overdue: next.overdue,
           remaining: next.remaining,
           items: items,
           nextOffset: advances ? next.nextOffset : null,
@@ -155,6 +178,8 @@ class _KbTasksPageState extends ConsumerState<KbTasksPage> {
   Future<void> _toggle(
     KbTaskSetCheckedParams params, {
     bool undoing = false,
+    KbDateChoice? deadline,
+    KbDateChoice? previous,
   }) async {
     if (_saving || _loading || !_bound(ref.read(kbProvider))) {
       return;
@@ -167,11 +192,12 @@ class _KbTasksPageState extends ConsumerState<KbTasksPage> {
     try {
       final undo = await ref
           .read(kbProvider.notifier)
-          .applyTask(widget.library, params);
+          .applyTask(widget.library, params, deadline: deadline);
       if (!mounted) {
         return;
       }
       _undo = undoing ? null : undo;
+      _undoDate = undoing ? null : previous;
     } catch (err) {
       _undo = null;
       notice = _message(err);
@@ -206,12 +232,52 @@ class _KbTasksPageState extends ConsumerState<KbTasksPage> {
     }
   }
 
-  void _choose(bool? checked) {
-    if (_filter == checked || _saving) {
+  void _choose(bool? checked, String? due) {
+    if ((_filter == checked && due == _due) || _saving) {
       return;
     }
     _filter = checked;
+    _due = due;
     unawaited(_load(reset: true));
+  }
+
+  Future<void> _chooseFolder(KbState state) async {
+    FocusScope.of(context).unfocus();
+    final colors = PigcodeColors.of(context);
+    final sources = ['', ...state.folderPaths.where((s) => !s.contains('"'))];
+    final name = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: colors.canvas,
+      builder: (context) => SafeArea(
+        top: false,
+        child: ListView.builder(
+          shrinkWrap: true,
+          itemCount: sources.length,
+          itemBuilder: (context, i) {
+            final path = sources[i];
+            return ListTile(
+              key: ValueKey('kb-tasks-from-$path'),
+              leading: Icon(
+                Icons.folder_outlined,
+                size: 18,
+                color: colors.textSecondary,
+              ),
+              title: Text(
+                path.isEmpty ? '全部目录' : path,
+                style: TextStyle(fontSize: 15, color: colors.textPrimary),
+              ),
+              trailing: (_folder ?? '') == path
+                  ? const Icon(Icons.check_rounded, size: 16)
+                  : null,
+              onTap: () => Navigator.pop(context, path),
+            );
+          },
+        ),
+      ),
+    );
+    if (!mounted || name == null) return;
+    _folder = name.isEmpty ? null : name;
+    await _load(reset: true);
   }
 
   @override
@@ -239,29 +305,37 @@ class _KbTasksPageState extends ConsumerState<KbTasksPage> {
     final remaining = page?.remaining;
     final total = page?.total;
     final completed = page == null ? null : page.total - page.remaining;
-    Widget segment(String label, String key, bool? value, int? count) {
-      final selected = _filter == value;
-      return Flexible(
-        child: Semantics(
-          selected: selected,
-          child: TextButton(
-            key: ValueKey('kb-tasks-$key'),
-            style: TextButton.styleFrom(
-              minimumSize: const Size(0, 38),
-              padding: const EdgeInsets.symmetric(horizontal: 9),
-              foregroundColor: selected ? c.textPrimary : c.textSecondary,
-              backgroundColor: selected ? c.selected : null,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(9),
-              ),
+    final now = ref.read(clockProvider)();
+    final reminder = ref.watch(
+      kbPersonalProvider.select((book) => book.reminds(widget.library)),
+    );
+    Widget segment(
+      String label,
+      String key,
+      bool? value,
+      int? count, {
+      String? due,
+    }) {
+      final selected = _filter == value && _due == due;
+      return Semantics(
+        selected: selected,
+        child: TextButton(
+          key: ValueKey('kb-tasks-$key'),
+          style: TextButton.styleFrom(
+            minimumSize: const Size(0, 38),
+            padding: const EdgeInsets.symmetric(horizontal: 7),
+            foregroundColor: selected ? c.textPrimary : c.textSecondary,
+            backgroundColor: selected ? c.selected : null,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(9),
             ),
-            onPressed: () => _choose(value),
-            child: Text(
-              count == null ? label : '$label $count',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
-            ),
+          ),
+          onPressed: () => _choose(value, due),
+          child: Text(
+            count == null ? label : '$label $count',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
           ),
         ),
       );
@@ -294,10 +368,54 @@ class _KbTasksPageState extends ConsumerState<KbTasksPage> {
                       ),
                     ),
                   ),
+                  if (here)
+                    KbPinSearch(
+                      search: KbSavedSearch(
+                        host: widget.library.hostId,
+                        kb: widget.library.id,
+                        tasks: true,
+                        text: _search.text.trim(),
+                        checked: _filter,
+                        due: _due,
+                        folder: _folder,
+                      ),
+                    ),
+                  if (here)
+                    IconButton(
+                      key: const ValueKey('kb-tasks-reminder'),
+                      tooltip: reminder ? '关闭本机到期提醒' : '在知识库中提醒今天与逾期的待办',
+                      icon: Icon(
+                        reminder
+                            ? Icons.notifications_rounded
+                            : Icons.notifications_none,
+                        size: 19,
+                      ),
+                      onPressed: () async {
+                        final ok = await ref
+                            .read(kbPersonalProvider)
+                            .toggleReminder(widget.library);
+                        if (!context.mounted) return;
+                        final messenger = ScaffoldMessenger.maybeOf(context);
+                        messenger?.hideCurrentSnackBar();
+                        messenger?.showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              !ok
+                                  ? '提醒设置未保存，请检查设备空间。'
+                                  : reminder
+                                  ? '已关闭本库到期提醒'
+                                  : '已开启提醒。可在知识库目录查看今天和逾期的待办。',
+                            ),
+                            duration: const Duration(seconds: 2),
+                          ),
+                        );
+                      },
+                    ),
                   if (_undo != null && canWrite)
                     TextButton(
                       key: const ValueKey('kb-tasks-undo'),
-                      onPressed: () => _toggle(_undo!, undoing: true),
+                      onPressed: () =>
+                          _toggle(_undo!, undoing: true, deadline: _undoDate),
                       child: const Text('撤销'),
                     ),
                   IconButton(
@@ -319,6 +437,8 @@ class _KbTasksPageState extends ConsumerState<KbTasksPage> {
                             );
                             if (saved && mounted) {
                               _filter = false;
+                              _due = null;
+                              _folder = null;
                               _search.clear();
                               await _load(reset: true);
                             }
@@ -346,7 +466,16 @@ class _KbTasksPageState extends ConsumerState<KbTasksPage> {
                     hintText: '搜索待办或来源笔记',
                     filled: true,
                     fillColor: c.field,
-                    prefixIcon: const Icon(Icons.search, size: 19),
+                    prefixIcon: IconButton(
+                      key: const ValueKey('kb-tasks-folder'),
+                      tooltip: '筛选来源目录',
+                      icon: Icon(
+                        _folder == null ? Icons.folder_outlined : Icons.folder,
+                        size: 19,
+                        color: c.textSecondary,
+                      ),
+                      onPressed: _saving ? null : () => _chooseFolder(state),
+                    ),
                     border: OutlineInputBorder(
                       borderSide: BorderSide.none,
                       borderRadius: BorderRadius.circular(10),
@@ -364,14 +493,49 @@ class _KbTasksPageState extends ConsumerState<KbTasksPage> {
                   ),
                 ),
               ),
+              if (_folder case final path?)
+                Padding(
+                  padding: const EdgeInsets.only(left: 18, right: 12),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '来源 · $path',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: c.textSecondary,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      IconButton(
+                        onPressed: () {
+                          _folder = null;
+                          unawaited(_load(reset: true));
+                        },
+                        tooltip: '清除来源目录',
+                        icon: const Icon(Icons.close_rounded, size: 16),
+                      ),
+                    ],
+                  ),
+                ),
               Padding(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 12,
                   vertical: 4,
                 ),
-                child: Row(
+                child: Wrap(
                   children: [
                     segment('未完成', 'open', false, remaining),
+                    segment('今天', 'today', false, page?.dueToday, due: 'today'),
+                    segment(
+                      '逾期',
+                      'overdue',
+                      false,
+                      page?.overdue,
+                      due: 'overdue',
+                    ),
                     segment('已完成', 'done', true, completed),
                     segment('全部', 'all', null, total),
                   ],
@@ -430,8 +594,12 @@ class _KbTasksPageState extends ConsumerState<KbTasksPage> {
                             vertical: 48,
                           ),
                           child: Text(
-                            _search.text.isNotEmpty
+                            _query.isNotEmpty
                                 ? '没有匹配的待办'
+                                : _due == 'today'
+                                ? '今天没有到期的待办'
+                                : _due == 'overdue'
+                                ? '没有逾期的待办'
                                 : total == 0
                                 ? '在笔记中输入「- [ ] 任务内容」，保存后即可在这里查看。'
                                 : _filter == false
@@ -536,19 +704,67 @@ class _KbTasksPageState extends ConsumerState<KbTasksPage> {
                                               ),
                                             ),
                                           ),
-                                          const SizedBox(width: 8),
-                                          Icon(
-                                            Icons.chevron_right_rounded,
-                                            size: 18,
-                                            color: c.textMuted,
-                                          ),
-                                          const SizedBox(width: 12),
+                                          const SizedBox(width: 4),
                                         ],
                                       ),
                                     ),
                                   ),
                                 ),
                               ),
+                              if (page?.dueToday != null)
+                                TextButton(
+                                  key: ValueKey('kb-tasks-date-$i'),
+                                  style: TextButton.styleFrom(
+                                    minimumSize: const Size(44, 44),
+                                    foregroundColor:
+                                        !item.checked &&
+                                            item.dueDate != null &&
+                                            item.dueDate!.compareTo(
+                                                  kbIsoDay(now),
+                                                ) <
+                                                0
+                                        ? c.danger
+                                        : c.textSecondary,
+                                  ),
+                                  onPressed: canWrite
+                                      ? () async {
+                                          final pick = await kbChooseDeadline(
+                                            context,
+                                            now,
+                                            item.dueDate,
+                                          );
+                                          if (pick == null ||
+                                              !mounted ||
+                                              pick.value == item.dueDate) {
+                                            return;
+                                          }
+                                          await _toggle(
+                                            KbTaskSetCheckedParams(
+                                              kbId: widget.library.id,
+                                              relPath: item.relPath,
+                                              blockIndex: item.blockIndex,
+                                              expectedSha256:
+                                                  item.contentSha256,
+                                              baseRevision: item.revision,
+                                              checked: item.checked,
+                                            ),
+                                            deadline: pick,
+                                            previous: (value: item.dueDate),
+                                          );
+                                        }
+                                      : null,
+                                  child: item.dueDate == null
+                                      ? const Icon(
+                                          Icons.calendar_today_outlined,
+                                          size: 16,
+                                          semanticLabel: '设置到期日',
+                                        )
+                                      : Text(
+                                          kbDayLabel(item.dueDate!, now),
+                                          style: const TextStyle(fontSize: 13),
+                                        ),
+                                ),
+                              const SizedBox(width: 8),
                             ],
                           ),
                         ],

@@ -7,8 +7,11 @@ import 'package:pigcode_protocol_dart/pigcode_protocol.dart';
 import '../../app/theme.dart';
 import '../../core/formatters.dart';
 import '../../state/kb.dart';
+import 'kb_capture.dart';
 import 'kb_data_view.dart';
+import 'kb_deadline.dart';
 import 'kb_graph_view.dart';
+import 'kb_saved_search.dart';
 import 'kb_tasks.dart';
 
 /// Reusable dialog helper to create a new folder in the active KB (initializes
@@ -158,6 +161,7 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
   }
 
   void _onSearchChanged(String value) {
+    setState(() {});
     _searchDebounce?.cancel();
     final active = ref.read(kbProvider).activeKbId;
     _searchDebounce = Timer(const Duration(milliseconds: 220), () {
@@ -194,11 +198,12 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
     }
   }
 
-  Future<void> _openTasks(KbSummary kb) async {
+  Future<void> _openTasks(KbSummary kb, {KbSavedSearch? initial}) async {
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder: (_) => KbTasksPage(
           library: kb,
+          initial: initial,
           onOpen: (item) async {
             if (!mounted) {
               return;
@@ -374,6 +379,35 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
         padding: const EdgeInsets.only(top: 6, bottom: 36),
         children: <Widget>[
           if (kbState.activeKb case final library?) ...[
+            KbTaskReminder(
+              lib: library,
+              onOpen: (search) =>
+                  unawaited(_openTasks(library, initial: search)),
+            ),
+            KbResumeCapture(lib: library, online: kbState.isOnline),
+            KbSearchShortcuts(
+              lib: library,
+              onSelect: (entry) {
+                if (entry.tasks) {
+                  unawaited(_openTasks(library, initial: entry));
+                } else {
+                  _searchDebounce?.cancel();
+                  _searchController.text = entry.text;
+                  widget.onSearchActiveChanged?.call(true);
+                  unawaited(
+                    notifier.searchNotes(
+                      text: entry.text,
+                      tag: entry.tag,
+                      clearTag: entry.tag == null,
+                      folderPrefix: entry.folder,
+                      clearFolder: entry.folder == null,
+                      noteType: entry.type,
+                      clearType: entry.type == null,
+                    ),
+                  );
+                }
+              },
+            ),
             _buildQuietNavigationRow(
               key: const ValueKey('kb-section-tasks'),
               colors: colors,
@@ -1144,6 +1178,17 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
                   ),
                 ),
               ),
+              if (kbState.activeKb case final lib?)
+                KbPinSearch(
+                  search: KbSavedSearch(
+                    host: lib.hostId,
+                    kb: lib.id,
+                    text: _searchController.text.trim(),
+                    tag: kbState.searchTagFilter,
+                    folder: kbState.searchFolderPrefix,
+                    type: kbState.searchTypeFilter,
+                  ),
+                ),
               if (widget.onSearchActiveChanged != null) ...<Widget>[
                 const SizedBox(width: 4),
                 TextButton(

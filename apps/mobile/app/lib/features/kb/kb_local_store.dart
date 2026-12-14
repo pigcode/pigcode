@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:path_provider/path_provider.dart';
 
+const String kbPersonalStorageKey = 'kb_personal_v1';
 const String kbPendingDraftsStorageKey = 'kb_pending_drafts_v1';
 
 /// Pure-Dart local persistence abstraction for Mobile Knowledge Base offline
@@ -70,10 +71,12 @@ final class InMemoryKbLocalStore implements KbLocalStore {
 }
 
 /// Pure `dart:io` filesystem-backed [KbLocalStore] persisting under the mobile
-/// sandbox's Application Support directory (with temp-directory fallback).
+/// sandbox's Application Support directory. Never place drafts in cache on mobile.
 final class FileSystemKbLocalStore implements KbLocalStore {
-  FileSystemKbLocalStore({Directory? baseDirectory})
+  FileSystemKbLocalStore({Directory? baseDirectory, this._legacyDirectory})
     : _baseDirectoryOverride = baseDirectory;
+
+  final Directory? _legacyDirectory;
 
   final Directory? _baseDirectoryOverride;
   Future<Directory>? _root;
@@ -95,25 +98,34 @@ final class FileSystemKbLocalStore implements KbLocalStore {
       });
 
   Future<Directory> _resolveRoot() async {
-    Directory dir;
+    final Directory dir;
+    Directory? legacy = _legacyDirectory;
     if (_baseDirectoryOverride != null) {
       dir = _baseDirectoryOverride;
-    } else if (Platform.isAndroid) {
+    } else if (Platform.isAndroid || Platform.isIOS || Platform.isMacOS) {
       final support = await getApplicationSupportDirectory();
       dir = Directory('${support.path}/pigcode_kb_cache');
-      // Older builds wrote drafts under cacheDir, which Android may evict.
-      final legacy = Directory('${Directory.systemTemp.path}/pigcode_kb_cache');
-      if (!await dir.exists() && await legacy.exists()) {
-        await legacy.rename(dir.path);
-      }
+      // HOME is not guaranteed in iOS apps. Old installations may have
+      // fallen back to a purgeable directory even with Keychain available.
+      legacy = Directory('${Directory.systemTemp.path}/pigcode_kb_cache');
     } else {
-      final home = Platform.environment['HOME'];
-      if ((Platform.isIOS || Platform.isMacOS) &&
-          home != null &&
-          home.isNotEmpty) {
-        dir = Directory('$home/Library/Application Support/pigcode_kb_cache');
+      dir = Directory('${Directory.systemTemp.path}/pigcode_kb_cache');
+    }
+    if (legacy != null && legacy.path != dir.path && await legacy.exists()) {
+      if (!await dir.exists()) {
+        await dir.parent.create(recursive: true);
+        await legacy.rename(dir.path);
       } else {
-        dir = Directory('${Directory.systemTemp.path}/pigcode_kb_cache');
+        // An already-opened destination wins. Recover each missing draft
+        // store independently without overwriting a newer user decision.
+        for (final key in [kbPendingDraftsStorageKey, kbPersonalStorageKey]) {
+          final old = File('${legacy.path}/meta/$key.json');
+          final current = File('${dir.path}/meta/$key.json');
+          if (await old.exists() && !await current.exists()) {
+            await current.parent.create(recursive: true);
+            await old.rename(current.path);
+          }
+        }
       }
     }
     if (!await dir.exists()) {
@@ -148,7 +160,9 @@ final class FileSystemKbLocalStore implements KbLocalStore {
     } on PathNotFoundException {
       return null;
     } catch (_) {
-      if (key == kbPendingDraftsStorageKey) rethrow;
+      if (key == kbPendingDraftsStorageKey || key == kbPersonalStorageKey) {
+        rethrow;
+      }
       return null;
     }
   }
@@ -163,7 +177,9 @@ final class FileSystemKbLocalStore implements KbLocalStore {
     } catch (_) {
       // A draft may be the only remaining copy. Its caller must keep the
       // editor open if durable storage is unavailable.
-      if (key == kbPendingDraftsStorageKey) rethrow;
+      if (key == kbPendingDraftsStorageKey || key == kbPersonalStorageKey) {
+        rethrow;
+      }
     }
   }
 

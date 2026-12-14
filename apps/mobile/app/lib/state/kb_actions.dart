@@ -1,5 +1,25 @@
 part of 'kb.dart';
 
+bool kbTaskMatches(String query, String path, String label) {
+  final terms = RegExp(r'path:"([^"]*)"|(\S+)').allMatches(query);
+  final source = path.toLowerCase();
+  final content = label.toLowerCase();
+  for (final term in terms) {
+    final raw = term.group(0)!;
+    if (raw.startsWith('path:')) {
+      if (!source.startsWith(
+        (term.group(1) ?? raw.substring(5)).toLowerCase(),
+      )) {
+        return false;
+      }
+    } else if (!source.contains(raw.toLowerCase()) &&
+        !content.contains(raw.toLowerCase())) {
+      return false;
+    }
+  }
+  return true;
+}
+
 String kbCaptureFolder(KbSummary kb) => kb.inboxDir ?? 'inbox';
 
 String kbCaptureStem(String title, String body, DateTime now) {
@@ -27,7 +47,7 @@ String kbCaptureStem(String title, String body, DateTime now) {
       : stem;
 }
 
-String kbCaptureBody(String text, {required bool tasks}) {
+String kbCaptureBody(String text, {required bool tasks, String? dueDate}) {
   if (!tasks) return text;
   final check = RegExp(r'^(?:[-+*]|\d+[.)])\s+\[[ xX]\](?:\s|$)');
   return text
@@ -35,6 +55,11 @@ String kbCaptureBody(String text, {required bool tasks}) {
       .map((line) => line.trim())
       .where((s) => s.isNotEmpty)
       .map((s) => check.hasMatch(s) ? s : '- [ ] $s')
+      .map(
+        (s) => dueDate == null || kbReadTaskDate(s).dueDate != null
+            ? s
+            : kbWithTaskDate(s, dueDate),
+      )
       .join('\n');
 }
 
@@ -83,11 +108,43 @@ extension KbLibraryActions on KbNotifier {
       _libraryState.activeKbId == lib.id &&
       _libraryState.activeKb?.hostId == lib.hostId;
 
+  /// Probe with just the original submission ID. Never send a draft on launch.
+  Future<String?> reconcileCapture(KbSummary lib) async {
+    final client = _activeClient;
+    if (client == null || !_stillHere(lib)) return null;
+    final book = ref.read(kbPersonalProvider);
+    final draft = book.draft(lib);
+    if (draft == null || !draft.submitted || book.editing(lib)) return null;
+    try {
+      final receipt = await client.capture(
+        KbCaptureParams(kbId: lib.id, captureId: draft.token),
+      );
+      if (receipt.relPath == null ||
+          !_currentClient(client) ||
+          !_stillHere(lib) ||
+          book.editing(lib) ||
+          book.draft(lib)?.token != draft.token) {
+        return null;
+      }
+      await book.forget(lib, draft.token, confirmed: true);
+      if (_currentClient(client) && _stillHere(lib)) {
+        unawaited(refreshTree(kbId: lib.id));
+      }
+      return receipt.relPath;
+    } catch (_) {
+      // Offline or older hosts cannot prove that the write reached them.
+      return null;
+    }
+  }
+
   Future<String> saveCapture(
     KbSummary lib, {
     required String title,
     required String text,
     required bool tasks,
+    String? captureId,
+    String? dueDate,
+    bool firstAttempt = true,
   }) async {
     final client = _activeClient;
     if (client == null || !_stillHere(lib)) {
@@ -101,7 +158,37 @@ extension KbLibraryActions on KbNotifier {
     }
     final prefix = dir.isEmpty ? '' : '$dir/';
     final stem = kbCaptureStem(title, text, ref.read(clockProvider)());
-    final body = kbCaptureBody(text, tasks: tasks);
+    final body = kbCaptureBody(text, tasks: tasks, dueDate: dueDate);
+    var proposed = stem;
+    for (var i = 2; i <= 21; i++) {
+      final path = '$prefix$proposed.md';
+      if (_libraryState.findTab(lib.id, path) == null &&
+          offlineCache.getDraft(lib.id, path) == null) {
+        break;
+      }
+      if (i == 21) throw StateError('同名草稿较多，请换个标题。');
+      proposed = '$stem $i';
+    }
+    try {
+      final receipt = await client.capture(
+        KbCaptureParams(
+          kbId: lib.id,
+          captureId: captureId ?? ref.read(uuidGeneratorProvider)(),
+          stem: proposed,
+          body: body,
+        ),
+      );
+      final path = receipt.relPath;
+      if (path == null) throw StateError('主机未确认保存，草稿仍保留。');
+      if (_currentClient(client) && _stillHere(lib)) {
+        unawaited(refreshTree(kbId: lib.id));
+        unawaited(_cacheCapture(client, lib, path));
+      }
+      return path;
+    } on RpcRemoteException catch (e) {
+      if (e.code != ErrorCode.methodNotFound) rethrow;
+      if (!firstAttempt) throw StateError('旧版主机无法确认上次保存，请先检查收件箱。');
+    }
     for (var i = 1; i <= 20; i++) {
       if (!_currentClient(client) || !_stillHere(lib)) break;
       final target = i == 1 ? '$prefix$stem.md' : '$prefix$stem $i.md';
@@ -142,20 +229,42 @@ extension KbLibraryActions on KbNotifier {
     throw StateError('同名笔记较多，请换个标题。');
   }
 
+  Future<void> _cacheCapture(
+    KbRpcClient client,
+    KbSummary lib,
+    String path,
+  ) async {
+    try {
+      final result = await client.readNote(
+        KbNoteReadParams(kbId: lib.id, relPath: path),
+      );
+      if (!_currentClient(client) || !_stillHere(lib)) return;
+      await offlineCache.cacheNote(lib.id, result.note);
+    } catch (_) {
+      if (_currentClient(client) && _stillHere(lib)) {
+        reportError('已保存到主机，但未能更新离线缓存。');
+      }
+    }
+  }
+
   Future<KbTaskListResult> queryTasks(
     KbSummary lib, {
     bool? checked,
+    String? due,
     String query = '',
     int offset = 0,
     int limit = 40,
   }) async {
     if (!_stillHere(lib)) throw StateError('知识库已切换，请重新打开。');
+    final today = kbIsoDay(ref.read(clockProvider)());
     final client = _activeClient;
     if (client == null) {
-      return _cachedTasks(lib.id, checked, query, offset, limit);
+      return _cachedTasks(lib.id, checked, query, offset, limit, today, due);
     }
     final result = await client.listTasks(
       KbTaskListParams(
+        today: today,
+        due: due,
         kbId: lib.id,
         checked: checked,
         query: query.trim().isEmpty ? null : query.trim(),
@@ -166,6 +275,9 @@ extension KbLibraryActions on KbNotifier {
     if (!_currentClient(client) || !_stillHere(lib) || result.kbId != lib.id) {
       throw StateError('知识库连接已改变。');
     }
+    if (due != null && result.dueToday == null) {
+      throw StateError('请升级主机以使用到期日筛选。');
+    }
     return result;
   }
 
@@ -175,9 +287,10 @@ extension KbLibraryActions on KbNotifier {
     String query,
     int offset,
     int limit,
+    String today,
+    String? due,
   ) {
     final items = <KbTaskItem>[];
-    final needle = query.trim().toLowerCase();
     for (final cached in offlineCache.recentNotesNewestFirst) {
       if (cached.kbId != id) continue;
       final note = cached.detail;
@@ -194,13 +307,13 @@ extension KbLibraryActions on KbNotifier {
           final label = b.source
               .substring(b.metadata.taskBracketEndUtf16)
               .trim();
-          if (needle.isEmpty ||
-              label.toLowerCase().contains(needle) ||
-              path.toLowerCase().contains(needle)) {
+          if (kbTaskMatches(query, path, label)) {
+            final parsed = kbReadTaskDate(label);
             items.add(
               KbTaskItem(
                 relPath: path,
-                label: label,
+                label: parsed.label,
+                dueDate: parsed.dueDate,
                 blockIndex: i,
                 checked: b.metadata.taskChecked!,
                 revision: note.summary.revision,
@@ -218,23 +331,23 @@ extension KbLibraryActions on KbNotifier {
           ? a.blockIndex.compareTo(b.blockIndex)
           : a.relPath.compareTo(b.relPath),
     );
-    final filtered = items
-        .where((t) => checked == null || t.checked == checked)
-        .toList();
-    return KbTaskListResult(
+    return kbTaskPage(
+      items: items,
       kbId: id,
-      total: items.length,
-      remaining: items.where((t) => !t.checked).length,
-      items: filtered.skip(offset).take(limit).toList(),
-      nextOffset: offset + limit < filtered.length ? offset + limit : null,
+      checked: checked,
+      today: today,
+      due: due,
+      limit: limit,
+      offset: offset,
     );
   }
 
   /// Return the inverse operation with the acknowledged revision for Undo.
   Future<KbTaskSetCheckedParams> applyTask(
     KbSummary lib,
-    KbTaskSetCheckedParams change,
-  ) async {
+    KbTaskSetCheckedParams change, {
+    ({String? value})? deadline,
+  }) async {
     final client = _activeClient;
     if (client == null || !_stillHere(lib) || lib.id != change.kbId) {
       throw StateError('重新连接原主机后才能更改待办。');
@@ -250,7 +363,11 @@ extension KbLibraryActions on KbNotifier {
       throw StateError('来源笔记有尚未保存的更改，请先保存。');
     }
     try {
-      final result = await client.setTaskChecked(change);
+      final result = deadline == null
+          ? await client.setTaskChecked(change)
+          : await client.setTaskDue(
+              KbTaskSetDueParams(target: change, dueDate: deadline.value),
+            );
       if (!_currentClient(client) || !_stillHere(lib)) {
         throw StateError('连接已切换，请在原知识库中核对待办。');
       }
@@ -258,7 +375,7 @@ extension KbLibraryActions on KbNotifier {
         kbId: lib.id,
         relPath: path,
         blockIndex: change.blockIndex,
-        checked: !change.checked,
+        checked: deadline == null ? !change.checked : change.checked,
         baseRevision: result.revision,
         expectedSha256: result.contentSha256,
       );

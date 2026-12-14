@@ -9,7 +9,9 @@ import '../core/formatters.dart';
 import '../features/kb/kb_asset_cache.dart';
 import '../features/kb/kb_local_store.dart';
 import '../features/kb/kb_offline_cache.dart';
+import '../features/kb/kb_personal.dart';
 import '../features/kb/kb_sha256.dart';
+import '../features/kb/kb_task_date.dart';
 import '../features/kb_poc/document_model.dart' as markdown;
 import '../features/kb_poc/editor_controller.dart';
 import 'providers.dart'
@@ -17,12 +19,15 @@ import 'providers.dart'
         HostConnectionState,
         clockProvider,
         connectionProvider,
+        secureStoreProvider,
         uuidGeneratorProvider;
 
 export '../features/kb/kb_asset_cache.dart';
 export '../features/kb/kb_local_store.dart';
 export '../features/kb/kb_offline_cache.dart';
+export '../features/kb/kb_personal.dart';
 export '../features/kb/kb_sha256.dart';
+export '../features/kb/kb_task_date.dart';
 
 part 'kb_actions.dart';
 
@@ -65,6 +70,7 @@ abstract interface class KbRpcClient {
 
   Future<KbNoteReadResult> readNote(KbNoteReadParams params);
 
+  Future<KbCaptureResult> capture(KbCaptureParams params);
   Future<KbNoteCreateResult> createNote(KbNoteCreateParams params);
 
   Future<KbNoteUpdateResult> updateNote(KbNoteUpdateParams params);
@@ -118,6 +124,7 @@ abstract interface class KbRpcClient {
   Future<KbTaskListResult> listTasks(KbTaskListParams params);
 
   Future<KbTaskSetCheckedResult> setTaskChecked(KbTaskSetCheckedParams params);
+  Future<KbTaskSetCheckedResult> setTaskDue(KbTaskSetDueParams params);
 
   Future<KbBookmarksListResult> listBookmarks(KbBookmarksListParams params);
 
@@ -256,6 +263,13 @@ final class PigcodeKbRpcClient implements KbRpcClient {
     RpcMethods.kbNoteRead,
     params: params.toJson(),
     fromJson: KbNoteReadResult.fromJson,
+  );
+
+  @override
+  Future<KbCaptureResult> capture(KbCaptureParams params) => _invoke(
+    RpcMethods.kbCapture,
+    params: params.toJson(),
+    fromJson: KbCaptureResult.fromJson,
   );
 
   @override
@@ -448,6 +462,14 @@ final class PigcodeKbRpcClient implements KbRpcClient {
     params: params.toJson(),
     fromJson: KbTaskListResult.fromJson,
   );
+
+  @override
+  Future<KbTaskSetCheckedResult> setTaskDue(KbTaskSetDueParams params) =>
+      _invoke(
+        RpcMethods.kbTaskSetDue,
+        params: params.toJson(),
+        fromJson: KbTaskSetCheckedResult.fromJson,
+      );
 
   @override
   Future<KbTaskSetCheckedResult> setTaskChecked(
@@ -1304,6 +1326,14 @@ final class KbState {
 }
 
 /// Injectable local persistence store for KB offline read cache & asset LRU.
+final kbPersonalProvider = ChangeNotifierProvider<KbPersonalStore>(
+  (ref) => KbPersonalStore(
+    store: ref.watch(kbLocalStoreProvider),
+    credentials: ref.watch(secureStoreProvider),
+    uuid: ref.watch(uuidGeneratorProvider),
+  ),
+);
+
 final Provider<KbLocalStore> kbLocalStoreProvider = Provider<KbLocalStore>(
   (ref) => FileSystemKbLocalStore(),
 );

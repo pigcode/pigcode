@@ -39,6 +39,7 @@ void main() {
       final index = kbAnchorBlockIndex(doc.blocks, anchor);
       return index == null ? null : doc.blocks[index].source;
     }
+
     expect(locate('#保存'), '## 保存');
     expect(locate('#^item'), '段落 ^item');
     expect(locate('新-标题'), '### 新 标题');
@@ -54,9 +55,12 @@ void main() {
         String hostId,
       })
     >
-    createWidgetHarness() async {
-      final store = InMemorySecureStore();
-      final localStore = InMemoryKbLocalStore();
+    createWidgetHarness({
+      InMemorySecureStore? credentials,
+      InMemoryKbLocalStore? persistent,
+    }) async {
+      final store = credentials ?? InMemorySecureStore();
+      final localStore = persistent ?? InMemoryKbLocalStore();
       final hostKey = await testHostKeyPair(seedByte: 97);
       final hostId = await hostKey.fingerprintHex();
       final server = FakeKbHostServer(hostId: hostId);
@@ -94,9 +98,7 @@ void main() {
           kbAutosaveDebounceProvider.overrideWithValue(
             const Duration(milliseconds: 50),
           ),
-          clockProvider.overrideWithValue(
-            () => DateTime(2026, 12, 7, 18, 30),
-          ),
+          clockProvider.overrideWithValue(() => DateTime(2026, 12, 7, 18, 30)),
         ],
       );
 
@@ -120,6 +122,62 @@ void main() {
         hostId: hostId,
       );
     }
+
+    testWidgets('手机日历设置和撤销到期日、逾期筛选和可关闭的本库提醒', (tester) async {
+      final h = await createWidgetHarness();
+      addTearDown(h.container.dispose);
+      tester.view.physicalSize = const Size(320, 626);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final source = h.server.notesByKb['kb_arch']!['engineering/架构决策.md']!;
+      const original =
+          '- [ ] 复核 ^ref01\n- [ ] 往期任务 📅 2026-12-05\n- [x] 已完成 📅 2026-12-07\n';
+      source.rawContent = original;
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: h.container,
+          child: MaterialApp(
+            theme: PigcodeTheme.dark(),
+            home: const KbWorkspacePage(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      Future<void> tap(String key) async {
+        final hit = find.byKey(ValueKey(key));
+        expect(hit, findsOneWidget, reason: key);
+        await tester.ensureVisible(hit);
+        await tester.pumpAndSettle();
+        await tester.tap(hit);
+        await tester.pumpAndSettle();
+      }
+
+      expect(find.byKey(const ValueKey('kb-reminder-overdue')), findsNothing);
+      await tap('kb-section-tasks');
+      await tap('kb-tasks-reminder');
+      await tap('kb-tasks-date-0');
+      await tap('kb-date-today');
+      expect(source.rawContent, contains('复核 📅 2026-12-07 ^ref01'));
+      await tap('kb-tasks-today');
+      expect(find.text('复核'), findsOneWidget);
+      expect(find.text('已完成'), findsNothing);
+      await tap('kb-tasks-undo');
+      expect(source.rawContent, original);
+      expect(find.text('今天没有到期的待办'), findsOneWidget);
+      await tap('kb-tasks-overdue');
+      expect(find.text('往期任务'), findsOneWidget);
+      await tap('kb-tasks-back');
+      await tap('kb-reminder-overdue');
+      await tap('kb-tasks-date-0');
+      await tap('kb-date-clear');
+      expect(source.rawContent, contains('往期任务\n'));
+      expect(find.text('没有逾期的待办'), findsOneWidget);
+      await tap('kb-tasks-undo');
+      await tap('kb-tasks-back');
+      await tap('kb-reminder-dismiss');
+      expect(find.byKey(const ValueKey('kb-reminder-overdue')), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
 
     testWidgets('手机待办搜索、勾选、撤销和定位长文原文', (tester) async {
       final h = await createWidgetHarness();
@@ -174,13 +232,229 @@ void main() {
         tester.state<ScrollableState>(scroller.first).position.pixels,
         greaterThan(500),
       );
-      final task=DocumentBuffer.fromMarkdown(original).blocks.firstWhere((b)=>b.isTaskItem);
-      expect(find.byKey(ValueKey('kb-task-checkbox-${task.id}')).hitTestable(),findsOneWidget);
+      final task = DocumentBuffer.fromMarkdown(
+        original,
+      ).blocks.firstWhere((b) => b.isTaskItem);
+      expect(
+        find.byKey(ValueKey('kb-task-checkbox-${task.id}')).hitTestable(),
+        findsOneWidget,
+      );
       await tap('kb-editor-back');
-      expect(find.byKey(const ValueKey('kb-tasks-page')),findsOneWidget);
-      expect(tester.widget<TextField>(find.byKey(const ValueKey('kb-tasks-query'))).controller!.text,'发行');
-      expect(find.text('已确认'),findsNothing);
+      expect(find.byKey(const ValueKey('kb-tasks-page')), findsOneWidget);
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('kb-tasks-query')))
+            .controller!
+            .text,
+        '发行',
+      );
+      expect(find.text('已确认'), findsNothing);
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('速记输入即加密保存，异常退出后恢复，确认写入后不再出现', (tester) async {
+      final store = InMemorySecureStore();
+      final local = InMemoryKbLocalStore();
+      Future<ProviderContainer> launch() async {
+        final h = await createWidgetHarness(
+          credentials: store,
+          persistent: local,
+        );
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: h.container,
+            child: MaterialApp(
+              theme: PigcodeTheme.light(),
+              home: const KbWorkspacePage(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        return h.container;
+      }
+
+      Future<void> stop(ProviderContainer scope) async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        scope.dispose();
+      }
+
+      Future<void> tap(String key) async {
+        final hit = find.byKey(ValueKey(key));
+        await tester.ensureVisible(hit);
+        await tester.tap(hit);
+        await tester.pumpAndSettle();
+      }
+
+      final first = await launch();
+      await tap('kb-browser-add-button');
+      await tap('kb-quick-capture-button');
+      await tap('kb-capture-task');
+      const secret = '仅保存在这台手机 🌻\n复查草稿恢复';
+      await tester.enterText(
+        find.byKey(const ValueKey('kb-capture-title')),
+        '手机重启前',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('kb-capture-body')),
+        secret,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('草稿已保存在本机'), findsOneWidget);
+      expect(local.jsonEntries.toString(), isNot(contains('仅保存在这台手机')));
+      expect(local.jsonEntries.toString(), isNot(contains('手机重启前')));
+      await stop(first);
+      final second = await launch();
+      expect(find.textContaining('仅保存在这台手机'), findsNothing);
+      await tap('kb-resume-capture');
+      expect(find.text('已恢复本机草稿'), findsOneWidget);
+      expect(find.text('手机重启前'), findsOneWidget);
+      expect(find.text(secret), findsOneWidget);
+      await tap('kb-capture-save');
+      expect(find.byKey(const ValueKey('kb-capture-body')), findsNothing);
+      expect(find.byKey(const ValueKey('kb-resume-capture')), findsNothing);
+      await stop(second);
+      final third = await launch();
+      expect(find.byKey(const ValueKey('kb-resume-capture')), findsNothing);
+      await stop(third);
+    });
+
+    testWidgets('侧栏固定常用搜索，重启后重新执行关键词、目录和待办筛选', (tester) async {
+      final store = InMemorySecureStore();
+      final local = InMemoryKbLocalStore();
+      Future<ProviderContainer> launch() async {
+        final h = await createWidgetHarness(
+          credentials: store,
+          persistent: local,
+        );
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: h.container,
+            child: MaterialApp(
+              theme: PigcodeTheme.light(),
+              home: const KbWorkspacePage(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        return h.container;
+      }
+
+      Future<void> tap(String key) async {
+        final item = find.byKey(ValueKey(key));
+        expect(item, findsOneWidget, reason: key);
+        await tester.ensureVisible(item);
+        await tester.pumpAndSettle();
+        await tester.tap(item);
+        await tester.pumpAndSettle();
+      }
+
+      final first = await launch();
+      await tap('kb-browser-search-button');
+      await tester.enterText(
+        find.byKey(const ValueKey('kb-search-input')),
+        '架构',
+      );
+      await tester.pump(const Duration(milliseconds: 310));
+      await tester.pumpAndSettle();
+      await tap('kb-search-folder-chip-engineering');
+      await tap('kb-search-pin');
+      await tap('kb-search-close');
+      await tap('kb-section-tasks');
+      await tap('kb-tasks-folder');
+      await tap('kb-tasks-from-engineering');
+      await tester.enterText(
+        find.byKey(const ValueKey('kb-tasks-query')),
+        '复查',
+      );
+      await tester.pump(const Duration(milliseconds: 310));
+      await tester.pumpAndSettle();
+      await tap('kb-tasks-pin');
+      await tap('kb-tasks-back');
+      await tester.pumpWidget(const SizedBox.shrink());
+      first.dispose();
+      final second = await launch();
+      addTearDown(second.dispose);
+      await tap('kb-pinned-1');
+      expect(second.read(kbProvider).searchFolderPrefix, 'engineering');
+      expect(second.read(kbProvider).searchQueryText, '架构');
+      await tap('kb-search-close');
+      await tap('kb-pinned-0');
+      expect(find.byKey(const ValueKey('kb-tasks-page')), findsOneWidget);
+      expect(find.text('复查'), findsOneWidget);
+      expect(find.text('来源 · engineering'), findsOneWidget);
+      await tap('kb-tasks-back');
+      await tap('kb-unpin-0');
+      expect(find.byKey(const ValueKey('kb-pinned-1')), findsNothing);
+      expect(find.byKey(const ValueKey('kb-pinned-0')), findsOneWidget);
+    });
+
+    testWidgets('拼音候选不覆盖已提交的汉字，关闭自动保存需明确确认', (tester) async {
+      final h = await createWidgetHarness();
+      addTearDown(h.container.dispose);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: h.container,
+          child: MaterialApp(
+            theme: PigcodeTheme.light(),
+            home: const KbWorkspacePage(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      Future<void> tap(String key) async {
+        await tester.tap(find.byKey(ValueKey(key)));
+        await tester.pumpAndSettle();
+      }
+
+      await tap('kb-browser-add-button');
+      await tap('kb-quick-capture-button');
+      await tap('kb-capture-auto-settings');
+      expect(find.textContaining('0 份'), findsNothing);
+      expect(find.textContaining('只保留到退出应用'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('kb-capture-body')),
+        '已确认',
+      );
+      await tester.pumpAndSettle();
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '已确认fu',
+          selection: TextSelection.collapsed(offset: 5),
+          composing: TextRange(start: 3, end: 5),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final lib = h.container.read(kbProvider).activeKb!;
+      final book = h.container.read(kbPersonalProvider);
+      expect(book.draft(lib)!.body, '已确认');
+      expect(find.text('等待输入法确认'), findsOneWidget);
+      expect(find.text('草稿已保存在本机'), findsNothing);
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '已确认复查',
+          selection: TextSelection.collapsed(offset: 5),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(book.draft(lib)!.body, '已确认复查');
+      await tap('kb-capture-auto-settings');
+      expect(book.autosave, isTrue);
+      await tap('kb-capture-toggle-confirm');
+      expect(book.autosave, isFalse);
+      expect(find.text('仅本次会话'), findsOneWidget);
+      await tap('kb-capture-close');
+      await tap('kb-resume-capture');
+      expect(find.text('已确认复查'), findsOneWidget);
+      await tap('kb-capture-auto-settings');
+      await tap('kb-capture-toggle-confirm');
+      expect(book.autosave, isTrue);
+      expect(find.text('草稿已保存在本机'), findsOneWidget);
+      await tap('kb-capture-discard');
+      await tap('kb-capture-discard-confirm');
+      expect(book.draft(lib), isNull);
+      expect(find.byKey(const ValueKey('kb-resume-capture')), findsNothing);
     });
 
     testWidgets('手机窄窗快速记录可收起、恢复并保存多行待办', (tester) async {
@@ -247,7 +521,10 @@ void main() {
       await tester.pumpWidget(
         UncontrolledProviderScope(
           container: h.container,
-          child: MaterialApp(theme: PigcodeTheme.light(), home: const KbNoteEditorPage()),
+          child: MaterialApp(
+            theme: PigcodeTheme.light(),
+            home: const KbNoteEditorPage(),
+          ),
         ),
       );
       await tester.pumpAndSettle();
@@ -279,22 +556,27 @@ void main() {
       final h = await createWidgetHarness();
       addTearDown(h.container.dispose);
       final notifier = h.container.read(kbProvider.notifier);
-      await notifier.offlineCache.forHost(null).enqueueDraft(
-        const KbPendingDraft(
-          kbId: 'kb_arch',
-          relPath: 'engineering/架构决策.md',
-          baseRevision: 1,
-          rawContent: '来自另一台设备的旧稿',
-          queuedAtIso: '2026-12-14',
-        ),
-      );
+      await notifier.offlineCache
+          .forHost(null)
+          .enqueueDraft(
+            const KbPendingDraft(
+              kbId: 'kb_arch',
+              relPath: 'engineering/架构决策.md',
+              baseRevision: 1,
+              rawContent: '来自另一台设备的旧稿',
+              queuedAtIso: '2026-12-14',
+            ),
+          );
       await notifier.flushPendingDrafts();
       expect(h.server.invokedMethods, isNot(contains(RpcMethods.kbNoteUpdate)));
       expect(notifier.offlineCache.pendingDrafts, isEmpty);
       await tester.pumpWidget(
         UncontrolledProviderScope(
           container: h.container,
-          child: MaterialApp(theme: PigcodeTheme.light(), home: const KbWorkspacePage()),
+          child: MaterialApp(
+            theme: PigcodeTheme.light(),
+            home: const KbWorkspacePage(),
+          ),
         ),
       );
       await tester.pumpAndSettle();
@@ -479,29 +761,39 @@ void main() {
       expect(h.container.read(kbProvider).activeTabKey, source.key);
     });
 
-    testWidgets('empty library has one pairing action without a redundant offline strip',
-        (tester) async {
-      final container = ProviderContainer(
-        overrides: [
-          secureStoreProvider.overrideWithValue(InMemorySecureStore()),
-          kbLocalStoreProvider.overrideWithValue(InMemoryKbLocalStore()),
-        ],
-      );
-      addTearDown(container.dispose);
-      await tester.pumpWidget(UncontrolledProviderScope(
-        container: container,
-        child: MaterialApp(
-          theme: PigcodeTheme.light(),
-          home: const AppShell(autoBootstrap: false, initialTab: AppShell.kbTab),
-        ),
-      ));
-      await tester.pumpAndSettle();
-      expect(find.text('前往配对主机'), findsOneWidget);
-      expect(find.byKey(const ValueKey('kb-offline-banner')), findsNothing);
-      await tester.tap(find.text('前往配对主机'));
-      await tester.pumpAndSettle();
-      expect(tester.widget<IndexedStack>(find.byType(IndexedStack).first).index, AppShell.hostsTab);
-    });
+    testWidgets(
+      'empty library has one pairing action without a redundant offline strip',
+      (tester) async {
+        final container = ProviderContainer(
+          overrides: [
+            secureStoreProvider.overrideWithValue(InMemorySecureStore()),
+            kbLocalStoreProvider.overrideWithValue(InMemoryKbLocalStore()),
+          ],
+        );
+        addTearDown(container.dispose);
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: PigcodeTheme.light(),
+              home: const AppShell(
+                autoBootstrap: false,
+                initialTab: AppShell.kbTab,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('前往配对主机'), findsOneWidget);
+        expect(find.byKey(const ValueKey('kb-offline-banner')), findsNothing);
+        await tester.tap(find.text('前往配对主机'));
+        await tester.pumpAndSettle();
+        expect(
+          tester.widget<IndexedStack>(find.byType(IndexedStack).first).index,
+          AppShell.hostsTab,
+        );
+      },
+    );
 
     testWidgets(
       'AppShell shows 「知识库」 tab by default, hides it when enableKb=false, and launches directly when launchKbDirectly=true',
@@ -521,10 +813,22 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey<String>('nav-threads-tab')), findsOneWidget);
-        expect(find.byKey(const ValueKey<String>('nav-bots-tab')), findsOneWidget);
-        expect(find.byKey(const ValueKey<String>('nav-kb-tab')), findsOneWidget);
-        expect(find.byKey(const ValueKey<String>('nav-hosts-tab')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey<String>('nav-threads-tab')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey<String>('nav-bots-tab')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey<String>('nav-kb-tab')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey<String>('nav-hosts-tab')),
+          findsOneWidget,
+        );
 
         await tester.tap(find.byKey(const ValueKey<String>('nav-kb-tab')));
         await tester.pumpAndSettle();
@@ -549,8 +853,14 @@ void main() {
           AppShell.threadsTab,
         );
         expect(find.byKey(const ValueKey<String>('nav-kb-tab')), findsNothing);
-        expect(find.byKey(const ValueKey<String>('nav-threads-tab')), findsOneWidget);
-        expect(find.byKey(const ValueKey<String>('nav-hosts-tab')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey<String>('nav-threads-tab')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey<String>('nav-hosts-tab')),
+          findsOneWidget,
+        );
 
         // 3. launchKbDirectly=true opens straight into the Knowledge Base workspace.
         await tester.pumpWidget(
@@ -558,7 +868,10 @@ void main() {
             container: h.container,
             child: MaterialApp(
               theme: PigcodeTheme.light(),
-              home: const AppShell(autoBootstrap: false, launchKbDirectly: true),
+              home: const AppShell(
+                autoBootstrap: false,
+                launchKbDirectly: true,
+              ),
             ),
           ),
         );
@@ -603,7 +916,10 @@ void main() {
         expect(find.textContaining('文件 ('), findsNothing);
         expect(find.text('engineering/架构决策.md'), findsNothing);
         expect(find.byIcon(Icons.more_horiz_rounded), findsNothing);
-        expect(find.byKey(const ValueKey<String>('kb-offline-banner')), findsNothing);
+        expect(
+          find.byKey(const ValueKey<String>('kb-offline-banner')),
+          findsNothing,
+        );
         expect(find.textContaining('/Users/secret'), findsNothing);
 
         // Policy badge & connection status live inside the KB Switcher sheet!
@@ -611,7 +927,10 @@ void main() {
           find.byKey(const ValueKey<String>('kb-switcher-button')),
         );
         await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey<String>('kb-policy-badge')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey<String>('kb-policy-badge')),
+          findsOneWidget,
+        );
         expect(find.text('审批写入'), findsOneWidget);
         expect(find.textContaining('/Users/secret'), findsNothing);
         // Close switcher sheet.
@@ -625,7 +944,9 @@ void main() {
 
         // Open `engineering/架构决策.md` -> pushes dedicated full-screen immersive editor!
         await tester.tap(
-          find.byKey(const ValueKey<String>('kb-tree-note-engineering/架构决策.md')),
+          find.byKey(
+            const ValueKey<String>('kb-tree-note-engineering/架构决策.md'),
+          ),
         );
         await tester.pumpAndSettle();
 
@@ -638,7 +959,10 @@ void main() {
           find.byKey(const ValueKey<String>('kb-note-editor-page')),
           findsOneWidget,
         );
-        expect(find.byKey(const ValueKey<String>('kb-editor-back')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey<String>('kb-editor-back')),
+          findsOneWidget,
+        );
         expect(
           find.byKey(const ValueKey<String>('kb-editor-mode-toggle')),
           findsOneWidget,
@@ -658,7 +982,9 @@ void main() {
         // Scrolling past 44pt smoothly fades the top nav title into view (iOS large-title pattern).
         final scrollView = tester.widget<CustomScrollView>(
           find.byKey(
-            const ValueKey<String>('kb-editor-scroll-kb_arch::engineering/架构决策.md'),
+            const ValueKey<String>(
+              'kb-editor-scroll-kb_arch::engineering/架构决策.md',
+            ),
           ),
         );
         if ((scrollView.controller?.position.maxScrollExtent ?? 0) > 60) {
@@ -724,7 +1050,9 @@ void main() {
           findsNothing,
         );
         expect(
-          h.server.notesByKb['kb_arch']!['engineering/架构决策.md']!
+          h
+              .server
+              .notesByKb['kb_arch']!['engineering/架构决策.md']!
               .properties['status'],
           equals('accepted'),
         );
@@ -837,14 +1165,14 @@ void main() {
         expect(find.text('检测到版本冲突'), findsNothing);
 
         // Return to Browser, open Chunked Image Embed note, verify multi-tab switcher `[2]`!
-        await tester.tap(
-          find.byKey(const ValueKey<String>('kb-editor-back')),
-        );
+        await tester.tap(find.byKey(const ValueKey<String>('kb-editor-back')));
         await tester.pumpAndSettle();
 
         // Open `engineering/存储设计.md` containing `![[assets/arch-diagram.png]]`.
         await tester.tap(
-          find.byKey(const ValueKey<String>('kb-tree-note-engineering/存储设计.md')),
+          find.byKey(
+            const ValueKey<String>('kb-tree-note-engineering/存储设计.md'),
+          ),
         );
         await tester.pumpAndSettle();
         expect(
@@ -859,18 +1187,20 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(
-          find.byKey(const ValueKey<String>('kb-editor-tab-engineering/架构决策.md')),
+          find.byKey(
+            const ValueKey<String>('kb-editor-tab-engineering/架构决策.md'),
+          ),
           findsOneWidget,
         );
         await tester.tap(
-          find.byKey(const ValueKey<String>('kb-editor-tab-engineering/架构决策.md')),
+          find.byKey(
+            const ValueKey<String>('kb-editor-tab-engineering/架构决策.md'),
+          ),
         );
         await tester.pumpAndSettle();
 
         // Return to Browser -> inline search via `🔍` + tag chip -> switch KB to `kb_docs`.
-        await tester.tap(
-          find.byKey(const ValueKey<String>('kb-editor-back')),
-        );
+        await tester.tap(find.byKey(const ValueKey<String>('kb-editor-back')));
         await tester.pumpAndSettle();
 
         await tester.tap(
@@ -882,12 +1212,12 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(
-          find.byKey(const ValueKey<String>('kb-search-hit-engineering/存储设计.md')),
+          find.byKey(
+            const ValueKey<String>('kb-search-hit-engineering/存储设计.md'),
+          ),
           findsOneWidget,
         );
-        await tester.tap(
-          find.byKey(const ValueKey<String>('kb-search-close')),
-        );
+        await tester.tap(find.byKey(const ValueKey<String>('kb-search-close')));
         await tester.pumpAndSettle();
 
         await tester.tap(
@@ -935,7 +1265,10 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey<String>('nav-kb-tab')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey<String>('nav-kb-tab')),
+          findsOneWidget,
+        );
 
         // 1. Open `+` sheet -> Quick Daily Note pushes full-screen editor hiding bottom nav bar!
         await tester.tap(
@@ -963,7 +1296,11 @@ void main() {
 
         // 2. Tap editor body to focus -> keyboard-only 40pt accessory bar appears!
         await tester.tap(
-          find.byKey(const ValueKey<String>('kb-editor-scroll-kb_arch::daily/2026-12-07.md')),
+          find.byKey(
+            const ValueKey<String>(
+              'kb-editor-scroll-kb_arch::daily/2026-12-07.md',
+            ),
+          ),
         );
         await tester.pumpAndSettle();
         expect(
@@ -990,11 +1327,12 @@ void main() {
 
         // 3. Return to browser (bottom nav bar returns) -> `+` -> `新建笔记` immediately
         //    creates blank `未命名.md` (ZERO blocking modal, ZERO properties chrome, Inline Title focused)!
-        await tester.tap(
-          find.byKey(const ValueKey<String>('kb-editor-back')),
-        );
+        await tester.tap(find.byKey(const ValueKey<String>('kb-editor-back')));
         await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey<String>('nav-kb-tab')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey<String>('nav-kb-tab')),
+          findsOneWidget,
+        );
 
         await tester.tap(
           find.byKey(const ValueKey<String>('kb-browser-add-button')),
@@ -1034,9 +1372,7 @@ void main() {
         await tester.pumpAndSettle();
 
         // 4. Back to browser -> long-press `移动记录.md` -> native action sheet -> delete -> expand Trash -> restore!
-        await tester.tap(
-          find.byKey(const ValueKey<String>('kb-editor-back')),
-        );
+        await tester.tap(find.byKey(const ValueKey<String>('kb-editor-back')));
         await tester.pumpAndSettle();
         await tester.longPress(
           find.byKey(const ValueKey<String>('kb-tree-note-移动记录.md')),
@@ -1079,9 +1415,7 @@ void main() {
         await tester.ensureVisible(
           find.byKey(const ValueKey<String>('kb-section-tags')),
         );
-        await tester.tap(
-          find.byKey(const ValueKey<String>('kb-section-tags')),
-        );
+        await tester.tap(find.byKey(const ValueKey<String>('kb-section-tags')));
         await tester.pumpAndSettle();
         expect(
           find.byKey(const ValueKey<String>('kb-tag-item-storage')),
@@ -1090,95 +1424,115 @@ void main() {
       },
     );
 
-    testWidgets('search loads the next page without duplicates and clears the cursor on cancel',
-        (tester) async {
-      final h = await createWidgetHarness();
-      addTearDown(h.container.dispose);
-      await tester.pumpWidget(UncontrolledProviderScope(
-        container: h.container,
-        child: MaterialApp(
-          theme: PigcodeTheme.light(),
-          home: const KbWorkspacePage(),
-        ),
-      ));
-      await tester.pumpAndSettle();
-      final notes = h.server.notesByKb['kb_arch']!.values.map((n) =>
-          KbSearchHit(kbId: 'kb_arch', note: n.toSummary(), score: 1)).toList();
-      final cursors = <String?>[];
-      h.latestTransport().onRequest = (req, t) {
-        if (req.method != RpcMethods.kbSearch) {
-          h.server.handleRequest(req, t);
-          return;
-        }
-        final query = KbSearchParams.fromJson(req.params! as Map<String, Object?>).query;
-        cursors.add(query.cursor);
-        t.respondSuccess(req.id, KbSearchResult(
-          hits: query.cursor == null ? [notes.first] : notes,
-          nextCursor: query.cursor == null ? 'off:1' : null,
-          totalCount: 2,
-        ).toJson());
-      };
-      await tester.tap(find.byKey(const ValueKey('kb-browser-search-button')));
-      await tester.pumpAndSettle();
-      final more = find.byKey(const ValueKey('kb-search-more'));
-      expect(more, findsOneWidget);
-      await tester.tap(more);
-      await tester.pumpAndSettle();
-      final state = h.container.read(kbProvider);
-      expect(cursors, [null, 'off:1']);
-      expect(state.searchHits, hasLength(2));
-      expect(state.nextSearchCursor, isNull);
-      expect(more, findsNothing);
-      for (final hit in notes) {
-        expect(find.byKey(ValueKey('kb-search-hit-${hit.note.relPath}')), findsOneWidget);
-      }
-      await tester.tap(find.byKey(const ValueKey('kb-search-close')));
-      await tester.pumpAndSettle();
-      expect(h.container.read(kbProvider).searchHits, isEmpty);
-    });
-
-    testWidgets('save failure retains input and the retry button saves the same tab',
-        (tester) async {
-      final h = await createWidgetHarness();
-      addTearDown(h.container.dispose);
-      await tester.pumpWidget(
-        UncontrolledProviderScope(
-          container: h.container,
-          child: MaterialApp(
-            theme: PigcodeTheme.dark(),
-            home: const KbWorkspacePage(),
+    testWidgets(
+      'search loads the next page without duplicates and clears the cursor on cancel',
+      (tester) async {
+        final h = await createWidgetHarness();
+        addTearDown(h.container.dispose);
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: h.container,
+            child: MaterialApp(
+              theme: PigcodeTheme.light(),
+              home: const KbWorkspacePage(),
+            ),
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      const path = 'engineering/架构决策.md';
-      await tester.tap(find.byKey(const ValueKey('kb-tree-note-$path')));
-      await tester.pumpAndSettle();
-      final key = h.container.read(kbProvider).activeTab!.key;
-      final notifier = h.container.read(kbProvider.notifier);
-      h.latestTransport().onRequest = (req, transport) {
-        if (req.method == RpcMethods.kbNoteUpdate) {
-          transport.respondFailure(
+        );
+        await tester.pumpAndSettle();
+        final notes = h.server.notesByKb['kb_arch']!.values
+            .map(
+              (n) =>
+                  KbSearchHit(kbId: 'kb_arch', note: n.toSummary(), score: 1),
+            )
+            .toList();
+        final cursors = <String?>[];
+        h.latestTransport().onRequest = (req, t) {
+          if (req.method != RpcMethods.kbSearch) {
+            h.server.handleRequest(req, t);
+            return;
+          }
+          final query = KbSearchParams.fromJson(
+            req.params! as Map<String, Object?>,
+          ).query;
+          cursors.add(query.cursor);
+          t.respondSuccess(
             req.id,
-            code: ErrorCode.internalError,
-            message: '暂时无法保存',
+            KbSearchResult(
+              hits: query.cursor == null ? [notes.first] : notes,
+              nextCursor: query.cursor == null ? 'off:1' : null,
+              totalCount: 2,
+            ).toJson(),
           );
-        } else {
-          h.server.handleRequest(req, transport);
+        };
+        await tester.tap(
+          find.byKey(const ValueKey('kb-browser-search-button')),
+        );
+        await tester.pumpAndSettle();
+        final more = find.byKey(const ValueKey('kb-search-more'));
+        expect(more, findsOneWidget);
+        await tester.tap(more);
+        await tester.pumpAndSettle();
+        final state = h.container.read(kbProvider);
+        expect(cursors, [null, 'off:1']);
+        expect(state.searchHits, hasLength(2));
+        expect(state.nextSearchCursor, isNull);
+        expect(more, findsNothing);
+        for (final hit in notes) {
+          expect(
+            find.byKey(ValueKey('kb-search-hit-${hit.note.relPath}')),
+            findsOneWidget,
+          );
         }
-      };
-      notifier.editTabContent(key, '请保留这段文字');
-      expect(await notifier.saveTabNow(key), isFalse);
-      await tester.pumpAndSettle();
-      expect(h.container.read(kbProvider).activeTab!.isDirty, isTrue);
-      final retry = find.byKey(const ValueKey('kb-save-retry'));
-      expect(retry, findsOneWidget);
-      h.server.attach(h.latestTransport());
-      await tester.tap(retry);
-      await tester.pumpAndSettle();
-      expect(h.server.notesByKb['kb_arch']![path]!.rawContent, '请保留这段文字');
-      expect(retry, findsNothing);
-    });
+        await tester.tap(find.byKey(const ValueKey('kb-search-close')));
+        await tester.pumpAndSettle();
+        expect(h.container.read(kbProvider).searchHits, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'save failure retains input and the retry button saves the same tab',
+      (tester) async {
+        final h = await createWidgetHarness();
+        addTearDown(h.container.dispose);
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: h.container,
+            child: MaterialApp(
+              theme: PigcodeTheme.dark(),
+              home: const KbWorkspacePage(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        const path = 'engineering/架构决策.md';
+        await tester.tap(find.byKey(const ValueKey('kb-tree-note-$path')));
+        await tester.pumpAndSettle();
+        final key = h.container.read(kbProvider).activeTab!.key;
+        final notifier = h.container.read(kbProvider.notifier);
+        h.latestTransport().onRequest = (req, transport) {
+          if (req.method == RpcMethods.kbNoteUpdate) {
+            transport.respondFailure(
+              req.id,
+              code: ErrorCode.internalError,
+              message: '暂时无法保存',
+            );
+          } else {
+            h.server.handleRequest(req, transport);
+          }
+        };
+        notifier.editTabContent(key, '请保留这段文字');
+        expect(await notifier.saveTabNow(key), isFalse);
+        await tester.pumpAndSettle();
+        expect(h.container.read(kbProvider).activeTab!.isDirty, isTrue);
+        final retry = find.byKey(const ValueKey('kb-save-retry'));
+        expect(retry, findsOneWidget);
+        h.server.attach(h.latestTransport());
+        await tester.tap(retry);
+        await tester.pumpAndSettle();
+        expect(h.server.notesByKb['kb_arch']![path]!.rawContent, '请保留这段文字');
+        expect(retry, findsNothing);
+      },
+    );
 
     testWidgets(
       'offline banner, pending draft badge, and reconnect conflict-copy banner render cleanly in dark theme',
@@ -1261,8 +1615,7 @@ void main() {
           findsNothing,
         );
 
-        const expectedCopy =
-            'engineering/架构决策 (冲突 2026-12-07 18-30).md';
+        const expectedCopy = 'engineering/架构决策 (冲突 2026-12-07 18-30).md';
         expect(
           find.byKey(
             const ValueKey<String>('kb-conflict-copy-banner-$expectedCopy'),
@@ -1302,31 +1655,32 @@ void main() {
 
         // 1. Seed a note with an unknown soft-schema noteType (`custom_rfc`)
         //    plus a prose-only datetime diagnostic (matching real pigcode-kb output).
-        h.server.notesByKb['kb_arch']!['engineering/未知类型.md'] =
-            FakeKbNoteRecord(
-              kbId: 'kb_arch',
-              relPath: 'engineering/未知类型.md',
-              title: '未知类型笔记',
-              noteType: 'custom_rfc',
-              properties: const <String, Object?>{
-                'title': '未知类型笔记',
-                'type': 'custom_rfc',
-                'reviewed_at': 'not-a-date',
-              },
-              diagnostics: const <KbPropertyDiagnostic>[
-                KbPropertyDiagnostic(
-                  fieldKey: 'reviewed_at',
-                  kind: KbDiagnosticKind.typeMismatch,
-                  message:
-                      "Field 'reviewed_at' expects ISO-8601/RFC3339 datetime string",
-                  rawValue: 'not-a-date',
-                  suggestedFix:
-                      'Format as ISO-8601 UTC (e.g. 2026-12-07T10:00:00Z)',
-                ),
-              ],
-              rawContent:
-                  '---\ntitle: 未知类型笔记\ntype: custom_rfc\nreviewed_at: not-a-date\n---\n# 未知类型笔记\n\n软 Schema 兼容测试。',
-            );
+        h
+            .server
+            .notesByKb['kb_arch']!['engineering/未知类型.md'] = FakeKbNoteRecord(
+          kbId: 'kb_arch',
+          relPath: 'engineering/未知类型.md',
+          title: '未知类型笔记',
+          noteType: 'custom_rfc',
+          properties: const <String, Object?>{
+            'title': '未知类型笔记',
+            'type': 'custom_rfc',
+            'reviewed_at': 'not-a-date',
+          },
+          diagnostics: const <KbPropertyDiagnostic>[
+            KbPropertyDiagnostic(
+              fieldKey: 'reviewed_at',
+              kind: KbDiagnosticKind.typeMismatch,
+              message:
+                  "Field 'reviewed_at' expects ISO-8601/RFC3339 datetime string",
+              rawValue: 'not-a-date',
+              suggestedFix:
+                  'Format as ISO-8601 UTC (e.g. 2026-12-07T10:00:00Z)',
+            ),
+          ],
+          rawContent:
+              '---\ntitle: 未知类型笔记\ntype: custom_rfc\nreviewed_at: not-a-date\n---\n# 未知类型笔记\n\n软 Schema 兼容测试。',
+        );
         await h.container.read(kbProvider.notifier).refreshKbs();
 
         await tester.pumpWidget(
@@ -1342,7 +1696,9 @@ void main() {
 
         // Open unknown-type note -> open `⋯` -> `文档属性` sheet without DropdownButton assertion crash!
         await tester.tap(
-          find.byKey(const ValueKey<String>('kb-tree-note-engineering/未知类型.md')),
+          find.byKey(
+            const ValueKey<String>('kb-tree-note-engineering/未知类型.md'),
+          ),
         );
         await tester.pumpAndSettle();
         await tester.tap(
@@ -1356,10 +1712,7 @@ void main() {
 
         expect(find.text('custom_rfc（未定义类型）'), findsOneWidget);
         // Prose diagnostic shown as hint-only with manual `编辑` button (no blind 1-tap `修复`).
-        expect(
-          find.textContaining('Format as ISO-8601 UTC'),
-          findsOneWidget,
-        );
+        expect(find.textContaining('Format as ISO-8601 UTC'), findsOneWidget);
         expect(
           find.byKey(const ValueKey<String>('kb-diag-fix-reviewed_at')),
           findsNothing,
@@ -1382,12 +1735,15 @@ void main() {
           isNull,
         );
         final wireProps =
-            h.server.lastNoteUpdateParams?['properties'] as Map<String, Object?>?;
+            h.server.lastNoteUpdateParams?['properties']
+                as Map<String, Object?>?;
         expect(wireProps?.containsKey('type'), isTrue);
         expect(wireProps?['type'], isNull);
         // Host prose was never written into `reviewed_at`.
         expect(
-          h.server.notesByKb['kb_arch']!['engineering/未知类型.md']!
+          h
+              .server
+              .notesByKb['kb_arch']!['engineering/未知类型.md']!
               .properties['reviewed_at'],
           equals('not-a-date'),
         );
@@ -1529,7 +1885,9 @@ void main() {
 
         // Open note -> verify Glossary labels (`笔记属性`, not `文档属性`).
         await tester.tap(
-          find.byKey(const ValueKey<String>('kb-tree-note-engineering/架构决策.md')),
+          find.byKey(
+            const ValueKey<String>('kb-tree-note-engineering/架构决策.md'),
+          ),
         );
         await tester.pumpAndSettle();
         await tester.tap(
