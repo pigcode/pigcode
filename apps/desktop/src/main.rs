@@ -4166,8 +4166,14 @@ fn main() {
             "kb-workspace-inspector-light",
             scene_kb_workspace_inspector_light,
         ),
-        ("kb-workspace-settings-light", scene_kb_workspace_settings_light),
-        ("kb-workspace-settings-dark", scene_kb_workspace_settings_dark),
+        (
+            "kb-workspace-settings-light",
+            scene_kb_workspace_settings_light,
+        ),
+        (
+            "kb-workspace-settings-dark",
+            scene_kb_workspace_settings_dark,
+        ),
         ("kb-graph-light", scene_kb_graph_light),
         ("kb-graph-dark", scene_kb_graph_dark),
         ("kb-dataview-board-light", scene_kb_dataview_board_light),

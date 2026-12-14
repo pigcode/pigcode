@@ -49,7 +49,10 @@ fn ulid_generation_and_path_traversal_defense() {
     assert!(validate_slug(".hidden").is_err());
 
     // 2. Path traversal normalization rejects dangerous inputs
-    assert_eq!(normalize_rel_path("adr/架构决策.md").unwrap(), "adr/架构决策.md");
+    assert_eq!(
+        normalize_rel_path("adr/架构决策.md").unwrap(),
+        "adr/架构决策.md"
+    );
     for bad in [
         "",
         "/etc/passwd",
@@ -112,11 +115,17 @@ fn zero_intrusion_lazy_injection_vs_init_new() {
     fs::write(existing_dir.path().join("子文档.md"), child_md).unwrap();
 
     let mut engine = KbEngine::open(existing_dir.path(), data_dir.path(), "repo-docs").unwrap();
-    assert!(!engine.has_meta_dir(), "open() must not create .pigcode-kb/");
+    assert!(
+        !engine.has_meta_dir(),
+        "open() must not create .pigcode-kb/"
+    );
 
     let report = engine.reindex_all(false).unwrap();
     assert_eq!(report.indexed_notes, 2);
-    assert!(!engine.has_meta_dir(), "reindex_all() must not create .pigcode-kb/");
+    assert!(
+        !engine.has_meta_dir(),
+        "reindex_all() must not create .pigcode-kb/"
+    );
 
     // Reading, searching, graphing, and plain body edits MUST NOT inject frontmatter or `.pigcode-kb/`
     let detail = engine.read_note("README.md").unwrap();
@@ -165,8 +174,18 @@ fn zero_intrusion_lazy_injection_vs_init_new() {
     // Upserting a NoteTypeSchema lazily initializes `.pigcode-kb/manifest.json` + `types/adr.json`
     let adr_schema = sample_adr_schema();
     engine.upsert_type(&adr_schema).unwrap();
-    assert!(existing_dir.path().join(".pigcode-kb/manifest.json").is_file());
-    assert!(existing_dir.path().join(".pigcode-kb/types/adr.json").is_file());
+    assert!(
+        existing_dir
+            .path()
+            .join(".pigcode-kb/manifest.json")
+            .is_file()
+    );
+    assert!(
+        existing_dir
+            .path()
+            .join(".pigcode-kb/types/adr.json")
+            .is_file()
+    );
 
     // 2. `init_new` creates `.pigcode-kb/manifest.json` immediately
     let fresh_root = TempDir::new().unwrap();
@@ -176,7 +195,10 @@ fn zero_intrusion_lazy_injection_vs_init_new() {
     let fresh_engine = KbEngine::init_new(&fresh_kb_path, fresh_data.path(), &manifest).unwrap();
     assert!(fresh_engine.has_meta_dir());
     assert_eq!(
-        MetaStore::read_manifest(&fresh_kb_path).unwrap().unwrap().name,
+        MetaStore::read_manifest(&fresh_kb_path)
+            .unwrap()
+            .unwrap()
+            .name,
         "工程架构知识库"
     );
 }
@@ -241,7 +263,12 @@ source:
     assert!(updated_md.contains("status: accepted"));
     assert!(updated_md.contains("  host_id: host_local"));
     let (reparsed, _, _) = YamlFrontmatter::split_markdown(&updated_md);
-    let keys_after: Vec<String> = reparsed.unwrap().keys().into_iter().map(str::to_string).collect();
+    let keys_after: Vec<String> = reparsed
+        .unwrap()
+        .keys()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
     assert_eq!(keys_before, keys_after);
 
     // 3. Schema soft validation covering ALL 9 field kinds & all 4 diagnostic kinds
@@ -311,8 +338,16 @@ source:
                 required: true,
                 default: Some(json!("draft")),
                 options: vec![
-                    SelectOption { value: "draft".into(), label: "草稿".into(), color: None },
-                    SelectOption { value: "done".into(), label: "完成".into(), color: None },
+                    SelectOption {
+                        value: "draft".into(),
+                        label: "草稿".into(),
+                        color: None,
+                    },
+                    SelectOption {
+                        value: "done".into(),
+                        label: "完成".into(),
+                        color: None,
+                    },
                 ],
                 multiple: false,
                 target_types: vec![],
@@ -324,8 +359,16 @@ source:
                 required: false,
                 default: None,
                 options: vec![
-                    SelectOption { value: "rust".into(), label: "Rust".into(), color: None },
-                    SelectOption { value: "dart".into(), label: "Dart".into(), color: None },
+                    SelectOption {
+                        value: "rust".into(),
+                        label: "Rust".into(),
+                        color: None,
+                    },
+                    SelectOption {
+                        value: "dart".into(),
+                        label: "Dart".into(),
+                        color: None,
+                    },
                 ],
                 multiple: true,
                 target_types: vec![],
@@ -366,15 +409,51 @@ source:
     bad_fm.set("unknown_extra", json!("preserved"));
 
     let diags = validate_note_properties(Some(&bad_fm), &full_schema, |t| t == "nt_existing");
-    assert!(diags.iter().any(|d| d.field == "summary" && d.kind == DiagnosticKind::MissingRequired));
-    assert!(diags.iter().any(|d| d.field == "score" && d.kind == DiagnosticKind::TypeMismatch));
-    assert!(diags.iter().any(|d| d.field == "active" && d.kind == DiagnosticKind::TypeMismatch));
-    assert!(diags.iter().any(|d| d.field == "due" && d.kind == DiagnosticKind::TypeMismatch));
-    assert!(diags.iter().any(|d| d.field == "synced_at" && d.kind == DiagnosticKind::TypeMismatch));
-    assert!(diags.iter().any(|d| d.field == "status" && d.kind == DiagnosticKind::UnknownOption));
-    assert!(diags.iter().any(|d| d.field == "areas" && d.kind == DiagnosticKind::UnknownOption));
-    assert!(diags.iter().any(|d| d.field == "related" && d.kind == DiagnosticKind::BrokenRelation));
-    assert!(diags.iter().any(|d| d.field == "link" && d.kind == DiagnosticKind::TypeMismatch));
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.field == "summary" && d.kind == DiagnosticKind::MissingRequired)
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.field == "score" && d.kind == DiagnosticKind::TypeMismatch)
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.field == "active" && d.kind == DiagnosticKind::TypeMismatch)
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.field == "due" && d.kind == DiagnosticKind::TypeMismatch)
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.field == "synced_at" && d.kind == DiagnosticKind::TypeMismatch)
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.field == "status" && d.kind == DiagnosticKind::UnknownOption)
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.field == "areas" && d.kind == DiagnosticKind::UnknownOption)
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.field == "related" && d.kind == DiagnosticKind::BrokenRelation)
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.field == "link" && d.kind == DiagnosticKind::TypeMismatch)
+    );
     // Unknown extra field stays completely intact!
     assert_eq!(bad_fm.get("unknown_extra"), Some(&json!("preserved")));
 }
@@ -483,8 +562,16 @@ fn search_cjk_camelcase_graph_and_declarative_views() {
             ..Default::default()
         })
         .unwrap();
-    assert!(hits_graph.iter().any(|h| h.rel_path == "adr/0001-live-preview.md" && !h.matched_via_graph));
-    assert!(hits_graph.iter().any(|h| h.rel_path == "adr/0002-storage.md" && h.matched_via_graph));
+    assert!(
+        hits_graph
+            .iter()
+            .any(|h| h.rel_path == "adr/0001-live-preview.md" && !h.matched_via_graph)
+    );
+    assert!(
+        hits_graph
+            .iter()
+            .any(|h| h.rel_path == "adr/0002-storage.md" && h.matched_via_graph)
+    );
 
     // 5. Section `#heading` and block `^block-id` reads
     let sec = engine
@@ -503,17 +590,30 @@ fn search_cjk_camelcase_graph_and_declarative_views() {
     assert!(bl[0].context_snippet.contains("存储层"));
 
     let ol = engine.outlinks("adr/0001-live-preview.md").unwrap();
-    assert!(ol.iter().any(|o| !o.is_ghost && o.target_rel_path.as_deref() == Some("adr/0002-storage.md")));
-    assert!(ol.iter().any(|o| o.is_ghost && o.raw_target == "未创建幽灵概念"));
+    assert!(
+        ol.iter()
+            .any(|o| !o.is_ghost && o.target_rel_path.as_deref() == Some("adr/0002-storage.md"))
+    );
+    assert!(
+        ol.iter()
+            .any(|o| o.is_ghost && o.raw_target == "未创建幽灵概念")
+    );
 
     let local_2hop = engine
         .local_graph("adr/0001-live-preview.md", 2, true)
         .unwrap();
-    assert!(local_2hop.nodes.iter().any(|n| n.is_ghost && n.label == "未创建幽灵概念"));
-    assert!(local_2hop
-        .nodes
-        .iter()
-        .any(|n| n.rel_path.as_deref() == Some("notes/helper.md")));
+    assert!(
+        local_2hop
+            .nodes
+            .iter()
+            .any(|n| n.is_ghost && n.label == "未创建幽灵概念")
+    );
+    assert!(
+        local_2hop
+            .nodes
+            .iter()
+            .any(|n| n.rel_path.as_deref() == Some("notes/helper.md"))
+    );
 
     let global = engine.global_graph(true, None, None).unwrap();
     assert_eq!(global.nodes.len(), 5); // 4 notes + 1 ghost
@@ -570,10 +670,7 @@ fn search_cjk_camelcase_graph_and_declarative_views() {
     assert_eq!(res.groups[1].items.len(), 1);
     assert_eq!(res.groups[2].items.len(), 0);
     // Verify computed `$backlink_count` on n2
-    assert_eq!(
-        res.rows[1].fields.get("$backlink_count"),
-        Some(&json!(1))
-    );
+    assert_eq!(res.rows[1].fields.get("$backlink_count"), Some(&json!(1)));
     assert_eq!(n2.note_key, res.rows[1].note_key);
 }
 
@@ -646,7 +743,11 @@ fn rename_auto_refactor_collision_disambiguation_and_atomic_batch_rollback() {
     assert!(ref_after.content.contains("[[adr/design]]"));
     assert!(ref_after.content.contains("[[adr/design#核心节|架构节]]"));
     assert!(ref_after.content.contains("![[adr/design]]"));
-    assert!(ref_after.content.contains("[查看](../adr/design.md#核心节)"));
+    assert!(
+        ref_after
+            .content
+            .contains("[查看](../adr/design.md#核心节)")
+    );
     // Colliding sibling link `[[design]]` automatically disambiguated to `[[notes/design]]`!
     assert!(ref_after.content.contains("[[notes/design]]"));
     // `relation` property anchored by `nt_<ulid>` stays 100% intact!
@@ -753,7 +854,9 @@ fn optimistic_concurrency_snapshots_diff_trash_daily_templates_and_assets() {
     assert!(diff.added_lines >= 2);
     assert!(diff.removed_lines >= 1);
 
-    let restored = engine.restore_snapshot(&history[0].id, "user_desktop").unwrap();
+    let restored = engine
+        .restore_snapshot(&history[0].id, "user_desktop")
+        .unwrap();
     assert_eq!(restored.content, "# 初版\n\n第一行\n");
 
     // 3. Soft-delete to trash -> list -> restore -> delete again -> retention purge
@@ -783,7 +886,8 @@ fn optimistic_concurrency_snapshots_diff_trash_daily_templates_and_assets() {
     assert!(is_valid_prefixed_id(&trash2.id, "tr_"));
 
     // 4. Templates & Daily Notes (`{{YYYY}}`, `{{MM}}`, `{{DD}}`, `{{date}}`, `{{time}}`, `{{title}}`, `{{project}}`)
-    let tpl_text = "# {{title}} ({{date}} {{time}})\n\n项目：{{project}} · 年月日 {{YYYY}}/{{MM}}/{{DD}}\n";
+    let tpl_text =
+        "# {{title}} ({{date}} {{time}})\n\n项目：{{project}} · 年月日 {{YYYY}}/{{MM}}/{{DD}}\n";
     engine.upsert_template("daily", tpl_text).unwrap();
     let rendered = render_template(
         tpl_text,
@@ -800,16 +904,27 @@ fn optimistic_concurrency_snapshots_diff_trash_daily_templates_and_assets() {
     );
 
     let d1 = engine
-        .open_daily_note(NaiveDate::from_ymd_opt(2026, 12, 7), Some("pigcode"), "user_desktop")
+        .open_daily_note(
+            NaiveDate::from_ymd_opt(2026, 12, 7),
+            Some("pigcode"),
+            "user_desktop",
+        )
         .unwrap();
     assert!(d1.created);
     assert_eq!(d1.note.rel_path, "daily/2026/2026-12-07.md");
     assert!(d1.note.content.contains("项目：pigcode"));
 
     let d2 = engine
-        .open_daily_note(NaiveDate::from_ymd_opt(2026, 12, 7), Some("pigcode"), "user_desktop")
+        .open_daily_note(
+            NaiveDate::from_ymd_opt(2026, 12, 7),
+            Some("pigcode"),
+            "user_desktop",
+        )
         .unwrap();
-    assert!(!d2.created, "reopening existing daily note must be idempotent");
+    assert!(
+        !d2.created,
+        "reopening existing daily note must be idempotent"
+    );
 
     // 5. Bookmarks, Assets & Tree
     let bms = engine
@@ -870,7 +985,10 @@ fn scale_1000_notes_incremental_reindex_and_view_speed() {
     fs::write(&target_abs, edited).unwrap();
 
     let inc_start = Instant::now();
-    let updated = engine.reindex_file(target_rel).unwrap().expect("note reindexed");
+    let updated = engine
+        .reindex_file(target_rel)
+        .unwrap()
+        .expect("note reindexed");
     let inc_ms = inc_start.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(updated.revision, 2);
 
@@ -944,7 +1062,11 @@ fn security_regression_trash_id_traversal_and_reserved_internal_dirs() {
     let manifest = KbManifest::default_with_name("安全回归库", "");
     let mut engine = KbEngine::init_new(kb_dir.path(), data_dir.path(), &manifest).unwrap();
     fs::create_dir_all(kb_dir.path().join(".git/hooks")).unwrap();
-    fs::write(kb_dir.path().join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+    fs::write(
+        kb_dir.path().join(".git/config"),
+        "[core]\n\tbare = false\n",
+    )
+    .unwrap();
 
     // Create and soft-delete a real note so we have a valid trash item & snapshot dir on disk.
     let note = engine
@@ -1009,7 +1131,10 @@ fn security_regression_trash_id_traversal_and_reserved_internal_dirs() {
         ".PIGCODE-KB/manifest.json",
     ] {
         assert!(
-            matches!(engine.read_note(reserved), Err(EngineError::PathTraversal { .. })),
+            matches!(
+                engine.read_note(reserved),
+                Err(EngineError::PathTraversal { .. })
+            ),
             "read_note must reject {reserved}"
         );
         assert!(
@@ -1083,11 +1208,21 @@ fn security_regression_trash_id_traversal_and_reserved_internal_dirs() {
         })
         .unwrap();
     assert!(matches!(
-        engine.rename_note(&live.rel_path, ".pigcode-kb/manifest.json", None, "user_mobile"),
+        engine.rename_note(
+            &live.rel_path,
+            ".pigcode-kb/manifest.json",
+            None,
+            "user_mobile"
+        ),
         Err(EngineError::PathTraversal { .. })
     ));
     assert!(matches!(
-        engine.rename_note(&live.rel_path, ".git/hooks/post-checkout", None, "user_mobile"),
+        engine.rename_note(
+            &live.rel_path,
+            ".git/hooks/post-checkout",
+            None,
+            "user_mobile"
+        ),
         Err(EngineError::PathTraversal { .. })
     ));
     assert!(matches!(
@@ -1098,9 +1233,11 @@ fn security_regression_trash_id_traversal_and_reserved_internal_dirs() {
     // Confirm `.pigcode-kb/manifest.json` and `.git/config` remained completely unmodified,
     // while `MetaStore` / `upsert_type` continues working normally.
     assert_eq!(engine.manifest().unwrap().name, "安全回归库");
-    assert!(fs::read_to_string(kb_dir.path().join(".git/config"))
-        .unwrap()
-        .contains("bare = false"));
+    assert!(
+        fs::read_to_string(kb_dir.path().join(".git/config"))
+            .unwrap()
+            .contains("bare = false")
+    );
     engine.upsert_type(&sample_adr_schema()).unwrap();
     assert_eq!(engine.list_types().unwrap().len(), 1);
 }
@@ -1250,7 +1387,9 @@ source:
     }));
     assert_eq!(user_property_count(&internal_only), 0);
 
-    let legacy_fm_map = legacy_note.frontmatter.expect("legacy note has frontmatter");
+    let legacy_fm_map = legacy_note
+        .frontmatter
+        .expect("legacy note has frontmatter");
     // Only `aliases` is a user property; `id`, `title`, `created_at`, `updated_at`, `source` are internal.
     assert_eq!(user_property_count(&legacy_fm_map), 1);
 
@@ -1349,11 +1488,8 @@ fn premerge_p0_p1_security_sql_like_rename_and_daily_title_regressions() {
     fs::write(kb_dir.path().join(".git/config"), "[core]\n").unwrap();
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(
-            kb_dir.path().join(".git"),
-            kb_dir.path().join("sneaky-git"),
-        )
-        .unwrap();
+        std::os::unix::fs::symlink(kb_dir.path().join(".git"), kb_dir.path().join("sneaky-git"))
+            .unwrap();
         std::os::unix::fs::symlink(
             kb_dir.path().join(".pigcode-kb"),
             kb_dir.path().join("sneaky-meta"),
@@ -1495,7 +1631,12 @@ fn premerge_p0_p1_security_sql_like_rename_and_daily_title_regressions() {
         })
         .unwrap();
     let res_no_update = engine
-        .rename_note("notes/origin.md", "notes/moved.md", Some(false), "user_desktop")
+        .rename_note(
+            "notes/origin.md",
+            "notes/moved.md",
+            Some(false),
+            "user_desktop",
+        )
         .unwrap();
     assert_eq!(res_no_update.updated_link_count, 0);
     assert!(res_no_update.updated_files.is_empty());

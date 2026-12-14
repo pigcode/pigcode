@@ -129,7 +129,10 @@ fn resolved_targets_reserved_internal_dir(canonical_root: &Path, resolved: &Path
 /// reserved internal directories (`.git`, `.pigcode-kb`).
 ///
 /// The target file itself need not exist yet (suitable for creates and uploads).
-pub fn resolve_confined_path(kb_root: &Path, rel_path: &str) -> Result<(String, PathBuf), KbPathError> {
+pub fn resolve_confined_path(
+    kb_root: &Path,
+    rel_path: &str,
+) -> Result<(String, PathBuf), KbPathError> {
     let normalized = normalize_kb_rel_path(rel_path)?;
     let canonical_root = fs::canonicalize(kb_root).map_err(KbPathError::InvalidRoot)?;
     if !canonical_root.is_dir() {
@@ -147,11 +150,10 @@ pub fn resolve_confined_path(kb_root: &Path, rel_path: &str) -> Result<(String, 
                 if meta.file_type().is_symlink() {
                     // Reject dangling symlinks, symlinks escaping canonical_root, and internal
                     // symlinks targeting reserved `.git` / `.pigcode-kb` directories.
-                    let resolved = fs::canonicalize(&current).map_err(|_| {
-                        KbPathError::EscapesRoot {
+                    let resolved =
+                        fs::canonicalize(&current).map_err(|_| KbPathError::EscapesRoot {
                             path: normalized.clone(),
-                        }
-                    })?;
+                        })?;
                     if !resolved.starts_with(&canonical_root)
                         || resolved_targets_reserved_internal_dir(&canonical_root, &resolved)
                     {
@@ -161,10 +163,11 @@ pub fn resolve_confined_path(kb_root: &Path, rel_path: &str) -> Result<(String, 
                     }
                     current = resolved;
                 } else {
-                    let resolved = fs::canonicalize(&current).map_err(|source| KbPathError::Io {
-                        path: normalized.clone(),
-                        source,
-                    })?;
+                    let resolved =
+                        fs::canonicalize(&current).map_err(|source| KbPathError::Io {
+                            path: normalized.clone(),
+                            source,
+                        })?;
                     if !resolved.starts_with(&canonical_root)
                         || resolved_targets_reserved_internal_dir(&canonical_root, &resolved)
                     {
@@ -192,9 +195,7 @@ pub fn resolve_confined_path(kb_root: &Path, rel_path: &str) -> Result<(String, 
     if !current.starts_with(&canonical_root)
         || resolved_targets_reserved_internal_dir(&canonical_root, &current)
     {
-        return Err(KbPathError::EscapesRoot {
-            path: normalized,
-        });
+        return Err(KbPathError::EscapesRoot { path: normalized });
     }
 
     Ok((normalized, current))
@@ -215,9 +216,7 @@ pub fn resolve_confined_existing_path(
     if !canonical_target.starts_with(&canonical_root)
         || resolved_targets_reserved_internal_dir(&canonical_root, &canonical_target)
     {
-        return Err(KbPathError::EscapesRoot {
-            path: normalized,
-        });
+        return Err(KbPathError::EscapesRoot { path: normalized });
     }
     Ok((normalized, canonical_target))
 }
@@ -226,9 +225,9 @@ pub fn resolve_confined_existing_path(
 /// on any path segment (case-insensitively).
 #[must_use]
 pub fn is_reserved_internal_rel_path(normalized_rel_path: &str) -> bool {
-    normalized_rel_path.split('/').any(|seg| {
-        seg.eq_ignore_ascii_case(".pigcode-kb") || seg.eq_ignore_ascii_case(".git")
-    })
+    normalized_rel_path
+        .split('/')
+        .any(|seg| seg.eq_ignore_ascii_case(".pigcode-kb") || seg.eq_ignore_ascii_case(".git"))
 }
 
 #[cfg(test)]
@@ -298,8 +297,11 @@ mod tests {
         fs::create_dir_all(kb_dir.path().join(".pigcode-kb")).expect("mkdir .pigcode-kb");
         fs::write(kb_dir.path().join(".pigcode-kb/manifest.json"), "{}\n").expect("write manifest");
 
-        symlink(kb_dir.path().join(".git"), kb_dir.path().join("git-dir-link"))
-            .expect("symlink .git");
+        symlink(
+            kb_dir.path().join(".git"),
+            kb_dir.path().join("git-dir-link"),
+        )
+        .expect("symlink .git");
         symlink(
             kb_dir.path().join(".pigcode-kb"),
             kb_dir.path().join("meta-dir-link"),

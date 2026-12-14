@@ -38,7 +38,11 @@ fn stress_document_10k_metrics_and_speed() {
     let parse_ms = parse_start.elapsed().as_secs_f64() * 1000.0;
 
     assert!(doc.frontmatter().is_some());
-    assert_eq!(doc.to_markdown(), stress.markdown, "10k doc must roundtrip byte-exact");
+    assert_eq!(
+        doc.to_markdown(),
+        stress.markdown,
+        "10k doc must roundtrip byte-exact"
+    );
 
     let mut parsed_headings = 0usize;
     let mut parsed_tables = 0usize;

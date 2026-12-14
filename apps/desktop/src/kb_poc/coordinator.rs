@@ -459,39 +459,44 @@ impl KbPocState {
         }
         let start_ts = Instant::now();
         let text_key = Self::block_text_key(block_id);
-        tx.text_offset_at(text_key, window_x, window_y, move |s: &mut KbPocState, disp_off, tx| {
-            let Some(block) = s.doc.block(block_id).cloned() else {
-                return;
-            };
-            let (pt, kb) = s.themes(false);
-            let proj = pigcode_kb::project_block(&block, None, s.view_mode);
-            let dec = to_rune_decorations(&block, &proj, s.view_mode, &kb, &pt);
-            let authored_off = match disp_off {
-                Some(d) => dec.display_mapper.display_to_authored(&block.raw, d),
-                None => block.raw.len(),
-            };
+        tx.text_offset_at(
+            text_key,
+            window_x,
+            window_y,
+            move |s: &mut KbPocState, disp_off, tx| {
+                let Some(block) = s.doc.block(block_id).cloned() else {
+                    return;
+                };
+                let (pt, kb) = s.themes(false);
+                let proj = pigcode_kb::project_block(&block, None, s.view_mode);
+                let dec = to_rune_decorations(&block, &proj, s.view_mode, &kb, &pt);
+                let authored_off = match disp_off {
+                    Some(d) => dec.display_mapper.display_to_authored(&block.raw, d),
+                    None => block.raw.len(),
+                };
 
-            if cmd
-                && let Some(link) = proj
-                    .links
-                    .iter()
-                    .find(|l| l.range.contains_closed(authored_off))
-            {
-                s.navigate_to_link(&link.target, None);
-                return;
-            }
+                if cmd
+                    && let Some(link) = proj
+                        .links
+                        .iter()
+                        .find(|l| l.range.contains_closed(authored_off))
+                {
+                    s.navigate_to_link(&link.target, None);
+                    return;
+                }
 
-            if shift && let Some(prev_sel) = s.selection {
-                let anchor = prev_sel.anchor;
-                let focus = DocPos::new(block_id, authored_off);
-                s.set_doc_selection(DocSelection::new(anchor, focus), tx);
-            } else {
-                s.activate_block_at(block_id, authored_off, tx);
-                s.drag_anchor = Some(DocPos::new(block_id, authored_off));
-                s.drag_active = true;
-            }
-            s.last_activation_ms = start_ts.elapsed().as_secs_f64() * 1000.0;
-        });
+                if shift && let Some(prev_sel) = s.selection {
+                    let anchor = prev_sel.anchor;
+                    let focus = DocPos::new(block_id, authored_off);
+                    s.set_doc_selection(DocSelection::new(anchor, focus), tx);
+                } else {
+                    s.activate_block_at(block_id, authored_off, tx);
+                    s.drag_anchor = Some(DocPos::new(block_id, authored_off));
+                    s.drag_active = true;
+                }
+                s.last_activation_ms = start_ts.elapsed().as_secs_f64() * 1000.0;
+            },
+        );
     }
 
     /// Handles pointer motion over the editor viewport to escalate drags smoothly across block
@@ -733,7 +738,10 @@ impl KbPocState {
         self.refresh_frozen_projection();
 
         // Anchor the top visible block at its exact previous viewport offset.
-        tx.scroll_key_to(Self::block_row_key(anchor_block_id), anchor_top_in_viewport.max(0.0));
+        tx.scroll_key_to(
+            Self::block_row_key(anchor_block_id),
+            anchor_top_in_viewport.max(0.0),
+        );
         tx.instant();
     }
 
@@ -782,7 +790,12 @@ impl KbPocState {
             self.bump_structure();
             self.preferred_visual_x = None;
             self.preferred_visual_col = None;
-            self.focus_block_from_doc(new_pos.block_id, new_pos.utf8_offset, new_pos.utf8_offset, tx);
+            self.focus_block_from_doc(
+                new_pos.block_id,
+                new_pos.utf8_offset,
+                new_pos.utf8_offset,
+                tx,
+            );
         }
     }
 
@@ -795,9 +808,9 @@ impl KbPocState {
         let Some(bid) = self.active_block else {
             return;
         };
-        let sel = self.selection.unwrap_or_else(|| {
-            DocSelection::collapsed(DocPos::new(bid, self.active_edit.focus))
-        });
+        let sel = self
+            .selection
+            .unwrap_or_else(|| DocSelection::collapsed(DocPos::new(bid, self.active_edit.focus)));
         let res = if sel.is_collapsed() {
             self.doc.split_block(sel.focus)
         } else {
@@ -807,7 +820,12 @@ impl KbPocState {
             self.bump_structure();
             self.preferred_visual_x = None;
             self.preferred_visual_col = None;
-            self.focus_block_from_doc(new_pos.block_id, new_pos.utf8_offset, new_pos.utf8_offset, tx);
+            self.focus_block_from_doc(
+                new_pos.block_id,
+                new_pos.utf8_offset,
+                new_pos.utf8_offset,
+                tx,
+            );
             tx.scroll_into_view(Self::block_row_key(new_pos.block_id));
         }
     }
@@ -826,7 +844,12 @@ impl KbPocState {
                 self.bump_structure();
                 self.preferred_visual_x = None;
                 self.preferred_visual_col = None;
-                self.focus_block_from_doc(new_pos.block_id, new_pos.utf8_offset, new_pos.utf8_offset, tx);
+                self.focus_block_from_doc(
+                    new_pos.block_id,
+                    new_pos.utf8_offset,
+                    new_pos.utf8_offset,
+                    tx,
+                );
                 tx.scroll_into_view(Self::block_row_key(new_pos.block_id));
                 true
             }
@@ -848,7 +871,12 @@ impl KbPocState {
                 self.bump_structure();
                 self.preferred_visual_x = None;
                 self.preferred_visual_col = None;
-                self.focus_block_from_doc(new_pos.block_id, new_pos.utf8_offset, new_pos.utf8_offset, tx);
+                self.focus_block_from_doc(
+                    new_pos.block_id,
+                    new_pos.utf8_offset,
+                    new_pos.utf8_offset,
+                    tx,
+                );
                 true
             }
             _ => false,
@@ -904,12 +932,20 @@ impl KbPocState {
 
     /// Moves cursor vertically (`delta = -1` Up, `+1` Down) across blocks while preserving
     /// target visual X coordinate (including stepping smoothly across rich blocks like images/tables).
-    pub fn move_across_blocks_vertical(&mut self, delta: isize, extend_selection: bool, tx: &mut Tx) -> bool {
+    pub fn move_across_blocks_vertical(
+        &mut self,
+        delta: isize,
+        extend_selection: bool,
+        tx: &mut Tx,
+    ) -> bool {
         self.sync_active_edit_to_doc();
         let curr_pos = self
             .selection
             .map(|s| s.focus)
-            .or_else(|| self.active_block.map(|id| DocPos::new(id, self.active_edit.focus)))
+            .or_else(|| {
+                self.active_block
+                    .map(|id| DocPos::new(id, self.active_edit.focus))
+            })
             .unwrap_or_else(|| self.doc.first_pos());
 
         let Some(curr_idx) = self.doc.block_index(curr_pos.block_id) else {
@@ -984,29 +1020,34 @@ impl KbPocState {
             let key = Self::block_text_key(target_id);
             let keep_x = self.preferred_visual_x;
             let keep_col = self.preferred_visual_col;
-            tx.text_offset_at(key, sample_x, sample_y, move |s: &mut KbPocState, disp, tx| {
-                let Some(blk) = s.doc.block(target_id).cloned() else {
-                    return;
-                };
-                let off = match disp {
-                    Some(d) => {
-                        let (pt, kb) = s.themes(false);
-                        let proj = pigcode_kb::project_block(&blk, None, s.view_mode);
-                        let dec = to_rune_decorations(&blk, &proj, s.view_mode, &kb, &pt);
-                        dec.display_mapper.display_to_authored(&blk.raw, d)
+            tx.text_offset_at(
+                key,
+                sample_x,
+                sample_y,
+                move |s: &mut KbPocState, disp, tx| {
+                    let Some(blk) = s.doc.block(target_id).cloned() else {
+                        return;
+                    };
+                    let off = match disp {
+                        Some(d) => {
+                            let (pt, kb) = s.themes(false);
+                            let proj = pigcode_kb::project_block(&blk, None, s.view_mode);
+                            let dec = to_rune_decorations(&blk, &proj, s.view_mode, &kb, &pt);
+                            dec.display_mapper.display_to_authored(&blk.raw, d)
+                        }
+                        None => fallback_off,
+                    };
+                    let next_focus = DocPos::new(target_id, off);
+                    if extend_selection {
+                        s.set_doc_selection(DocSelection::new(anchor, next_focus), tx);
+                    } else {
+                        s.activate_block_range(target_id, off, off, tx);
                     }
-                    None => fallback_off,
-                };
-                let next_focus = DocPos::new(target_id, off);
-                if extend_selection {
-                    s.set_doc_selection(DocSelection::new(anchor, next_focus), tx);
-                } else {
-                    s.activate_block_range(target_id, off, off, tx);
-                }
-                s.preferred_visual_x = keep_x;
-                s.preferred_visual_col = keep_col;
-                tx.scroll_into_view(Self::block_row_key(target_id));
-            });
+                    s.preferred_visual_x = keep_x;
+                    s.preferred_visual_col = keep_col;
+                    tx.scroll_into_view(Self::block_row_key(target_id));
+                },
+            );
             return true;
         }
 
@@ -1037,7 +1078,10 @@ impl KbPocState {
         let curr_pos = self
             .selection
             .map(|s| s.focus)
-            .or_else(|| self.active_block.map(|id| DocPos::new(id, self.active_edit.focus)))
+            .or_else(|| {
+                self.active_block
+                    .map(|id| DocPos::new(id, self.active_edit.focus))
+            })
             .unwrap_or_else(|| self.doc.first_pos());
         let Some(curr_idx) = self.doc.block_index(curr_pos.block_id) else {
             return false;
@@ -1159,7 +1203,10 @@ impl KbPocState {
             col_index,
             edit,
         });
-        tx.focus(Self::table_cell_input_key(block_id, row_index, col_index), false);
+        tx.focus(
+            Self::table_cell_input_key(block_id, row_index, col_index),
+            false,
+        );
     }
 
     #[must_use]
@@ -1321,7 +1368,12 @@ impl KbPocState {
             self.bump_structure();
             self.preferred_visual_x = None;
             self.preferred_visual_col = None;
-            self.focus_block_from_doc(new_pos.block_id, new_pos.utf8_offset, new_pos.utf8_offset, tx);
+            self.focus_block_from_doc(
+                new_pos.block_id,
+                new_pos.utf8_offset,
+                new_pos.utf8_offset,
+                tx,
+            );
             self.status_message = Some(format!("已插入 {}", item.title));
             return true;
         }
@@ -1334,12 +1386,7 @@ impl KbPocState {
     /// - On plain click in `LivePreview` / `Source`: places the caret squarely inside the clicked
     ///   link's authored UTF-8 range so raw `[[target|alias]]` / `[label](url)` reveals on frame 0
     ///   (never snapping back to byte 0 when Rune's `on_link` reports `tx.press_point() == None`).
-    pub fn activate_block_on_link_click(
-        &mut self,
-        block_id: BlockId,
-        target: &str,
-        tx: &mut Tx,
-    ) {
+    pub fn activate_block_on_link_click(&mut self, block_id: BlockId, target: &str, tx: &mut Tx) {
         if self.view_mode == ViewMode::Reading || tx.mods().cmd || tx.mods().ctrl {
             self.navigate_to_link(target, tx.link_rect());
             return;
@@ -1359,25 +1406,25 @@ impl KbPocState {
         }
 
         // Resolve the clicked link's authored UTF-8 byte range in `block_id`.
-        let resolved_offset = self
-            .doc
-            .block(block_id)
-            .and_then(|block| {
-                let proj = pigcode_kb::project_block(block, None, self.view_mode);
-                let link = proj.links.iter().find(|l| l.target == target)?;
-                let raw_slice = block.raw.get(link.range.start..link.range.end).unwrap_or("");
-                let inner_delta = if raw_slice.starts_with("![[") {
-                    3
-                } else if raw_slice.starts_with("[[") {
-                    2
-                } else if raw_slice.starts_with('[') {
-                    1
-                } else {
-                    0
-                };
-                let cand = (link.range.start + inner_delta).min(link.range.end);
-                Some(clamp_to_char_boundary(&block.raw, cand))
-            });
+        let resolved_offset = self.doc.block(block_id).and_then(|block| {
+            let proj = pigcode_kb::project_block(block, None, self.view_mode);
+            let link = proj.links.iter().find(|l| l.target == target)?;
+            let raw_slice = block
+                .raw
+                .get(link.range.start..link.range.end)
+                .unwrap_or("");
+            let inner_delta = if raw_slice.starts_with("![[") {
+                3
+            } else if raw_slice.starts_with("[[") {
+                2
+            } else if raw_slice.starts_with('[') {
+                1
+            } else {
+                0
+            };
+            let cand = (link.range.start + inner_delta).min(link.range.end);
+            Some(clamp_to_char_boundary(&block.raw, cand))
+        });
 
         if let Some(off) = resolved_offset {
             self.activate_block_at(block_id, off, tx);
@@ -1527,27 +1574,29 @@ pub fn handle_active_input_key(s: &mut KbPocState, ev: &KeyEvent, tx: &mut Tx) -
             }
         }
         Key::Up if !primary && !ev.mods.alt => {
-            let at_top = tx.input_at_visual_edge(&input_key, true).unwrap_or_else(|| {
-                !s.active_edit.text[..s.active_edit.focus.min(s.active_edit.text.len())]
-                    .contains('\n')
-            });
+            let at_top = tx
+                .input_at_visual_edge(&input_key, true)
+                .unwrap_or_else(|| {
+                    !s.active_edit.text[..s.active_edit.focus.min(s.active_edit.text.len())]
+                        .contains('\n')
+                });
             if at_top {
                 return s.move_across_blocks_vertical(-1, ev.mods.shift, tx);
             }
         }
         Key::Down if !primary && !ev.mods.alt => {
-            let at_bottom = tx.input_at_visual_edge(&input_key, false).unwrap_or_else(|| {
-                !s.active_edit.text[s.active_edit.focus.min(s.active_edit.text.len())..]
-                    .contains('\n')
-            });
+            let at_bottom = tx
+                .input_at_visual_edge(&input_key, false)
+                .unwrap_or_else(|| {
+                    !s.active_edit.text[s.active_edit.focus.min(s.active_edit.text.len())..]
+                        .contains('\n')
+                });
             if at_bottom {
                 return s.move_across_blocks_vertical(1, ev.mods.shift, tx);
             }
         }
         Key::Left if !primary && !ev.mods.alt => {
-            if s.active_edit.focus == 0
-                && (ev.mods.shift || s.active_edit.anchor == 0)
-            {
+            if s.active_edit.focus == 0 && (ev.mods.shift || s.active_edit.anchor == 0) {
                 return s.move_across_blocks_horizontal(false, ev.mods.shift, tx);
             }
             s.preferred_visual_x = None;
@@ -1555,9 +1604,7 @@ pub fn handle_active_input_key(s: &mut KbPocState, ev: &KeyEvent, tx: &mut Tx) -
         }
         Key::Right if !primary && !ev.mods.alt => {
             let end = s.active_edit.text.len();
-            if s.active_edit.focus == end
-                && (ev.mods.shift || s.active_edit.anchor == end)
-            {
+            if s.active_edit.focus == end && (ev.mods.shift || s.active_edit.anchor == end) {
                 return s.move_across_blocks_horizontal(true, ev.mods.shift, tx);
             }
             s.preferred_visual_x = None;

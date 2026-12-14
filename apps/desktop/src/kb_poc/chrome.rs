@@ -188,7 +188,11 @@ pub fn build_image_embed_preview(target: &str, alias: Option<&str>, t: &KbTheme)
                 .py(6.0)
                 .gap(6.0)
                 .center_y()
-                .child(icon(&icons::FILE_IMAGE, 12.0).color(t.text_muted).a11y_hidden())
+                .child(
+                    icon(&icons::FILE_IMAGE, 12.0)
+                        .color(t.text_muted)
+                        .a11y_hidden(),
+                )
                 .child(
                     text(caption.to_owned())
                         .font(t.ty_caption)
@@ -237,7 +241,11 @@ pub fn build_note_embed_preview<S: 'static>(
                 .w_full()
                 .gap(6.0)
                 .center_y()
-                .child(icon(&icons::FILE_TEXT, 12.0).color(t.text_muted).a11y_hidden())
+                .child(
+                    icon(&icons::FILE_TEXT, 12.0)
+                        .color(t.text_muted)
+                        .a11y_hidden(),
+                )
                 .child(
                     text(title.to_owned())
                         .font(t.ty_ui_medium)
@@ -343,7 +351,11 @@ pub fn build_mermaid_preview_card(diagram_src: &str, t: &KbTheme) -> El {
                 .w_full()
                 .gap(6.0)
                 .center_y()
-                .child(icon(&icons::GIT_BRANCH, 12.0).color(t.text_muted).a11y_hidden())
+                .child(
+                    icon(&icons::GIT_BRANCH, 12.0)
+                        .color(t.text_muted)
+                        .a11y_hidden(),
+                )
                 .child(
                     text(format!("Mermaid · {first_line}"))
                         .font(t.ty_caption)
@@ -430,7 +442,11 @@ pub fn build_completion_popup<S: 'static>(
                 .min(items.len() - max_visible)
         };
         let win_end = (win_start + max_visible).min(items.len());
-        for (idx, item) in items[win_start..win_end].iter().enumerate().map(|(o, it)| (win_start + o, it)) {
+        for (idx, item) in items[win_start..win_end]
+            .iter()
+            .enumerate()
+            .map(|(o, it)| (win_start + o, it))
+        {
             let selected = idx == active_idx;
             let pick_cb = on_pick.clone();
             let mut row_el = row()

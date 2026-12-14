@@ -173,8 +173,14 @@ pub(crate) async fn dispatch_desktop_kb(
 
         // --- Remaining 34 shared KB methods ---
         other => {
-            return dispatch_shared_kb_method(kb, DeviceRole::Desktop, "user_desktop", other, params)
-                .await;
+            return dispatch_shared_kb_method(
+                kb,
+                DeviceRole::Desktop,
+                "user_desktop",
+                other,
+                params,
+            )
+            .await;
         }
     };
     Some(res)

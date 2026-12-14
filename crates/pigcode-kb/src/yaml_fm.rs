@@ -143,8 +143,10 @@ impl YamlFrontmatter {
                     }
                 }
 
-                let field_lines: Vec<String> =
-                    raw_lines[start..end].iter().map(|s| (*s).to_string()).collect();
+                let field_lines: Vec<String> = raw_lines[start..end]
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
                 let value = parse_field_value(rest, &raw_lines[start + 1..end]);
                 entries.push(YamlEntry::Field {
                     key: key.to_string(),
@@ -180,7 +182,11 @@ impl YamlFrontmatter {
             .unwrap_or("---")
             .to_string();
         let fm = Self::parse_yaml_with_close(&extracted.frontmatter.yaml, &close_delim);
-        (Some(fm), extracted.separator, &markdown[extracted.body_start..])
+        (
+            Some(fm),
+            extracted.separator,
+            &markdown[extracted.body_start..],
+        )
     }
 
     /// Reconstructs a full Markdown document from optional frontmatter, separator, and body.
@@ -277,15 +283,16 @@ impl YamlFrontmatter {
     /// Inserts `id` near the top (after leading comments, before existing fields) if absent,
     /// or updates it in place if already present.
     pub fn ensure_id(&mut self, id: &str) {
-        if self.get("id").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+        if self
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
             return;
         }
         for entry in &mut self.entries {
             if let YamlEntry::Field {
-                key,
-                value,
-                dirty,
-                ..
+                key, value, dirty, ..
             } = entry
                 && key == "id"
             {
@@ -313,7 +320,8 @@ impl YamlFrontmatter {
     /// Removes `key` if present. Returns `true` if a field was removed.
     pub fn remove(&mut self, key: &str) -> bool {
         let before = self.entries.len();
-        self.entries.retain(|e| !matches!(e, YamlEntry::Field { key: k, .. } if k == key));
+        self.entries
+            .retain(|e| !matches!(e, YamlEntry::Field { key: k, .. } if k == key));
         self.entries.len() != before
     }
 
@@ -351,15 +359,21 @@ impl YamlFrontmatter {
     }
 
     pub fn id(&self) -> Option<&str> {
-        self.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+        self.get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
     }
 
     pub fn note_type(&self) -> Option<&str> {
-        self.get("type").and_then(Value::as_str).filter(|s| !s.is_empty())
+        self.get("type")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
     }
 
     pub fn title(&self) -> Option<&str> {
-        self.get("title").and_then(Value::as_str).filter(|s| !s.is_empty())
+        self.get("title")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
     }
 
     pub fn created_at(&self) -> Option<&str> {
@@ -468,7 +482,10 @@ where
                 diags.push(PropertyDiagnostic {
                     field: field.key.clone(),
                     kind: DiagnosticKind::MissingRequired,
-                    message: format!("Required field '{}' ({}) is missing", field.key, field.label),
+                    message: format!(
+                        "Required field '{}' ({}) is missing",
+                        field.key, field.label
+                    ),
                     suggested_fix,
                 });
             }
@@ -482,7 +499,11 @@ where
                     diags.push(PropertyDiagnostic {
                         field: field.key.clone(),
                         kind: DiagnosticKind::TypeMismatch,
-                        message: format!("Field '{}' expects text, found {}", field.key, json_kind(val)),
+                        message: format!(
+                            "Field '{}' expects text, found {}",
+                            field.key,
+                            json_kind(val)
+                        ),
                         suggested_fix: Some(format!("Convert '{}' to string", field.key)),
                     });
                 }
@@ -527,10 +548,7 @@ where
                     diags.push(PropertyDiagnostic {
                         field: field.key.clone(),
                         kind: DiagnosticKind::TypeMismatch,
-                        message: format!(
-                            "Field '{}' expects YYYY-MM-DD date string",
-                            field.key
-                        ),
+                        message: format!("Field '{}' expects YYYY-MM-DD date string", field.key),
                         suggested_fix: Some("Format as YYYY-MM-DD (e.g. 2026-12-07)".to_string()),
                     });
                 }
@@ -573,10 +591,7 @@ where
                     diags.push(PropertyDiagnostic {
                         field: field.key.clone(),
                         kind: DiagnosticKind::UnknownOption,
-                        message: format!(
-                            "Field '{}' has unknown option '{s}'",
-                            field.key
-                        ),
+                        message: format!("Field '{}' has unknown option '{s}'", field.key),
                         suggested_fix: Some(format!("Choose one of: {}", allowed.join(", "))),
                     });
                 }
@@ -615,10 +630,7 @@ where
                         diags.push(PropertyDiagnostic {
                             field: field.key.clone(),
                             kind: DiagnosticKind::UnknownOption,
-                            message: format!(
-                                "Field '{}' contains unknown option '{s}'",
-                                field.key
-                            ),
+                            message: format!("Field '{}' contains unknown option '{s}'", field.key),
                             suggested_fix: Some(format!("Valid options: {}", allowed.join(", "))),
                         });
                     }
@@ -654,7 +666,9 @@ where
                                     "Multi-relation field '{}' expects a list of note references",
                                     field.key
                                 ),
-                                suggested_fix: Some("Wrap relation value in a YAML list".to_string()),
+                                suggested_fix: Some(
+                                    "Wrap relation value in a YAML list".to_string(),
+                                ),
                             });
                             continue;
                         }
@@ -686,7 +700,9 @@ where
                                 "Relation field '{}' references missing target '{target}'",
                                 field.key
                             ),
-                            suggested_fix: Some("Remove stale reference or create target note".to_string()),
+                            suggested_fix: Some(
+                                "Remove stale reference or create target note".to_string(),
+                            ),
                         });
                     }
                 }
@@ -700,7 +716,9 @@ where
                         field: field.key.clone(),
                         kind: DiagnosticKind::TypeMismatch,
                         message: format!("Field '{}' expects a valid URL", field.key),
-                        suggested_fix: Some("Provide a URL with scheme (e.g. https://...)".to_string()),
+                        suggested_fix: Some(
+                            "Provide a URL with scheme (e.g. https://...)".to_string(),
+                        ),
                     });
                 }
             }
@@ -756,8 +774,7 @@ fn split_yaml_key_value(line: &str) -> Option<(&str, &str)> {
 
 fn unquote_key(k: &str) -> &str {
     if k.len() >= 2
-        && ((k.starts_with('"') && k.ends_with('"'))
-            || (k.starts_with('\'') && k.ends_with('\'')))
+        && ((k.starts_with('"') && k.ends_with('"')) || (k.starts_with('\'') && k.ends_with('\'')))
     {
         &k[1..k.len() - 1]
     } else {
@@ -886,9 +903,13 @@ fn parse_yaml_block_lines(lines: &[&str]) -> Value {
                     if let Some((k, vrest)) = split_yaml_key_value(item_rest) {
                         // Sequence of objects
                         let mut obj = Map::new();
-                        obj.insert(k.to_string(), parse_yaml_inline_value(strip_inline_comment(vrest).trim()));
+                        obj.insert(
+                            k.to_string(),
+                            parse_yaml_inline_value(strip_inline_comment(vrest).trim()),
+                        );
                         if child_end > i + 1
-                            && let Value::Object(extra) = parse_yaml_block_lines(&lines[i + 1..child_end])
+                            && let Value::Object(extra) =
+                                parse_yaml_block_lines(&lines[i + 1..child_end])
                         {
                             for (ek, ev) in extra {
                                 obj.insert(ek, ev);

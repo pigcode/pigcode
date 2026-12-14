@@ -26,7 +26,10 @@ use crate::ui::theme::{PigcodeTheme, hex_rgb};
 /// - For `N <= 120`: exact pairwise repulsion (`80` iterations, `< 2ms`).
 /// - For `N > 120` (e.g. 500–2,000 nodes): 3×3 spatial grid hashing (`45` iterations, `< 8ms`
 ///   for 500 nodes!) ensuring 60fps interactivity without main-thread stalls.
-pub fn compute_force_directed_layout(result: &KbGraphResult, viewport_size: [f32; 2]) -> Vec<[f32; 2]> {
+pub fn compute_force_directed_layout(
+    result: &KbGraphResult,
+    viewport_size: [f32; 2],
+) -> Vec<[f32; 2]> {
     let n = result.nodes.len();
     if n == 0 {
         return Vec::new();
@@ -77,13 +80,20 @@ pub fn compute_force_directed_layout(result: &KbGraphResult, viewport_size: [f32
         }
     }
 
-    let iterations = if n <= 120 { 80 } else if n <= 600 { 45 } else { 30 };
+    let iterations = if n <= 120 {
+        80
+    } else if n <= 600 {
+        45
+    } else {
+        30
+    };
     let max_span = w.max(h) * 0.6;
     let mut disp: Vec<[f32; 2]> = vec![[0.0, 0.0]; n];
 
     if n <= 120 {
         for iter in 0..iterations {
-            let temp = (max_span * 0.14) * (1.0 - (iter as f32) / (iterations as f32 + 1.0)).max(0.05);
+            let temp =
+                (max_span * 0.14) * (1.0 - (iter as f32) / (iterations as f32 + 1.0)).max(0.05);
             disp.fill([0.0, 0.0]);
             // Exact pairwise repulsion
             for i in 0..n {
@@ -110,7 +120,8 @@ pub fn compute_force_directed_layout(result: &KbGraphResult, viewport_size: [f32
         let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::with_capacity(n);
 
         for iter in 0..iterations {
-            let temp = (max_span * 0.16) * (1.0 - (iter as f32) / (iterations as f32 + 1.0)).max(0.05);
+            let temp =
+                (max_span * 0.16) * (1.0 - (iter as f32) / (iterations as f32 + 1.0)).max(0.05);
             disp.fill([0.0, 0.0]);
             grid.clear();
             for (i, p) in pos.iter().enumerate() {
@@ -301,7 +312,9 @@ fn node_fill_color(node: &KbGraphNode, is_center: bool, t: &PigcodeTheme) -> Col
         return t.text_muted.alpha(0.5);
     }
     if let Some(nt) = node.note_type.as_deref() {
-        let h = nt.bytes().fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+        let h = nt.bytes().fold(0usize, |acc, b| {
+            acc.wrapping_mul(31).wrapping_add(b as usize)
+        });
         let palette = if t.dark {
             [
                 hex_rgb(0x94, 0xA3, 0xB8),
@@ -344,17 +357,15 @@ fn graph_state_mut<'a>(
 
 fn graph_kb_id(s: &DesktopState, target: &GraphTarget) -> Option<KbId> {
     match target {
-        GraphTarget::LocalInspector => s
-            .kb
-            .inspector
-            .local_graph
-            .result
-            .as_ref()
-            .map(|r| r.kb_id.clone())
-            .or_else(|| s.kb.focused_tab().map(|t| t.kb_id.clone())),
-        GraphTarget::GlobalTab { tab_id, .. } => {
-            s.kb.tab_by_id(tab_id).map(|t| t.kb_id.clone())
+        GraphTarget::LocalInspector => {
+            s.kb.inspector
+                .local_graph
+                .result
+                .as_ref()
+                .map(|r| r.kb_id.clone())
+                .or_else(|| s.kb.focused_tab().map(|t| t.kb_id.clone()))
         }
+        GraphTarget::GlobalTab { tab_id, .. } => s.kb.tab_by_id(tab_id).map(|t| t.kb_id.clone()),
     }
 }
 
@@ -389,7 +400,11 @@ pub fn build_local_graph_inspector_view(state: &DesktopState, t: &PigcodeTheme) 
             .on_press(|s: &mut DesktopState| {
                 fit_graph_camera(&mut s.kb.inspector.local_graph);
             })
-            .child(icon(&icons::REFRESH, 12.0).color(t.text_muted).a11y_hidden()),
+            .child(
+                icon(&icons::REFRESH, 12.0)
+                    .color(t.text_muted)
+                    .a11y_hidden(),
+            ),
     );
 
     let controls = row()
@@ -421,7 +436,11 @@ pub fn build_local_graph_inspector_view(state: &DesktopState, t: &PigcodeTheme) 
             .px(14.0)
             .py(24.0)
             .gap(4.0)
-            .child(text("暂无关联节点").font(t.ty_caption).color(t.text_secondary))
+            .child(
+                text("暂无关联节点")
+                    .font(t.ty_caption)
+                    .color(t.text_secondary),
+            )
             .child(
                 text("添加 [[双链]] 后即可在此查看当前笔记的邻域图谱。")
                     .font(t.ty_small)
@@ -439,16 +458,11 @@ pub fn build_local_graph_inspector_view(state: &DesktopState, t: &PigcodeTheme) 
         )
     };
 
-    let footer = row()
-        .w_full()
-        .h(26.0)
-        .px(12.0)
-        .center_y()
-        .child(
-            text(format!("{node_count} 节点 · {edge_count} 连线"))
-                .font(t.ty_small)
-                .color(t.text_muted),
-        );
+    let footer = row().w_full().h(26.0).px(12.0).center_y().child(
+        text(format!("{node_count} 节点 · {edge_count} 连线"))
+            .font(t.ty_small)
+            .color(t.text_muted),
+    );
 
     col()
         .key("kb-local-graph-panel")
@@ -485,10 +499,9 @@ pub fn build_global_graph_center_view(
     let tab_id = tab.id.clone();
     let kb_id = tab.kb_id.clone();
 
-    let (node_count, edge_count, truncated) = graph
-        .result
-        .as_ref()
-        .map_or((0, 0, false), |r| (r.nodes.len(), r.edges.len(), r.truncated));
+    let (node_count, edge_count, truncated) = graph.result.as_ref().map_or((0, 0, false), |r| {
+        (r.nodes.len(), r.edges.len(), r.truncated)
+    });
 
     // Quiet single-row inline toolbar (height 34px, flat hairline, zero heavy boxes)
     let tid_search = tab_id.clone();
@@ -551,23 +564,18 @@ pub fn build_global_graph_center_view(
                 }
                 s.kb_reload_global_graph(&tid_ghost);
             })
-            .child(
-                text("幽灵节点")
-                    .font(t.ty_small)
-                    .color(if ghosts_on {
-                        t.text_primary
-                    } else {
-                        t.text_muted
-                    }),
-            ),
+            .child(text("幽灵节点").font(t.ty_small).color(if ghosts_on {
+                t.text_primary
+            } else {
+                t.text_muted
+            })),
     );
     if !ghosts_on {
         ghost_btn = ghost_btn.hover(t.hover).press(t.selected);
     }
 
-    let filter_active = graph.filter_type.is_some()
-        || graph.filter_tag.is_some()
-        || graph.filter_folder.is_some();
+    let filter_active =
+        graph.filter_type.is_some() || graph.filter_tag.is_some() || graph.filter_folder.is_some();
     let filter_open = graph.filter_popover_open;
     let filter_trigger_key = format!("kb-graph-filter-btn-p{pane_idx}");
     let tid_filter_btn = tab_id.clone();
@@ -595,13 +603,17 @@ pub fn build_global_graph_center_view(
                 }
             })
             .child(
-                text(if filter_active { "筛选 · 已启用" } else { "筛选" })
-                    .font(t.ty_small)
-                    .color(if filter_open || filter_active {
-                        t.text_primary
-                    } else {
-                        t.text_muted
-                    }),
+                text(if filter_active {
+                    "筛选 · 已启用"
+                } else {
+                    "筛选"
+                })
+                .font(t.ty_small)
+                .color(if filter_open || filter_active {
+                    t.text_primary
+                } else {
+                    t.text_muted
+                }),
             )
             .child(
                 icon(&icons::CHEVRON_DOWN, 10.0)
@@ -711,23 +723,31 @@ pub fn build_global_graph_center_view(
                                 fit_graph_camera(g);
                             }
                         })
-                        .child(icon(&icons::REFRESH, 11.5).color(t.text_muted).a11y_hidden()),
+                        .child(
+                            icon(&icons::REFRESH, 11.5)
+                                .color(t.text_muted)
+                                .a11y_hidden(),
+                        ),
                 )),
         );
 
     let canvas_area = if graph.loading && graph.result.is_none() {
-        col()
-            .grow(1.0)
-            .w_full()
-            .center()
-            .child(text("正在加载全局知识图谱…").font(t.ty_caption).color(t.text_muted))
+        col().grow(1.0).w_full().center().child(
+            text("正在加载全局知识图谱…")
+                .font(t.ty_caption)
+                .color(t.text_muted),
+        )
     } else if node_count == 0 {
         col()
             .grow(1.0)
             .w_full()
             .center()
             .gap(6.0)
-            .child(text("当前筛选条件下没有图谱节点").font(t.ty_ui_medium).color(t.text_primary))
+            .child(
+                text("当前筛选条件下没有图谱节点")
+                    .font(t.ty_ui_medium)
+                    .color(t.text_primary),
+            )
             .child(
                 text("在笔记间添加 [[双链]] 或放宽筛选条件即可查看全局连接关系。")
                     .font(t.ty_caption)
@@ -738,10 +758,7 @@ pub fn build_global_graph_center_view(
             &format!("kb-global-graph-canvas-p{pane_idx}"),
             "全局知识库关系图谱画布",
             graph,
-            GraphTarget::GlobalTab {
-                pane_idx,
-                tab_id,
-            },
+            GraphTarget::GlobalTab { pane_idx, tab_id },
             false,
             t,
         )
@@ -1155,11 +1172,8 @@ fn build_interactive_graph_canvas(
 
             if is_center || is_hov || is_search_hit {
                 let hr = r + 4.0;
-                shape = shape.rounded_rect(
-                    [sp[0] - hr, sp[1] - hr, hr * 2.0, hr * 2.0],
-                    hr,
-                    halo_col,
-                );
+                shape =
+                    shape.rounded_rect([sp[0] - hr, sp[1] - hr, hr * 2.0, hr * 2.0], hr, halo_col);
             }
 
             if node.is_ghost {
@@ -1167,7 +1181,12 @@ fn build_interactive_graph_canvas(
                 shape = shape.rounded_rect([sp[0] - r, sp[1] - r, r * 2.0, r * 2.0], r, fill);
                 let inner_r = (r - 1.5).max(1.5);
                 shape = shape.rounded_rect(
-                    [sp[0] - inner_r, sp[1] - inner_r, inner_r * 2.0, inner_r * 2.0],
+                    [
+                        sp[0] - inner_r,
+                        sp[1] - inner_r,
+                        inner_r * 2.0,
+                        inner_r * 2.0,
+                    ],
                     inner_r,
                     page_bg,
                 );
@@ -1233,7 +1252,8 @@ fn build_interactive_graph_canvas(
         let r = node_radius(node, is_center, zoom);
         let label_w = if compact_local { 108.0 } else { 132.0 };
         let label_h = 16.0_f32;
-        let x0 = (sp[0] - label_w * 0.5).clamp(4.0, (graph.canvas_size[0] - label_w - 4.0).max(4.0));
+        let x0 =
+            (sp[0] - label_w * 0.5).clamp(4.0, (graph.canvas_size[0] - label_w - 4.0).max(4.0));
         let y0 = (sp[1] + r + 4.0).clamp(4.0, (graph.canvas_size[1] - label_h - 4.0).max(4.0));
         // Estimate tight label footprint for crisp collision declutter without dropping distant labels.
         let approx_w = ((node.label.chars().count().min(14) as f32) * 9.5 + 10.0).min(label_w);
@@ -1311,14 +1331,16 @@ fn build_interactive_graph_canvas(
                 }
             }
         })
-        .on_pointer_move_local(move |s: &mut DesktopState, ev: PointerEvent, _tx: &mut Tx| {
-            if let Some(g) = graph_state_mut(s, &tgt_move)
-                && g.dragged_idx.is_none()
-                && g.pan_anchor.is_none()
-            {
-                g.hovered_idx = hit_test_node(g, [ev.x, ev.y]);
-            }
-        })
+        .on_pointer_move_local(
+            move |s: &mut DesktopState, ev: PointerEvent, _tx: &mut Tx| {
+                if let Some(g) = graph_state_mut(s, &tgt_move)
+                    && g.dragged_idx.is_none()
+                    && g.pan_anchor.is_none()
+                {
+                    g.hovered_idx = hit_test_node(g, [ev.x, ev.y]);
+                }
+            },
+        )
         .on_drag(move |s: &mut DesktopState, drag: &mut Drag, _tx: &mut Tx| {
             let lp = [drag.x, drag.y];
             match drag.phase {
@@ -1380,8 +1402,7 @@ fn build_interactive_graph_canvas(
                     };
                     if let Some((kb_id, node, pane)) = clicked_node {
                         if let Some(rel) = node.rel_path {
-                            if let Some(host_id) =
-                                s.kb.kb_by_id(&kb_id).map(|k| k.host_id.clone())
+                            if let Some(host_id) = s.kb.kb_by_id(&kb_id).map(|k| k.host_id.clone())
                             {
                                 s.kb_open_note(host_id, kb_id, rel, pane, false, None);
                             }
@@ -1407,20 +1428,22 @@ fn build_interactive_graph_canvas(
             }
             false
         })
-        .on_magnify(move |s: &mut DesktopState, ev: MagnifyEvent, _tx: &mut Tx| {
-            if let Some(g) = graph_state_mut(s, &tgt_mag) {
-                let old_zoom = g.zoom;
-                let new_zoom = (old_zoom * (1.0 + ev.delta)).clamp(0.2, 4.0);
-                let before = screen_to_world([ev.x, ev.y], g.canvas_size, old_zoom, g.pan);
-                g.zoom = new_zoom;
-                g.pan = [
-                    ev.x - g.canvas_size[0] * 0.5 - before[0] * new_zoom,
-                    ev.y - g.canvas_size[1] * 0.5 - before[1] * new_zoom,
-                ];
-                return true;
-            }
-            false
-        })
+        .on_magnify(
+            move |s: &mut DesktopState, ev: MagnifyEvent, _tx: &mut Tx| {
+                if let Some(g) = graph_state_mut(s, &tgt_mag) {
+                    let old_zoom = g.zoom;
+                    let new_zoom = (old_zoom * (1.0 + ev.delta)).clamp(0.2, 4.0);
+                    let before = screen_to_world([ev.x, ev.y], g.canvas_size, old_zoom, g.pan);
+                    g.zoom = new_zoom;
+                    g.pan = [
+                        ev.x - g.canvas_size[0] * 0.5 - before[0] * new_zoom,
+                        ev.y - g.canvas_size[1] * 0.5 - before[1] * new_zoom,
+                    ];
+                    return true;
+                }
+                false
+            },
+        )
         .child(vector_layer)
         .children(label_els)
 }

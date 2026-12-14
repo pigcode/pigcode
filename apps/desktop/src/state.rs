@@ -7418,13 +7418,13 @@ impl DesktopState {
             pending_capability_enable: None,
             toast_message: None,
             toast_expires_at: None,
-            kb_env_override: std::env::var("PIGCODE_ENABLE_KB")
-                .ok()
-                .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+            kb_env_override: std::env::var("PIGCODE_ENABLE_KB").ok().and_then(|v| {
+                match v.trim().to_ascii_lowercase().as_str() {
                     "1" | "true" | "yes" | "on" => Some(true),
                     "0" | "false" | "no" | "off" => Some(false),
                     _ => None,
-                }),
+                }
+            }),
             kb: crate::ui::kb::state::KbWorkspaceState::default(),
         }
     }

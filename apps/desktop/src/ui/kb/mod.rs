@@ -129,11 +129,7 @@ pub static ICON_IMPORT: Icon = Icon {
 // ---------------------------------------------------------------------------
 
 /// Entry point rendered inside `ui/mod.rs` when `state.nav == PrimaryNav::KnowledgeBase`.
-pub fn build_kb_workspace(
-    state: &DesktopState,
-    t: &PigcodeTheme,
-    layer: &mut Vec<El>,
-) -> El {
+pub fn build_kb_workspace(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let kb_t = KbTheme::from_pigcode(t);
 
     let show_left = state.sidebar_open && state.kb.left_open;
@@ -190,31 +186,33 @@ fn build_kb_splitter(id: KbSplitterId, t: &PigcodeTheme) -> El {
         .cursor(Cursor::ResizeEw)
         .fill(Color::TRANSPARENT)
         .transition(Transition::none())
-        .on_drag(move |s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| match d.phase {
-            Phase::Down => {
-                s.kb.active_splitter = Some(id);
-                s.kb.splitter_drag_origin = match id {
-                    KbSplitterId::LeftPane => s.kb.left_width,
-                    KbSplitterId::RightInspector => s.kb.inspector.width,
-                };
-            }
-            Phase::Move => {
-                let origin = s.kb.splitter_drag_origin;
-                match id {
-                    KbSplitterId::LeftPane => {
-                        s.kb.left_width = (origin + d.dx).clamp(KB_LEFT_MIN_W, KB_LEFT_MAX_W);
-                    }
-                    KbSplitterId::RightInspector => {
-                        s.kb.inspector.width =
-                            (origin - d.dx).clamp(KB_RIGHT_MIN_W, KB_RIGHT_MAX_W);
-                    }
+        .on_drag(
+            move |s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| match d.phase {
+                Phase::Down => {
+                    s.kb.active_splitter = Some(id);
+                    s.kb.splitter_drag_origin = match id {
+                        KbSplitterId::LeftPane => s.kb.left_width,
+                        KbSplitterId::RightInspector => s.kb.inspector.width,
+                    };
                 }
-                tx.instant();
-            }
-            Phase::Up => {
-                s.kb.active_splitter = None;
-            }
-        })
+                Phase::Move => {
+                    let origin = s.kb.splitter_drag_origin;
+                    match id {
+                        KbSplitterId::LeftPane => {
+                            s.kb.left_width = (origin + d.dx).clamp(KB_LEFT_MIN_W, KB_LEFT_MAX_W);
+                        }
+                        KbSplitterId::RightInspector => {
+                            s.kb.inspector.width =
+                                (origin - d.dx).clamp(KB_RIGHT_MIN_W, KB_RIGHT_MAX_W);
+                        }
+                    }
+                    tx.instant();
+                }
+                Phase::Up => {
+                    s.kb.active_splitter = None;
+                }
+            },
+        )
         .child(
             row()
                 .w_full()

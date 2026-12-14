@@ -18,9 +18,9 @@ use pigcode_protocol::kb::{
     KbGraphCluster, KbGraphEdge, KbGraphNode, KbGraphResult, KbId, KbInboxConfig, KbLinkKind,
     KbLinksConfig, KbManifest, KbNoteDetail, KbNoteSource, KbNoteSummary, KbNoteType,
     KbOutlinkItem, KbPropertyDiagnostic, KbSchemaChangeKind, KbSelectOption, KbSnapshotId,
-    KbSnapshotReason, KbSnapshotSummary, KbSortDirection, KbSortRule, KbTemplateSummary,
-    KbTrashId, KbTrashItem, KbTrashItemKind, KbTreeNode, KbTreeNodeKind, KbViewGroup,
-    KbViewLayout, KbViewQueryResult, KbViewRow, KbViewSource,
+    KbSnapshotReason, KbSnapshotSummary, KbSortDirection, KbSortRule, KbTemplateSummary, KbTrashId,
+    KbTrashItem, KbTrashItemKind, KbTreeNode, KbTreeNodeKind, KbViewGroup, KbViewLayout,
+    KbViewQueryResult, KbViewRow, KbViewSource,
 };
 use serde_json::{Map, Value};
 
@@ -312,12 +312,8 @@ fn convert_tree_list(
         } else {
             KbTreeNodeKind::Note
         };
-        let children = convert_tree_list(
-            node.children,
-            include_assets,
-            notes_by_path,
-            assets_by_path,
-        );
+        let children =
+            convert_tree_list(node.children, include_assets, notes_by_path, assets_by_path);
         if kind == KbTreeNodeKind::Folder && !include_assets && children.is_empty() {
             continue;
         }
@@ -572,24 +568,26 @@ pub fn filter_expr_from_wire(expr: &KbFilterExpr) -> FilterExpr {
             op: FilterNotTag::Not,
             condition: Box::new(filter_expr_from_wire(condition)),
         }),
-        KbFilterExpr::Condition { field, cmp, value } => FilterExpr::Condition(FilterConditionExpr {
-            field: field.clone(),
-            cmp: match cmp {
-                KbFilterOp::Eq => FilterCmp::Eq,
-                KbFilterOp::Neq => FilterCmp::Neq,
-                KbFilterOp::Gt => FilterCmp::Gt,
-                KbFilterOp::Gte => FilterCmp::Gte,
-                KbFilterOp::Lt => FilterCmp::Lt,
-                KbFilterOp::Lte => FilterCmp::Lte,
-                KbFilterOp::Contains => FilterCmp::Contains,
-                KbFilterOp::StartsWith => FilterCmp::StartsWith,
-                KbFilterOp::In => FilterCmp::In,
-                KbFilterOp::IsEmpty => FilterCmp::IsEmpty,
-                KbFilterOp::IsNotEmpty => FilterCmp::IsNotEmpty,
-                KbFilterOp::WithinDays => FilterCmp::WithinDays,
-            },
-            value: value.clone(),
-        }),
+        KbFilterExpr::Condition { field, cmp, value } => {
+            FilterExpr::Condition(FilterConditionExpr {
+                field: field.clone(),
+                cmp: match cmp {
+                    KbFilterOp::Eq => FilterCmp::Eq,
+                    KbFilterOp::Neq => FilterCmp::Neq,
+                    KbFilterOp::Gt => FilterCmp::Gt,
+                    KbFilterOp::Gte => FilterCmp::Gte,
+                    KbFilterOp::Lt => FilterCmp::Lt,
+                    KbFilterOp::Lte => FilterCmp::Lte,
+                    KbFilterOp::Contains => FilterCmp::Contains,
+                    KbFilterOp::StartsWith => FilterCmp::StartsWith,
+                    KbFilterOp::In => FilterCmp::In,
+                    KbFilterOp::IsEmpty => FilterCmp::IsEmpty,
+                    KbFilterOp::IsNotEmpty => FilterCmp::IsNotEmpty,
+                    KbFilterOp::WithinDays => FilterCmp::WithinDays,
+                },
+                value: value.clone(),
+            })
+        }
     }
 }
 
@@ -803,7 +801,9 @@ pub fn graph_result_to_wire(
     let edges: Vec<KbGraphEdge> = res
         .edges
         .into_iter()
-        .filter(|e: &GraphEdge| kept_ids.contains(e.source.as_str()) && kept_ids.contains(e.target.as_str()))
+        .filter(|e: &GraphEdge| {
+            kept_ids.contains(e.source.as_str()) && kept_ids.contains(e.target.as_str())
+        })
         .map(|e| KbGraphEdge {
             source: e.source,
             target: e.target,
@@ -830,7 +830,8 @@ pub fn graph_result_to_wire(
             if let Some(ref cid) = cluster_id {
                 *cluster_counts.entry(cid.clone()).or_insert(0) += 1;
             }
-            let degree = u32::try_from(n.in_degree.saturating_add(n.out_degree)).unwrap_or(u32::MAX);
+            let degree =
+                u32::try_from(n.in_degree.saturating_add(n.out_degree)).unwrap_or(u32::MAX);
             KbGraphNode {
                 note_key: (!n.is_ghost).then(|| n.id.clone()),
                 id: n.id,
@@ -924,10 +925,7 @@ pub fn template_def_to_wire(tpl: &TemplateDef) -> KbTemplateSummary {
         let after = &rest[start + 2..];
         if let Some(end) = after.find("}}") {
             let var_name = after[..end].trim();
-            if !var_name.is_empty()
-                && var_name.len() <= 32
-                && !vars.iter().any(|v| v == var_name)
-            {
+            if !var_name.is_empty() && var_name.len() <= 32 && !vars.iter().any(|v| v == var_name) {
                 vars.push(var_name.to_owned());
             }
             rest = &after[end + 2..];

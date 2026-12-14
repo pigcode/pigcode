@@ -27,9 +27,7 @@ use crate::ui::kb::state::{
     KbInspectorTab, KbSplitMode, KbTabKind, KbTabState, filename_stem_from_rel_path,
     is_internal_kb_property,
 };
-use crate::ui::kb::{
-    ICON_BOOK_OPEN, ICON_MORE_HORIZONTAL, ICON_SPLIT_H, ICON_SPLIT_V, ICON_TRASH,
-};
+use crate::ui::kb::{ICON_BOOK_OPEN, ICON_MORE_HORIZONTAL, ICON_SPLIT_H, ICON_SPLIT_V, ICON_TRASH};
 use crate::ui::settings::{instant_interactive, pill_primary_btn, pill_secondary_btn};
 use crate::ui::theme::PigcodeTheme;
 
@@ -76,7 +74,9 @@ fn build_editor_pane(
 
     let body = if let Some(tab) = active_tab {
         match &tab.kind {
-            KbTabKind::GlobalGraph => build_global_graph_center_view(state, pane_idx, tab, t, layer),
+            KbTabKind::GlobalGraph => {
+                build_global_graph_center_view(state, pane_idx, tab, t, layer)
+            }
             KbTabKind::DataView { .. } => build_data_view_center(state, pane_idx, tab, t, layer),
             KbTabKind::Note => {
                 let conflict_banner = tab
@@ -94,12 +94,7 @@ fn build_editor_pane(
                 let editor =
                     build_live_editor_body(state, pane_idx, tab, kb_t, t, Some(doc_header), layer);
 
-                let mut pane_col = col()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .min_h(0.0)
-                    .w_full();
+                let mut pane_col = col().grow(1.0).shrink().min_w(0.0).min_h(0.0).w_full();
                 if let Some(banner) = conflict_banner {
                     pane_col = pane_col
                         .child(banner)
@@ -227,12 +222,10 @@ fn build_pane_tab_bar(
                         .shrink()
                         .min_w(0.0),
                 )
-                .children(status_dot.map(|col_dot| {
-                    el().size(5.0, 5.0)
-                        .radius(2.5)
-                        .fill(col_dot)
-                        .a11y_hidden()
-                }));
+                .children(
+                    status_dot
+                        .map(|col_dot| el().size(5.0, 5.0).radius(2.5).fill(col_dot).a11y_hidden()),
+                );
             tabs_row = tabs_row.child(crumb);
         }
     } else {
@@ -242,12 +235,7 @@ fn build_pane_tab_bar(
                 continue;
             };
             if idx > 0 {
-                tabs_row = tabs_row.child(
-                    el().h(14.0)
-                        .w(0.5)
-                        .fill(t.hairline)
-                        .a11y_hidden(),
-                );
+                tabs_row = tabs_row.child(el().h(14.0).w(0.5).fill(t.hairline).a11y_hidden());
             }
             let active = pane.active_tab_id.as_deref() == Some(tid.as_str());
             let is_cross_kb = state.kb.active_kb_id.as_ref() != Some(&tab.kb_id);
@@ -286,11 +274,7 @@ fn build_pane_tab_bar(
                             .on_press(move |s: &mut DesktopState| {
                                 s.kb_toggle_pin_tab(pane_idx, &tid_pin);
                             })
-                            .child(
-                                icon(&icons::PIN, 10.0)
-                                    .color(t.text_muted)
-                                    .a11y_hidden(),
-                            ),
+                            .child(icon(&icons::PIN, 10.0).color(t.text_muted).a11y_hidden()),
                     )
                 }))
                 .children(cross_kb_name.map(|kb_name| {
@@ -303,21 +287,15 @@ fn build_pane_tab_bar(
                 .child(
                     text(stem.clone())
                         .font(ty_strip)
-                        .color(if active {
-                            t.text_primary
-                        } else {
-                            t.text_muted
-                        })
+                        .color(if active { t.text_primary } else { t.text_muted })
                         .truncate()
                         .shrink()
                         .min_w(0.0),
                 )
-                .children(status_dot.map(|col_dot| {
-                    el().size(5.0, 5.0)
-                        .radius(2.5)
-                        .fill(col_dot)
-                        .a11y_hidden()
-                }))
+                .children(
+                    status_dot
+                        .map(|col_dot| el().size(5.0, 5.0).radius(2.5).fill(col_dot).a11y_hidden()),
+                )
                 .children((!tab.pinned).then(|| {
                     instant_interactive(
                         el().key(format!("kb-tab-close-p{pane_idx}-{tid}"))
@@ -339,7 +317,8 @@ fn build_pane_tab_bar(
                 .w_full()
                 .h(1.5)
                 .fill(if active {
-                    t.text_primary.alpha(if is_focused_pane { 0.85 } else { 0.35 })
+                    t.text_primary
+                        .alpha(if is_focused_pane { 0.85 } else { 0.35 })
                 } else {
                     Color::TRANSPARENT
                 })
@@ -432,7 +411,11 @@ fn build_pane_tab_bar(
         actions = actions
             .child(pane_icon_btn(
                 "kb-btn-split-toggle",
-                if is_split { "关闭分屏" } else { "左右分屏" },
+                if is_split {
+                    "关闭分屏"
+                } else {
+                    "左右分屏"
+                },
                 if state.kb.split_mode == KbSplitMode::Vertical {
                     &ICON_SPLIT_V
                 } else {
@@ -581,11 +564,7 @@ fn pane_icon_btn(
             .on_press(on_press)
             .child(
                 icon(glyph, 13.0)
-                    .color(if active {
-                        t.text_primary
-                    } else {
-                        t.text_muted
-                    })
+                    .color(if active { t.text_primary } else { t.text_muted })
                     .a11y_hidden(),
             ),
     );
@@ -650,7 +629,11 @@ fn mount_pane_more_popover(
                 .on_press(move |s: &mut DesktopState| {
                     s.kb_start_add_property(pane_idx);
                 })
-                .child(icon(&icons::PLUS, 13.0).color(t.text_secondary).a11y_hidden())
+                .child(
+                    icon(&icons::PLUS, 13.0)
+                        .color(t.text_secondary)
+                        .a11y_hidden(),
+                )
                 .child(
                     text("添加属性")
                         .font(t.ty_caption)
@@ -683,7 +666,11 @@ fn mount_pane_more_popover(
                     };
                     s.kb_editor_set_view_mode(pane_idx, &tid_src, next, tx);
                 })
-                .child(icon(&icons::CODE, 13.0).color(t.text_secondary).a11y_hidden())
+                .child(
+                    icon(&icons::CODE, 13.0)
+                        .color(t.text_secondary)
+                        .a11y_hidden(),
+                )
                 .child(
                     text("源码模式")
                         .font(t.ty_caption)
@@ -767,7 +754,11 @@ fn mount_pane_more_popover(
                     s.kb.pane_more_menu_open = None;
                     s.kb_toggle_pin_tab(pane_idx, &tid_pin);
                 })
-                .child(icon(&icons::PIN, 13.0).color(t.text_secondary).a11y_hidden())
+                .child(
+                    icon(&icons::PIN, 13.0)
+                        .color(t.text_secondary)
+                        .a11y_hidden(),
+                )
                 .child(
                     text(if is_pinned {
                         "取消钉选标签页"
@@ -786,7 +777,11 @@ fn mount_pane_more_popover(
             row()
                 .key(format!("kb-menu-vsplit-p{pane_idx}"))
                 .role("menuitem")
-                .label(if is_vsplit { "关闭上下分屏" } else { "上下分屏" })
+                .label(if is_vsplit {
+                    "关闭上下分屏"
+                } else {
+                    "上下分屏"
+                })
                 .cursor(cursor)
                 .w_full()
                 .h(30.0)
@@ -805,16 +800,27 @@ fn mount_pane_more_popover(
                     };
                     s.kb_set_split_mode(next);
                 })
-                .child(icon(&ICON_SPLIT_V, 13.0).color(t.text_secondary).a11y_hidden())
                 .child(
-                    text(if is_vsplit { "关闭上下分屏" } else { "上下分屏" })
-                        .font(t.ty_caption)
-                        .color(t.text_primary)
-                        .grow(1.0),
+                    icon(&ICON_SPLIT_V, 13.0)
+                        .color(t.text_secondary)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(if is_vsplit {
+                        "关闭上下分屏"
+                    } else {
+                        "上下分屏"
+                    })
+                    .font(t.ty_caption)
+                    .color(t.text_primary)
+                    .grow(1.0),
                 ),
         ));
 
-        menu_col = menu_col.child(el().py(3.0).child(hairline(t.hairline).w_full().a11y_hidden()));
+        menu_col = menu_col.child(
+            el().py(3.0)
+                .child(hairline(t.hairline).w_full().a11y_hidden()),
+        );
 
         // Send to Thread (Slice 6: opens Home Composer with @note:<title> chip attached)
         menu_col = menu_col.child(instant_interactive(
@@ -835,7 +841,11 @@ fn mount_pane_more_popover(
                     s.kb.pane_more_menu_open = None;
                     s.kb_send_tab_to_thread(&tid_send, tx);
                 })
-                .child(icon(&icons::ARROW_UP, 12.5).color(t.text_secondary).a11y_hidden())
+                .child(
+                    icon(&icons::ARROW_UP, 12.5)
+                        .color(t.text_secondary)
+                        .a11y_hidden(),
+                )
                 .child(
                     text("发送到会话")
                         .font(t.ty_caption)
@@ -872,8 +882,17 @@ fn mount_pane_more_popover(
                     }
                     tx.focus(format!("kb-inline-title-p{pane_idx}"), false);
                 })
-                .child(icon(&icons::PENCIL, 13.0).color(t.text_secondary).a11y_hidden())
-                .child(text("重命名").font(t.ty_caption).color(t.text_primary).grow(1.0)),
+                .child(
+                    icon(&icons::PENCIL, 13.0)
+                        .color(t.text_secondary)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text("重命名")
+                        .font(t.ty_caption)
+                        .color(t.text_primary)
+                        .grow(1.0),
+                ),
         ));
 
         // Version History
@@ -898,7 +917,11 @@ fn mount_pane_more_popover(
                     s.kb.inspector.tab = KbInspectorTab::History;
                     s.kb_refresh_inspector_for_focused();
                 })
-                .child(icon(&icons::CLOCK, 13.0).color(t.text_secondary).a11y_hidden())
+                .child(
+                    icon(&icons::CLOCK, 13.0)
+                        .color(t.text_secondary)
+                        .a11y_hidden(),
+                )
                 .child(
                     text("版本历史")
                         .font(t.ty_caption)
@@ -908,7 +931,11 @@ fn mount_pane_more_popover(
         ));
 
         // Quick Switcher (⌘O)
-        let qo_shortcut = if cfg!(target_os = "macos") { "⌘O" } else { "Ctrl+O" };
+        let qo_shortcut = if cfg!(target_os = "macos") {
+            "⌘O"
+        } else {
+            "Ctrl+O"
+        };
         menu_col = menu_col.child(instant_interactive(
             row()
                 .key(format!("kb-menu-quick-switch-p{pane_idx}"))
@@ -927,7 +954,11 @@ fn mount_pane_more_popover(
                     s.kb.pane_more_menu_open = None;
                     s.kb_open_quick_switcher(tx);
                 })
-                .child(icon(&icons::SEARCH, 13.0).color(t.text_secondary).a11y_hidden())
+                .child(
+                    icon(&icons::SEARCH, 13.0)
+                        .color(t.text_secondary)
+                        .a11y_hidden(),
+                )
                 .child(
                     text("快速切换")
                         .font(t.ty_caption)
@@ -938,7 +969,11 @@ fn mount_pane_more_popover(
         ));
 
         // Immediate save (⌘S)
-        let save_shortcut = if cfg!(target_os = "macos") { "⌘S" } else { "Ctrl+S" };
+        let save_shortcut = if cfg!(target_os = "macos") {
+            "⌘S"
+        } else {
+            "Ctrl+S"
+        };
         menu_col = menu_col.child(instant_interactive(
             row()
                 .key(format!("kb-menu-save-p{pane_idx}"))
@@ -957,7 +992,11 @@ fn mount_pane_more_popover(
                     s.kb.pane_more_menu_open = None;
                     s.kb_save_tab_now(&tid_save);
                 })
-                .child(icon(&icons::CHECK, 13.0).color(t.text_secondary).a11y_hidden())
+                .child(
+                    icon(&icons::CHECK, 13.0)
+                        .color(t.text_secondary)
+                        .a11y_hidden(),
+                )
                 .child(
                     text("立即保存")
                         .font(t.ty_caption)
@@ -967,7 +1006,10 @@ fn mount_pane_more_popover(
                 .child(text(save_shortcut).font(t.ty_small).color(t.text_muted)),
         ));
 
-        menu_col = menu_col.child(el().py(3.0).child(hairline(t.hairline).w_full().a11y_hidden()));
+        menu_col = menu_col.child(
+            el().py(3.0)
+                .child(hairline(t.hairline).w_full().a11y_hidden()),
+        );
 
         // Move to Trash
         menu_col = menu_col.child(instant_interactive(
@@ -997,7 +1039,11 @@ fn mount_pane_more_popover(
                 ),
         ));
     } else {
-        let qo_shortcut = if cfg!(target_os = "macos") { "⌘O" } else { "Ctrl+O" };
+        let qo_shortcut = if cfg!(target_os = "macos") {
+            "⌘O"
+        } else {
+            "Ctrl+O"
+        };
         menu_col = menu_col.child(instant_interactive(
             row()
                 .key(format!("kb-menu-quick-switch-p{pane_idx}"))
@@ -1016,7 +1062,11 @@ fn mount_pane_more_popover(
                     s.kb.pane_more_menu_open = None;
                     s.kb_open_quick_switcher(tx);
                 })
-                .child(icon(&icons::SEARCH, 13.0).color(t.text_secondary).a11y_hidden())
+                .child(
+                    icon(&icons::SEARCH, 13.0)
+                        .color(t.text_secondary)
+                        .a11y_hidden(),
+                )
                 .child(
                     text("快速切换")
                         .font(t.ty_caption)
@@ -1134,17 +1184,14 @@ fn build_inline_title_header(
     let bottom_gap = if has_prop_bar { 6.0 } else { 18.0 };
 
     if tab.editor.view_mode == ViewMode::Reading {
-        return el()
-            .w_full()
-            .mb(bottom_gap)
-            .child(
-                text(filename_stem_from_rel_path(&tab.rel_path))
-                    .key(title_key)
-                    .font(kb_t.ty_inline_title)
-                    .color(t.text_primary)
-                    .w_full()
-                    .wrap(),
-            );
+        return el().w_full().mb(bottom_gap).child(
+            text(filename_stem_from_rel_path(&tab.rel_path))
+                .key(title_key)
+                .font(kb_t.ty_inline_title)
+                .color(t.text_primary)
+                .w_full()
+                .wrap(),
+        );
     }
 
     let tid_edit = tab.id.clone();
@@ -1246,11 +1293,7 @@ fn build_frontmatter_property_bar(
         .collect();
 
     // Plain notes with zero user properties, no note type, no diagnostics, and not expanded render NOTHING (0px)!
-    if display_props.is_empty()
-        && tab.note_type.is_none()
-        && diag_count == 0
-        && !expanded
-    {
+    if display_props.is_empty() && tab.note_type.is_none() && diag_count == 0 && !expanded {
         return None;
     }
 
@@ -1283,14 +1326,26 @@ fn build_frontmatter_property_bar(
             .gap(4.0)
             .center_y()
             .radius(11.0)
-            .fill(if type_menu_open { t.selected } else { t.field_bg })
+            .fill(if type_menu_open {
+                t.selected
+            } else {
+                t.field_bg
+            })
             .border(0.5, t.hairline)
             .on_press(move |s: &mut DesktopState| {
                 s.kb.active_pane = pane_idx;
                 s.kb.prop_draft.type_menu_open = !s.kb.prop_draft.type_menu_open;
             })
-            .child(text(note_type_label).font(t.ty_small).color(t.text_secondary))
-            .child(icon(&icons::CHEVRON_DOWN, 10.0).color(t.text_muted).a11y_hidden()),
+            .child(
+                text(note_type_label)
+                    .font(t.ty_small)
+                    .color(t.text_secondary),
+            )
+            .child(
+                icon(&icons::CHEVRON_DOWN, 10.0)
+                    .color(t.text_muted)
+                    .a11y_hidden(),
+            ),
     );
 
     if type_menu_open {
@@ -1312,12 +1367,25 @@ fn build_frontmatter_property_bar(
                 .px(8.0)
                 .center_y()
                 .radius(6.0)
-                .fill(if is_free { t.selected } else { Color::TRANSPARENT })
+                .fill(if is_free {
+                    t.selected
+                } else {
+                    Color::TRANSPARENT
+                })
                 .on_press(move |s: &mut DesktopState| {
                     s.kb_set_note_type(&tid_free, None);
                 })
-                .child(text("自由笔记").font(t.ty_caption).color(t.text_primary).grow(1.0))
-                .children(is_free.then(|| icon(&icons::CHECK, 12.0).color(t.text_primary).a11y_hidden())),
+                .child(
+                    text("自由笔记")
+                        .font(t.ty_caption)
+                        .color(t.text_primary)
+                        .grow(1.0),
+                )
+                .children(is_free.then(|| {
+                    icon(&icons::CHECK, 12.0)
+                        .color(t.text_primary)
+                        .a11y_hidden()
+                })),
         );
         if !is_free {
             free_opt = free_opt.hover(t.hover);
@@ -1355,10 +1423,11 @@ fn build_frontmatter_property_bar(
                                 .truncate()
                                 .grow(1.0),
                         )
-                        .children(
-                            selected
-                                .then(|| icon(&icons::CHECK, 12.0).color(t.text_primary).a11y_hidden()),
-                        ),
+                        .children(selected.then(|| {
+                            icon(&icons::CHECK, 12.0)
+                                .color(t.text_primary)
+                                .a11y_hidden()
+                        })),
                 );
                 if !selected {
                     opt = opt.hover(t.hover);
@@ -1553,8 +1622,8 @@ fn build_frontmatter_property_bar(
                                 .color(t.text_primary)
                                 .caret(t.text_primary, t.selection_bg)
                                 .on_edit(|s: &mut DesktopState| &mut s.kb.prop_draft.editing_val)
-                                .on_input_key(move |s: &mut DesktopState, ev, _tx: &mut Tx| {
-                                    match ev.key {
+                                .on_input_key(
+                                    move |s: &mut DesktopState, ev, _tx: &mut Tx| match ev.key {
                                         Key::Enter => {
                                             let parsed = parse_property_input(
                                                 &s.kb.prop_draft.editing_val.text,
@@ -1572,8 +1641,8 @@ fn build_frontmatter_property_bar(
                                             true
                                         }
                                         _ => false,
-                                    }
-                                }),
+                                    },
+                                ),
                         ),
                 )
                 .child(instant_interactive(
@@ -1609,7 +1678,9 @@ fn build_frontmatter_property_bar(
                     .on_press(move |s: &mut DesktopState| {
                         s.kb.active_pane = pane_idx;
                         s.kb.prop_draft.editing_key = Some(key_owned.clone());
-                        s.kb.prop_draft.editing_val.replace_text(val_for_edit.clone());
+                        s.kb.prop_draft
+                            .editing_val
+                            .replace_text(val_for_edit.clone());
                         s.kb.prop_draft.editing_val.focused = true;
                     })
                     .child(
@@ -1743,7 +1814,11 @@ fn build_diagnostic_row(
         .center_y()
         .radius(6.0)
         .fill(t.warning.alpha(if t.dark { 0.12 } else { 0.08 }))
-        .child(icon(&icons::ALERT_CIRCLE, 13.0).color(t.warning).a11y_hidden())
+        .child(
+            icon(&icons::ALERT_CIRCLE, 13.0)
+                .color(t.warning)
+                .a11y_hidden(),
+        )
         .child(
             col()
                 .grow(1.0)
@@ -1826,7 +1901,8 @@ fn parse_property_input(raw: &str) -> Value {
     if let Ok(f) = trimmed.parse::<f64>()
         && f.is_finite()
     {
-        return serde_json::Number::from_f64(f).map_or_else(|| Value::String(trimmed.to_owned()), Value::Number);
+        return serde_json::Number::from_f64(f)
+            .map_or_else(|| Value::String(trimmed.to_owned()), Value::Number);
     }
     Value::String(trimmed.to_owned())
 }

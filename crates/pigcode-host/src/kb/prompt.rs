@@ -147,12 +147,12 @@ pub fn parse_kb_prompt_mentions(user_prompt: &str) -> Vec<KbPromptMention> {
                 ',', ';', ')', ']', '}', '!', '?', '。', '，', '；', '、', '）', '】',
             ]);
             // Only strip trailing `.` when it isn't part of `.md`
-            let cleaned = if trimmed.ends_with('.') && !trimmed.to_ascii_lowercase().ends_with(".md")
-            {
-                trimmed.trim_end_matches('.')
-            } else {
-                trimmed
-            };
+            let cleaned =
+                if trimmed.ends_with('.') && !trimmed.to_ascii_lowercase().ends_with(".md") {
+                    trimmed.trim_end_matches('.')
+                } else {
+                    trimmed
+                };
             (cleaned, end)
         };
 
@@ -294,7 +294,10 @@ pub async fn prepare_run_kb_context(
                         kb_id: None,
                         rel_path: None,
                         note_key: None,
-                        tool_hint: format!("Call kb_search(text=\"{}\") to locate note", mention.value),
+                        tool_hint: format!(
+                            "Call kb_search(text=\"{}\") to locate note",
+                            mention.value
+                        ),
                     },
                 }
             }
@@ -396,10 +399,7 @@ pub fn format_turn_prompt_with_kb_manifest(
             if let Some(ref key) = m.note_key {
                 out.push_str(&format!(" noteKey=\"{}\"", escape_xml_attr(key)));
             }
-            out.push_str(&format!(
-                " hint=\"{}\" />\n",
-                escape_xml_attr(&m.tool_hint)
-            ));
+            out.push_str(&format!(" hint=\"{}\" />\n", escape_xml_attr(&m.tool_hint)));
         }
         out.push_str("</kb_mentions>\n");
     }
@@ -497,7 +497,8 @@ mod tests {
             note_key: Some("nt_01TEST".to_owned()),
             tool_hint: "Call kb_read_note(kbId=\"kb_01TEST\", relPath=\"adr/0003.md\")".to_owned(),
         }];
-        let out = format_turn_prompt_with_kb_manifest("Review @note:adr/0003.md", &entries, &mentions);
+        let out =
+            format_turn_prompt_with_kb_manifest("Review @note:adr/0003.md", &entries, &mentions);
         assert!(out.starts_with("<knowledge_bases>\n"));
         assert!(out.contains("kbId=\"kb_01TEST\""));
         assert!(out.contains("effectivePolicy=\"approval_write\""));

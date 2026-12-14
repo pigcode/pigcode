@@ -143,7 +143,8 @@ impl SnapshotStore {
                 .optional()?;
             if let Some(ts_str) = last_ts
                 && let Ok(parsed) = DateTime::parse_from_rfc3339(&ts_str)
-                && (now - parsed.with_timezone(&Utc)) < Duration::seconds(self.periodic_coalesce_secs)
+                && (now - parsed.with_timezone(&Utc))
+                    < Duration::seconds(self.periodic_coalesce_secs)
             {
                 return Ok(None);
             }
@@ -270,8 +271,9 @@ impl SnapshotStore {
         let blob_abs = self.root.join(&clean_blob);
         let compressed = fs::read(&blob_abs)?;
         let raw = zstd::stream::decode_all(compressed.as_slice())?;
-        let text = String::from_utf8(raw)
-            .map_err(|e| EngineError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+        let text = String::from_utf8(raw).map_err(|e| {
+            EngineError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        })?;
         Ok((summary, text))
     }
 }

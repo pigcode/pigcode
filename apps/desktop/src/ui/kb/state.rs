@@ -13,15 +13,14 @@ use pigcode_kb::{
     BlockId, BlockKind, BlockProjection, CalloutFold, DocPos, DocSelection, DocumentBuffer,
     ViewMode, clamp_to_char_boundary,
 };
-use pigcode_protocol::{HostId, RunId, ThreadId};
 use pigcode_protocol::kb::{
     KbAgentPolicy, KbAnchor, KbAssetStrategy, KbBacklinkItem, KbBookmarkItem, KbConflictDetail,
     KbDataView, KbDistillDraft, KbFieldKind, KbGraphResult, KbHistoryDiffResult, KbId,
     KbImportReport, KbImportSourceKind, KbNoteDetail, KbNoteSummary, KbNoteType, KbOutlinkItem,
-    KbPropertyDiagnostic, KbSearchHit,
-    KbSnapshotSummary, KbSummary, KbTemplateSummary, KbTrashItem, KbTreeNode, KbViewLayout,
-    KbViewQueryResult,
+    KbPropertyDiagnostic, KbSearchHit, KbSnapshotSummary, KbSummary, KbTemplateSummary,
+    KbTrashItem, KbTreeNode, KbViewLayout, KbViewQueryResult,
 };
+use pigcode_protocol::{HostId, RunId, ThreadId};
 use rune::{Image, PointerPress, TextEdit};
 use serde_json::Value;
 
@@ -796,10 +795,7 @@ impl KbTabState {
         view: KbDataView,
     ) -> Self {
         let title = view.name.clone();
-        let key = format!(
-            "__kb_view_{}__",
-            slug.as_deref().unwrap_or("all")
-        );
+        let key = format!("__kb_view_{}__", slug.as_deref().unwrap_or("all"));
         Self {
             id,
             kind: KbTabKind::DataView { slug },

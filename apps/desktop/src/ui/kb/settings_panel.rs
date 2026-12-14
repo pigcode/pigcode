@@ -25,11 +25,7 @@ use crate::ui::settings::{
 };
 use crate::ui::theme::{HostDotColor, PigcodeTheme};
 
-pub fn build_kb_settings_view(
-    state: &DesktopState,
-    t: &PigcodeTheme,
-    _layer: &mut Vec<El>,
-) -> El {
+pub fn build_kb_settings_view(state: &DesktopState, t: &PigcodeTheme, _layer: &mut Vec<El>) -> El {
     let cursor = t.interactive_cursor();
     let header_actions = row()
         .gap(8.0)
@@ -621,29 +617,14 @@ fn build_writing_tab(state: &DesktopState, t: &PigcodeTheme) -> El {
 // Shared Clean Flat Hairline Primitives
 // ============================================================================
 
-fn kb_clean_row(
-    title: impl Into<String>,
-    desc: Option<&str>,
-    control: El,
-    t: &PigcodeTheme,
-) -> El {
-    let mut left = col()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(2.0)
-        .child(
-            text(title.into())
-                .font(t.ty_ui_medium)
-                .color(t.text_primary),
-        );
+fn kb_clean_row(title: impl Into<String>, desc: Option<&str>, control: El, t: &PigcodeTheme) -> El {
+    let mut left = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
+        text(title.into())
+            .font(t.ty_ui_medium)
+            .color(t.text_primary),
+    );
     if let Some(caption) = desc {
-        left = left.child(
-            text(caption)
-                .font(t.ty_caption)
-                .color(t.text_muted)
-                .wrap(),
-        );
+        left = left.child(text(caption).font(t.ty_caption).color(t.text_muted).wrap());
     }
     row()
         .w_full()
@@ -697,11 +678,9 @@ fn kb_autosave_input(
 }
 
 fn empty_settings_tab_placeholder(msg: &'static str, t: &PigcodeTheme) -> El {
-    el().w_full().py(20.0).child(
-        text(msg)
-            .font(t.ty_caption)
-            .color(t.text_muted),
-    )
+    el().w_full()
+        .py(20.0)
+        .child(text(msg).font(t.ty_caption).color(t.text_muted))
 }
 
 // ============================================================================
@@ -910,9 +889,14 @@ fn build_create_kb_modal_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                     t,
                     |s| s.kb.manage_modal = None,
                 ))
-                .child(pill_primary_btn("kb-create-submit", "创建知识库", t, |s| {
-                    s.kb_submit_create();
-                })),
+                .child(pill_primary_btn(
+                    "kb-create-submit",
+                    "创建知识库",
+                    t,
+                    |s| {
+                        s.kb_submit_create();
+                    },
+                )),
         )
 }
 
@@ -1103,11 +1087,7 @@ fn build_unregister_modal_body(state: &DesktopState, kb_name: &str, t: &PigcodeT
                     .px(14.0)
                     .radius(16.0)
                     .center()
-                    .fill(if delete_files {
-                        t.danger
-                    } else {
-                        t.primary_bg
-                    })
+                    .fill(if delete_files { t.danger } else { t.primary_bg })
                     .on_press(|s: &mut DesktopState| s.kb_submit_unregister())
                     .child(
                         text(if delete_files {
@@ -1126,11 +1106,7 @@ fn build_unregister_modal_body(state: &DesktopState, kb_name: &str, t: &PigcodeT
     )
 }
 
-fn build_new_folder_modal_body(
-    state: &DesktopState,
-    parent_prefix: &str,
-    t: &PigcodeTheme,
-) -> El {
+fn build_new_folder_modal_body(state: &DesktopState, parent_prefix: &str, t: &PigcodeTheme) -> El {
     let subtitle = if parent_prefix.is_empty() {
         "将在目标目录下创建空白笔记并在目录树中展开。".to_owned()
     } else {
@@ -1160,7 +1136,11 @@ fn build_new_folder_modal_body(
     col()
         .w_full()
         .gap(12.0)
-        .child(text("新建文件夹").font(t.ty_page_title).color(t.text_primary))
+        .child(
+            text("新建文件夹")
+                .font(t.ty_page_title)
+                .color(t.text_primary),
+        )
         .child(text(subtitle).font(t.ty_caption).color(t.text_muted))
         .child(
             el().w_full()

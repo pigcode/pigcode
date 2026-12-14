@@ -366,7 +366,9 @@ impl DesktopState {
                 let host_id = payload.slot.summary.id.clone();
                 let is_remote = !payload.slot.summary.is_local;
                 if self.kb_feature_enabled() && payload.slot.online {
-                    self.send_bridge(BridgeCommand::KbList { host_id: host_id.clone() });
+                    self.send_bridge(BridgeCommand::KbList {
+                        host_id: host_id.clone(),
+                    });
                 }
                 if !is_remote && self.bots.migrated_home_schedule_bot_id.is_none() {
                     self.refresh_migrated_home_schedule_bot_cache();

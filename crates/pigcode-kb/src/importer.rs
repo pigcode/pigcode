@@ -299,10 +299,12 @@ pub fn import_external_vault(
     }
 
     // 1. Validate source directory exists and is readable.
-    let source_meta = fs::metadata(&req.source_root).map_err(|err| EngineError::NotFound(format!(
-        "source directory `{}` is not accessible: {err}",
-        req.source_root.display()
-    )))?;
+    let source_meta = fs::metadata(&req.source_root).map_err(|err| {
+        EngineError::NotFound(format!(
+            "source directory `{}` is not accessible: {err}",
+            req.source_root.display()
+        ))
+    })?;
     if !source_meta.is_dir() {
         return Err(EngineError::InvalidPath {
             path: req.source_root.display().to_string(),
@@ -987,8 +989,7 @@ fn collect_inline_edits(
                 children,
                 ..
             } => {
-                let is_image =
-                    range.start > 0 && block_raw.as_bytes()[range.start - 1] == b'!';
+                let is_image = range.start > 0 && block_raw.as_bytes()[range.start - 1] == b'!';
                 let full_start = if is_image {
                     range.start - 1
                 } else {
@@ -1067,10 +1068,7 @@ fn collect_empty_alt_image_edits(
     let mut search_from = 0usize;
     while let Some(rel_pos) = block_raw[search_from..].find("![](") {
         let start = search_from + rel_pos;
-        if protected
-            .iter()
-            .any(|r| start >= r.start && start < r.end)
-        {
+        if protected.iter().any(|r| start >= r.start && start < r.end) {
             search_from = start + 4;
             continue;
         }
@@ -1212,7 +1210,8 @@ fn normalize_markdown_link(
     let decoded_frag = raw_frag.map(percent_decode);
 
     // 1. In-vault Markdown note link -> Pigcode wikilink (`[[target#heading|label]]`).
-    if !is_image && let Some(resolved_note) = inventory.resolve_note_path(source_folder, &decoded_path)
+    if !is_image
+        && let Some(resolved_note) = inventory.resolve_note_path(source_folder, &decoded_path)
     {
         let target = inventory.shortest_unique_note_target(resolved_note);
         let target_stem = stem_of_rel_path(resolved_note);
@@ -1228,7 +1227,9 @@ fn normalize_markdown_link(
         } else {
             Some(label)
         };
-        return Some(format_wikilink(&target, heading, block_ref, alias, in_table));
+        return Some(format_wikilink(
+            &target, heading, block_ref, alias, in_table,
+        ));
     }
 
     // 2. Local vault asset link or image -> normalize percent-encoding / relative paths.
@@ -1494,8 +1495,16 @@ mod tests {
         fs::write(src.join("broken-utf8.md"), [0xFF, 0xFE, 0x80, 0x81]).unwrap();
 
         // Assets.
-        fs::write(src.join("attachments/diagram.png"), b"\x89PNG\r\n\x1a\ndiagram").unwrap();
-        fs::write(src.join("attachments/arch v1.png"), b"\x89PNG\r\n\x1a\narchv1").unwrap();
+        fs::write(
+            src.join("attachments/diagram.png"),
+            b"\x89PNG\r\n\x1a\ndiagram",
+        )
+        .unwrap();
+        fs::write(
+            src.join("attachments/arch v1.png"),
+            b"\x89PNG\r\n\x1a\narchv1",
+        )
+        .unwrap();
 
         let before_snapshot = snapshot_tree_hashes(&src);
 
@@ -1510,7 +1519,10 @@ mod tests {
 
         // 1. Source directory 100% bit-exact untouched!
         let after_snapshot = snapshot_tree_hashes(&src);
-        assert_eq!(before_snapshot, after_snapshot, "source vault MUST NOT be modified");
+        assert_eq!(
+            before_snapshot, after_snapshot,
+            "source vault MUST NOT be modified"
+        );
 
         // 2. Counts & manifest.
         assert_eq!(outcome.notes_imported, 3);
@@ -1540,11 +1552,23 @@ mod tests {
 
         // 5. Rewritten links are normalized accurately while code fence & inline code stay untouched.
         let copied_rich = fs::read_to_string(dst.join("docs/sub/Overview.md")).unwrap();
-        assert!(copied_rich.contains("[[Architecture Guide#Core Design|Guide]]"), "{copied_rich}");
+        assert!(
+            copied_rich.contains("[[Architecture Guide#Core Design|Guide]]"),
+            "{copied_rich}"
+        );
         assert!(copied_rich.contains("[[Plain]]"), "{copied_rich}");
-        assert!(copied_rich.contains("[Rust](https://www.rust-lang.org)"), "{copied_rich}");
-        assert!(copied_rich.contains("![[attachments/diagram.png]]"), "{copied_rich}");
-        assert!(copied_rich.contains("![[attachments/arch v1.png|Arch Pic]]"), "{copied_rich}");
+        assert!(
+            copied_rich.contains("[Rust](https://www.rust-lang.org)"),
+            "{copied_rich}"
+        );
+        assert!(
+            copied_rich.contains("![[attachments/diagram.png]]"),
+            "{copied_rich}"
+        );
+        assert!(
+            copied_rich.contains("![[attachments/arch v1.png|Arch Pic]]"),
+            "{copied_rich}"
+        );
         assert!(
             copied_rich.contains("[DoNotRewrite](../Architecture%20Guide.md)"),
             "code fence must remain untouched: {copied_rich}"

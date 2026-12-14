@@ -213,9 +213,7 @@ fn merge_transforms(
         raw.push((c.start, c.end, 0, true));
     }
     for (r, rep_len) in replacements {
-        let overlaps_concealed = concealed
-            .iter()
-            .any(|c| c.start < r.end && r.start < c.end);
+        let overlaps_concealed = concealed.iter().any(|c| c.start < r.end && r.start < c.end);
         if !overlaps_concealed {
             raw.push((r.start, r.end, *rep_len, *rep_len == 0));
         }
@@ -248,7 +246,8 @@ mod tests {
         let open_end = open_start + 2;
         let close_start = src.rfind("**").unwrap();
         let close_end = close_start + 2;
-        let mapper = DisplayMapper::build(src, &[open_start..open_end, close_start..close_end], &[]);
+        let mapper =
+            DisplayMapper::build(src, &[open_start..open_end, close_start..close_end], &[]);
 
         // Displayed string is "你好 世界🚀 结束".
         let disp_world = "你好 ".len();

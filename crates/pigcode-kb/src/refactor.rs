@@ -118,8 +118,7 @@ pub fn rename_note_with_refactor(
     let colliding_siblings: Vec<(String, String, String)> = all_notes
         .iter()
         .filter(|n| {
-            n.rel_path != old_rel
-                && stem_of_rel_path(&n.rel_path).to_lowercase() == new_stem_lower
+            n.rel_path != old_rel && stem_of_rel_path(&n.rel_path).to_lowercase() == new_stem_lower
         })
         .map(|n| {
             let disambig = shortest_unique_target(&n.rel_path, &post_move_paths);
@@ -230,7 +229,10 @@ pub fn rename_note_with_refactor(
             Some(&batch_group_id),
             &content,
         )?;
-        ref_originals.insert(ref_rel.clone(), (summary.note_key, summary.revision, content));
+        ref_originals.insert(
+            ref_rel.clone(),
+            (summary.note_key, summary.revision, content),
+        );
     }
 
     // Step 2: Move the renamed note on disk (writing updated self-links if needed).
@@ -369,16 +371,18 @@ fn collect_link_rewrites_for_target(
             continue;
         };
 
-        let content = file_cache
-            .entry(src_rel.clone())
-            .or_insert_with(|| {
-                resolve_path_within_root(kb_root, &src_rel)
-                    .ok()
-                    .and_then(|p| fs::read_to_string(p).ok())
-                    .unwrap_or_default()
-            });
+        let content = file_cache.entry(src_rel.clone()).or_insert_with(|| {
+            resolve_path_within_root(kb_root, &src_rel)
+                .ok()
+                .and_then(|p| fs::read_to_string(p).ok())
+                .unwrap_or_default()
+        });
 
-        if bs >= be || be > content.len() || !content.is_char_boundary(bs) || !content.is_char_boundary(be) {
+        if bs >= be
+            || be > content.len()
+            || !content.is_char_boundary(bs)
+            || !content.is_char_boundary(be)
+        {
             continue;
         }
         let orig_slice = &content[bs..be];
@@ -386,7 +390,11 @@ fn collect_link_rewrites_for_target(
         let replacement = match kind.as_str() {
             "wikilink" | "embed" => {
                 let prefix = if kind == "embed" { "![[" } else { "[[" };
-                let pipe_sep = if orig_slice.contains("\\|") { "\\|" } else { "|" };
+                let pipe_sep = if orig_slice.contains("\\|") {
+                    "\\|"
+                } else {
+                    "|"
+                };
                 let mut target_buf = new_wikilink_target.to_string();
                 if let Some(sp) = subpath.as_deref() {
                     if sp.starts_with('#') {
@@ -461,7 +469,11 @@ fn rewrite_moved_note_own_relative_links(
         if target_rel == old_rel || old_folder == new_folder {
             continue;
         }
-        if bs >= be || be > content.len() || !content.is_char_boundary(bs) || !content.is_char_boundary(be) {
+        if bs >= be
+            || be > content.len()
+            || !content.is_char_boundary(bs)
+            || !content.is_char_boundary(be)
+        {
             continue;
         }
         let orig = &content[bs..be];
@@ -540,7 +552,10 @@ fn rewrite_path_fallback_relations(
     if changes == 0 {
         return (content.to_string(), 0);
     }
-    (YamlFrontmatter::compose_markdown(Some(&fm), &sep, body), changes)
+    (
+        YamlFrontmatter::compose_markdown(Some(&fm), &sep, body),
+        changes,
+    )
 }
 
 fn apply_byte_edits(content: &str, mut edits: Vec<LinkEdit>) -> String {
@@ -548,7 +563,11 @@ fn apply_byte_edits(content: &str, mut edits: Vec<LinkEdit>) -> String {
         return content.to_string();
     }
     // Sort descending by byte_start so earlier byte offsets stay valid as we splice!
-    edits.sort_by(|a, b| b.byte_start.cmp(&a.byte_start).then_with(|| b.byte_end.cmp(&a.byte_end)));
+    edits.sort_by(|a, b| {
+        b.byte_start
+            .cmp(&a.byte_start)
+            .then_with(|| b.byte_end.cmp(&a.byte_end))
+    });
     let mut out = content.to_string();
     let mut last_start = usize::MAX;
     for edit in edits {

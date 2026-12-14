@@ -2383,11 +2383,7 @@ fn render_turn_actions(
             .hover(t.hover)
             .press(t.selected)
             .on_press(move |s: &mut DesktopState| {
-                s.kb_open_distill_modal(
-                    tid_distill.clone(),
-                    run_id.clone(),
-                    body_distill.clone(),
-                );
+                s.kb_open_distill_modal(tid_distill.clone(), run_id.clone(), body_distill.clone());
             })
             .child(
                 icon(&crate::ui::kb::ICON_BOOK_OPEN, 12.5)

@@ -80,12 +80,13 @@ fn init_10k_bench_dark() -> KbPocState {
 pub fn run_scene(scene: &str) {
     rune::text::set_face_weights(theme::BUNDLED_FACE_WEIGHTS);
 
-    let init_fn: fn() -> KbPocState = match (scene.starts_with("kb-10k-bench"), scene.ends_with("-dark")) {
-        (true, true) => init_10k_bench_dark,
-        (true, false) => init_10k_bench_system,
-        (false, true) => init_live_preview_dark,
-        (false, false) => init_live_preview_system,
-    };
+    let init_fn: fn() -> KbPocState =
+        match (scene.starts_with("kb-10k-bench"), scene.ends_with("-dark")) {
+            (true, true) => init_10k_bench_dark,
+            (true, false) => init_10k_bench_system,
+            (false, true) => init_live_preview_dark,
+            (false, false) => init_live_preview_system,
+        };
 
     let mut spec = AppSpec::<KbPocState>::new(
         "Pigcode KB · Live Preview PoC",

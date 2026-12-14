@@ -1393,10 +1393,15 @@ impl ApprovalBridge {
         // Only a KB batch card accepts exclusions. A JSON-looking comment on an
         // unrelated approval must never replace the tool's input.
         let effective_updated_input = existing
-            .to_view().ok().and_then(|v| v.approval)
+            .to_view()
+            .ok()
+            .and_then(|v| v.approval)
             .filter(|approval| approval.tool_name == crate::kb::BUILTIN_TOOL_KB_PROPOSE_BATCH)
-            .and_then(|_| updated_input.filter(|v| !v.is_null())
-                .or_else(|| extract_updated_input_from_reason(reason.as_deref())));
+            .and_then(|_| {
+                updated_input
+                    .filter(|v| !v.is_null())
+                    .or_else(|| extract_updated_input_from_reason(reason.as_deref()))
+            });
         let mut persisted_resolution = json!({
             "decision": final_decision,
             "reason": reason,

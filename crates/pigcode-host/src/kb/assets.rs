@@ -357,7 +357,9 @@ impl KbAssetStore {
             sha256: sha256.clone(),
         };
 
-        if let Some(cached) = if_none_match_sha256.map(str::trim).filter(|s| !s.is_empty())
+        if let Some(cached) = if_none_match_sha256
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             && cached.eq_ignore_ascii_case(&sha256)
         {
             return Ok(KbAssetReadChunkResult {

@@ -126,7 +126,11 @@ mod tests {
     #[test]
     fn bookmarks_roundtrip_dedupes_and_rejects_traversal() {
         let data_dir = TempDir::new().expect("tempdir");
-        assert!(load_bookmarks(data_dir.path()).expect("load empty").is_empty());
+        assert!(
+            load_bookmarks(data_dir.path())
+                .expect("load empty")
+                .is_empty()
+        );
 
         let saved = save_bookmarks(
             data_dir.path(),

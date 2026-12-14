@@ -148,9 +148,7 @@ pub fn generate_stress_document(target_lines: usize) -> StressDoc {
         if s % 5 == 2 {
             let fold = if s % 10 == 2 { "+" } else { "-" };
             lines.push(format!("> [!note]{fold} 注意 #{s:03}"));
-            lines.push(
-                "> Preedit 态冻结 `conceal`，详见 [[adr/0002#ime|IME 规约]]。".to_string(),
-            );
+            lines.push("> Preedit 态冻结 `conceal`，详见 [[adr/0002#ime|IME 规约]]。".to_string());
             wikilink_count += 1;
             lines.push(String::new());
         }
@@ -195,9 +193,7 @@ pub fn generate_stress_document(target_lines: usize) -> StressDoc {
         // Image Embed: exact 50 image embeds when section_count == 200 (s % 4 == 0)
         if s % 4 == 0 {
             image_embed_count += 1;
-            lines.push(format!(
-                "![[assets/bench-fig-{image_embed_count:02}.png]]"
-            ));
+            lines.push(format!("![[assets/bench-fig-{image_embed_count:02}.png]]"));
             lines.push(String::new());
         }
 

@@ -239,7 +239,12 @@ fn lp2_first_frame_click_activation_rich_blocks_and_mode_anchor() {
         s.advance_table_cell(true, tx);
     });
     rt.frame(0.0);
-    assert!(rt.state.doc.to_markdown().contains("Preedit 零漂移（已实测）"));
+    assert!(
+        rt.state
+            .doc
+            .to_markdown()
+            .contains("Preedit 零漂移（已实测）")
+    );
 
     // Undo reverts table cell edit cleanly.
     rt.update(|s, tx| {
@@ -266,9 +271,9 @@ fn lp2_first_frame_click_activation_rich_blocks_and_mode_anchor() {
     assert_eq!(rt.state.view_mode, ViewMode::Source);
     let anchor_id = rt.state.last_mode_switch_anchor.unwrap().0;
     assert!(
-        rt.state.visible_block_range.contains(
-            &rt.state.doc.block_index(anchor_id).unwrap()
-        ),
+        rt.state
+            .visible_block_range
+            .contains(&rt.state.doc.block_index(anchor_id).unwrap()),
         "scroll anchor block must remain visible after switching to Source"
     );
 
@@ -337,8 +342,12 @@ fn lp3_cross_block_navigation_selection_copy_split_merge_and_undo() {
     );
 
     // 3. Mouse drag selection across blocks (b0 -> b3) + Cmd+C lossless copy.
-    let (x0, y0) = rt.find(&KbPocState::block_text_key(b0)).expect("b0 visible");
-    let (x3, y3) = rt.find(&KbPocState::block_text_key(b3)).expect("b3 visible");
+    let (x0, y0) = rt
+        .find(&KbPocState::block_text_key(b0))
+        .expect("b0 visible");
+    let (x3, y3) = rt
+        .find(&KbPocState::block_text_key(b3))
+        .expect("b3 visible");
     rt.pointer_down(x0, y0);
     rt.frame(0.0);
     rt.pointer_move(x3, y3);
@@ -588,7 +597,10 @@ fn lp2_click_inactive_wikilink_reveals_raw_syntax_on_frame_0() {
         .doc
         .blocks()
         .iter()
-        .find(|b| b.raw.contains("[[adr/0002-native-live-preview|ADR-0002 原生编辑器]]"))
+        .find(|b| {
+            b.raw
+                .contains("[[adr/0002-native-live-preview|ADR-0002 原生编辑器]]")
+        })
         .expect("demo has ADR-0002 wikilink paragraph")
         .clone();
     assert_ne!(rt.state.active_block, Some(link_block.id));
@@ -694,7 +706,9 @@ fn lp4_completion_popup_never_overlaps_active_block_when_flipped_above() {
         rt.key(key(Key::Enter));
         rt.frame(0.0);
 
-        for ch in ["实", "机", "中", "文", "输", "入", "测", "试", " ", "[", "["] {
+        for ch in [
+            "实", "机", "中", "文", "输", "入", "测", "试", " ", "[", "[",
+        ] {
             rt.key(key(Key::Text(ch.into())));
         }
         rt.frame(0.0);

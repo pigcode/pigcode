@@ -93,9 +93,10 @@ pub fn register_all_kb_mcp_tools(
 }
 
 fn serialize_tool_ok<T: serde::Serialize>(value: &T) -> Result<McpToolOutput, McpBridgeError> {
-    let text = serde_json::to_string_pretty(value).map_err(|err| McpBridgeError::ToolExecution {
-        message: err.to_string(),
-    })?;
+    let text =
+        serde_json::to_string_pretty(value).map_err(|err| McpBridgeError::ToolExecution {
+            message: err.to_string(),
+        })?;
     Ok(McpToolOutput::ok(text))
 }
 
@@ -293,16 +294,16 @@ fn parse_section_edit(arguments: &Value) -> Result<Option<SectionEdit>, McpBridg
 fn parse_write_note_input(arguments: &Value) -> Result<KbWriteNoteInput, McpBridgeError> {
     let rel_path = required_str_alias(arguments, &["relPath", "rel_path"], "relPath")?;
     let section = parse_section_edit(arguments)?;
-    let (content, body) = if section.is_some() && arguments.get("section").is_some_and(Value::is_string)
-    {
-        // When `section` was passed as a string heading, `content`/`body` belonged to the section.
-        (None, None)
-    } else {
-        (
-            optional_raw_str(arguments, "content"),
-            optional_raw_str(arguments, "body"),
-        )
-    };
+    let (content, body) =
+        if section.is_some() && arguments.get("section").is_some_and(Value::is_string) {
+            // When `section` was passed as a string heading, `content`/`body` belonged to the section.
+            (None, None)
+        } else {
+            (
+                optional_raw_str(arguments, "content"),
+                optional_raw_str(arguments, "body"),
+            )
+        };
     let title = optional_str_alias(arguments, &["title"]);
     let note_type = optional_str_alias(arguments, &["noteType", "note_type"]);
     let properties_patch = optional_json_object_alias(
@@ -385,7 +386,12 @@ fn parse_batch_op(raw: &Value, idx: usize) -> Result<KbBatchOp, McpBridgeError> 
             )?;
             let to_rel_path = required_str_alias(
                 raw,
-                &["toRelPath", "to_rel_path", "targetRelPath", "target_rel_path"],
+                &[
+                    "toRelPath",
+                    "to_rel_path",
+                    "targetRelPath",
+                    "target_rel_path",
+                ],
                 "toRelPath",
             )?;
             let base_revision = optional_u64_alias(raw, &["baseRevision", "base_revision"]);
@@ -1208,9 +1214,15 @@ impl KbWriteNoteTool {
         if visible.effective_policy == KbAgentPolicy::ApprovalWrite {
             let summary = optional_str_alias(&arguments, &["summary"]).unwrap_or_else(|| {
                 if preview.op == "create_note" {
-                    format!("Create note `{}` in {}", preview.rel_path, visible.record.name)
+                    format!(
+                        "Create note `{}` in {}",
+                        preview.rel_path, visible.record.name
+                    )
                 } else {
-                    format!("Update note `{}` in {}", preview.rel_path, visible.record.name)
+                    format!(
+                        "Update note `{}` in {}",
+                        preview.rel_path, visible.record.name
+                    )
                 }
             });
             let payload = build_kb_approval_payload(
@@ -1383,10 +1395,10 @@ impl KbProposeBatchTool {
         if ops.iter().any(KbBatchOp::is_schema) {
             high_risk_reasons.push("schema_change");
         }
-        if previews
-            .iter()
-            .any(|p| p.op == "rename_note" && p.affected_backlinks > KB_AUTO_WRITE_MAX_RENAME_BACKLINKS as u64)
-        {
+        if previews.iter().any(|p| {
+            p.op == "rename_note"
+                && p.affected_backlinks > KB_AUTO_WRITE_MAX_RENAME_BACKLINKS as u64
+        }) {
             high_risk_reasons.push("rename_backlinks_exceeds_5");
         }
 
@@ -1642,7 +1654,12 @@ impl KbRenameNoteTool {
         )?;
         let to_rel_path = required_str_alias(
             &arguments,
-            &["toRelPath", "to_rel_path", "targetRelPath", "target_rel_path"],
+            &[
+                "toRelPath",
+                "to_rel_path",
+                "targetRelPath",
+                "target_rel_path",
+            ],
             "toRelPath",
         )?;
         let base_revision = optional_u64_alias(&arguments, &["baseRevision", "base_revision"]);
@@ -1947,7 +1964,8 @@ impl KbUpsertSchemaTool {
             return Ok(denied_out);
         }
 
-        let raw_kind = required_str_alias(&arguments, &["kind", "schemaKind", "schema_kind"], "kind")?;
+        let raw_kind =
+            required_str_alias(&arguments, &["kind", "schemaKind", "schema_kind"], "kind")?;
         let action = optional_str_alias(&arguments, &["action"])
             .unwrap_or_else(|| "upsert".to_owned())
             .to_ascii_lowercase();
@@ -1961,12 +1979,11 @@ impl KbUpsertSchemaTool {
                     .ok_or_else(|| McpBridgeError::InvalidParams {
                         message: "kb_upsert_schema (note_type) requires noteType object".to_owned(),
                     })?;
-                let note_type: KbNoteType =
-                    serde_json::from_value(raw.clone()).map_err(|err| {
-                        McpBridgeError::InvalidParams {
-                            message: format!("invalid noteType schema: {err}"),
-                        }
-                    })?;
+                let note_type: KbNoteType = serde_json::from_value(raw.clone()).map_err(|err| {
+                    McpBridgeError::InvalidParams {
+                        message: format!("invalid noteType schema: {err}"),
+                    }
+                })?;
                 KbBatchOp::UpsertType {
                     note_type,
                     expected_prev_sha256: None,
@@ -2094,10 +2111,7 @@ impl KbUpsertSchemaTool {
             Ok(o) => o,
             Err(err) => return map_manager_err_to_mcp(err),
         };
-        let snapshot_id = outcome
-            .results
-            .first()
-            .and_then(|r| r.snapshot_id.clone());
+        let snapshot_id = outcome.results.first().and_then(|r| r.snapshot_id.clone());
 
         match schema_op {
             KbBatchOp::UpsertType { note_type, .. } => serialize_tool_ok(&json!({

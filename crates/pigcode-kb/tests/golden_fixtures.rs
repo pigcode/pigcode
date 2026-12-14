@@ -123,8 +123,7 @@ fn verify_fixture_file(file_name: &str) -> GoldenFixture {
                     case.id
                 )
             });
-            let actual =
-                ExpectedBlock::from_projection(block.kind.kind_name(), &block.raw, &proj);
+            let actual = ExpectedBlock::from_projection(block.kind.kind_name(), &block.raw, &proj);
             assert_eq!(
                 actual, *expected,
                 "{file_name}/{} block[{block_idx}] projection mismatch",

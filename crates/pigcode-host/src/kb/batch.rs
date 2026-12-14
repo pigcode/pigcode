@@ -20,12 +20,12 @@ use pigcode_protocol::kb::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::watcher::sha256_hex;
 use super::convert::{
     data_view_from_wire, diagnostic_to_wire, note_summary_to_wire, note_type_from_wire,
 };
 use super::manager::KbManagerError;
 use super::path::{is_reserved_internal_rel_path, resolve_confined_path};
+use super::watcher::sha256_hex;
 
 /// Maximum number of operations allowed in an `auto_write` `kb_propose_batch` without forced
 /// human approval (`research/knowledge-base.md` §6.2).
@@ -159,7 +159,9 @@ impl KbBatchOp {
                 rel_path.clone()
             }
             Self::RenameNote { from_rel_path, .. } => from_rel_path.clone(),
-            Self::UpsertType { note_type, .. } => format!(".pigcode-kb/types/{}.json", note_type.slug),
+            Self::UpsertType { note_type, .. } => {
+                format!(".pigcode-kb/types/{}.json", note_type.slug)
+            }
             Self::DeleteType { slug, .. } => format!(".pigcode-kb/types/{slug}.json"),
             Self::UpsertView { view, .. } => format!(".pigcode-kb/views/{}.json", view.slug),
             Self::DeleteView { slug, .. } => format!(".pigcode-kb/views/{slug}.json"),
@@ -434,7 +436,10 @@ pub fn apply_section_edit(existing_body: &str, section: &SectionEdit) -> String 
     joined
 }
 
-fn build_combined_properties_patch(input: &KbWriteNoteInput, _is_create: bool) -> Option<Map<String, Value>> {
+fn build_combined_properties_patch(
+    input: &KbWriteNoteInput,
+    _is_create: bool,
+) -> Option<Map<String, Value>> {
     let mut map: Map<String, Value> = input.properties_patch.clone().unwrap_or_default();
     if let Some(ref nt) = input.note_type {
         map.insert("type".to_owned(), Value::String(nt.clone()));
@@ -596,8 +601,9 @@ fn check_base_revision(
 }
 
 fn serialize_pretty_json<T: Serialize>(value: &T) -> Result<String, KbManagerError> {
-    let mut s = serde_json::to_string_pretty(value)
-        .map_err(|err| KbManagerError::InvalidParams(format!("JSON serialization failed: {err}")))?;
+    let mut s = serde_json::to_string_pretty(value).map_err(|err| {
+        KbManagerError::InvalidParams(format!("JSON serialization failed: {err}"))
+    })?;
     s.push('\n');
     Ok(s)
 }
@@ -619,8 +625,12 @@ pub fn preview_write_note_on_engine(
     if abs.is_file() {
         let (_note_key, rev, existing_content) =
             check_base_revision(kb_id, engine, &clean_rel, input.base_revision)?;
-        let (next_content, diagnostics) =
-            simulate_note_write(engine, Some(&existing_content), input, Some("<new-note-id>"));
+        let (next_content, diagnostics) = simulate_note_write(
+            engine,
+            Some(&existing_content),
+            input,
+            Some("<new-note-id>"),
+        );
         let (diff, added_lines, removed_lines) = unified_diff(
             &format!("a/{clean_rel}"),
             &existing_content,
@@ -656,13 +666,8 @@ pub fn preview_write_note_on_engine(
         }
         let (next_content, diagnostics) =
             simulate_note_write(engine, None, input, Some("<new-note-id>"));
-        let (diff, added_lines, removed_lines) = unified_diff(
-            "/dev/null",
-            "",
-            &format!("b/{clean_rel}"),
-            &next_content,
-            3,
-        );
+        let (diff, added_lines, removed_lines) =
+            unified_diff("/dev/null", "", &format!("b/{clean_rel}"), &next_content, 3);
         Ok(KbDiffPreviewItem {
             index: 0,
             op: "create_note".to_owned(),
@@ -694,7 +699,8 @@ pub fn preview_rename_on_engine(
 ) -> Result<KbDiffPreviewItem, KbManagerError> {
     let from_clean = validate_confined_note_path(engine.kb_root(), from_rel_path)?;
     let to_clean = validate_confined_note_path(engine.kb_root(), to_rel_path)?;
-    let (_note_key, rev, _existing) = check_base_revision(kb_id, engine, &from_clean, base_revision)?;
+    let (_note_key, rev, _existing) =
+        check_base_revision(kb_id, engine, &from_clean, base_revision)?;
 
     if from_clean != to_clean {
         let to_abs = resolve_path_within_root(engine.kb_root(), &to_clean)
@@ -764,8 +770,13 @@ pub fn preview_delete_on_engine(
     let clean_rel = validate_confined_note_path(engine.kb_root(), rel_path)?;
     let (_note_key, rev, existing_content) =
         check_base_revision(kb_id, engine, &clean_rel, base_revision)?;
-    let (diff, added_lines, removed_lines) =
-        unified_diff(&format!("a/{clean_rel}"), &existing_content, "/dev/null", "", 3);
+    let (diff, added_lines, removed_lines) = unified_diff(
+        &format!("a/{clean_rel}"),
+        &existing_content,
+        "/dev/null",
+        "",
+        3,
+    );
     Ok(KbDiffPreviewItem {
         index,
         op: "delete_note".to_owned(),
@@ -814,8 +825,13 @@ pub fn preview_schema_op_on_engine(
             } else {
                 format!("a/{rel_path}")
             };
-            let (diff, added_lines, removed_lines) =
-                unified_diff(&old_label, &old_text, &format!("b/{rel_path}"), &new_text, 3);
+            let (diff, added_lines, removed_lines) = unified_diff(
+                &old_label,
+                &old_text,
+                &format!("b/{rel_path}"),
+                &new_text,
+                3,
+            );
             Ok(KbDiffPreviewItem {
                 index,
                 op: "upsert_type".to_owned(),
@@ -887,8 +903,13 @@ pub fn preview_schema_op_on_engine(
             } else {
                 format!("a/{rel_path}")
             };
-            let (diff, added_lines, removed_lines) =
-                unified_diff(&old_label, &old_text, &format!("b/{rel_path}"), &new_text, 3);
+            let (diff, added_lines, removed_lines) = unified_diff(
+                &old_label,
+                &old_text,
+                &format!("b/{rel_path}"),
+                &new_text,
+                3,
+            );
             Ok(KbDiffPreviewItem {
                 index,
                 op: "upsert_view".to_owned(),
@@ -973,13 +994,8 @@ pub fn preview_batch_ops_on_engine(
                 }
                 let (next_content, diagnostics) =
                     simulate_note_write(engine, None, input, Some("<new-note-id>"));
-                let (diff, added_lines, removed_lines) = unified_diff(
-                    "/dev/null",
-                    "",
-                    &format!("b/{clean_rel}"),
-                    &next_content,
-                    3,
-                );
+                let (diff, added_lines, removed_lines) =
+                    unified_diff("/dev/null", "", &format!("b/{clean_rel}"), &next_content, 3);
                 KbDiffPreviewItem {
                     index: idx,
                     op: "create_note".to_owned(),
@@ -2193,9 +2209,8 @@ fn save_batch_manifest(
         })?;
     }
     let bytes = serialize_pretty_json(manifest)?;
-    fs::write(&path, bytes.as_bytes()).map_err(|err| {
-        KbManagerError::Internal(format!("batch manifest write failed: {err}"))
-    })?;
+    fs::write(&path, bytes.as_bytes())
+        .map_err(|err| KbManagerError::Internal(format!("batch manifest write failed: {err}")))?;
     Ok(())
 }
 

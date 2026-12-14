@@ -27,21 +27,20 @@ use pigcode_protocol::kb::{
     KbGraphGlobalParams, KbGraphLocalParams, KbGraphResult, KbHistoryDiffParams,
     KbHistoryDiffResult, KbHistoryListParams, KbHistoryListResult, KbHistoryRestoreParams,
     KbHistoryRestoreResult, KbId, KbImportExternalParams, KbImportExternalResult, KbImportReport,
-    KbImportSourceKind, KbLinksBacklinksParams, KbLinksBacklinksResult,
-    KbLinksOutlinksParams, KbLinksOutlinksResult, KbListParams, KbListResult, KbMountProjectParams,
-    KbMountProjectResult, KbNoteChangeKind, KbNoteCreateParams, KbNoteCreateResult,
-    KbNoteDeleteParams, KbNoteDeleteResult, KbNoteDetail, KbNoteReadParams, KbNoteReadResult,
-    KbNoteRenameParams, KbNoteRenameResult, KbNoteRestoreParams, KbNoteRestoreResult,
-    KbNoteUpdateParams, KbNoteUpdateResult, KbProjectMount, KbRegisterParams, KbRegisterResult,
-    KbReindexParams, KbReindexResult, KbSchemaChangeKind, KbSearchHit, KbSearchParams,
-    KbSearchQuery, KbSearchResult, KbSnapshotId, KbSummary, KbTemplateApplyParams,
-    KbTemplateApplyResult, KbTemplateListParams, KbTemplateListResult, KbTrashListParams,
-    KbTrashListResult, KbTrashPurgeParams, KbTrashPurgeResult, KbTreeParams, KbTreeResult,
-    KbTypeDeleteParams, KbTypeDeleteResult, KbTypeListParams, KbTypeListResult, KbTypeUpsertParams,
-    KbTypeUpsertResult, KbUnmountProjectParams, KbUnmountProjectResult, KbUnregisterParams,
-    KbUnregisterResult, KbViewDeleteParams, KbViewDeleteResult, KbViewLayout, KbViewListParams,
-    KbViewListResult, KbViewQueryParams, KbViewQueryResult, KbViewSource, KbViewUpsertParams,
-    KbViewUpsertResult,
+    KbImportSourceKind, KbLinksBacklinksParams, KbLinksBacklinksResult, KbLinksOutlinksParams,
+    KbLinksOutlinksResult, KbListParams, KbListResult, KbMountProjectParams, KbMountProjectResult,
+    KbNoteChangeKind, KbNoteCreateParams, KbNoteCreateResult, KbNoteDeleteParams,
+    KbNoteDeleteResult, KbNoteDetail, KbNoteReadParams, KbNoteReadResult, KbNoteRenameParams,
+    KbNoteRenameResult, KbNoteRestoreParams, KbNoteRestoreResult, KbNoteUpdateParams,
+    KbNoteUpdateResult, KbProjectMount, KbRegisterParams, KbRegisterResult, KbReindexParams,
+    KbReindexResult, KbSchemaChangeKind, KbSearchHit, KbSearchParams, KbSearchQuery,
+    KbSearchResult, KbSnapshotId, KbSummary, KbTemplateApplyParams, KbTemplateApplyResult,
+    KbTemplateListParams, KbTemplateListResult, KbTrashListParams, KbTrashListResult,
+    KbTrashPurgeParams, KbTrashPurgeResult, KbTreeParams, KbTreeResult, KbTypeDeleteParams,
+    KbTypeDeleteResult, KbTypeListParams, KbTypeListResult, KbTypeUpsertParams, KbTypeUpsertResult,
+    KbUnmountProjectParams, KbUnmountProjectResult, KbUnregisterParams, KbUnregisterResult,
+    KbViewDeleteParams, KbViewDeleteResult, KbViewLayout, KbViewListParams, KbViewListResult,
+    KbViewQueryParams, KbViewQueryResult, KbViewSource, KbViewUpsertParams, KbViewUpsertResult,
 };
 use pigcode_protocol::rpc::{ErrorCode, RpcError};
 use serde_json::{Map, Value};
@@ -127,9 +126,10 @@ impl KbManagerError {
                         StorageError::NotFound { entity, id } => {
                             RpcError::new(ErrorCode::NotFound, format!("{entity} not found: {id}"))
                         }
-                        StorageError::Conflict { entity, message } => {
-                            RpcError::new(ErrorCode::Conflict, format!("{entity} conflict: {message}"))
-                        }
+                        StorageError::Conflict { entity, message } => RpcError::new(
+                            ErrorCode::Conflict,
+                            format!("{entity} conflict: {message}"),
+                        ),
                         StorageError::InvalidInput(msg) | StorageError::InvalidCursor(msg) => {
                             RpcError::new(ErrorCode::InvalidParams, msg.clone())
                         }
@@ -151,9 +151,10 @@ impl KbManagerError {
                     RpcError::new(err.to_error_code(), err.to_string())
                 }
             }
-            Self::KbNotFound(id) => {
-                RpcError::new(ErrorCode::NotFound, format!("knowledge base not found: {id}"))
-            }
+            Self::KbNotFound(id) => RpcError::new(
+                ErrorCode::NotFound,
+                format!("knowledge base not found: {id}"),
+            ),
             Self::NotFound(msg) => {
                 let text = if role == DeviceRole::Mobile {
                     redact_mobile_error_message(msg, "requested knowledge base resource not found")
@@ -180,7 +181,10 @@ impl KbManagerError {
             }
             Self::Conflict { message, detail } => {
                 let text = if role == DeviceRole::Mobile {
-                    redact_mobile_error_message(message, "conflict updating knowledge base resource")
+                    redact_mobile_error_message(
+                        message,
+                        "conflict updating knowledge base resource",
+                    )
                 } else {
                     message.clone()
                 };
@@ -196,10 +200,7 @@ impl KbManagerError {
             Self::NotImplemented(msg) => RpcError::new(ErrorCode::MethodNotFound, msg.clone()),
             Self::Internal(msg) => {
                 if role == DeviceRole::Mobile {
-                    RpcError::new(
-                        ErrorCode::InternalError,
-                        "internal knowledge base error",
-                    )
+                    RpcError::new(ErrorCode::InternalError, "internal knowledge base error")
                 } else {
                     RpcError::new(ErrorCode::InternalError, msg.clone())
                 }
@@ -261,9 +262,7 @@ impl From<KbBookmarksError> for KbManagerError {
             KbBookmarksError::Path(p) => Self::from(p),
             KbBookmarksError::InvalidItem(msg) => Self::InvalidParams(msg),
             KbBookmarksError::Io(io) => Self::Internal(format!("bookmarks I/O error: {io}")),
-            KbBookmarksError::Serde(err) => {
-                Self::Internal(format!("bookmarks JSON error: {err}"))
-            }
+            KbBookmarksError::Serde(err) => Self::Internal(format!("bookmarks JSON error: {err}")),
         }
     }
 }
@@ -321,7 +320,9 @@ fn map_engine_error(
             KbManagerError::InvalidParams(format!("invalid YAML frontmatter: {msg}"))
         }
         EngineError::Json(err) => KbManagerError::InvalidParams(format!("JSON error: {err}")),
-        EngineError::Sqlite(err) => KbManagerError::Internal(format!("KB index SQLite error: {err}")),
+        EngineError::Sqlite(err) => {
+            KbManagerError::Internal(format!("KB index SQLite error: {err}"))
+        }
         EngineError::Io(err) => KbManagerError::Internal(format!("KB filesystem error: {err}")),
     }
 }
@@ -415,7 +416,11 @@ impl KnowledgeBaseManager {
 
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let weak_inner = Arc::downgrade(&manager.inner);
-            let handle = rt.spawn(run_watcher_batch_consumer(weak_inner, batch_rx, shutdown_rx));
+            let handle = rt.spawn(run_watcher_batch_consumer(
+                weak_inner,
+                batch_rx,
+                shutdown_rx,
+            ));
             *manager
                 .inner
                 .watcher_task
@@ -623,7 +628,10 @@ impl KnowledgeBaseManager {
         Ok(chosen)
     }
 
-    async fn resolve_managed(&self, kb_id: &KbId) -> Result<(KbRecord, Arc<ManagedKb>), KbManagerError> {
+    async fn resolve_managed(
+        &self,
+        kb_id: &KbId,
+    ) -> Result<(KbRecord, Arc<ManagedKb>), KbManagerError> {
         let record = self.get_record_or_err(kb_id).await?;
         let managed = self.ensure_engine_for_record(&record).await?;
         Ok((record, managed))
@@ -682,7 +690,10 @@ impl KnowledgeBaseManager {
 
     /// `kb.create` — creates a brand-new KB directory, initializes `.pigcode-kb/manifest.json`,
     /// registers in `pigcode.db`, starts FS watching, and broadcasts `kb.changed`.
-    pub async fn create_kb(&self, params: KbCreateParams) -> Result<KbCreateResult, KbManagerError> {
+    pub async fn create_kb(
+        &self,
+        params: KbCreateParams,
+    ) -> Result<KbCreateResult, KbManagerError> {
         let name = params.name.trim().to_owned();
         if name.is_empty() {
             return Err(KbManagerError::InvalidParams(
@@ -760,10 +771,7 @@ impl KnowledgeBaseManager {
                 root_path: normalized_root,
                 description: description.clone(),
                 global_enabled: params.global_enabled.unwrap_or(false),
-                default_agent_policy: params
-                    .default_agent_policy
-                    .unwrap_or_default()
-                    .into(),
+                default_agent_policy: params.default_agent_policy.unwrap_or_default().into(),
                 trash_retention_days: Some(
                     params
                         .trash_retention_days
@@ -791,7 +799,11 @@ impl KnowledgeBaseManager {
         let engine = match init_res {
             Ok(eng) => eng,
             Err(err) => {
-                let _deleted = self.inner.storage.delete_knowledge_base(record.id.clone()).await;
+                let _deleted = self
+                    .inner
+                    .storage
+                    .delete_knowledge_base(record.id.clone())
+                    .await;
                 return Err(map_engine_error(&kb_id, None, err));
             }
         };
@@ -899,7 +911,8 @@ impl KnowledgeBaseManager {
 
             // Open engine and index the entire imported vault in a single SQLite transaction
             // BEFORE attaching the filesystem watcher (avoids watcher event storm).
-            let mut engine = KbEngine::open(&target_for_blocking, &data_for_blocking, name_for_blocking)?;
+            let mut engine =
+                KbEngine::open(&target_for_blocking, &data_for_blocking, name_for_blocking)?;
             let _ = engine.reindex_all(false)?;
             let canonical_target = canonicalize_or_normalize(&target_for_blocking);
             Ok::<_, EngineError>((outcome, engine, canonical_target))
@@ -1073,10 +1086,7 @@ impl KnowledgeBaseManager {
                 root_path: normalized_root,
                 description: params.description.unwrap_or_default(),
                 global_enabled: params.global_enabled.unwrap_or(false),
-                default_agent_policy: params
-                    .default_agent_policy
-                    .unwrap_or_default()
-                    .into(),
+                default_agent_policy: params.default_agent_policy.unwrap_or_default().into(),
                 trash_retention_days: Some(
                     params
                         .trash_retention_days
@@ -1105,7 +1115,11 @@ impl KnowledgeBaseManager {
         let (engine, _report, ignore_globs) = match open_res {
             Ok(tuple) => tuple,
             Err(err) => {
-                let _deleted = self.inner.storage.delete_knowledge_base(record.id.clone()).await;
+                let _deleted = self
+                    .inner
+                    .storage
+                    .delete_knowledge_base(record.id.clone())
+                    .await;
                 return Err(map_engine_error(&kb_id, None, err));
             }
         };
@@ -1378,22 +1392,21 @@ impl KnowledgeBaseManager {
         let full_rebuild = params.full_rebuild;
         let started = Instant::now();
 
-        let (indexed_notes, indexed_assets, total_notes) =
-            tokio::task::spawn_blocking(move || {
-                let mut guard = engine_arc
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let report = guard.reindex_all(full_rebuild)?;
-                let total = guard.list_notes(None)?.len() as u64;
-                Ok::<_, EngineError>((
-                    report.indexed_notes as u64,
-                    report.indexed_assets as u64,
-                    total,
-                ))
-            })
-            .await
-            .map_err(|err| KbManagerError::Internal(format!("KB reindex join error: {err}")))?
-            .map_err(|err| map_engine_error(&kb_id, None, err))?;
+        let (indexed_notes, indexed_assets, total_notes) = tokio::task::spawn_blocking(move || {
+            let mut guard = engine_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let report = guard.reindex_all(full_rebuild)?;
+            let total = guard.list_notes(None)?.len() as u64;
+            Ok::<_, EngineError>((
+                report.indexed_notes as u64,
+                report.indexed_assets as u64,
+                total,
+            ))
+        })
+        .await
+        .map_err(|err| KbManagerError::Internal(format!("KB reindex join error: {err}")))?
+        .map_err(|err| map_engine_error(&kb_id, None, err))?;
 
         let duration_ms = started.elapsed().as_millis() as u64;
         let summary = self.build_summary(&record).await?;
@@ -1494,8 +1507,16 @@ impl KnowledgeBaseManager {
     ) -> Result<KbNoteReadResult, KbManagerError> {
         let (_, managed) = self.resolve_managed(&params.kb_id).await?;
         let target = match (
-            params.rel_path.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-            params.note_key.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            params
+                .rel_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            params
+                .note_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
         ) {
             (Some(rel), _) => {
                 // Host-side confinement, reserved metadata, and `.md` extension check before entering engine.
@@ -1573,11 +1594,8 @@ impl KnowledgeBaseManager {
 
         // Filename stem IS the canonical title (Spec §3.2); never inject redundant YAML `title:`.
         let _ignored_title = params.title;
-        let mut props_map: Map<String, Value> = params
-            .properties
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
+        let mut props_map: Map<String, Value> =
+            params.properties.unwrap_or_default().into_iter().collect();
         if !params.tags.is_empty() {
             props_map.insert(
                 "tags".to_owned(),
@@ -1648,9 +1666,8 @@ impl KnowledgeBaseManager {
         }
         require_markdown_note_rel_path(&clean_rel)?;
 
-        let mut props_patch: Option<Map<String, Value>> = params
-            .properties
-            .map(|m| m.into_iter().collect());
+        let mut props_patch: Option<Map<String, Value>> =
+            params.properties.map(|m| m.into_iter().collect());
         if let Some(nt) = params.note_type {
             let map = props_patch.get_or_insert_with(Map::new);
             map.insert("type".to_owned(), Value::String(nt));
@@ -1684,9 +1701,7 @@ impl KnowledgeBaseManager {
                 if !current.content_sha256.eq_ignore_ascii_case(exp_sha) {
                     let wire_remote = note_detail_to_wire(guard.index(), current);
                     return Err(KbManagerError::Conflict {
-                        message: format!(
-                            "optimistic concurrency sha256 mismatch on `{clean_rel}`"
-                        ),
+                        message: format!("optimistic concurrency sha256 mismatch on `{clean_rel}`"),
                         detail: Some(Box::new(KbConflictDetail {
                             kb_id: kb_id_bg.clone(),
                             note_key: wire_remote.summary.note_key.clone(),
@@ -1825,7 +1840,11 @@ impl KnowledgeBaseManager {
         .map_err(|err| KbManagerError::Internal(format!("KB rename_note join error: {err}")))??;
 
         self.suppress_delete(&kb_id, &rename_res.old_rel_path);
-        self.suppress_write_sha(&kb_id, &wire_note.summary.rel_path, &wire_note.content_sha256);
+        self.suppress_write_sha(
+            &kb_id,
+            &wire_note.summary.rel_path,
+            &wire_note.content_sha256,
+        );
         for (rf_path, rf_sha) in &refactored_shas {
             self.suppress_write_sha(&kb_id, rf_path, rf_sha);
         }
@@ -1914,10 +1933,17 @@ impl KnowledgeBaseManager {
                     .and_then(|v| v.into_iter().next())
                     .map(|s| KbSnapshotId(s.id));
 
-                Ok::<_, KbManagerError>((trash_item_to_wire(trash_item), note_key, prev_rev, snap_id))
+                Ok::<_, KbManagerError>((
+                    trash_item_to_wire(trash_item),
+                    note_key,
+                    prev_rev,
+                    snap_id,
+                ))
             })
             .await
-            .map_err(|err| KbManagerError::Internal(format!("KB delete_note join error: {err}")))??;
+            .map_err(|err| {
+                KbManagerError::Internal(format!("KB delete_note join error: {err}"))
+            })??;
 
         self.suppress_delete(&kb_id, &trash_item.original_path);
         self.emit_event(HostEvent::KbNoteChanged {
@@ -2337,7 +2363,11 @@ impl KnowledgeBaseManager {
         params: KbLinksBacklinksParams,
     ) -> Result<KbLinksBacklinksResult, KbManagerError> {
         let (_, managed) = self.resolve_managed(&params.kb_id).await?;
-        let target = resolve_note_target(&managed.root_path, params.rel_path.as_deref(), params.note_key.as_deref())?;
+        let target = resolve_note_target(
+            &managed.root_path,
+            params.rel_path.as_deref(),
+            params.note_key.as_deref(),
+        )?;
         let kb_id = params.kb_id.clone();
         let engine_arc = Arc::clone(&managed.engine);
 
@@ -2347,10 +2377,7 @@ impl KnowledgeBaseManager {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let note_key = guard.resolve_note_key(&target)?;
             let items = guard.backlinks(&note_key)?;
-            Ok::<_, EngineError>((
-                note_key,
-                items.into_iter().map(backlink_to_wire).collect(),
-            ))
+            Ok::<_, EngineError>((note_key, items.into_iter().map(backlink_to_wire).collect()))
         })
         .await
         .map_err(|err| KbManagerError::Internal(format!("KB backlinks join error: {err}")))?
@@ -2368,7 +2395,11 @@ impl KnowledgeBaseManager {
         params: KbLinksOutlinksParams,
     ) -> Result<KbLinksOutlinksResult, KbManagerError> {
         let (_, managed) = self.resolve_managed(&params.kb_id).await?;
-        let target = resolve_note_target(&managed.root_path, params.rel_path.as_deref(), params.note_key.as_deref())?;
+        let target = resolve_note_target(
+            &managed.root_path,
+            params.rel_path.as_deref(),
+            params.note_key.as_deref(),
+        )?;
         let kb_id = params.kb_id.clone();
         let engine_arc = Arc::clone(&managed.engine);
 
@@ -2378,10 +2409,7 @@ impl KnowledgeBaseManager {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let note_key = guard.resolve_note_key(&target)?;
             let items = guard.outlinks(&note_key)?;
-            Ok::<_, EngineError>((
-                note_key,
-                items.into_iter().map(outlink_to_wire).collect(),
-            ))
+            Ok::<_, EngineError>((note_key, items.into_iter().map(outlink_to_wire).collect()))
         })
         .await
         .map_err(|err| KbManagerError::Internal(format!("KB outlinks join error: {err}")))?
@@ -2399,7 +2427,11 @@ impl KnowledgeBaseManager {
         params: KbGraphLocalParams,
     ) -> Result<KbGraphResult, KbManagerError> {
         let (_, managed) = self.resolve_managed(&params.kb_id).await?;
-        let target = resolve_note_target(&managed.root_path, params.rel_path.as_deref(), params.note_key.as_deref())?;
+        let target = resolve_note_target(
+            &managed.root_path,
+            params.rel_path.as_deref(),
+            params.note_key.as_deref(),
+        )?;
         let kb_id = params.kb_id.clone();
         let kb_id_bg = kb_id.clone();
         let depth = params.depth.unwrap_or(1).clamp(1, 4);
@@ -2699,7 +2731,10 @@ impl KnowledgeBaseManager {
             removed: false,
         });
 
-        Ok(KbViewUpsertResult { kb_id, view: stored })
+        Ok(KbViewUpsertResult {
+            kb_id,
+            view: stored,
+        })
     }
 
     pub async fn delete_view(
@@ -2856,7 +2891,12 @@ impl KnowledgeBaseManager {
         actor: &str,
     ) -> Result<KbDailyOpenResult, KbManagerError> {
         let (_, managed) = self.resolve_managed(&params.kb_id).await?;
-        let parsed_date = match params.date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed_date = match params
+            .date
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(raw) => Some(NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|err| {
                 KbManagerError::InvalidParams(format!(
                     "invalid daily date `{raw}` (expected YYYY-MM-DD): {err}"
@@ -2893,7 +2933,10 @@ impl KnowledgeBaseManager {
                 return Ok::<_, EngineError>((false, note_detail_to_wire(guard.index(), detail)));
             }
             let daily = guard.open_daily_note(parsed_date, None, &actor_owned)?;
-            Ok((daily.created, note_detail_to_wire(guard.index(), daily.note)))
+            Ok((
+                daily.created,
+                note_detail_to_wire(guard.index(), daily.note),
+            ))
         })
         .await
         .map_err(|err| KbManagerError::Internal(format!("KB open_daily join error: {err}")))?
@@ -2924,7 +2967,9 @@ impl KnowledgeBaseManager {
         let data_dir = managed.data_dir.clone();
         let items = tokio::task::spawn_blocking(move || load_bookmarks(&data_dir))
             .await
-            .map_err(|err| KbManagerError::Internal(format!("bookmarks load join error: {err}")))??;
+            .map_err(|err| {
+                KbManagerError::Internal(format!("bookmarks load join error: {err}"))
+            })??;
         Ok(KbBookmarksListResult {
             kb_id: params.kb_id,
             items,
@@ -2940,7 +2985,9 @@ impl KnowledgeBaseManager {
         let incoming = params.items;
         let saved = tokio::task::spawn_blocking(move || save_bookmarks(&data_dir, &incoming))
             .await
-            .map_err(|err| KbManagerError::Internal(format!("bookmarks save join error: {err}")))??;
+            .map_err(|err| {
+                KbManagerError::Internal(format!("bookmarks save join error: {err}"))
+            })??;
         Ok(KbBookmarksSetResult {
             kb_id: params.kb_id,
             items: saved,
@@ -2965,41 +3012,43 @@ impl KnowledgeBaseManager {
 
         // Execute manifest read, sync upload mutex, base64 decode, SHA-256 verification, atomic
         // disk commit, and incremental asset reindexing off the Tokio worker threads.
-        let result = tokio::task::spawn_blocking(move || -> Result<KbAssetUploadChunkResult, KbManagerError> {
-            let assets_dir = {
-                let guard = engine_arc
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard
-                    .manifest()
-                    .map(|m| m.assets.dir)
-                    .unwrap_or_else(|_| "assets".to_owned())
-            };
+        let result = tokio::task::spawn_blocking(
+            move || -> Result<KbAssetUploadChunkResult, KbManagerError> {
+                let assets_dir = {
+                    let guard = engine_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard
+                        .manifest()
+                        .map(|m| m.assets.dir)
+                        .unwrap_or_else(|_| "assets".to_owned())
+                };
 
-            let res = assets_store.upload_chunk(AssetUploadChunkInput {
-                kb_id: kb_id_str,
-                kb_root,
-                kb_data_dir,
-                assets_dir,
-                upload_id: params.upload_id,
-                file_name: params.file_name,
-                mime_type: params.mime_type,
-                total_bytes: params.total_bytes,
-                offset: params.offset,
-                data_base64: params.data_base64,
-                sha256: params.sha256,
-                is_final: params.is_final,
-            })?;
+                let res = assets_store.upload_chunk(AssetUploadChunkInput {
+                    kb_id: kb_id_str,
+                    kb_root,
+                    kb_data_dir,
+                    assets_dir,
+                    upload_id: params.upload_id,
+                    file_name: params.file_name,
+                    mime_type: params.mime_type,
+                    total_bytes: params.total_bytes,
+                    offset: params.offset,
+                    data_base64: params.data_base64,
+                    sha256: params.sha256,
+                    is_final: params.is_final,
+                })?;
 
-            if let Some(ref asset) = res.asset {
-                let mut guard = engine_arc
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let _reindexed = guard.reindex_file(&asset.rel_path);
-            }
+                if let Some(ref asset) = res.asset {
+                    let mut guard = engine_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _reindexed = guard.reindex_file(&asset.rel_path);
+                }
 
-            Ok(res)
-        })
+                Ok(res)
+            },
+        )
         .await
         .map_err(|err| KbManagerError::Internal(format!("asset upload join error: {err}")))??;
 
@@ -3049,44 +3098,40 @@ impl KnowledgeBaseManager {
         let note_type = params.note_type.clone();
         let kb_id = params.kb_id.clone();
 
-        let (default_folder, default_props, diagnostics) =
-            tokio::task::spawn_blocking(move || {
-                let guard = engine_arc
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let manifest = guard.manifest()?;
-                let mut folder = manifest.inbox.enabled.then_some(manifest.inbox.dir);
-                let mut props = BTreeMap::new();
-                let mut diags = Vec::new();
-                if let Some(ref slug) = note_type
-                    && let Some(schema) = guard
-                        .list_types()?
-                        .into_iter()
-                        .find(|t| t.slug == *slug)
-                {
-                    if let Some(df) = schema.default_folder.clone() {
-                        folder = Some(df);
-                    }
-                    let mut fm = YamlFrontmatter::new();
-                    fm.set("type", Value::String(slug.clone()));
-                    for f in &schema.fields {
-                        if let Some(ref def_val) = f.default {
-                            props.insert(f.key.clone(), def_val.clone());
-                            fm.set(&f.key, def_val.clone());
-                        }
-                    }
-                    let raw_diags = pigcode_kb::validate_note_properties(Some(&fm), &schema, |_| true);
-                    let fm_map = fm.to_json_map();
-                    diags = raw_diags
-                        .iter()
-                        .map(|d| diagnostic_to_wire(d, Some(&fm_map)))
-                        .collect();
+        let (default_folder, default_props, diagnostics) = tokio::task::spawn_blocking(move || {
+            let guard = engine_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let manifest = guard.manifest()?;
+            let mut folder = manifest.inbox.enabled.then_some(manifest.inbox.dir);
+            let mut props = BTreeMap::new();
+            let mut diags = Vec::new();
+            if let Some(ref slug) = note_type
+                && let Some(schema) = guard.list_types()?.into_iter().find(|t| t.slug == *slug)
+            {
+                if let Some(df) = schema.default_folder.clone() {
+                    folder = Some(df);
                 }
-                Ok::<_, EngineError>((folder, props, diags))
-            })
-            .await
-            .map_err(|err| KbManagerError::Internal(format!("distill preview join error: {err}")))?
-            .map_err(|err| map_engine_error(&kb_id, None, err))?;
+                let mut fm = YamlFrontmatter::new();
+                fm.set("type", Value::String(slug.clone()));
+                for f in &schema.fields {
+                    if let Some(ref def_val) = f.default {
+                        props.insert(f.key.clone(), def_val.clone());
+                        fm.set(&f.key, def_val.clone());
+                    }
+                }
+                let raw_diags = pigcode_kb::validate_note_properties(Some(&fm), &schema, |_| true);
+                let fm_map = fm.to_json_map();
+                diags = raw_diags
+                    .iter()
+                    .map(|d| diagnostic_to_wire(d, Some(&fm_map)))
+                    .collect();
+            }
+            Ok::<_, EngineError>((folder, props, diags))
+        })
+        .await
+        .map_err(|err| KbManagerError::Internal(format!("distill preview join error: {err}")))?
+        .map_err(|err| map_engine_error(&kb_id, None, err))?;
 
         let draft = build_distill_preview(
             &self.inner.storage,
@@ -3208,7 +3253,9 @@ impl KnowledgeBaseManager {
             preview_write_note_on_engine(&kb_id_owned, &mut guard, &input)
         })
         .await
-        .map_err(|err| KbManagerError::Internal(format!("KB preview_write_note join error: {err}")))?
+        .map_err(|err| {
+            KbManagerError::Internal(format!("KB preview_write_note join error: {err}"))
+        })?
     }
 
     /// Executes a `kb_write_note` operation with mandatory pre-write `AgentWrite` snapshot,
@@ -3231,7 +3278,9 @@ impl KnowledgeBaseManager {
             execute_write_note_on_engine(&kb_id_owned, &mut guard, &input, &actor_owned)
         })
         .await
-        .map_err(|err| KbManagerError::Internal(format!("KB execute_write_note join error: {err}")))??;
+        .map_err(|err| {
+            KbManagerError::Internal(format!("KB execute_write_note join error: {err}"))
+        })??;
 
         self.suppress_write_sha(kb_id, &outcome.note.rel_path, &outcome.content_sha256);
         self.emit_event(HostEvent::KbNoteChanged {
@@ -3715,37 +3764,36 @@ fn run_single_kb_search(
     // If a declarative `filter` AST or multi-`note_types` list is supplied, evaluate allowed note
     // keys using the authoritative Data View AST engine first so search & views share 100% identical
     // filter semantics.
-    let allowed_keys: Option<HashSet<String>> = if query.filter.is_some()
-        || query.note_types.len() > 1
-    {
-        let ad_hoc = KbDataView {
-            schema_version: 1,
-            slug: "_search_filter".to_owned(),
-            name: "Search Filter".to_owned(),
-            layout: KbViewLayout::Table,
-            source: KbViewSource {
-                note_types: query.note_types.clone(),
-                folder_prefix: query.folder_prefix.clone(),
-                tags: query.tags.clone(),
-            },
-            filter: query.filter.clone(),
-            sort: Vec::new(),
-            group_by: None,
-            columns: Vec::new(),
+    let allowed_keys: Option<HashSet<String>> =
+        if query.filter.is_some() || query.note_types.len() > 1 {
+            let ad_hoc = KbDataView {
+                schema_version: 1,
+                slug: "_search_filter".to_owned(),
+                name: "Search Filter".to_owned(),
+                layout: KbViewLayout::Table,
+                source: KbViewSource {
+                    note_types: query.note_types.clone(),
+                    folder_prefix: query.folder_prefix.clone(),
+                    tags: query.tags.clone(),
+                },
+                filter: query.filter.clone(),
+                sort: Vec::new(),
+                group_by: None,
+                columns: Vec::new(),
+            };
+            let def: DataViewDef = data_view_from_wire(&ad_hoc);
+            let res = engine.query_ad_hoc_view(
+                &def,
+                &ViewQueryOptions {
+                    offset: 0,
+                    limit: 10_000,
+                    now_override: None,
+                },
+            )?;
+            Some(res.rows.into_iter().map(|r| r.note_key).collect())
+        } else {
+            None
         };
-        let def: DataViewDef = data_view_from_wire(&ad_hoc);
-        let res = engine.query_ad_hoc_view(
-            &def,
-            &ViewQueryOptions {
-                offset: 0,
-                limit: 10_000,
-                now_override: None,
-            },
-        )?;
-        Some(res.rows.into_iter().map(|r| r.note_key).collect())
-    } else {
-        None
-    };
 
     // Optional 1-2 hop graph neighborhood boost around `near_note_key`.
     let near_keys: HashSet<String> = match query
@@ -3856,10 +3904,7 @@ mod tests {
             "fallback"
         );
         assert_eq!(
-            redact_mobile_error_message(
-                "cannot inspect `/private/var/folders/xx/kb`",
-                "fallback"
-            ),
+            redact_mobile_error_message("cannot inspect `/private/var/folders/xx/kb`", "fallback"),
             "fallback"
         );
         assert_eq!(

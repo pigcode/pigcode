@@ -161,7 +161,11 @@ pub fn parse_kb_approval_data(req: &PendingRequestView) -> Option<KbApprovalCard
         .unwrap_or(canonical_tool == "kb_propose_batch");
     let is_batch = allow_partial && items.len() > 1;
     let high_risk = input
-        .and_then(|v| v.get("highRisk").or_else(|| v.get("high_risk")).and_then(Value::as_bool))
+        .and_then(|v| {
+            v.get("highRisk")
+                .or_else(|| v.get("high_risk"))
+                .and_then(Value::as_bool)
+        })
         .unwrap_or(false)
         || canonical_tool == "kb_delete_note"
         || canonical_tool == "kb_upsert_schema"
@@ -214,7 +218,15 @@ fn parse_single_op_entry(index: usize, v: &Value) -> KbApprovalOpPreview {
     };
 
     let rel_path = str_field(v, &["relPath", "rel_path", "path"]);
-    let target_rel_path = str_field(v, &["targetRelPath", "target_rel_path", "toRelPath", "to_rel_path"]);
+    let target_rel_path = str_field(
+        v,
+        &[
+            "targetRelPath",
+            "target_rel_path",
+            "toRelPath",
+            "to_rel_path",
+        ],
+    );
     let from_path = str_field(v, &["fromRelPath", "from_rel_path", "fromPath"]);
     let schema_slug = str_field(v, &["schemaSlug", "schema_slug", "slug"]);
     let schema_kind = str_field(v, &["schemaKind", "schema_kind"]);
@@ -225,11 +237,19 @@ fn parse_single_op_entry(index: usize, v: &Value) -> KbApprovalOpPreview {
         (None, Some(t)) => t,
         (None, None) => match (schema_kind, schema_slug) {
             (Some(k), Some(s)) => {
-                let prefix = if k == "note_type" { "笔记类型" } else if k == "data_view" { "数据视图" } else { &k };
+                let prefix = if k == "note_type" {
+                    "笔记类型"
+                } else if k == "data_view" {
+                    "数据视图"
+                } else {
+                    &k
+                };
                 format!("{prefix}：{s}")
             }
             (None, Some(s)) => s,
-            _ => str_field(v, &["name", "title"]).unwrap_or_else(|| format!("变更项 #{}", index + 1)),
+            _ => {
+                str_field(v, &["name", "title"]).unwrap_or_else(|| format!("变更项 #{}", index + 1))
+            }
         },
     };
 
@@ -469,11 +489,10 @@ pub fn build_kb_batch_approval_card(
                             &all_indices,
                         );
                     })
-                    .children(checked.then(|| {
-                        icon(&icons::CHECK, 10.5)
-                            .color(t.primary_fg)
-                            .a11y_hidden()
-                    })),
+                    .children(
+                        checked
+                            .then(|| icon(&icons::CHECK, 10.5).color(t.primary_fg).a11y_hidden()),
+                    ),
             ));
         }
 
@@ -519,11 +538,10 @@ pub fn build_kb_batch_approval_card(
                     .shrink()
                     .min_w(0.0),
             )
-            .children((!stats_text.is_empty()).then(|| {
-                text(stats_text)
-                    .font(t.ty_cv_mono_sm)
-                    .color(t.text_muted)
-            }))
+            .children(
+                (!stats_text.is_empty())
+                    .then(|| text(stats_text).font(t.ty_cv_mono_sm).color(t.text_muted)),
+            )
             .children(has_diff.then(|| {
                 instant_interactive(
                     row()
@@ -545,9 +563,13 @@ pub fn build_kb_batch_approval_card(
                             s.kb_approval_toggle_item_expanded(&rid_exp, idx, first_diff_idx);
                         })
                         .child(
-                            text(if is_expanded { "收起 Diff" } else { "查看 Diff" })
-                                .font(t.ty_small)
-                                .color(t.text_muted),
+                            text(if is_expanded {
+                                "收起 Diff"
+                            } else {
+                                "查看 Diff"
+                            })
+                            .font(t.ty_small)
+                            .color(t.text_muted),
                         )
                         .child(
                             icon(
@@ -568,12 +590,14 @@ pub fn build_kb_batch_approval_card(
 
         if !item.diagnostics.is_empty() {
             item_block = item_block.child(
-                el().pb(4.0).pl(if data.is_batch { 24.0 } else { 0.0 }).child(
-                    text(item.diagnostics.join(" · "))
-                        .font(t.ty_small)
-                        .color(t.warning)
-                        .wrap(),
-                ),
+                el().pb(4.0)
+                    .pl(if data.is_batch { 24.0 } else { 0.0 })
+                    .child(
+                        text(item.diagnostics.join(" · "))
+                            .font(t.ty_small)
+                            .color(t.warning)
+                            .wrap(),
+                    ),
             );
         }
 

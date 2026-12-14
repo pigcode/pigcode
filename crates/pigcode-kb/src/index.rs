@@ -614,10 +614,7 @@ impl KbIndex {
             .map_err(EngineError::Sqlite)
     }
 
-    pub fn list_notes(
-        &self,
-        folder_prefix: Option<&str>,
-    ) -> Result<Vec<NoteSummary>, EngineError> {
+    pub fn list_notes(&self, folder_prefix: Option<&str>) -> Result<Vec<NoteSummary>, EngineError> {
         let mut out = Vec::new();
         if let Some(prefix) = folder_prefix {
             let clean = normalize_folder_prefix(prefix)?;
@@ -692,10 +689,7 @@ impl KbIndex {
         Ok(out)
     }
 
-    pub fn note_diagnostics(
-        &self,
-        note_key: &str,
-    ) -> Result<Vec<PropertyDiagnostic>, EngineError> {
+    pub fn note_diagnostics(&self, note_key: &str) -> Result<Vec<PropertyDiagnostic>, EngineError> {
         let raw: Option<String> = self
             .conn
             .query_row(
@@ -1216,7 +1210,10 @@ fn walk_kb_files(
 }
 
 fn delete_note_rows(tx: &rusqlite::Transaction<'_>, note_key: &str) -> Result<(), EngineError> {
-    tx.execute("DELETE FROM notes_fts WHERE note_key = ?1", params![note_key])?;
+    tx.execute(
+        "DELETE FROM notes_fts WHERE note_key = ?1",
+        params![note_key],
+    )?;
     tx.execute("DELETE FROM notes WHERE note_key = ?1", params![note_key])?;
     Ok(())
 }
@@ -1314,7 +1311,10 @@ fn upsert_single_note_in_tx(
     let mut anchors: Vec<NoteAnchor> = Vec::new();
 
     // Calculate line number and byte offset of each parsed block inside `raw`.
-    let fm_line_offset = raw[..body_byte_offset].bytes().filter(|&b| b == b'\n').count();
+    let fm_line_offset = raw[..body_byte_offset]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count();
     let mut cur_line = fm_line_offset + 1;
     let mut cur_byte = body_byte_offset;
 
@@ -1408,12 +1408,7 @@ fn upsert_single_note_in_tx(
             }
         }
 
-        collect_inline_tags_and_links(
-            &block.inline,
-            cur_byte,
-            &mut raw_tags,
-            &mut extracted_links,
-        );
+        collect_inline_tags_and_links(&block.inline, cur_byte, &mut raw_tags, &mut extracted_links);
 
         cur_byte += block.raw.len();
         cur_line += block_line_count;
@@ -1460,7 +1455,14 @@ fn upsert_single_note_in_tx(
             let field_kind = schema
                 .and_then(|s| s.fields.iter().find(|f| f.key == prop_key))
                 .map(|f| f.kind);
-            index_property_value(tx, &note_key, &prop_key, &val, field_kind, &mut extracted_links)?;
+            index_property_value(
+                tx,
+                &note_key,
+                &prop_key,
+                &val,
+                field_kind,
+                &mut extracted_links,
+            )?;
         }
     }
 
@@ -1700,9 +1702,8 @@ impl LinkLookup {
         let mut by_alias_lower: HashMap<String, Vec<String>> = HashMap::new();
         let mut folder_by_key = HashMap::new();
 
-        let mut stmt = conn.prepare(
-            "SELECT note_key, note_id, rel_path, folder, frontmatter_json FROM notes",
-        )?;
+        let mut stmt = conn
+            .prepare("SELECT note_key, note_id, rel_path, folder, frontmatter_json FROM notes")?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -1847,11 +1848,8 @@ impl LinkLookup {
 fn resolve_all_links_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<(usize, usize), EngineError> {
     let lookup = LinkLookup::load(tx)?;
     let rows: Vec<(i64, String, String, String)> = {
-        let mut stmt =
-            tx.prepare("SELECT id, source_note_key, raw_target, kind FROM links")?;
-        let mapped = stmt.query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?;
+        let mut stmt = tx.prepare("SELECT id, source_note_key, raw_target, kind FROM links")?;
+        let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         let mut v = Vec::new();
         for item in mapped {
             v.push(item?);
@@ -1861,8 +1859,7 @@ fn resolve_all_links_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<(usize, usi
 
     let mut total = 0usize;
     let mut ghosts = 0usize;
-    let mut update_stmt =
-        tx.prepare("UPDATE links SET target_note_key = ?1 WHERE id = ?2")?;
+    let mut update_stmt = tx.prepare("UPDATE links SET target_note_key = ?1 WHERE id = ?2")?;
     for (id, src_key, raw_target, kind) in rows {
         total += 1;
         let resolved = lookup.resolve(&src_key, &raw_target, &kind);
@@ -1949,8 +1946,7 @@ fn resolve_incremental_links_in_tx(
     }
 
     let lookup = LinkLookup::load(tx)?;
-    let mut update_stmt =
-        tx.prepare("UPDATE links SET target_note_key = ?1 WHERE id = ?2")?;
+    let mut update_stmt = tx.prepare("UPDATE links SET target_note_key = ?1 WHERE id = ?2")?;
     for (id, src_key, raw_target, kind) in rows {
         let resolved = lookup.resolve(&src_key, &raw_target, &kind);
         update_stmt.execute(params![resolved, id])?;
@@ -1987,8 +1983,7 @@ fn refresh_schema_diagnostics_in_tx(
             row.into_iter().collect()
         }
         None => {
-            let mut stmt =
-                tx.prepare("SELECT note_key, note_type, frontmatter_json FROM notes")?;
+            let mut stmt = tx.prepare("SELECT note_key, note_type, frontmatter_json FROM notes")?;
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             let mut out = Vec::new();
             for r in rows {
@@ -2009,8 +2004,7 @@ fn refresh_schema_diagnostics_in_tx(
         None
     };
 
-    let mut upd =
-        tx.prepare("UPDATE notes SET diagnostics_json = ?1 WHERE note_key = ?2")?;
+    let mut upd = tx.prepare("UPDATE notes SET diagnostics_json = ?1 WHERE note_key = ?2")?;
     for (note_key, note_type, fm_json) in notes_to_check {
         let diags_json = if let Some(slug) = note_type.as_deref()
             && let Some(schema) = schemas.get(slug)
@@ -2029,9 +2023,7 @@ fn refresh_schema_diagnostics_in_tx(
                     _ => None,
                 });
             let diags = validate_note_properties(fm.as_ref(), schema, |target| {
-                lookup
-                    .as_ref()
-                    .is_some_and(|l| l.exists_relation(target))
+                lookup.as_ref().is_some_and(|l| l.exists_relation(target))
             });
             Some(serde_json::to_string(&diags)?)
         } else {
@@ -2047,7 +2039,11 @@ fn load_existing_assets_in_tx(
 ) -> Result<HashMap<String, (i64, i64)>, EngineError> {
     let mut stmt = tx.prepare("SELECT rel_path, mtime_ms, byte_size FROM assets")?;
     let rows = stmt.query_map([], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
     })?;
     let mut map = HashMap::new();
     for r in rows {

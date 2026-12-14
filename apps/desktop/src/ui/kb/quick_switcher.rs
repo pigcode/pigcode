@@ -235,14 +235,26 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
         .px(12.0)
         .gap(4.0)
         .center_y()
-        .child(scope_pill("kb-qs-scope-active", "当前知识库", !all_kbs, t, |s| {
-            s.kb.quick_switcher.scope_all_kbs = false;
-            s.kb_trigger_quick_switcher_search();
-        }))
-        .child(scope_pill("kb-qs-scope-all", "全部主机知识库", all_kbs, t, |s| {
-            s.kb.quick_switcher.scope_all_kbs = true;
-            s.kb_trigger_quick_switcher_search();
-        }));
+        .child(scope_pill(
+            "kb-qs-scope-active",
+            "当前知识库",
+            !all_kbs,
+            t,
+            |s| {
+                s.kb.quick_switcher.scope_all_kbs = false;
+                s.kb_trigger_quick_switcher_search();
+            },
+        ))
+        .child(scope_pill(
+            "kb-qs-scope-all",
+            "全部主机知识库",
+            all_kbs,
+            t,
+            |s| {
+                s.kb.quick_switcher.scope_all_kbs = true;
+                s.kb_trigger_quick_switcher_search();
+            },
+        ));
 
     let mut list = col()
         .key("kb-qs-results")
@@ -301,11 +313,7 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                             },
                             13.5,
                         )
-                        .color(if active {
-                            t.text_primary
-                        } else {
-                            t.text_muted
-                        })
+                        .color(if active { t.text_primary } else { t.text_muted })
                         .a11y_hidden(),
                     )
                     .child(
@@ -321,14 +329,10 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                                     .truncate(),
                             )
                             .child(
-                                text(
-                                    entry
-                                        .snippet
-                                        .unwrap_or(entry.rel_path),
-                                )
-                                .font(t.ty_small)
-                                .color(t.text_muted)
-                                .truncate(),
+                                text(entry.snippet.unwrap_or(entry.rel_path))
+                                    .font(t.ty_small)
+                                    .color(t.text_muted)
+                                    .truncate(),
                             ),
                     )
                     .children(entry.host_dot.map(|dot| {
@@ -338,17 +342,13 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                             .a11y_hidden()
                     }))
                     .child(
-                        el().px(5.0)
-                            .py(1.0)
-                            .radius(4.0)
-                            .fill(t.field_bg)
-                            .child(
-                                text(entry.kb_name)
-                                    .font(t.ty_small)
-                                    .color(t.text_secondary)
-                                    .max_w(100.0)
-                                    .truncate(),
-                            ),
+                        el().px(5.0).py(1.0).radius(4.0).fill(t.field_bg).child(
+                            text(entry.kb_name)
+                                .font(t.ty_small)
+                                .color(t.text_secondary)
+                                .max_w(100.0)
+                                .truncate(),
+                        ),
                     ),
             );
             if !active {
@@ -358,16 +358,11 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
         }
     }
 
-    let footer = row()
-        .w_full()
-        .h(30.0)
-        .px(14.0)
-        .center_y()
-        .child(
-            text("↑↓ 选择 · ↵ 打开 · Tab 切换检索范围 · Esc 关闭")
-                .font(t.ty_small)
-                .color(t.text_muted),
-        );
+    let footer = row().w_full().h(30.0).px(14.0).center_y().child(
+        text("↑↓ 选择 · ↵ 打开 · Tab 切换检索范围 · Esc 关闭")
+            .font(t.ty_small)
+            .color(t.text_muted),
+    );
 
     let card = col()
         .key("kb-quick-switcher-card")

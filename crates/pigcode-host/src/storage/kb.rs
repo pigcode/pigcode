@@ -379,12 +379,11 @@ pub(crate) fn update_knowledge_base_conn(
     kb_id: &str,
     patch: KnowledgeBasePatch,
 ) -> Result<KbRecord, StorageError> {
-    let mut existing = get_knowledge_base_conn(conn, kb_id)?.ok_or_else(|| {
-        StorageError::NotFound {
+    let mut existing =
+        get_knowledge_base_conn(conn, kb_id)?.ok_or_else(|| StorageError::NotFound {
             entity: "knowledge_base",
             id: kb_id.to_owned(),
-        }
-    })?;
+        })?;
 
     if let Some(name) = patch.name {
         let trimmed = name.trim();
@@ -659,7 +658,10 @@ impl StorageHandle {
     }
 
     /// Looks up a Knowledge Base record by `kb_id`.
-    pub async fn get_knowledge_base(&self, kb_id: String) -> Result<Option<KbRecord>, StorageError> {
+    pub async fn get_knowledge_base(
+        &self,
+        kb_id: String,
+    ) -> Result<Option<KbRecord>, StorageError> {
         self.run(move |conn| get_knowledge_base_conn(conn, &kb_id))
             .await
     }
@@ -848,7 +850,10 @@ mod tests {
             )
             .await
             .expect("mount kb_proj_a");
-        assert_eq!(mount.agent_policy_override, Some(StoredKbAgentPolicy::AutoWrite));
+        assert_eq!(
+            mount.agent_policy_override,
+            Some(StoredKbAgentPolicy::AutoWrite)
+        );
 
         // Project A sees both kb_global (read_only) and kb_proj_a (auto_write override).
         let vis_a = storage
@@ -860,13 +865,19 @@ mod tests {
             .iter()
             .find(|v| v.kb.id == kb_global.id)
             .expect("kb_global visible");
-        assert_eq!(entry_global.effective_agent_policy, StoredKbAgentPolicy::ReadOnly);
+        assert_eq!(
+            entry_global.effective_agent_policy,
+            StoredKbAgentPolicy::ReadOnly
+        );
         assert!(!entry_global.explicitly_mounted);
         let entry_proj_a = vis_a
             .iter()
             .find(|v| v.kb.id == kb_proj_a.id)
             .expect("kb_proj_a visible");
-        assert_eq!(entry_proj_a.effective_agent_policy, StoredKbAgentPolicy::AutoWrite);
+        assert_eq!(
+            entry_proj_a.effective_agent_policy,
+            StoredKbAgentPolicy::AutoWrite
+        );
         assert!(entry_proj_a.explicitly_mounted);
 
         // Project B sees ONLY kb_global (strict isolation from kb_proj_a).

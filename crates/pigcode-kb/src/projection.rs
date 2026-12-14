@@ -6,9 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{
-    BlockKind, BlockNode, ByteRange, EmbedKind, InlineNode, ListMarker, ViewMode,
-};
+use crate::model::{BlockKind, BlockNode, ByteRange, EmbedKind, InlineNode, ListMarker, ViewMode};
 
 /// Visual widget category for a projected block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -267,7 +265,8 @@ impl BlockProjection {
         self.concealed.dedup();
 
         self.replacements.retain(|r| !r.range.is_empty());
-        self.replacements.sort_by_key(|r| (r.range.start, r.range.end));
+        self.replacements
+            .sort_by_key(|r| (r.range.start, r.range.end));
 
         self.spans.retain(|s| !s.range.is_empty());
         self.spans
@@ -892,7 +891,11 @@ fn project_fenced_block_ranges(
     }
 }
 
-fn node_is_expanded(node_range: ByteRange, active_selection: Option<ByteRange>, mode: ViewMode) -> bool {
+fn node_is_expanded(
+    node_range: ByteRange,
+    active_selection: Option<ByteRange>,
+    mode: ViewMode,
+) -> bool {
     match mode {
         ViewMode::Source => true,
         ViewMode::Reading => false,

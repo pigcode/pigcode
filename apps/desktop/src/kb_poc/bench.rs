@@ -4,15 +4,15 @@
 
 use std::time::Instant;
 
-use pigcode_kb::generate_stress_document_10k;
 #[cfg(test)]
 use pigcode_kb::DocumentBuffer;
+use pigcode_kb::generate_stress_document_10k;
 #[cfg(test)]
 use rune::{Env, Ime, Key, KeyEvent, Mods, Runtime};
 
+use crate::kb_poc::coordinator::KbPocState;
 #[cfg(test)]
 use crate::kb_poc::coordinator::{BenchEngineMode, BenchMetrics};
-use crate::kb_poc::coordinator::KbPocState;
 #[cfg(test)]
 use crate::kb_poc::view::view_kb_poc;
 use crate::ui::theme::ThemeMode;
@@ -118,7 +118,11 @@ pub fn run_10k_head_to_head_benchmark() -> HeadToHeadBenchReport {
     let mut d1_ime_ms = Vec::with_capacity(ime_preedits.len() + 1);
     for pre in ime_preedits {
         let t = Instant::now();
-        rt_d1.ime(Ime::Preedit((*pre).into(), Some((0, pre.len())), Vec::new()));
+        rt_d1.ime(Ime::Preedit(
+            (*pre).into(),
+            Some((0, pre.len())),
+            Vec::new(),
+        ));
         rt_d1.frame(0.016);
         d1_ime_ms.push(t.elapsed().as_secs_f64() * 1000.0);
     }
@@ -155,7 +159,9 @@ pub fn run_10k_head_to_head_benchmark() -> HeadToHeadBenchReport {
     // ------------------------------------------------------------------------
     let mut state_single = KbPocState::from_markdown(&stress.markdown, ThemeMode::Light, true);
     state_single.bench_mode = BenchEngineMode::SingleTextInput;
-    state_single.single_input_edit.replace_text(stress.markdown.clone());
+    state_single
+        .single_input_edit
+        .replace_text(stress.markdown.clone());
     let mid_byte = pigcode_kb::clamp_to_char_boundary(
         &state_single.single_input_edit.text,
         state_single.single_input_edit.text.len() / 2,
@@ -188,7 +194,11 @@ pub fn run_10k_head_to_head_benchmark() -> HeadToHeadBenchReport {
     let mut single_ime_ms = Vec::with_capacity(ime_preedits.len() + 1);
     for pre in ime_preedits {
         let t = Instant::now();
-        rt_single.ime(Ime::Preedit((*pre).into(), Some((0, pre.len())), Vec::new()));
+        rt_single.ime(Ime::Preedit(
+            (*pre).into(),
+            Some((0, pre.len())),
+            Vec::new(),
+        ));
         rt_single.frame(0.016);
         single_ime_ms.push(t.elapsed().as_secs_f64() * 1000.0);
     }
@@ -201,7 +211,11 @@ pub fn run_10k_head_to_head_benchmark() -> HeadToHeadBenchReport {
     let single_half_scroll = single_scroll_iters / 2;
     let mut single_scroll_ms = Vec::with_capacity(single_scroll_iters);
     for step in 0..single_scroll_iters {
-        let dy = if step < single_half_scroll { -600.0 } else { 600.0 };
+        let dy = if step < single_half_scroll {
+            -600.0
+        } else {
+            600.0
+        };
         let t = Instant::now();
         rt_single.wheel(680.0, 430.0, dy);
         rt_single.frame(0.016);

@@ -177,7 +177,12 @@ impl ExpectedBlock {
         BlockProjection {
             widget_kind: self.widget_kind,
             active: self.active,
-            concealed: self.concealed.iter().copied().map(ByteRange::from).collect(),
+            concealed: self
+                .concealed
+                .iter()
+                .copied()
+                .map(ByteRange::from)
+                .collect(),
             replacements: self
                 .replacements
                 .iter()

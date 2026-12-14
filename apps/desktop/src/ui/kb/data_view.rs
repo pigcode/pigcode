@@ -19,11 +19,11 @@ use serde_json::Value;
 use crate::host_bridge::format_relative_timestamp;
 use crate::state::DesktopState;
 use crate::ui::icons;
+use crate::ui::kb::ICON_TRASH;
 use crate::ui::kb::state::{
     KbDataViewCellEdit, KbDataViewSelectPopover, KbDataViewTabState, KbTabState,
     filename_stem_from_rel_path,
 };
-use crate::ui::kb::ICON_TRASH;
 use crate::ui::settings::{
     build_inline_choice_pill, instant_interactive, pill_primary_btn, pill_secondary_btn,
     quiet_text_btn,
@@ -99,15 +99,23 @@ pub fn build_data_view_center(
                 }
             })
             .child(
-                text(if filter_active { "筛选 · 已启用" } else { "筛选" })
-                    .font(t.ty_small)
-                    .color(if dv.filter_popover_open || filter_active {
-                        t.text_primary
-                    } else {
-                        t.text_muted
-                    }),
+                text(if filter_active {
+                    "筛选 · 已启用"
+                } else {
+                    "筛选"
+                })
+                .font(t.ty_small)
+                .color(if dv.filter_popover_open || filter_active {
+                    t.text_primary
+                } else {
+                    t.text_muted
+                }),
             )
-            .child(icon(&icons::CHEVRON_DOWN, 10.0).color(t.text_muted).a11y_hidden()),
+            .child(
+                icon(&icons::CHEVRON_DOWN, 10.0)
+                    .color(t.text_muted)
+                    .a11y_hidden(),
+            ),
     );
     if !dv.filter_popover_open && !filter_active {
         filter_btn = filter_btn.hover(t.hover).press(t.selected);
@@ -148,7 +156,11 @@ pub fn build_data_view_center(
                         t.text_muted
                     }),
             )
-            .child(icon(&icons::CHEVRON_DOWN, 10.0).color(t.text_muted).a11y_hidden()),
+            .child(
+                icon(&icons::CHEVRON_DOWN, 10.0)
+                    .color(t.text_muted)
+                    .a11y_hidden(),
+            ),
     );
     if !dv.sort_popover_open {
         sort_btn = sort_btn.hover(t.hover).press(t.selected);
@@ -205,22 +217,16 @@ pub fn build_data_view_center(
 
     let schema_fields = resolve_schema_fields_for_view(state, &kb_id, &dv.view);
     let body = if dv.loading && dv.result.is_none() {
-        col()
-            .grow(1.0)
-            .w_full()
-            .center()
-            .child(text("正在查询数据视图…").font(t.ty_caption).color(t.text_muted))
+        col().grow(1.0).w_full().center().child(
+            text("正在查询数据视图…")
+                .font(t.ty_caption)
+                .color(t.text_muted),
+        )
     } else {
         match dv.view.layout {
-            KbViewLayout::Table => {
-                build_table_layout(state, pane_idx, tab, dv, &schema_fields, t)
-            }
-            KbViewLayout::Card => {
-                build_card_layout(pane_idx, tab, dv, &schema_fields, t)
-            }
-            KbViewLayout::Board => {
-                build_board_layout(pane_idx, tab, dv, &schema_fields, t, layer)
-            }
+            KbViewLayout::Table => build_table_layout(state, pane_idx, tab, dv, &schema_fields, t),
+            KbViewLayout::Card => build_card_layout(pane_idx, tab, dv, &schema_fields, t),
+            KbViewLayout::Board => build_board_layout(pane_idx, tab, dv, &schema_fields, t, layer),
         }
     };
 
@@ -372,23 +378,21 @@ fn build_table_layout(
                     row_count,
                     38.0,
                     move |s: &DesktopState, i| {
-                        let key = s
-                            .kb
-                            .tab_by_id(&tid_rows)
-                            .and_then(|tb| tb.data_view.as_ref())
-                            .and_then(|d| d.result.as_ref())
-                            .and_then(|r| {
-                                let q = s
-                                    .kb
-                                    .tab_by_id(&tid_rows)
-                                    .and_then(|tb| tb.data_view.as_ref())
-                                    .map(|d| d.filter_text.text.as_str())
-                                    .unwrap_or("");
-                                filter_rows_by_text(&r.rows, q)
-                                    .get(i)
-                                    .map(|row| row.note.rel_path.clone())
-                            })
-                            .unwrap_or_else(|| i.to_string());
+                        let key =
+                            s.kb.tab_by_id(&tid_rows)
+                                .and_then(|tb| tb.data_view.as_ref())
+                                .and_then(|d| d.result.as_ref())
+                                .and_then(|r| {
+                                    let q =
+                                        s.kb.tab_by_id(&tid_rows)
+                                            .and_then(|tb| tb.data_view.as_ref())
+                                            .map(|d| d.filter_text.text.as_str())
+                                            .unwrap_or("");
+                                    filter_rows_by_text(&r.rows, q)
+                                        .get(i)
+                                        .map(|row| row.note.rel_path.clone())
+                                })
+                                .unwrap_or_else(|| i.to_string());
                         Cow::Owned(format!("kb-dv-row-p{pane_idx}-{key}"))
                     },
                     move |s: &DesktopState, i| {
@@ -442,15 +446,19 @@ fn build_table_row_el(
     t: &PigcodeTheme,
 ) -> El {
     let cursor = t.interactive_cursor();
-    let mut r = row()
-        .w_full()
-        .h(37.5)
-        .px(16.0)
-        .gap(12.0)
-        .center_y();
+    let mut r = row().w_full().h(37.5).px(16.0).gap(12.0).center_y();
 
     for col_key in columns {
-        let cell = build_table_cell_el(pane_idx, tab, dv, row_data, col_key, schema_fields, cursor, t);
+        let cell = build_table_cell_el(
+            pane_idx,
+            tab,
+            dv,
+            row_data,
+            col_key,
+            schema_fields,
+            cursor,
+            t,
+        );
         r = r.child(cell);
     }
 
@@ -496,9 +504,20 @@ fn build_table_cell_el(
                 .center_y()
                 .hover(t.hover)
                 .on_press(move |s: &mut DesktopState| {
-                    s.kb_open_note(host_id.clone(), kb_id.clone(), rel_open.clone(), pane_idx, false, None);
+                    s.kb_open_note(
+                        host_id.clone(),
+                        kb_id.clone(),
+                        rel_open.clone(),
+                        pane_idx,
+                        false,
+                        None,
+                    );
                 })
-                .child(icon(&icons::FILE_TEXT, 12.5).color(t.text_muted).a11y_hidden())
+                .child(
+                    icon(&icons::FILE_TEXT, 12.5)
+                        .color(t.text_muted)
+                        .a11y_hidden(),
+                )
                 .child(
                     text(title)
                         .font(t.ty_caption)
@@ -540,11 +559,12 @@ fn build_table_cell_el(
             "$backlinks" => row_data.note.backlink_count.to_string(),
             _ => val.map_or_else(|| "—".into(), format_cell_value),
         };
-        return el()
-            .w(w)
-            .px(4.0)
-            .center_y()
-            .child(text(display).font(t.ty_small).color(t.text_muted).truncate());
+        return el().w(w).px(4.0).center_y().child(
+            text(display)
+                .font(t.ty_small)
+                .color(t.text_muted)
+                .truncate(),
+        );
     }
 
     let field_def = schema_fields.get(col_key);
@@ -558,34 +578,41 @@ fn build_table_cell_el(
     if field_kind == Some(KbFieldKind::Boolean) {
         let checked = val.and_then(Value::as_bool).unwrap_or(false);
         let col_owned = col_key.to_owned();
-        return row()
-            .w(w)
-            .px(4.0)
-            .center_y()
-            .child(instant_interactive(
-                el().key(format!("kb-dv-cell-bool-{rel_path}-{col_key}"))
-                    .role("checkbox")
-                    .label(format!("切换字段 {col_key}"))
-                    .cursor(cursor)
-                    .size(18.0, 18.0)
-                    .radius(4.0)
-                    .center()
-                    .fill(if checked { t.primary_bg } else { Color::TRANSPARENT })
-                    .border(0.75, if checked { t.primary_bg } else { t.control_border })
-                    .on_press(move |s: &mut DesktopState| {
-                        s.kb_data_view_patch_property(
-                            &tab_id,
-                            &kb_id,
-                            rel_path.clone(),
-                            rev,
-                            col_owned.clone(),
-                            Value::Bool(!checked),
-                        );
-                    })
-                    .children(checked.then(|| {
-                        icon(&icons::CHECK, 11.0).color(t.primary_fg).a11y_hidden()
-                    })),
-            ));
+        return row().w(w).px(4.0).center_y().child(instant_interactive(
+            el().key(format!("kb-dv-cell-bool-{rel_path}-{col_key}"))
+                .role("checkbox")
+                .label(format!("切换字段 {col_key}"))
+                .cursor(cursor)
+                .size(18.0, 18.0)
+                .radius(4.0)
+                .center()
+                .fill(if checked {
+                    t.primary_bg
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(
+                    0.75,
+                    if checked {
+                        t.primary_bg
+                    } else {
+                        t.control_border
+                    },
+                )
+                .on_press(move |s: &mut DesktopState| {
+                    s.kb_data_view_patch_property(
+                        &tab_id,
+                        &kb_id,
+                        rel_path.clone(),
+                        rev,
+                        col_owned.clone(),
+                        Value::Bool(!checked),
+                    );
+                })
+                .children(
+                    checked.then(|| icon(&icons::CHECK, 11.0).color(t.primary_fg).a11y_hidden()),
+                ),
+        ));
     }
 
     // 2. Select -> click opens anchored option picker popover
@@ -656,7 +683,11 @@ fn build_table_cell_el(
                         .shrink()
                         .min_w(0.0),
                 )
-                .child(icon(&icons::CHEVRON_DOWN, 9.5).color(t.text_muted).a11y_hidden()),
+                .child(
+                    icon(&icons::CHEVRON_DOWN, 9.5)
+                        .color(t.text_muted)
+                        .a11y_hidden(),
+                ),
         );
     }
 
@@ -699,13 +730,13 @@ fn build_table_cell_el(
                     }))
                     .on_input_key(move |s: &mut DesktopState, ev, _tx: &mut Tx| match ev.key {
                         Key::Enter => {
-                            let taken = s
-                                .kb
-                                .tab_by_id_mut(&tid_key)
-                                .and_then(|tb| tb.data_view.as_mut())
-                                .and_then(|d| d.editing_cell.take());
+                            let taken =
+                                s.kb.tab_by_id_mut(&tid_key)
+                                    .and_then(|tb| tb.data_view.as_mut())
+                                    .and_then(|d| d.editing_cell.take());
                             if let Some(edit_state) = taken {
-                                let parsed = parse_typed_cell_value(&edit_state.edit.text, col_kind);
+                                let parsed =
+                                    parse_typed_cell_value(&edit_state.edit.text, col_kind);
                                 s.kb_data_view_patch_property(
                                     &tid_key,
                                     &kid_key,
@@ -731,7 +762,11 @@ fn build_table_cell_el(
     }
 
     let raw_str = val.map_or_else(String::new, format_cell_value);
-    let display = if raw_str.is_empty() { "—".into() } else { raw_str.clone() };
+    let display = if raw_str.is_empty() {
+        "—".into()
+    } else {
+        raw_str.clone()
+    };
     let col_owned = col_key.to_owned();
     instant_interactive(
         row()
@@ -877,15 +912,11 @@ fn build_card_layout(
             }
             if overflow_count > 0 {
                 props_row = props_row.child(
-                    el().px(6.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .fill(t.field_bg)
-                        .child(
-                            text(format!("+{overflow_count}"))
-                                .font(t.ty_small)
-                                .color(t.text_muted),
-                        ),
+                    el().px(6.0).py(2.0).radius(4.0).fill(t.field_bg).child(
+                        text(format!("+{overflow_count}"))
+                            .font(t.ty_small)
+                            .color(t.text_muted),
+                    ),
                 );
             }
 
@@ -908,7 +939,14 @@ fn build_card_layout(
                     .hover(t.hover)
                     .press(t.selected)
                     .on_press(move |s: &mut DesktopState| {
-                        s.kb_open_note(hid.clone(), kid.clone(), rel_open.clone(), pane_idx, false, None);
+                        s.kb_open_note(
+                            hid.clone(),
+                            kid.clone(),
+                            rel_open.clone(),
+                            pane_idx,
+                            false,
+                            None,
+                        );
                     })
                     .child(
                         text(title)
@@ -916,13 +954,23 @@ fn build_card_layout(
                             .color(t.text_primary)
                             .truncate(),
                     )
-                    .child(text(meta_line).font(t.ty_small).color(t.text_muted).truncate())
+                    .child(
+                        text(meta_line)
+                            .font(t.ty_small)
+                            .color(t.text_muted)
+                            .truncate(),
+                    )
                     .child(props_row),
             ));
         }
         // Pad short final row so cards maintain even column widths
         for pad in chunk.len()..cols_per_row {
-            r = r.child(el().key(format!("kb-dv-card-pad-{chunk_idx}-{pad}")).grow(1.0).shrink().min_w(0.0));
+            r = r.child(
+                el().key(format!("kb-dv-card-pad-{chunk_idx}-{pad}"))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            );
         }
         grid = grid.child(r);
     }
@@ -945,11 +993,7 @@ fn build_board_layout(
     let Some(res) = dv.result.as_ref() else {
         return empty_view_placeholder("暂无看板数据", t);
     };
-    let group_field = dv
-        .view
-        .group_by
-        .clone()
-        .unwrap_or_else(|| "status".into());
+    let group_field = dv.view.group_by.clone().unwrap_or_else(|| "status".into());
 
     // Build ordered columns (merge authoritative Host groups with any empty Select schema options so
     // users can move cards to empty stages too!).
@@ -960,7 +1004,10 @@ fn build_board_layout(
     };
     if let Some(fdef) = schema_fields.get(&group_field) {
         for opt in &fdef.options {
-            if !columns.iter().any(|g| g.key.as_deref() == Some(opt.value.as_str())) {
+            if !columns
+                .iter()
+                .any(|g| g.key.as_deref() == Some(opt.value.as_str()))
+            {
                 columns.push(KbViewGroup {
                     key: Some(opt.value.clone()),
                     label: opt.label.clone(),
@@ -1124,15 +1171,11 @@ fn build_board_layout(
                 let mut tags_r = row().w_full().gap(4.0).flex_wrap();
                 for tg in row_data.note.tags.iter().take(2) {
                     tags_r = tags_r.child(
-                        el().px(5.0)
-                            .py(1.0)
-                            .radius(4.0)
-                            .fill(t.field_bg)
-                            .child(
-                                text(format!("#{}", tg.trim_start_matches('#')))
-                                    .font(t.ty_small)
-                                    .color(t.text_muted),
-                            ),
+                        el().px(5.0).py(1.0).radius(4.0).fill(t.field_bg).child(
+                            text(format!("#{}", tg.trim_start_matches('#')))
+                                .font(t.ty_small)
+                                .color(t.text_muted),
+                        ),
                     );
                 }
                 card = card.child(tags_r);
@@ -1178,11 +1221,9 @@ fn mount_board_move_popover(
         .padding(6.0)
         .gap(2.0)
         .child(
-            el().px(8.0).py(3.0).child(
-                text("移动到列")
-                    .font(t.ty_small)
-                    .color(t.text_muted),
-            ),
+            el().px(8.0)
+                .py(3.0)
+                .child(text("移动到列").font(t.ty_small).color(t.text_muted)),
         );
 
     for (idx, (col_key, col_label)) in columns.iter().enumerate() {
@@ -1203,7 +1244,11 @@ fn mount_board_move_popover(
                 .px(8.0)
                 .center_y()
                 .radius(6.0)
-                .fill(if is_cur { t.selected } else { Color::TRANSPARENT })
+                .fill(if is_cur {
+                    t.selected
+                } else {
+                    Color::TRANSPARENT
+                })
                 .on_press(move |s: &mut DesktopState| {
                     if let Some(tb) = s.kb.tab_by_id_mut(&tid)
                         && let Some(d) = tb.data_view.as_mut()
@@ -1228,9 +1273,11 @@ fn mount_board_move_popover(
                         .grow(1.0)
                         .truncate(),
                 )
-                .children(
-                    is_cur.then(|| icon(&icons::CHECK, 11.5).color(t.text_primary).a11y_hidden()),
-                ),
+                .children(is_cur.then(|| {
+                    icon(&icons::CHECK, 11.5)
+                        .color(t.text_primary)
+                        .a11y_hidden()
+                })),
         );
         if !is_cur {
             item = item.hover(t.hover).press(t.selected);
@@ -1346,7 +1393,10 @@ fn mount_dv_filter_popover(
         let slug_del = dv.view.slug.clone();
         let tid_del = tab_id.to_owned();
         menu = menu
-            .child(el().py(2.0).child(hairline(t.hairline).w_full().a11y_hidden()))
+            .child(
+                el().py(2.0)
+                    .child(hairline(t.hairline).w_full().a11y_hidden()),
+            )
             .child(instant_interactive(
                 row()
                     .key("kb-dv-delete-view-btn")
@@ -1420,7 +1470,11 @@ fn mount_dv_sort_popover(
                 .px(8.0)
                 .center_y()
                 .radius(6.0)
-                .fill(if active { t.selected } else { Color::TRANSPARENT })
+                .fill(if active {
+                    t.selected
+                } else {
+                    Color::TRANSPARENT
+                })
                 .on_press(move |s: &mut DesktopState| {
                     if let Some(tb) = s.kb.tab_by_id_mut(&tid)
                         && let Some(d) = tb.data_view.as_mut()
@@ -1433,8 +1487,17 @@ fn mount_dv_sort_popover(
                     }
                     s.kb_data_view_requery(&tid);
                 })
-                .child(text(label).font(t.ty_caption).color(t.text_primary).grow(1.0))
-                .children(active.then(|| icon(&icons::CHECK, 11.5).color(t.text_primary).a11y_hidden())),
+                .child(
+                    text(label)
+                        .font(t.ty_caption)
+                        .color(t.text_primary)
+                        .grow(1.0),
+                )
+                .children(active.then(|| {
+                    icon(&icons::CHECK, 11.5)
+                        .color(t.text_primary)
+                        .a11y_hidden()
+                })),
         );
         if !active {
             item = item.hover(t.hover).press(t.selected);
@@ -1584,7 +1647,11 @@ pub fn build_create_view_modal_body(state: &DesktopState, t: &PigcodeTheme) -> E
     col()
         .w_full()
         .gap(14.0)
-        .child(text("新建数据视图").font(t.ty_page_title).color(t.text_primary))
+        .child(
+            text("新建数据视图")
+                .font(t.ty_page_title)
+                .color(t.text_primary),
+        )
         .child(
             col()
                 .w_full()
@@ -1614,21 +1681,34 @@ pub fn build_create_view_modal_body(state: &DesktopState, t: &PigcodeTheme) -> E
             row()
                 .w_full()
                 .center_y()
-                .child(text("默认布局").font(t.ty_caption).color(t.text_secondary).grow(1.0))
+                .child(
+                    text("默认布局")
+                        .font(t.ty_caption)
+                        .color(t.text_secondary)
+                        .grow(1.0),
+                )
                 .child(layout_choice),
         )
         .child(
             col()
                 .w_full()
                 .gap(5.0)
-                .child(text("笔记类型范围").font(t.ty_caption).color(t.text_secondary))
+                .child(
+                    text("笔记类型范围")
+                        .font(t.ty_caption)
+                        .color(t.text_secondary),
+                )
                 .child(type_row),
         )
         .children((draft.layout == KbViewLayout::Board).then(|| {
             col()
                 .w_full()
                 .gap(5.0)
-                .child(text("看板分组字段").font(t.ty_caption).color(t.text_secondary))
+                .child(
+                    text("看板分组字段")
+                        .font(t.ty_caption)
+                        .color(t.text_secondary),
+                )
                 .child(
                     el().w_full()
                         .h(32.0)
@@ -1645,7 +1725,9 @@ pub fn build_create_view_modal_body(state: &DesktopState, t: &PigcodeTheme) -> E
                                 .w_full()
                                 .color(t.text_primary)
                                 .caret(t.text_primary, t.selection_bg)
-                                .on_edit(|s: &mut DesktopState| &mut s.kb.view_create_draft.group_by),
+                                .on_edit(|s: &mut DesktopState| {
+                                    &mut s.kb.view_create_draft.group_by
+                                }),
                         ),
                 )
         }))
@@ -1663,9 +1745,14 @@ pub fn build_create_view_modal_body(state: &DesktopState, t: &PigcodeTheme) -> E
                     t,
                     |s| s.kb.manage_modal = None,
                 ))
-                .child(pill_primary_btn("kb-new-view-submit", "创建视图", t, |s| {
-                    s.kb_submit_create_view();
-                })),
+                .child(pill_primary_btn(
+                    "kb-new-view-submit",
+                    "创建视图",
+                    t,
+                    |s| {
+                        s.kb_submit_create_view();
+                    },
+                )),
         )
 }
 
@@ -1725,8 +1812,17 @@ pub fn build_manage_types_modal_body(state: &DesktopState, t: &PigcodeTheme) -> 
                 .center_y()
                 .radius(6.0)
                 .fill(t.field_bg)
-                .child(text(f.label.clone()).font(t.ty_caption).color(t.text_primary))
-                .child(text(format!("({})", f.key)).font(t.ty_small).color(t.text_muted).grow(1.0))
+                .child(
+                    text(f.label.clone())
+                        .font(t.ty_caption)
+                        .color(t.text_primary),
+                )
+                .child(
+                    text(format!("({})", f.key))
+                        .font(t.ty_small)
+                        .color(t.text_muted)
+                        .grow(1.0),
+                )
                 .child(instant_interactive(
                     el().key(format!("kb-type-field-del-{idx}"))
                         .role("button")
@@ -1766,14 +1862,23 @@ pub fn build_manage_types_modal_body(state: &DesktopState, t: &PigcodeTheme) -> 
             t,
             |s| s.kb.manage_modal = None,
         ))
-        .child(pill_primary_btn("kb-type-ed-save", "保存类型", t, |s| {
-            s.kb_submit_note_type();
-        }));
+        .child(pill_primary_btn(
+            "kb-type-ed-save",
+            "保存类型",
+            t,
+            |s| {
+                s.kb_submit_note_type();
+            },
+        ));
 
     col()
         .w_full()
         .gap(12.0)
-        .child(text("管理笔记类型").font(t.ty_page_title).color(t.text_primary))
+        .child(
+            text("管理笔记类型")
+                .font(t.ty_page_title)
+                .color(t.text_primary),
+        )
         .child(existing_row)
         .child(hairline(t.hairline).w_full().a11y_hidden())
         .child(
@@ -1899,7 +2004,10 @@ pub fn build_manage_types_modal_body(state: &DesktopState, t: &PigcodeTheme) -> 
                             text_input(&draft.new_field_options, t.ty_small)
                                 .key("kb-type-new-field-opts")
                                 .label("单选选项列表")
-                                .placeholder("选项逗号分隔：proposed, accepted, deprecated", t.text_muted)
+                                .placeholder(
+                                    "选项逗号分隔：proposed, accepted, deprecated",
+                                    t.text_muted,
+                                )
                                 .single_line()
                                 .w_full()
                                 .color(t.text_primary)
@@ -1947,7 +2055,11 @@ pub fn build_apply_template_modal_body(state: &DesktopState, t: &PigcodeTheme) -
     let mut form = col()
         .w_full()
         .gap(14.0)
-        .child(text("套用模板新建笔记").font(t.ty_page_title).color(t.text_primary))
+        .child(
+            text("套用模板新建笔记")
+                .font(t.ty_page_title)
+                .color(t.text_primary),
+        )
         .child(tpl_row)
         .child(
             col()
@@ -1970,7 +2082,9 @@ pub fn build_apply_template_modal_body(state: &DesktopState, t: &PigcodeTheme) -
                                 .w_full()
                                 .color(t.text_primary)
                                 .caret(t.text_primary, t.selection_bg)
-                                .on_edit(|s: &mut DesktopState| &mut s.kb.template_apply_draft.title),
+                                .on_edit(|s: &mut DesktopState| {
+                                    &mut s.kb.template_apply_draft.title
+                                }),
                         ),
                 ),
         )
@@ -1978,7 +2092,11 @@ pub fn build_apply_template_modal_body(state: &DesktopState, t: &PigcodeTheme) -
             col()
                 .w_full()
                 .gap(5.0)
-                .child(text("保存路径（可选）").font(t.ty_caption).color(t.text_secondary))
+                .child(
+                    text("保存路径（可选）")
+                        .font(t.ty_caption)
+                        .color(t.text_secondary),
+                )
                 .child(
                     el().w_full()
                         .h(32.0)
@@ -2031,10 +2149,7 @@ pub fn build_apply_template_modal_body(state: &DesktopState, t: &PigcodeTheme) -
                                 text_input(var_edit, t.ty_caption)
                                     .key(format!("kb-tpl-var-{var_key}"))
                                     .label(format!("模板变量 {var_key}"))
-                                    .placeholder(
-                                        format!("输入 {var_key} 的替换内容"),
-                                        t.text_muted,
-                                    )
+                                    .placeholder(format!("输入 {var_key} 的替换内容"), t.text_muted)
                                     .single_line()
                                     .w_full()
                                     .color(t.text_primary)
@@ -2098,15 +2213,11 @@ fn dv_chip(
                 Color::TRANSPARENT
             })
             .on_press(on_press)
-            .child(
-                text(label.to_owned())
-                    .font(t.ty_small)
-                    .color(if selected {
-                        t.text_primary
-                    } else {
-                        t.text_secondary
-                    }),
-            ),
+            .child(text(label.to_owned()).font(t.ty_small).color(if selected {
+                t.text_primary
+            } else {
+                t.text_secondary
+            })),
     );
     if !selected {
         chip = chip.hover(t.hover).press(t.selected);

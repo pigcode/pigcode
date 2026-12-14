@@ -291,7 +291,9 @@ $$";
             assert_eq!(doc.extract_markdown(sel).unwrap(), body_str[s..e]);
 
             let before_str = doc.to_markdown();
-            let _caret = doc.replace_selection(sel, snippet).expect("replace succeeds");
+            let _caret = doc
+                .replace_selection(sel, snippet)
+                .expect("replace succeeds");
             let after_str = doc.to_markdown();
 
             // Verify incremental AST parity after every single random edit!
@@ -375,7 +377,9 @@ fn cjk_and_emoji_utf8_boundary_safety() {
 
 #[test]
 fn completion_trigger_detection_wikilink_and_slash() {
-    let doc = DocumentBuffer::from_markdown("参考 [[adr/架构\n/callout\n已闭合 [[笔记]] 后\n```rust\n[[code\n```");
+    let doc = DocumentBuffer::from_markdown(
+        "参考 [[adr/架构\n/callout\n已闭合 [[笔记]] 后\n```rust\n[[code\n```",
+    );
     let b0 = doc.blocks()[0].id;
     let b1 = doc.blocks()[1].id;
     let b2 = doc.blocks()[2].id;

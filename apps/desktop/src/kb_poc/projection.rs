@@ -50,11 +50,7 @@ pub fn to_rune_decorations(
 ) -> RuneBlockDecorations {
     let (base_style, base_color) = block_base_typography(block, mode, t);
 
-    let mut concealed: Vec<Range<usize>> = proj
-        .concealed
-        .iter()
-        .map(|r| r.start..r.end)
-        .collect();
+    let mut concealed: Vec<Range<usize>> = proj.concealed.iter().map(|r| r.start..r.end).collect();
 
     let mut replacements: Vec<(Range<usize>, String)> = Vec::with_capacity(proj.replacements.len());
     let mut task_checkbox: Option<TaskCheckboxDecor> = None;
@@ -191,9 +187,9 @@ fn block_base_typography(block: &BlockNode, mode: ViewMode, t: &KbTheme) -> (Tex
     }
     match &block.kind {
         BlockKind::Heading { level, .. } => (t.heading_style(*level), t.text_primary),
-        BlockKind::CodeFence { .. } | BlockKind::MermaidBlock { .. } | BlockKind::MathBlock { .. } => {
-            (t.ty_code, t.text_primary)
-        }
+        BlockKind::CodeFence { .. }
+        | BlockKind::MermaidBlock { .. }
+        | BlockKind::MathBlock { .. } => (t.ty_code, t.text_primary),
         BlockKind::Blockquote { .. } => (t.ty_body, t.quote_fg),
         _ => (t.ty_body, t.text_body),
     }
@@ -310,11 +306,9 @@ fn map_span_style(
 
 fn map_line_fill(start: usize, end: usize, kind: &LineFillKind, t: &KbTheme) -> LineFill {
     match kind {
-        LineFillKind::QuoteBar { .. } => {
-            LineFill::new(start, end)
-                .bg(t.surface_subtle.alpha(0.32))
-                .radius(4.0)
-        }
+        LineFillKind::QuoteBar { .. } => LineFill::new(start, end)
+            .bg(t.surface_subtle.alpha(0.32))
+            .radius(4.0),
         LineFillKind::CalloutBar { callout_type } => {
             let (bar, bg, _) = t.callout_colors(callout_type);
             LineFill::new(start, end)

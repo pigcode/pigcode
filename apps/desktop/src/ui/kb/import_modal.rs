@@ -230,16 +230,18 @@ fn build_import_form_body(state: &DesktopState, t: &PigcodeTheme) -> El {
 
     if let Some(err) = m.error.as_deref() {
         body = body.child(
-            el().key("kb-import-error").w_full().pt(2.0).child(
-                text(err)
-                    .font(t.ty_caption)
-                    .color(t.danger)
-                    .wrap(),
-            ),
+            el().key("kb-import-error")
+                .w_full()
+                .pt(2.0)
+                .child(text(err).font(t.ty_caption).color(t.danger).wrap()),
         );
     }
 
-    let submit_label = if importing { "正在导入…" } else { "开始导入" };
+    let submit_label = if importing {
+        "正在导入…"
+    } else {
+        "开始导入"
+    };
     let mut submit_btn = pill_primary_btn("kb-import-submit", submit_label, t, |s| {
         if !s.kb.import_modal.importing {
             s.kb_submit_import_external();
@@ -293,11 +295,7 @@ fn build_import_report_body(report: &KbImportReport, t: &PigcodeTheme) -> El {
                 .shrink()
                 .min_w(0.0)
                 .gap(3.0)
-                .child(
-                    text("导入完成")
-                        .font(t.ty_page_title)
-                        .color(t.text_primary),
-                )
+                .child(text("导入完成").font(t.ty_page_title).color(t.text_primary))
                 .child(
                     text(format!(
                         "已单向复制至「{}」，源目录未做任何修改",
@@ -421,12 +419,7 @@ fn build_import_report_body(report: &KbImportReport, t: &PigcodeTheme) -> El {
     body.child(footer)
 }
 
-fn report_stat_row(
-    key: &'static str,
-    label: &'static str,
-    value: String,
-    t: &PigcodeTheme,
-) -> El {
+fn report_stat_row(key: &'static str, label: &'static str, value: String, t: &PigcodeTheme) -> El {
     row()
         .key(key)
         .w_full()
@@ -438,11 +431,7 @@ fn report_stat_row(
                 .color(t.text_primary)
                 .grow(1.0),
         )
-        .child(
-            text(value)
-                .font(t.ty_caption)
-                .color(t.text_secondary),
-        )
+        .child(text(value).font(t.ty_caption).color(t.text_secondary))
 }
 
 fn import_field_group(label: &'static str, control: El, t: &PigcodeTheme) -> El {

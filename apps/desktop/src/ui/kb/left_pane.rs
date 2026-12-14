@@ -11,7 +11,9 @@
 use std::collections::BTreeMap;
 
 use pigcode_protocol::kb::{KbAgentPolicy, KbId, KbTreeNode, KbTreeNodeKind};
-use rune::{Color, El, Key, ScrollSpec, Tx, col, edit_access, el, hairline, icon, row, text, text_input};
+use rune::{
+    Color, El, Key, ScrollSpec, Tx, col, edit_access, el, hairline, icon, row, text, text_input,
+};
 use rune_kit::{Menu, MenuItem, Placement, popover, scrim};
 
 use crate::host_bridge::format_relative_timestamp;
@@ -24,11 +26,7 @@ use crate::ui::kb::{ICON_GRAPH, ICON_MORE_HORIZONTAL, ICON_TABLE, ICON_TAG, ICON
 use crate::ui::settings::instant_interactive;
 use crate::ui::theme::{HostDotColor, PigcodeTheme};
 
-pub fn build_kb_left_pane(
-    state: &DesktopState,
-    t: &PigcodeTheme,
-    layer: &mut Vec<El>,
-) -> El {
+pub fn build_kb_left_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let header = build_left_header_row(state, t, layer);
     let body = build_unified_sidebar_list(state, t);
     mount_kb_tree_context_menu(state, t, layer);
@@ -46,11 +44,7 @@ pub fn build_kb_left_pane(
         .child(body)
 }
 
-fn build_left_header_row(
-    state: &DesktopState,
-    t: &PigcodeTheme,
-    layer: &mut Vec<El>,
-) -> El {
+fn build_left_header_row(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let cursor = t.interactive_cursor();
     let active_kb = state.kb.active_kb();
     let open = state.kb.kb_switcher_open;
@@ -111,7 +105,11 @@ fn build_left_header_row(
                 s.kb.tree_context_menu = None;
                 s.kb_create_blank_note(String::new());
             })
-            .child(icon(&icons::PLUS, 13.5).color(t.text_secondary).a11y_hidden()),
+            .child(
+                icon(&icons::PLUS, 13.5)
+                    .color(t.text_secondary)
+                    .a11y_hidden(),
+            ),
     );
 
     let mut more_btn = instant_interactive(
@@ -205,7 +203,10 @@ fn build_left_header_row(
                     }
                 },
             ))
-            .child(el().py(3.0).child(hairline(t.hairline).w_full().a11y_hidden()))
+            .child(
+                el().py(3.0)
+                    .child(hairline(t.hairline).w_full().a11y_hidden()),
+            )
             .child(switcher_action_row(
                 "kb-left-open-settings",
                 "知识库设置与管理",
@@ -281,12 +282,7 @@ fn build_left_header_row(
                                     .fill(hdot.color(t.dark))
                                     .a11y_hidden(),
                             )
-                            .child(
-                                text(hname)
-                                    .font(t.ty_small)
-                                    .color(t.text_muted)
-                                    .truncate(),
-                            ),
+                            .child(text(hname).font(t.ty_small).color(t.text_muted).truncate()),
                     );
                 }
 
@@ -338,9 +334,11 @@ fn build_left_header_row(
                                         .truncate(),
                                 ),
                         )
-                        .children(
-                            selected.then(|| icon(&icons::CHECK, 12.0).color(t.text_primary).a11y_hidden()),
-                        ),
+                        .children(selected.then(|| {
+                            icon(&icons::CHECK, 12.0)
+                                .color(t.text_primary)
+                                .a11y_hidden()
+                        })),
                 );
                 if !selected {
                     item = item.hover(t.hover).press(t.selected);
@@ -350,7 +348,10 @@ fn build_left_header_row(
         }
 
         menu_col = menu_col
-            .child(el().py(3.0).child(hairline(t.hairline).w_full().a11y_hidden()))
+            .child(
+                el().py(3.0)
+                    .child(hairline(t.hairline).w_full().a11y_hidden()),
+            )
             .child(switcher_action_row(
                 "kb-switch-create",
                 "新建知识库…",
@@ -497,16 +498,7 @@ fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme) -> El {
             .map(|tb| tb.rel_path.as_str());
         let mut rows = Vec::new();
         for node in nodes {
-            append_tree_node(
-                &mut rows,
-                state,
-                &host_id,
-                &kb_id,
-                node,
-                0,
-                active_rel,
-                t,
-            );
+            append_tree_node(&mut rows, state, &host_id, &kb_id, node, 0, active_rel, t);
         }
         list = list.children(rows);
     }
@@ -676,20 +668,22 @@ fn append_tree_node(
                                 _ => false,
                             }),
                     )
-                    .child(
-                        instant_interactive(
-                            el().key("kb-inline-rename-ok")
-                                .role("button")
-                                .label("确认重命名")
-                                .size(20.0, 20.0)
-                                .radius(4.0)
-                                .center()
-                                .cursor(cursor)
-                                .hover(t.hover)
-                                .on_press(|s: &mut DesktopState| s.kb_commit_rename())
-                                .child(icon(&icons::CHECK, 12.0).color(t.text_primary).a11y_hidden()),
-                        ),
-                    );
+                    .child(instant_interactive(
+                        el().key("kb-inline-rename-ok")
+                            .role("button")
+                            .label("确认重命名")
+                            .size(20.0, 20.0)
+                            .radius(4.0)
+                            .center()
+                            .cursor(cursor)
+                            .hover(t.hover)
+                            .on_press(|s: &mut DesktopState| s.kb_commit_rename())
+                            .child(
+                                icon(&icons::CHECK, 12.0)
+                                    .color(t.text_primary)
+                                    .a11y_hidden(),
+                            ),
+                    ));
                 rows.push(rename_row);
                 return;
             }
@@ -819,14 +813,12 @@ fn mount_kb_tree_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 .at(point.x, point.y)
                 .open(true)
                 .min_width(172.0)
-                .item(
-                    MenuItem::new("在此新建笔记")
-                        .icon(&icons::PLUS)
-                        .on_select(move |s: &mut DesktopState| {
-                            s.kb.tree_context_menu = None;
-                            s.kb_create_blank_note(folder_note.clone());
-                        }),
-                )
+                .item(MenuItem::new("在此新建笔记").icon(&icons::PLUS).on_select(
+                    move |s: &mut DesktopState| {
+                        s.kb.tree_context_menu = None;
+                        s.kb_create_blank_note(folder_note.clone());
+                    },
+                ))
                 .item(
                     MenuItem::new("新建目录")
                         .icon(&icons::FOLDER_PLUS)
@@ -863,43 +855,38 @@ fn mount_kb_tree_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 .at(point.x, point.y)
                 .open(true)
                 .min_width(172.0)
-                .item(
-                    MenuItem::new("重命名")
-                        .icon(&icons::PENCIL)
-                        .on_select(move |s: &mut DesktopState| {
-                            s.kb.tree_context_menu = None;
-                            let tab_id = s
-                                .kb
-                                .find_tab_for_note(&kid_ren, &path_ren)
+                .item(MenuItem::new("重命名").icon(&icons::PENCIL).on_select(
+                    move |s: &mut DesktopState| {
+                        s.kb.tree_context_menu = None;
+                        let tab_id =
+                            s.kb.find_tab_for_note(&kid_ren, &path_ren)
                                 .map(|(_, tid)| tid);
-                            s.kb_begin_rename(kid_ren.clone(), path_ren.clone(), tab_id);
-                        }),
-                )
+                        s.kb_begin_rename(kid_ren.clone(), path_ren.clone(), tab_id);
+                    },
+                ))
                 .item(
-                    MenuItem::new(if is_bookmarked { "取消书签" } else { "切换书签" })
-                        .icon(if is_bookmarked {
-                            &icons::BOOKMARK_FILLED
-                        } else {
-                            &icons::BOOKMARK
-                        })
-                        .on_select(move |s: &mut DesktopState| {
-                            s.kb.tree_context_menu = None;
-                            s.kb_toggle_bookmark(
-                                kid_bm.clone(),
-                                path_bm.clone(),
-                                title_bm.clone(),
-                            );
-                        }),
+                    MenuItem::new(if is_bookmarked {
+                        "取消书签"
+                    } else {
+                        "切换书签"
+                    })
+                    .icon(if is_bookmarked {
+                        &icons::BOOKMARK_FILLED
+                    } else {
+                        &icons::BOOKMARK
+                    })
+                    .on_select(move |s: &mut DesktopState| {
+                        s.kb.tree_context_menu = None;
+                        s.kb_toggle_bookmark(kid_bm.clone(), path_bm.clone(), title_bm.clone());
+                    }),
                 )
                 .separator()
-                .item(
-                    MenuItem::new("移入回收站")
-                        .icon(&ICON_TRASH)
-                        .on_select(move |s: &mut DesktopState| {
-                            s.kb.tree_context_menu = None;
-                            s.kb_delete_note(kid_del.clone(), path_del.clone());
-                        }),
-                )
+                .item(MenuItem::new("移入回收站").icon(&ICON_TRASH).on_select(
+                    move |s: &mut DesktopState| {
+                        s.kb.tree_context_menu = None;
+                        s.kb_delete_note(kid_del.clone(), path_del.clone());
+                    },
+                ))
                 .on_close(|s: &mut DesktopState| {
                     s.kb.tree_context_menu = None;
                 })
@@ -924,10 +911,7 @@ fn build_collapsible_section_header(
         row()
             .key(key)
             .role("button")
-            .label(format!(
-                "{}{label}",
-                if expanded { "收起" } else { "展开" }
-            ))
+            .label(format!("{}{label}", if expanded { "收起" } else { "展开" }))
             .cursor(t.interactive_cursor())
             .w_full()
             .h(26.0)
@@ -950,12 +934,7 @@ fn build_collapsible_section_header(
                 .color(t.text_muted)
                 .a11y_hidden(),
             )
-            .child(
-                text(label)
-                    .font(t.ty_small)
-                    .color(t.text_muted)
-                    .grow(1.0),
-            )
+            .child(text(label).font(t.ty_small).color(t.text_muted).grow(1.0))
             .children((count > 0).then(|| {
                 text(count.to_string())
                     .font(t.ty_small)
@@ -984,12 +963,12 @@ fn build_bookmarks_section(
         .gap(1.0)
         .child(build_collapsible_section_header(
             "kb-section-bookmarks",
-        "书签",
-        items.len(),
-        expanded,
-        t,
-        |s| s.kb.sidebar_bookmarks_open = !s.kb.sidebar_bookmarks_open,
-    ));
+            "书签",
+            items.len(),
+            expanded,
+            t,
+            |s| s.kb.sidebar_bookmarks_open = !s.kb.sidebar_bookmarks_open,
+        ));
 
     if !expanded {
         return section;
@@ -997,11 +976,11 @@ fn build_bookmarks_section(
 
     if items.is_empty() {
         return section.child(
-            el().w_full().pl(22.0).pr(8.0).py(4.0).child(
-                text("暂无书签")
-                    .font(t.ty_small)
-                    .color(t.text_muted),
-            ),
+            el().w_full()
+                .pl(22.0)
+                .pr(8.0)
+                .py(4.0)
+                .child(text("暂无书签").font(t.ty_small).color(t.text_muted)),
         );
     }
 
@@ -1081,18 +1060,16 @@ fn build_views_section(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) -> 
     let expanded = state.kb.sidebar_views_open;
     let cursor = t.interactive_cursor();
 
-    let mut section = col()
-        .key("kb-section-views-wrap")
-        .w_full()
-        .gap(1.0)
-        .child(build_collapsible_section_header(
+    let mut section = col().key("kb-section-views-wrap").w_full().gap(1.0).child(
+        build_collapsible_section_header(
             "kb-section-views",
             "视图",
             views.len(),
             expanded,
             t,
             |s| s.kb.sidebar_views_open = !s.kb.sidebar_views_open,
-        ));
+        ),
+    );
 
     if !expanded {
         return section;
@@ -1267,21 +1244,13 @@ fn build_global_graph_row(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) 
             })
             .child(
                 icon(&ICON_GRAPH, 11.5)
-                    .color(if active {
-                        t.text_primary
-                    } else {
-                        t.text_muted
-                    })
+                    .color(if active { t.text_primary } else { t.text_muted })
                     .a11y_hidden(),
             )
             .child(
                 text("关系图谱")
                     .font(t.ty_small)
-                    .color(if active {
-                        t.text_primary
-                    } else {
-                        t.text_muted
-                    })
+                    .color(if active { t.text_primary } else { t.text_muted })
                     .grow(1.0),
             ),
     );
@@ -1330,18 +1299,16 @@ fn build_tags_section(
     }
 
     let expanded = state.kb.sidebar_tags_open;
-    let mut section = col()
-        .key("kb-section-tags-wrap")
-        .w_full()
-        .gap(1.0)
-        .child(build_collapsible_section_header(
+    let mut section = col().key("kb-section-tags-wrap").w_full().gap(1.0).child(
+        build_collapsible_section_header(
             "kb-section-tags",
-        "标签",
-        tag_counts.len(),
-        expanded,
-        t,
-        |s| s.kb.sidebar_tags_open = !s.kb.sidebar_tags_open,
-    ));
+            "标签",
+            tag_counts.len(),
+            expanded,
+            t,
+            |s| s.kb.sidebar_tags_open = !s.kb.sidebar_tags_open,
+        ),
+    );
 
     if !expanded {
         return section;
@@ -1349,11 +1316,11 @@ fn build_tags_section(
 
     if tag_counts.is_empty() {
         return section.child(
-            el().w_full().pl(22.0).pr(8.0).py(4.0).child(
-                text("暂无标签")
-                    .font(t.ty_small)
-                    .color(t.text_muted),
-            ),
+            el().w_full()
+                .pl(22.0)
+                .pr(8.0)
+                .py(4.0)
+                .child(text("暂无标签").font(t.ty_small).color(t.text_muted)),
         );
     }
 
@@ -1413,7 +1380,11 @@ fn build_tags_section(
 
     if let Some(sel_tag) = &state.kb.selected_tag {
         section = section
-            .child(el().py(4.0).px(12.0).child(hairline(t.hairline).w_full().a11y_hidden()))
+            .child(
+                el().py(4.0)
+                    .px(12.0)
+                    .child(hairline(t.hairline).w_full().a11y_hidden()),
+            )
             .child(
                 el().pl(18.0).pb(2.0).child(
                     text(format!("包含 #{sel_tag}"))
@@ -1427,7 +1398,12 @@ fn build_tags_section(
                 .kb
                 .tag_filter_hits
                 .iter()
-                .map(|h| (h.note.rel_path.clone(), filename_stem_from_rel_path(&h.note.rel_path)))
+                .map(|h| {
+                    (
+                        h.note.rel_path.clone(),
+                        filename_stem_from_rel_path(&h.note.rel_path),
+                    )
+                })
                 .collect()
         } else {
             summaries
@@ -1463,9 +1439,20 @@ fn build_tags_section(
                     .press(t.selected)
                     .on_press(move |s: &mut DesktopState| {
                         let pane = s.kb.active_pane;
-                        s.kb_open_note(hid.clone(), kid.clone(), rel_open.clone(), pane, false, None);
+                        s.kb_open_note(
+                            hid.clone(),
+                            kid.clone(),
+                            rel_open.clone(),
+                            pane,
+                            false,
+                            None,
+                        );
                     })
-                    .child(icon(&icons::FILE_TEXT, 11.5).color(t.text_muted).a11y_hidden())
+                    .child(
+                        icon(&icons::FILE_TEXT, 11.5)
+                            .color(t.text_muted)
+                            .a11y_hidden(),
+                    )
                     .child(
                         text(title)
                             .font(t.ty_caption)
@@ -1491,29 +1478,27 @@ fn build_trash_section(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) -> 
         .unwrap_or(&[]);
     let expanded = state.kb.sidebar_trash_open;
 
-    let mut section = col()
-        .key("kb-section-trash-wrap")
-        .w_full()
-        .gap(2.0)
-        .child(build_collapsible_section_header(
+    let mut section = col().key("kb-section-trash-wrap").w_full().gap(2.0).child(
+        build_collapsible_section_header(
             "kb-section-trash",
-        "回收站",
-        items.len(),
-        expanded,
-        t,
-        |s| {
-            s.kb.sidebar_trash_open = !s.kb.sidebar_trash_open;
-            if s.kb.sidebar_trash_open
-                && let Some(kb) = s.kb.active_kb().cloned()
-                && s.live_mode
-            {
-                s.send_bridge(crate::host_bridge::BridgeCommand::KbTrashList {
-                    host_id: kb.host_id,
-                    kb_id: kb.id,
-                });
-            }
-        },
-    ));
+            "回收站",
+            items.len(),
+            expanded,
+            t,
+            |s| {
+                s.kb.sidebar_trash_open = !s.kb.sidebar_trash_open;
+                if s.kb.sidebar_trash_open
+                    && let Some(kb) = s.kb.active_kb().cloned()
+                    && s.live_mode
+                {
+                    s.send_bridge(crate::host_bridge::BridgeCommand::KbTrashList {
+                        host_id: kb.host_id,
+                        kb_id: kb.id,
+                    });
+                }
+            },
+        ),
+    );
 
     if !expanded {
         return section;
@@ -1521,11 +1506,11 @@ fn build_trash_section(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) -> 
 
     if items.is_empty() {
         return section.child(
-            el().w_full().pl(22.0).pr(8.0).py(4.0).child(
-                text("回收站为空")
-                    .font(t.ty_small)
-                    .color(t.text_muted),
-            ),
+            el().w_full()
+                .pl(22.0)
+                .pr(8.0)
+                .py(4.0)
+                .child(text("回收站为空").font(t.ty_small).color(t.text_muted)),
         );
     }
 

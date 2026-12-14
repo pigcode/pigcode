@@ -371,7 +371,9 @@ impl DocumentBuffer {
         let start_idx = self.block_index(start.block_id)?;
         let end_idx = self.block_index(end.block_id)?;
         if start_idx == end_idx {
-            return Some(self.blocks[start_idx].raw[start.utf8_offset..end.utf8_offset].to_string());
+            return Some(
+                self.blocks[start_idx].raw[start.utf8_offset..end.utf8_offset].to_string(),
+            );
         }
         let mut out = String::new();
         out.push_str(&self.blocks[start_idx].raw[start.utf8_offset..]);
@@ -461,8 +463,8 @@ impl DocumentBuffer {
             inserted: new_raw[prefix_bytes..new_mid_end].to_string(),
         };
         let sel_before_off = block_body_start + old_mid_end;
-        let sel_after_off = block_body_start
-            + clamp_to_char_boundary(new_raw, caret_utf8.unwrap_or(new_mid_end));
+        let sel_after_off =
+            block_body_start + clamp_to_char_boundary(new_raw, caret_utf8.unwrap_or(new_mid_end));
 
         if self.frontmatter.is_some()
             && self.frontmatter_separator.is_empty()

@@ -53,29 +53,27 @@ use pigcode_protocol::domain::{
     PendingRequestKind, PendingRequestView, PermissionMode, RunId, RunStatus, ThreadEventPayload,
     ThreadId,
 };
-use pigcode_protocol::pairing::TransportChannel;
 use pigcode_protocol::kb::{
     KB_SCHEMA_VERSION, KbAgentPolicy, KbAssetReadChunkParams, KbAssetReadChunkResult,
     KbAssetUploadChunkParams, KbAssetUploadChunkResult, KbBookmarkItem, KbBookmarksListParams,
     KbBookmarksListResult, KbBookmarksSetParams, KbBookmarksSetResult, KbChangedParams,
     KbConfigureParams, KbConfigureResult, KbConflictDetail, KbCreateParams, KbCreateResult,
-    KbDailyOpenParams, KbDailyOpenResult, KbDataView, KbDistillCommitParams,
-    KbDistillCommitResult, KbDistillPreviewParams, KbDistillPreviewResult, KbFieldDef, KbFieldKind,
-    KbFilterExpr, KbFilterOp, KbGraphGlobalParams, KbGraphLocalParams, KbGraphResult,
-    KbHistoryDiffParams, KbHistoryDiffResult, KbHistoryListParams, KbHistoryListResult,
-    KbHistoryRestoreParams, KbHistoryRestoreResult, KbImportExternalParams,
-    KbImportExternalResult, KbImportSourceKind, KbLinksBacklinksParams, KbLinksBacklinksResult, KbLinksOutlinksParams,
-    KbLinksOutlinksResult, KbListParams, KbListResult, KbMountProjectParams, KbMountProjectResult,
-    KbNoteChangeKind, KbNoteChangedParams, KbNoteCreateParams, KbNoteCreateResult,
-    KbNoteDeleteParams, KbNoteDeleteResult, KbNoteReadParams, KbNoteReadResult, KbNoteRenameParams,
-    KbNoteRenameResult, KbNoteRestoreParams, KbNoteRestoreResult, KbNoteType, KbNoteUpdateParams,
-    KbNoteUpdateResult, KbRegisterParams, KbRegisterResult, KbReindexParams, KbReindexResult,
-    KbSchemaChangeKind, KbSchemaChangedParams, KbSearchParams, KbSearchQuery, KbSearchResult,
-    KbSelectOption, KbSnapshotReason,
-    KbSortDirection, KbSortRule, KbSubscribeParams, KbSubscribeResult, KbTemplateApplyParams,
-    KbTemplateApplyResult, KbTemplateListParams, KbTemplateListResult, KbTrashListParams,
-    KbTrashListResult, KbTrashPurgeParams, KbTrashPurgeResult, KbTreeParams, KbTreeResult,
-    KbTypeListParams, KbTypeListResult, KbTypeUpsertParams, KbTypeUpsertResult,
+    KbDailyOpenParams, KbDailyOpenResult, KbDataView, KbDistillCommitParams, KbDistillCommitResult,
+    KbDistillPreviewParams, KbDistillPreviewResult, KbFieldDef, KbFieldKind, KbFilterExpr,
+    KbFilterOp, KbGraphGlobalParams, KbGraphLocalParams, KbGraphResult, KbHistoryDiffParams,
+    KbHistoryDiffResult, KbHistoryListParams, KbHistoryListResult, KbHistoryRestoreParams,
+    KbHistoryRestoreResult, KbImportExternalParams, KbImportExternalResult, KbImportSourceKind,
+    KbLinksBacklinksParams, KbLinksBacklinksResult, KbLinksOutlinksParams, KbLinksOutlinksResult,
+    KbListParams, KbListResult, KbMountProjectParams, KbMountProjectResult, KbNoteChangeKind,
+    KbNoteChangedParams, KbNoteCreateParams, KbNoteCreateResult, KbNoteDeleteParams,
+    KbNoteDeleteResult, KbNoteReadParams, KbNoteReadResult, KbNoteRenameParams, KbNoteRenameResult,
+    KbNoteRestoreParams, KbNoteRestoreResult, KbNoteType, KbNoteUpdateParams, KbNoteUpdateResult,
+    KbRegisterParams, KbRegisterResult, KbReindexParams, KbReindexResult, KbSchemaChangeKind,
+    KbSchemaChangedParams, KbSearchParams, KbSearchQuery, KbSearchResult, KbSelectOption,
+    KbSnapshotReason, KbSortDirection, KbSortRule, KbSubscribeParams, KbSubscribeResult,
+    KbTemplateApplyParams, KbTemplateApplyResult, KbTemplateListParams, KbTemplateListResult,
+    KbTrashListParams, KbTrashListResult, KbTrashPurgeParams, KbTrashPurgeResult, KbTreeParams,
+    KbTreeResult, KbTypeListParams, KbTypeListResult, KbTypeUpsertParams, KbTypeUpsertResult,
     KbUnmountProjectParams, KbUnmountProjectResult, KbUnregisterParams, KbUnregisterResult,
     KbUnsubscribeParams, KbUnsubscribeResult, KbViewLayout, KbViewListParams, KbViewListResult,
     KbViewQueryParams, KbViewQueryResult, KbViewSource, KbViewUpsertParams, KbViewUpsertResult,
@@ -84,6 +82,7 @@ use pigcode_protocol::methods::{
     ProjectAddParams, ProjectAddResult, RunRespondApprovalResult, desktop_only, notifications,
     shared,
 };
+use pigcode_protocol::pairing::TransportChannel;
 use pigcode_protocol::rpc::{ErrorCode, RpcError, RpcMessage, RpcRequest};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -253,7 +252,10 @@ async fn kb_desktop_full_lifecycle_crud_refactor_conflict_views_graph_and_assets
     )
     .await
     .expect("register existing dir");
-    assert!(!reg.kb.has_meta_layer, "zero-intrusion must not create .pigcode-kb");
+    assert!(
+        !reg.kb.has_meta_layer,
+        "zero-intrusion must not create .pigcode-kb"
+    );
     assert!(reg.kb.root_path.is_some());
     assert_eq!(reg.kb.note_count, 1);
     assert!(
@@ -306,7 +308,10 @@ async fn kb_desktop_full_lifecycle_crud_refactor_conflict_views_graph_and_assets
     .expect("unregister legacy");
     assert!(unreg.unregistered);
     assert!(!unreg.deleted_files);
-    assert!(legacy_file.is_file(), "disk files must be preserved on default unregister");
+    assert!(
+        legacy_file.is_file(),
+        "disk files must be preserved on default unregister"
+    );
     assert!(
         !profile_dir.path().join("kb").join(&reg.kb.id.0).exists(),
         "host-private KB data dir must be removed on unregister"
@@ -356,7 +361,10 @@ async fn kb_desktop_full_lifecycle_crud_refactor_conflict_views_graph_and_assets
     )
     .await
     .expect("kb.mountProject");
-    assert_eq!(mounted.mount.agent_policy_override, Some(KbAgentPolicy::ApprovalWrite));
+    assert_eq!(
+        mounted.mount.agent_policy_override,
+        Some(KbAgentPolicy::ApprovalWrite)
+    );
     assert_eq!(mounted.kb.mounted_projects.len(), 1);
 
     // Configure & Reindex & Slice 7 importExternal boundary.
@@ -526,7 +534,14 @@ async fn kb_desktop_full_lifecycle_crud_refactor_conflict_views_graph_and_assets
     )
     .await
     .expect("create adr note");
-    assert!(adr_note.note.summary.note_id.as_deref().is_some_and(|id| id.starts_with("nt_")));
+    assert!(
+        adr_note
+            .note
+            .summary
+            .note_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("nt_"))
+    );
     assert_eq!(adr_note.note.summary.revision, 1);
 
     let mut overview_props = BTreeMap::new();
@@ -675,9 +690,16 @@ async fn kb_desktop_full_lifecycle_crud_refactor_conflict_views_graph_and_assets
     )
     .await
     .expect("kb.note.rename");
-    assert_eq!(renamed.note.summary.rel_path, "decisions/0003-structured-kb.md");
+    assert_eq!(
+        renamed.note.summary.rel_path,
+        "decisions/0003-structured-kb.md"
+    );
     assert!(renamed.updated_backlinks >= 1);
-    assert!(renamed.affected_paths.contains(&"engineering/overview.md".to_owned()));
+    assert!(
+        renamed
+            .affected_paths
+            .contains(&"engineering/overview.md".to_owned())
+    );
     let batch_group_id = renamed.batch_group_id.clone().expect("batchGroupId");
 
     let overview_after_rename: KbNoteReadResult = desktop_call(
@@ -1067,7 +1089,10 @@ async fn kb_desktop_full_lifecycle_crud_refactor_conflict_views_graph_and_assets
     .await
     .expect("kb.distill.preview");
     assert_eq!(preview.draft.source.thread_id, Some(thread.id.clone()));
-    assert_eq!(preview.draft.source.project_id, Some(proj.project.id.clone()));
+    assert_eq!(
+        preview.draft.source.project_id,
+        Some(proj.project.id.clone())
+    );
     assert!(preview.draft.body.contains("Per-KB WAL SQLite"));
 
     let committed: KbDistillCommitResult = desktop_call(
@@ -1299,8 +1324,11 @@ async fn kb_mobile_security_matrix_redaction_traversal_and_full_shared_parity() 
 
     // 3. Path traversal, symlink escape, and reserved internal directories MUST be rejected!
     fs::create_dir_all(kb_root.join(".git")).expect("mkdir .git");
-    fs::write(kb_root.join(".git/config"), "[core]\n\trepositoryformatversion = 0\n")
-        .expect("write .git/config");
+    fs::write(
+        kb_root.join(".git/config"),
+        "[core]\n\trepositoryformatversion = 0\n",
+    )
+    .expect("write .git/config");
     let outside_secret = workspace_dir.path().join("outside-secret.md");
     fs::write(&outside_secret, "TOP SECRET OUTSIDE KB").expect("write secret");
     #[cfg(unix)]
@@ -1333,7 +1361,10 @@ async fn kb_mobile_security_matrix_redaction_traversal_and_full_shared_parity() 
         .await
         .expect_err(&format!("mobile kb.note.read must reject `{bad}`"));
         assert!(
-            matches!(read_err.code, ErrorCode::Forbidden | ErrorCode::InvalidParams),
+            matches!(
+                read_err.code,
+                ErrorCode::Forbidden | ErrorCode::InvalidParams
+            ),
             "bad path `{bad}` got unexpected code {:?}",
             read_err.code
         );
@@ -1357,7 +1388,10 @@ async fn kb_mobile_security_matrix_redaction_traversal_and_full_shared_parity() 
         .await
         .expect_err(&format!("mobile kb.note.create must reject `{bad}`"));
         assert!(
-            matches!(create_err.code, ErrorCode::Forbidden | ErrorCode::InvalidParams),
+            matches!(
+                create_err.code,
+                ErrorCode::Forbidden | ErrorCode::InvalidParams
+            ),
             "bad create `{bad}` got unexpected code {:?}",
             create_err.code
         );
@@ -1377,7 +1411,10 @@ async fn kb_mobile_security_matrix_redaction_traversal_and_full_shared_parity() 
         .await
         .expect_err(&format!("mobile kb.asset.readChunk must reject `{bad}`"));
         assert!(
-            matches!(asset_err.code, ErrorCode::Forbidden | ErrorCode::InvalidParams),
+            matches!(
+                asset_err.code,
+                ErrorCode::Forbidden | ErrorCode::InvalidParams
+            ),
             "bad asset read `{bad}` got unexpected code {:?}",
             asset_err.code
         );
@@ -1474,7 +1511,9 @@ async fn kb_mobile_security_matrix_redaction_traversal_and_full_shared_parity() 
             rel_path: "mobile/field-notes.md".to_owned(),
             base_revision: 1,
             raw_content: None,
-            body: Some("# 移动端现场记录\n\n已更新内容 [[mobile/target]] #field/ops。\n".to_owned()),
+            body: Some(
+                "# 移动端现场记录\n\n已更新内容 [[mobile/target]] #field/ops。\n".to_owned(),
+            ),
             properties: None,
             note_type: None,
             expected_sha256: None,
@@ -1778,7 +1817,10 @@ async fn kb_realtime_notifications_on_rpc_edits_and_external_fs_modification() {
             break;
         }
     }
-    assert!(desk_saw_external, "Desktop event bus must receive external FS KbNoteChanged");
+    assert!(
+        desk_saw_external,
+        "Desktop event bus must receive external FS KbNoteChanged"
+    );
 
     // 4b. External `.pigcode-kb/types/*.json` edit on a `kb.create` KB (whose manifest ignoreGlobs
     //     contains `".pigcode-kb/**"`) MUST emit `kb.schemaChanged` to BOTH Desktop & subscribed
@@ -1973,7 +2015,10 @@ async fn kb_realtime_notifications_on_rpc_edits_and_external_fs_modification() {
             break;
         }
     }
-    assert!(desk_saw_upsert, "Desktop bus must receive immediate kb.type.upsert KbSchemaChanged");
+    assert!(
+        desk_saw_upsert,
+        "Desktop bus must receive immediate kb.type.upsert KbSchemaChanged"
+    );
 
     // Wait well past 150ms watcher debounce: NO delayed duplicate echo may arrive on Mobile or Desktop.
     let spurious_mob = timeout(Duration::from_millis(450), mob_rx.recv()).await;
@@ -2414,7 +2459,8 @@ async fn kb_mcp_readonly_tools_enforce_project_scope_isolation_and_auto_approval
             rel_path: "beta-secret.md".to_owned(),
             title: Some("Beta Confidential".to_owned()),
             note_type: None,
-            body: "# Beta Confidential\n\nShared keyword: quantum-shared and quantum-beta-only.\n".to_owned(),
+            body: "# Beta Confidential\n\nShared keyword: quantum-shared and quantum-beta-only.\n"
+                .to_owned(),
             properties: None,
             tags: Vec::new(),
             aliases: Vec::new(),
@@ -2630,7 +2676,12 @@ async fn kb_mcp_readonly_tools_enforce_project_scope_isolation_and_auto_approval
             .expect("kb_graph_neighbors text"),
     )
     .expect("parse graph neighbors json");
-    assert!(!graph_a["backlinks"].as_array().expect("backlinks").is_empty());
+    assert!(
+        !graph_a["backlinks"]
+            .as_array()
+            .expect("backlinks")
+            .is_empty()
+    );
     assert!(!graph_a["outlinks"].as_array().expect("outlinks").is_empty());
     assert!(graph_a["graph"]["nodes"].as_array().expect("nodes").len() >= 2);
 
@@ -2714,7 +2765,9 @@ async fn kb_mcp_readonly_tools_enforce_project_scope_isolation_and_auto_approval
             .expect("base kb_list text"),
     )
     .expect("parse base kb_list");
-    let kbs_base = list_base_json["knowledgeBases"].as_array().expect("kbs base");
+    let kbs_base = list_base_json["knowledgeBases"]
+        .as_array()
+        .expect("kbs base");
     assert_eq!(kbs_base.len(), 1);
     assert_eq!(kbs_base[0]["kbId"], json!(kb_global.kb.id.0));
 
@@ -2805,7 +2858,12 @@ async fn next_pending_approval(
     .expect("timed out waiting for HostEvent::RequestPending approval")
 }
 
-async fn mcp_call_tool(endpoint: &McpBridgeEndpoint, id: u64, name: &str, arguments: Value) -> Value {
+async fn mcp_call_tool(
+    endpoint: &McpBridgeEndpoint,
+    id: u64,
+    name: &str,
+    arguments: Value,
+) -> Value {
     mcp_post_json(
         endpoint,
         &json!({
@@ -3048,13 +3106,21 @@ async fn kb_slice6_write_mcp_policy_matrix_and_approval_bridge() {
             "doc.md",
             "# Doc\n\n## Overview\n\nOriginal overview.\n\n## Details\n\nOriginal details.\n",
         ),
-        (&kb_auto.kb.id, "auto.md", "# Auto\n\nInitial auto content.\n"),
+        (
+            &kb_auto.kb.id,
+            "auto.md",
+            "# Auto\n\nInitial auto content.\n",
+        ),
         (
             &kb_auto.kb.id,
             "ref-auto.md",
             "# Ref\n\nPoints to [[auto]].\n",
         ),
-        (&kb_other.kb.id, "secret.md", "# Secret\n\nProject B only.\n"),
+        (
+            &kb_other.kb.id,
+            "secret.md",
+            "# Secret\n\nProject B only.\n",
+        ),
     ] {
         let _: KbNoteCreateResult = desktop_call(
             &host,
@@ -3624,7 +3690,10 @@ async fn kb_slice6_high_risk_forced_approval_floor_under_auto_write() {
     let in_schema = p_schema.input.as_ref().expect("input");
     assert_eq!(in_schema["highRisk"], json!(true));
     assert_eq!(in_schema["items"][0]["op"], json!("upsert_type"));
-    assert_eq!(in_schema["items"][0]["relPath"], json!(".pigcode-kb/types/rfc.json"));
+    assert_eq!(
+        in_schema["items"][0]["relPath"],
+        json!(".pigcode-kb/types/rfc.json")
+    );
     assert!(
         in_schema["items"][0]["diff"]
             .as_str()
@@ -4449,8 +4518,11 @@ async fn kb_slice7_import_external_2200_notes_zero_mutation_and_perf_regression(
     //    - `.obsidian/app.json`, `.trash/`, `.canvas`, `.base`, `.DS_Store`, and a symlink escape!
     let src_vault = workspace_dir.path().join("external-obsidian-vault");
     let outside_secret = workspace_dir.path().join("outside-secret-never-import.md");
-    fs::write(&outside_secret, "# Top Secret Outside Vault\nDO NOT IMPORT\n")
-        .expect("write outside secret");
+    fs::write(
+        &outside_secret,
+        "# Top Secret Outside Vault\nDO NOT IMPORT\n",
+    )
+    .expect("write outside secret");
 
     fs::create_dir_all(src_vault.join(".obsidian")).expect("mkdir .obsidian");
     fs::create_dir_all(src_vault.join(".trash")).expect("mkdir .trash");
@@ -4466,10 +4538,12 @@ async fn kb_slice7_import_external_2200_notes_zero_mutation_and_perf_regression(
         r#"{"attachmentFolderPath": "attachments"}"#,
     )
     .expect("write app.json");
-    fs::write(src_vault.join(".trash/discarded.md"), "# Discarded\n")
-        .expect("write trash");
-    fs::write(src_vault.join("architecture.canvas"), r#"{"nodes":[],"edges":[]}"#)
-        .expect("write canvas");
+    fs::write(src_vault.join(".trash/discarded.md"), "# Discarded\n").expect("write trash");
+    fs::write(
+        src_vault.join("architecture.canvas"),
+        r#"{"nodes":[],"edges":[]}"#,
+    )
+    .expect("write canvas");
     fs::write(src_vault.join("tracker.base"), "filters: []\n").expect("write base");
     fs::write(src_vault.join(".DS_Store"), b"mac-junk").expect("write .DS_Store");
 
@@ -4486,8 +4560,7 @@ async fn kb_slice7_import_external_2200_notes_zero_mutation_and_perf_regression(
         };
         let mut payload = b"\x89PNG\r\n\x1a\n".to_vec();
         payload.extend_from_slice(format!("PIGCODE-ASSET-PAYLOAD-{i:03}").as_bytes());
-        fs::write(src_vault.join("attachments").join(file_name), payload)
-            .expect("write asset");
+        fs::write(src_vault.join("attachments").join(file_name), payload).expect("write asset");
     }
 
     // Create 2,200 realistic Markdown notes.
@@ -4511,8 +4584,11 @@ async fn kb_slice7_import_external_2200_notes_zero_mutation_and_perf_regression(
             );
             fs::write(src_vault.join("adr/ADR-0001.md"), content).expect("write ADR-0001");
         } else if idx == 2 {
-            fs::write(src_vault.join("notes/cjk/PlainVerbatim.md"), plain_verbatim_content)
-                .expect("write plain verbatim");
+            fs::write(
+                src_vault.join("notes/cjk/PlainVerbatim.md"),
+                plain_verbatim_content,
+            )
+            .expect("write plain verbatim");
         } else if idx == 5 {
             let content = concat!(
                 "---\n",
@@ -4531,8 +4607,7 @@ async fn kb_slice7_import_external_2200_notes_zero_mutation_and_perf_regression(
                 "[CodeBlockLink](../../adr/ADR-0001.md)\n",
                 "```\n",
             );
-            fs::write(src_vault.join("specs/sub/Spec 0005.md"), content)
-                .expect("write Spec 0005");
+            fs::write(src_vault.join("specs/sub/Spec 0005.md"), content).expect("write Spec 0005");
         } else if idx <= 400 {
             let status = if idx % 3 == 0 {
                 "accepted"
@@ -4568,20 +4643,15 @@ async fn kb_slice7_import_external_2200_notes_zero_mutation_and_perf_regression(
                      #知识库/导入测试\n"
                 )
             } else if idx % 100 == 0 {
-                format!(
-                    "笔记 {idx}：包含幽灵链接 [[Unwritten Topic {idx}]] 与 [[ADR-0001]]。\n"
-                )
+                format!("笔记 {idx}：包含幽灵链接 [[Unwritten Topic {idx}]] 与 [[ADR-0001]]。\n")
             } else {
                 format!(
                     "笔记 {idx}：记录日常研发思考、缓存失效和增量索引边界条件。\n\
                      关联 [[ADR-0001]]。\n"
                 )
             };
-            fs::write(
-                src_vault.join(format!("{folder}/Note-{idx:04}.md")),
-                body,
-            )
-            .expect("write regular note");
+            fs::write(src_vault.join(format!("{folder}/Note-{idx:04}.md")), body)
+                .expect("write regular note");
         }
     }
 
@@ -4646,11 +4716,20 @@ async fn kb_slice7_import_external_2200_notes_zero_mutation_and_perf_regression(
     assert_eq!(copied_plain, plain_verbatim_content);
 
     // Spec 0005 relative link, sized embed, and encoded asset MUST be normalized while code fence stays untouched.
-    let copied_spec = fs::read_to_string(target_kb_dir.join("specs/sub/Spec 0005.md"))
-        .expect("read copied spec");
-    assert!(copied_spec.contains("[[ADR-0001#核心设计|架构总览]]"), "{copied_spec}");
-    assert!(copied_spec.contains("![[attachments/asset-001.png]]"), "{copied_spec}");
-    assert!(copied_spec.contains("![[attachments/pic 002.png|架构示意图]]"), "{copied_spec}");
+    let copied_spec =
+        fs::read_to_string(target_kb_dir.join("specs/sub/Spec 0005.md")).expect("read copied spec");
+    assert!(
+        copied_spec.contains("[[ADR-0001#核心设计|架构总览]]"),
+        "{copied_spec}"
+    );
+    assert!(
+        copied_spec.contains("![[attachments/asset-001.png]]"),
+        "{copied_spec}"
+    );
+    assert!(
+        copied_spec.contains("![[attachments/pic 002.png|架构示意图]]"),
+        "{copied_spec}"
+    );
     assert!(
         copied_spec.contains("[CodeBlockLink](../../adr/ADR-0001.md)"),
         "fenced code block MUST NOT be rewritten: {copied_spec}"
@@ -4956,8 +5035,8 @@ async fn kb_slice7_import_external_2200_notes_zero_mutation_and_perf_regression(
     assert_eq!(mob_err.code, ErrorCode::Forbidden);
 
     // Verify pigcode.db schema version invariant remains 1.
-    let db_conn = rusqlite::Connection::open(profile_dir.path().join("pigcode.db"))
-        .expect("open pigcode.db");
+    let db_conn =
+        rusqlite::Connection::open(profile_dir.path().join("pigcode.db")).expect("open pigcode.db");
     let user_ver: i64 = db_conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("query user_version");
@@ -4999,8 +5078,11 @@ async fn kb_premerge_p0_security_symlink_isolation_and_mobile_path_redaction() {
 
     // Seed `.git` inside KB plus internal symlinks pointing to `.git` and `.pigcode-kb`.
     fs::create_dir_all(kb_root.join(".git/hooks")).expect("mkdir .git/hooks");
-    fs::write(kb_root.join(".git/config"), "[core]\n\trepositoryformatversion = 0\n")
-        .expect("write .git/config");
+    fs::write(
+        kb_root.join(".git/config"),
+        "[core]\n\trepositoryformatversion = 0\n",
+    )
+    .expect("write .git/config");
     fs::write(kb_root.join(".env"), "API_KEY=super-secret-env\n").expect("write .env");
 
     #[cfg(unix)]
@@ -5036,7 +5118,11 @@ async fn kb_premerge_p0_security_symlink_isolation_and_mobile_path_redaction() {
             )
             .await
             .expect_err(&format!("symlink read `{bad_read}` MUST be rejected"));
-            assert_eq!(err.code, ErrorCode::Forbidden, "unexpected error for {bad_read}: {err:?}");
+            assert_eq!(
+                err.code,
+                ErrorCode::Forbidden,
+                "unexpected error for {bad_read}: {err:?}"
+            );
         }
 
         for bad_create in ["git-link/injected.md", "meta-link/injected.md"] {
@@ -5084,7 +5170,9 @@ async fn kb_premerge_p0_security_symlink_isolation_and_mobile_path_redaction() {
                 },
             )
             .await
-            .expect_err(&format!("symlink asset upload `{bad_asset}` MUST be rejected"));
+            .expect_err(&format!(
+                "symlink asset upload `{bad_asset}` MUST be rejected"
+            ));
             assert_eq!(err.code, ErrorCode::Forbidden);
         }
         assert!(!kb_root.join(".git/hooks/post-checkout").exists());
@@ -5330,7 +5418,10 @@ async fn kb_premerge_p0_security_symlink_isolation_and_mobile_path_redaction() {
     .await
     .expect("kb.distill.preview");
     assert!(
-        !distill_prev.draft.body.starts_with("# Architecture Summary"),
+        !distill_prev
+            .draft
+            .body
+            .starts_with("# Architecture Summary"),
         "distill preview MUST NOT inject duplicate # H1: {}",
         distill_prev.draft.body
     );
@@ -5431,7 +5522,9 @@ async fn kb_premerge_p0_security_symlink_isolation_and_mobile_path_redaction() {
     .expect_err("cold Mobile kb.tree on missing KB dir MUST fail");
     assert!(
         !cold_tree_err.message.contains(secret_dir_marker)
-            && !cold_tree_err.message.contains(&kb_root.display().to_string()),
+            && !cold_tree_err
+                .message
+                .contains(&kb_root.display().to_string()),
         "cold Mobile kb.tree leaked host rootPath: {}",
         cold_tree_err.message
     );

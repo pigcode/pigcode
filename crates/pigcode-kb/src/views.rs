@@ -148,7 +148,11 @@ pub fn execute_data_view(
     options: &ViewQueryOptions,
 ) -> Result<ViewQueryResult, EngineError> {
     let now = options.now_override.unwrap_or_else(Utc::now);
-    let limit = if options.limit == 0 { 200 } else { options.limit };
+    let limit = if options.limit == 0 {
+        200
+    } else {
+        options.limit
+    };
 
     let needs_tags_for_eval = view_uses_field(view, "$tags");
     let needs_backlinks_for_eval = view_uses_field(view, "$backlink_count");
@@ -206,11 +210,8 @@ pub fn execute_data_view(
         )?;
     }
 
-    let paged_slice: Vec<&NoteViewRecord> = matched
-        .iter()
-        .skip(options.offset)
-        .take(limit)
-        .collect();
+    let paged_slice: Vec<&NoteViewRecord> =
+        matched.iter().skip(options.offset).take(limit).collect();
 
     let rows: Vec<ViewRow> = paged_slice
         .iter()
@@ -275,10 +276,7 @@ fn view_uses_frontmatter_property(view: &DataViewDef) -> bool {
 
 fn filter_uses_frontmatter_property(expr: &FilterExpr) -> bool {
     match expr {
-        FilterExpr::Group(g) => g
-            .conditions
-            .iter()
-            .any(filter_uses_frontmatter_property),
+        FilterExpr::Group(g) => g.conditions.iter().any(filter_uses_frontmatter_property),
         FilterExpr::Not(n) => filter_uses_frontmatter_property(&n.condition),
         FilterExpr::Condition(c) => !c.field.starts_with('$'),
     }
@@ -347,10 +345,7 @@ fn load_view_records(
             sql_params.push(nt.clone());
             placeholders.push(format!("?{}", sql_params.len()));
         }
-        sql.push_str(&format!(
-            " AND n.note_type IN ({})",
-            placeholders.join(",")
-        ));
+        sql.push_str(&format!(" AND n.note_type IN ({})", placeholders.join(",")));
     }
 
     if let Some(ref fp) = folder_filter
@@ -639,11 +634,10 @@ fn is_value_empty(val: Option<&Value>) -> bool {
 
 fn values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Number(na), Value::Number(nb)) => {
-            na.as_f64()
-                .zip(nb.as_f64())
-                .is_some_and(|(fa, fb)| (fa - fb).abs() < f64::EPSILON)
-        }
+        (Value::Number(na), Value::Number(nb)) => na
+            .as_f64()
+            .zip(nb.as_f64())
+            .is_some_and(|(fa, fb)| (fa - fb).abs() < f64::EPSILON),
         (Value::String(sa), Value::String(sb)) => sa == sb,
         (Value::Bool(ba), Value::Bool(bb)) => ba == bb,
         _ => a == b,

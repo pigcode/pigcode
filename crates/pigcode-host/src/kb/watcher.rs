@@ -22,12 +22,8 @@ pub const DEFAULT_KB_FS_DEBOUNCE: Duration = Duration::from_millis(150);
 const DEFAULT_ECHO_SUPPRESSION_TTL: Duration = Duration::from_millis(1_500);
 
 /// Default glob patterns ignored across every Knowledge Base root.
-pub const DEFAULT_KB_IGNORE_GLOBS: &[&str] = &[
-    ".git/**",
-    "node_modules/**",
-    "target/**",
-    ".obsidian/**",
-];
+pub const DEFAULT_KB_IGNORE_GLOBS: &[&str] =
+    &[".git/**", "node_modules/**", "target/**", ".obsidian/**"];
 
 /// Errors returned while starting or updating a [`KbFsWatcher`].
 #[derive(Debug, Error)]

@@ -94,7 +94,9 @@ class _ThreadPageState extends ConsumerState<ThreadPage>
   }
 
   void _absorbStagedKbMentions() {
-    final incoming = ref.read(kbProvider.notifier).consumeStagedThreadMentions();
+    final incoming = ref
+        .read(kbProvider.notifier)
+        .consumeStagedThreadMentions();
     if (incoming.isEmpty || !mounted) {
       return;
     }

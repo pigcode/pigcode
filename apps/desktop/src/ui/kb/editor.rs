@@ -271,11 +271,10 @@ pub fn build_live_editor_body(
             block_count,
             34.0,
             move |s: &DesktopState, i| {
-                let id = s
-                    .kb
-                    .tab_by_id(&tid_for_key)
-                    .and_then(|tb| tb.editor.doc.blocks().get(i))
-                    .map_or(i as u64, |b| b.id.0);
+                let id =
+                    s.kb.tab_by_id(&tid_for_key)
+                        .and_then(|tb| tb.editor.doc.blocks().get(i))
+                        .map_or(i as u64, |b| b.id.0);
                 Cow::Owned(format!("kb-p{pane_idx}-{tid_for_key}-row-{id}"))
             },
             move |s: &DesktopState, i| {
@@ -380,10 +379,9 @@ pub fn build_live_editor_body(
             tx.live_only();
         })
         .on_pointer_move_local(move |s: &mut DesktopState, p: PointerEvent, tx: &mut Tx| {
-            let needs_drag = s
-                .kb
-                .tab_by_id(&tid_move)
-                .is_some_and(|tb| p.pressing || tb.editor.drag_active);
+            let needs_drag =
+                s.kb.tab_by_id(&tid_move)
+                    .is_some_and(|tb| p.pressing || tb.editor.drag_active);
             if !needs_drag {
                 tx.live_only();
                 return;
@@ -431,7 +429,9 @@ fn popup_layout_for_block(
         }
         let usable = (avail - POPUP_CHROME_H).max(0.0);
         let step = POPUP_ROW_H + POPUP_ROW_GAP;
-        ((usable / step).floor() as usize).clamp(1, 6).min(item_count)
+        ((usable / step).floor() as usize)
+            .clamp(1, 6)
+            .min(item_count)
     };
 
     if space_below >= space_above {
@@ -921,7 +921,14 @@ fn wrap_block_chrome(
                 .my(4.0)
                 .radius(8.0)
                 .fill(t.code_bg)
-                .border(0.5, if is_active { t.control_border } else { t.hairline })
+                .border(
+                    0.5,
+                    if is_active {
+                        t.control_border
+                    } else {
+                        t.hairline
+                    },
+                )
                 .child(header)
                 .child(el().w_full().px(12.0).pb(10.0).child(content));
         }
@@ -931,19 +938,8 @@ fn wrap_block_chrome(
                 .my(2.0)
                 .gap(10.0)
                 .items_stretch()
-                .child(
-                    el().w(3.0)
-                        .radius(2.0)
-                        .fill(t.quote_bar)
-                        .a11y_hidden(),
-                )
-                .child(
-                    el().grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .py(2.0)
-                        .child(content),
-                );
+                .child(el().w(3.0).radius(2.0).fill(t.quote_bar).a11y_hidden())
+                .child(el().grow(1.0).shrink().min_w(0.0).py(2.0).child(content));
         }
         _ => {
             wrapper = wrapper.py(1.5);
@@ -1113,16 +1109,16 @@ fn build_gfm_table_block(
         .gap(8.0)
         .center_y()
         .fill(t.table_header_bg)
+        .child(icon(&icons::TABLE, 12.0).color(t.text_muted).a11y_hidden())
         .child(
-            icon(&icons::TABLE, 12.0)
-                .color(t.text_muted)
-                .a11y_hidden(),
-        )
-        .child(
-            text(format!("表格 · {} 行 × {} 列", table.rows.len() + 1, col_count))
-                .font(t.ty_small)
-                .color(t.text_muted)
-                .single_line(),
+            text(format!(
+                "表格 · {} 行 × {} 列",
+                table.rows.len() + 1,
+                col_count
+            ))
+            .font(t.ty_small)
+            .color(t.text_muted)
+            .single_line(),
         )
         .child(el().grow(1.0))
         .child(if editable {
@@ -1163,16 +1159,7 @@ fn build_gfm_table_block(
             head_row = head_row.child(hairline(t.hairline).h_full().a11y_hidden());
         }
         head_row = head_row.child(build_table_cell(
-            pane_idx,
-            tab,
-            bid,
-            None,
-            c_idx,
-            &cell.text,
-            true,
-            align,
-            editable,
-            t,
+            pane_idx, tab, bid, None, c_idx, &cell.text, true, align, editable, t,
         ));
     }
     rows_col = rows_col.child(head_row);
@@ -1235,9 +1222,10 @@ fn build_table_cell(
     t: &KbTheme,
 ) -> El {
     let tab_id = tab.id.clone();
-    let is_editing = tab.editor.active_table_cell.as_ref().is_some_and(|ac| {
-        ac.block_id == bid && ac.row_index == row_idx && ac.col_index == col_idx
-    });
+    let is_editing =
+        tab.editor.active_table_cell.as_ref().is_some_and(|ac| {
+            ac.block_id == bid && ac.row_index == row_idx && ac.col_index == col_idx
+        });
     let key = table_cell_key(pane_idx, &tab_id, bid, row_idx, col_idx);
     let ty = if is_header { t.ty_ui_medium } else { t.ty_body };
 
@@ -1379,24 +1367,24 @@ fn build_live_image_embed(
             .min(1.0);
         let draw_w = (natural[0] * scale).max(48.0);
         let draw_h = (natural[1] * scale).max(36.0);
-        el().w_full()
-            .py(12.0)
-            .px(12.0)
-            .center()
-            .child(
-                el().key(format!("kb-img-pixels-{}-{clean_rel}", kb_id.0))
-                    .size(draw_w, draw_h)
-                    .radius(6.0)
-                    .clip_rounded(6.0)
-                    .pixels(img.pixels()),
-            )
+        el().w_full().py(12.0).px(12.0).center().child(
+            el().key(format!("kb-img-pixels-{}-{clean_rel}", kb_id.0))
+                .size(draw_w, draw_h)
+                .radius(6.0)
+                .clip_rounded(6.0)
+                .pixels(img.pixels()),
+        )
     } else if state.kb.loading_assets.contains(&cache_key) {
         row()
             .w_full()
             .h(76.0)
             .center()
             .gap(8.0)
-            .child(icon(&icons::FILE_IMAGE, 16.0).color(t.text_muted).a11y_hidden())
+            .child(
+                icon(&icons::FILE_IMAGE, 16.0)
+                    .color(t.text_muted)
+                    .a11y_hidden(),
+            )
             .child(
                 text(format!("正在通过分块传输加载资源 {clean_rel}…"))
                     .font(t.ty_caption)
@@ -1409,7 +1397,11 @@ fn build_live_image_embed(
             .px(16.0)
             .center()
             .gap(8.0)
-            .child(icon(&icons::ALERT_CIRCLE, 15.0).color(t.text_muted).a11y_hidden())
+            .child(
+                icon(&icons::ALERT_CIRCLE, 15.0)
+                    .color(t.text_muted)
+                    .a11y_hidden(),
+            )
             .child(
                 text(format!("未找到资源「{clean_rel}」({err})"))
                     .font(t.ty_caption)
@@ -1424,7 +1416,11 @@ fn build_live_image_embed(
             .h(76.0)
             .center()
             .gap(8.0)
-            .child(icon(&icons::FILE_IMAGE, 16.0).color(t.text_muted).a11y_hidden())
+            .child(
+                icon(&icons::FILE_IMAGE, 16.0)
+                    .color(t.text_muted)
+                    .a11y_hidden(),
+            )
             .child(
                 text(format!("资源图片 · {clean_rel}"))
                     .font(t.ty_caption)
@@ -1468,7 +1464,11 @@ fn build_live_image_embed(
                 .py(6.0)
                 .gap(6.0)
                 .center_y()
-                .child(icon(&icons::FILE_IMAGE, 12.0).color(t.text_muted).a11y_hidden())
+                .child(
+                    icon(&icons::FILE_IMAGE, 12.0)
+                        .color(t.text_muted)
+                        .a11y_hidden(),
+                )
                 .child(
                     text(caption.to_owned())
                         .font(t.ty_caption)
@@ -1522,7 +1522,11 @@ fn build_live_note_embed(
                 .w_full()
                 .gap(6.0)
                 .center_y()
-                .child(icon(&icons::FILE_TEXT, 12.0).color(t.text_muted).a11y_hidden())
+                .child(
+                    icon(&icons::FILE_TEXT, 12.0)
+                        .color(t.text_muted)
+                        .a11y_hidden(),
+                )
                 .child(
                     text(title.clone())
                         .font(t.ty_ui_medium)
@@ -1593,11 +1597,12 @@ fn build_dual_source_and_preview_block(
         card_wrap = card_wrap.radius(8.0).fill(t.selection_bg.alpha(0.30));
     }
     if !is_active && tab.editor.view_mode != ViewMode::Reading {
-        card_wrap = card_wrap
-            .cursor(t.interactive_cursor)
-            .on_press_tx(move |s: &mut DesktopState, tx| {
-                s.kb_editor_activate_block_at(pane_idx, &tab_id, bid, 0, tx);
-            });
+        card_wrap =
+            card_wrap
+                .cursor(t.interactive_cursor)
+                .on_press_tx(move |s: &mut DesktopState, tx| {
+                    s.kb_editor_activate_block_at(pane_idx, &tab_id, bid, 0, tx);
+                });
     }
     stack.child(card_wrap.child(preview_card))
 }
@@ -1634,8 +1639,16 @@ fn resolve_kb_note_preview(
     let lower = base_no_md.to_lowercase();
 
     // Check cached embed preview first (has full body excerpt).
-    if let Some(ep) = state.kb.embed_previews.get(&(kb_id.clone(), base.to_owned()))
-        .or_else(|| state.kb.embed_previews.get(&(kb_id.clone(), format!("{base_no_md}.md"))))
+    if let Some(ep) = state
+        .kb
+        .embed_previews
+        .get(&(kb_id.clone(), base.to_owned()))
+        .or_else(|| {
+            state
+                .kb
+                .embed_previews
+                .get(&(kb_id.clone(), format!("{base_no_md}.md")))
+        })
     {
         return Some(ResolvedPreview {
             title: ep.title.clone(),
@@ -1725,36 +1738,37 @@ fn build_live_link_hover_card(
         below_y
     };
 
-    let (title, path_line, tags, excerpt, hint) =
-        if target.starts_with("http://") || target.starts_with("https://") {
-            (
-                "外部链接".to_owned(),
-                target.to_owned(),
-                Vec::new(),
-                "按住 ⌘ 点击（或在阅读模式下直接点击）打开链接".to_owned(),
-                "外部 URL",
-            )
-        } else if let Some(resolved) = resolve_kb_note_preview(state, kb_id, target) {
-            (
-                resolved.title,
-                resolved.rel_path,
-                resolved.tags,
-                resolved.excerpt,
-                if resolved.exists {
-                    "⌘+点击打开笔记"
-                } else {
-                    "⌘+点击创建笔记"
-                },
-            )
-        } else {
-            (
+    let (title, path_line, tags, excerpt, hint) = if target.starts_with("http://")
+        || target.starts_with("https://")
+    {
+        (
+            "外部链接".to_owned(),
+            target.to_owned(),
+            Vec::new(),
+            "按住 ⌘ 点击（或在阅读模式下直接点击）打开链接".to_owned(),
+            "外部 URL",
+        )
+    } else if let Some(resolved) = resolve_kb_note_preview(state, kb_id, target) {
+        (
+            resolved.title,
+            resolved.rel_path,
+            resolved.tags,
+            resolved.excerpt,
+            if resolved.exists {
+                "⌘+点击打开笔记"
+            } else {
+                "⌘+点击创建笔记"
+            },
+        )
+    } else {
+        (
                 target.to_owned(),
                 format!("{}.md", strip_md_ext(target)),
                 Vec::new(),
                 "该双链指向尚未创建的幽灵笔记；按住 ⌘ 点击（或在阅读模式下直接点击）即可自动创建并打开。".to_owned(),
                 "幽灵笔记 · ⌘+点击创建",
             )
-        };
+    };
 
     let mut tag_row = row().gap(4.0).center_y();
     for tg in tags.iter().take(4) {
@@ -1924,7 +1938,8 @@ impl DesktopState {
         if tb.editor.view_mode == ViewMode::Reading {
             return;
         }
-        tb.editor.load_active_block_internal(block_id, anchor, focus);
+        tb.editor
+            .load_active_block_internal(block_id, anchor, focus);
         tb.editor.popup_active_idx = 0;
         tb.editor.hovered_link = None;
         tx.focus(active_input_key(pane_idx, tab_id, block_id), false);
@@ -1968,7 +1983,14 @@ impl DesktopState {
             tb.editor.preferred_visual_x = None;
             tb.editor.preferred_visual_col = None;
         }
-        self.kb_editor_activate_block_range(pane_idx, tab_id, block_id, utf8_offset, utf8_offset, tx);
+        self.kb_editor_activate_block_range(
+            pane_idx,
+            tab_id,
+            block_id,
+            utf8_offset,
+            utf8_offset,
+            tx,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1992,54 +2014,59 @@ impl DesktopState {
         }
         let text_key = block_text_key(pane_idx, tab_id, block_id);
         let tid = tab_id.to_owned();
-        tx.text_offset_at(text_key, window_x, window_y, move |s: &mut DesktopState, disp_off, tx| {
-            let Some(tb) = s.kb.tab_by_id(&tid) else {
-                return;
-            };
-            let Some(block) = tb.editor.doc.block(block_id).cloned() else {
-                return;
-            };
-            let view_mode = tb.editor.view_mode;
-            let kb_id = tb.kb_id.clone();
-            let prev_sel = tb.editor.selection;
-            let pt = PigcodeTheme::build_with_appearance(
-                s.theme_mode.resolve_dark(false),
-                s.accent,
-                &s.appearance,
-            );
-            let kb_t = KbTheme::from_pigcode(&pt);
-            let proj = pigcode_kb::project_block(&block, None, view_mode);
-            let dec = to_rune_decorations(&block, &proj, view_mode, &kb_t, &pt);
-            let authored_off = match disp_off {
-                Some(d) => dec.display_mapper.display_to_authored(&block.raw, d),
-                None => block.raw.len(),
-            };
-
-            if cmd
-                && let Some(link) = proj
-                    .links
-                    .iter()
-                    .find(|l| l.range.contains_closed(authored_off))
-            {
-                s.kb_navigate_wikilink(&kb_id, &link.target, pane_idx, false);
-                return;
-            }
-
-            if shift && let Some(ps) = prev_sel {
-                s.kb_editor_set_doc_selection(
-                    pane_idx,
-                    &tid,
-                    DocSelection::new(ps.anchor, DocPos::new(block_id, authored_off)),
-                    tx,
+        tx.text_offset_at(
+            text_key,
+            window_x,
+            window_y,
+            move |s: &mut DesktopState, disp_off, tx| {
+                let Some(tb) = s.kb.tab_by_id(&tid) else {
+                    return;
+                };
+                let Some(block) = tb.editor.doc.block(block_id).cloned() else {
+                    return;
+                };
+                let view_mode = tb.editor.view_mode;
+                let kb_id = tb.kb_id.clone();
+                let prev_sel = tb.editor.selection;
+                let pt = PigcodeTheme::build_with_appearance(
+                    s.theme_mode.resolve_dark(false),
+                    s.accent,
+                    &s.appearance,
                 );
-            } else {
-                s.kb_editor_activate_block_at(pane_idx, &tid, block_id, authored_off, tx);
-                if let Some(tb) = s.kb.tab_by_id_mut(&tid) {
-                    tb.editor.drag_anchor = Some(DocPos::new(block_id, authored_off));
-                    tb.editor.drag_active = true;
+                let kb_t = KbTheme::from_pigcode(&pt);
+                let proj = pigcode_kb::project_block(&block, None, view_mode);
+                let dec = to_rune_decorations(&block, &proj, view_mode, &kb_t, &pt);
+                let authored_off = match disp_off {
+                    Some(d) => dec.display_mapper.display_to_authored(&block.raw, d),
+                    None => block.raw.len(),
+                };
+
+                if cmd
+                    && let Some(link) = proj
+                        .links
+                        .iter()
+                        .find(|l| l.range.contains_closed(authored_off))
+                {
+                    s.kb_navigate_wikilink(&kb_id, &link.target, pane_idx, false);
+                    return;
                 }
-            }
-        });
+
+                if shift && let Some(ps) = prev_sel {
+                    s.kb_editor_set_doc_selection(
+                        pane_idx,
+                        &tid,
+                        DocSelection::new(ps.anchor, DocPos::new(block_id, authored_off)),
+                        tx,
+                    );
+                } else {
+                    s.kb_editor_activate_block_at(pane_idx, &tid, block_id, authored_off, tx);
+                    if let Some(tb) = s.kb.tab_by_id_mut(&tid) {
+                        tb.editor.drag_anchor = Some(DocPos::new(block_id, authored_off));
+                        tb.editor.drag_active = true;
+                    }
+                }
+            },
+        );
     }
 
     pub fn kb_editor_pointer_move(
@@ -2137,8 +2164,11 @@ impl DesktopState {
                     self.kb_mark_tab_dirty(tab_id);
                 }
                 if let Some(tb) = self.kb.tab_by_id_mut(tab_id) {
-                    tb.editor
-                        .load_active_block_internal(bid, sel.anchor.utf8_offset, sel.focus.utf8_offset);
+                    tb.editor.load_active_block_internal(
+                        bid,
+                        sel.anchor.utf8_offset,
+                        sel.focus.utf8_offset,
+                    );
                 }
             } else if let Some(tb) = self.kb.tab_by_id_mut(tab_id) {
                 let len = tb.editor.active_edit.text.len();
@@ -2181,7 +2211,10 @@ impl DesktopState {
         if is_preedit {
             return;
         }
-        let prev_block = self.kb.tab_by_id(tab_id).and_then(|tb| tb.editor.active_block);
+        let prev_block = self
+            .kb
+            .tab_by_id(tab_id)
+            .and_then(|tb| tb.editor.active_block);
         if let Some(tb) = self.kb.tab_by_id_mut(tab_id) {
             tb.editor.preferred_visual_x = None;
             tb.editor.preferred_visual_col = None;
@@ -2194,7 +2227,10 @@ impl DesktopState {
             tb.editor.popup_armed = true;
         }
         self.kb_sync_completion_after_change(pane_idx, tab_id);
-        let next_block = self.kb.tab_by_id(tab_id).and_then(|tb| tb.editor.active_block);
+        let next_block = self
+            .kb
+            .tab_by_id(tab_id)
+            .and_then(|tb| tb.editor.active_block);
         if next_block != prev_block
             && let Some(new_bid) = next_block
         {
@@ -2223,10 +2259,10 @@ impl DesktopState {
     }
 
     fn kb_sync_completion_after_change(&mut self, pane_idx: usize, tab_id: &str) {
-        let trigger_info = self
-            .kb
-            .tab_by_id(tab_id)
-            .and_then(|tb| active_completion_trigger(&tb.editor).map(|(_, tr)| (tb.host_id.clone(), tb.kb_id.clone(), tr)));
+        let trigger_info = self.kb.tab_by_id(tab_id).and_then(|tb| {
+            active_completion_trigger(&tb.editor)
+                .map(|(_, tr)| (tb.host_id.clone(), tb.kb_id.clone(), tr))
+        });
 
         let Some((host_id, kb_id, trigger)) = trigger_info else {
             if let Some(tb) = self.kb.tab_by_id_mut(tab_id) {
@@ -2520,17 +2556,21 @@ impl DesktopState {
         let updated = if let Some(tb) = self.kb.tab_by_id_mut(tab_id)
             && let Some(cell) = tb.editor.active_table_cell.clone()
         {
-            let prev = tb.editor.doc.block(cell.block_id).and_then(|b| match &b.kind {
-                BlockKind::Table { table } => match cell.row_index {
-                    None => table.header.get(cell.col_index).map(|c| c.text.clone()),
-                    Some(r) => table
-                        .rows
-                        .get(r)
-                        .and_then(|row| row.get(cell.col_index))
-                        .map(|c| c.text.clone()),
-                },
-                _ => None,
-            });
+            let prev = tb
+                .editor
+                .doc
+                .block(cell.block_id)
+                .and_then(|b| match &b.kind {
+                    BlockKind::Table { table } => match cell.row_index {
+                        None => table.header.get(cell.col_index).map(|c| c.text.clone()),
+                        Some(r) => table
+                            .rows
+                            .get(r)
+                            .and_then(|row| row.get(cell.col_index))
+                            .map(|c| c.text.clone()),
+                    },
+                    _ => None,
+                });
             if prev.as_deref() != Some(cell.edit.text.as_str())
                 && tb
                     .editor
@@ -2576,7 +2616,9 @@ impl DesktopState {
             .tab_by_id(tab_id)
             .and_then(|tb| tb.editor.doc.block(curr.block_id))
             .and_then(|b| match &b.kind {
-                BlockKind::Table { table } => Some((table.header.len().max(1), 1 + table.rows.len())),
+                BlockKind::Table { table } => {
+                    Some((table.header.len().max(1), 1 + table.rows.len()))
+                }
                 _ => None,
             });
         let Some((cols, total_rows)) = dims else {
@@ -2606,7 +2648,14 @@ impl DesktopState {
         } else {
             Some(next_row - 1)
         };
-        self.kb_editor_begin_table_cell(pane_idx, tab_id, curr.block_id, next_row_opt, next_col, tx);
+        self.kb_editor_begin_table_cell(
+            pane_idx,
+            tab_id,
+            curr.block_id,
+            next_row_opt,
+            next_col,
+            tx,
+        );
     }
 
     pub fn kb_editor_on_link_click(
@@ -2617,11 +2666,13 @@ impl DesktopState {
         target: &str,
         tx: &mut Tx,
     ) {
-        let Some((kb_id, view_mode, is_active)) = self
-            .kb
-            .tab_by_id(tab_id)
-            .map(|tb| (tb.kb_id.clone(), tb.editor.view_mode, tb.editor.active_block == Some(block_id)))
-        else {
+        let Some((kb_id, view_mode, is_active)) = self.kb.tab_by_id(tab_id).map(|tb| {
+            (
+                tb.kb_id.clone(),
+                tb.editor.view_mode,
+                tb.editor.active_block == Some(block_id),
+            )
+        }) else {
             return;
         };
         if view_mode == ViewMode::Reading || tx.mods().cmd || tx.mods().ctrl {
@@ -2647,7 +2698,10 @@ impl DesktopState {
             let block = tb.editor.doc.block(block_id)?;
             let proj = pigcode_kb::project_block(block, None, view_mode);
             let link = proj.links.iter().find(|l| l.target == target)?;
-            let raw_slice = block.raw.get(link.range.start..link.range.end).unwrap_or("");
+            let raw_slice = block
+                .raw
+                .get(link.range.start..link.range.end)
+                .unwrap_or("");
             let delta = if raw_slice.starts_with("![[") {
                 3
             } else if raw_slice.starts_with("[[") {
@@ -2662,13 +2716,7 @@ impl DesktopState {
                 (link.range.start + delta).min(link.range.end),
             ))
         });
-        self.kb_editor_activate_block_at(
-            pane_idx,
-            tab_id,
-            block_id,
-            resolved_off.unwrap_or(0),
-            tx,
-        );
+        self.kb_editor_activate_block_at(pane_idx, tab_id, block_id, resolved_off.unwrap_or(0), tx);
     }
 
     pub fn kb_editor_undo(&mut self, pane_idx: usize, tab_id: &str, tx: &mut Tx) {
@@ -2707,7 +2755,11 @@ impl DesktopState {
         if self.kb_editor_sync_active_to_doc(tab_id) {
             self.kb_mark_tab_dirty(tab_id);
         }
-        if let Some(all) = self.kb.tab_by_id(tab_id).map(|tb| tb.editor.doc.select_all()) {
+        if let Some(all) = self
+            .kb
+            .tab_by_id(tab_id)
+            .map(|tb| tb.editor.doc.select_all())
+        {
             self.kb_editor_set_doc_selection(pane_idx, tab_id, all, tx);
         }
     }
@@ -3004,7 +3056,11 @@ impl DesktopState {
                             | BlockKind::Table { .. }
                     )
                 });
-                let f = tb.editor.active_edit.focus.min(tb.editor.active_edit.text.len());
+                let f = tb
+                    .editor
+                    .active_edit
+                    .focus
+                    .min(tb.editor.active_edit.text.len());
                 let top_fb = !tb.editor.active_edit.text[..f].contains('\n');
                 let bot_fb = !tb.editor.active_edit.text[f..].contains('\n');
                 Some((
@@ -3070,17 +3126,17 @@ impl DesktopState {
             return false;
         };
 
-        let (is_note, composing, has_table_cell, is_cross) = self
-            .kb
-            .tab_by_id(&tab_id)
-            .map_or((false, false, false, false), |tb| {
-                (
-                    tb.kind == crate::ui::kb::state::KbTabKind::Note,
-                    tb.editor.active_edit.preedit().is_some(),
-                    tb.editor.active_table_cell.is_some(),
-                    tb.editor.is_cross_block_selection(),
-                )
-            });
+        let (is_note, composing, has_table_cell, is_cross) =
+            self.kb
+                .tab_by_id(&tab_id)
+                .map_or((false, false, false, false), |tb| {
+                    (
+                        tb.kind == crate::ui::kb::state::KbTabKind::Note,
+                        tb.editor.active_edit.preedit().is_some(),
+                        tb.editor.active_table_cell.is_some(),
+                        tb.editor.is_cross_block_selection(),
+                    )
+                });
         if !is_note || composing {
             return false;
         }
@@ -3157,7 +3213,10 @@ impl DesktopState {
                     return true;
                 }
                 Key::Escape => {
-                    if let Some(sel) = self.kb.tab_by_id(&tab_id).and_then(|tb| tb.editor.selection)
+                    if let Some(sel) = self
+                        .kb
+                        .tab_by_id(&tab_id)
+                        .and_then(|tb| tb.editor.selection)
                     {
                         self.kb_editor_activate_block_at(
                             pane_idx,

@@ -347,7 +347,8 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
                 .expect("replace last block for autosave");
             tb.dirty = true;
             // Backdate dirty_since past 500ms debounce so poll triggers immediately.
-            tb.dirty_since = Some(Instant::now() - Duration::from_millis(KB_AUTOSAVE_DEBOUNCE_MS + 100));
+            tb.dirty_since =
+                Some(Instant::now() - Duration::from_millis(KB_AUTOSAVE_DEBOUNCE_MS + 100));
         }
     });
     assert!(
@@ -365,7 +366,11 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
 
     // 5. Property bar patch via `kb.note.update` with `properties`!
     rt.update(|s, _| {
-        s.kb_patch_note_property(&alpha_tab_id, "status".into(), Value::String("accepted".into()));
+        s.kb_patch_note_property(
+            &alpha_tab_id,
+            "status".into(),
+            Value::String("accepted".into()),
+        );
     });
     assert!(
         poll_until(&mut rt, Duration::from_secs(10), |s| {
@@ -387,7 +392,9 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
         poll_until(&mut rt, Duration::from_secs(10), |s| {
             s.kb.tab_by_id(&alpha_tab_id).is_some_and(|t| {
                 t.revision > alpha_rev_before_ext
-                    && t.editor.current_raw_markdown().contains("外部编辑器写入段落")
+                    && t.editor
+                        .current_raw_markdown()
+                        .contains("外部编辑器写入段落")
             })
         }),
         "clean pane must seamlessly hot-reload on external disk edits"
@@ -417,7 +424,8 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
     );
     rt.frame(0.0);
     assert!(
-        rt.find(&format!("kb-conflict-banner-{alpha_tab_id}")).is_some(),
+        rt.find(&format!("kb-conflict-banner-{alpha_tab_id}"))
+            .is_some(),
         "inline conflict resolution banner must render in UI"
     );
 
@@ -483,7 +491,9 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
             t.dirty,
             t.save_in_flight_seq,
             t.save_error.clone(),
-            t.conflict.as_ref().map(|c| (c.detail.expected_revision, c.detail.current_revision)),
+            t.conflict
+                .as_ref()
+                .map(|c| (c.detail.expected_revision, c.detail.current_revision)),
             t.editor.current_body_markdown(),
         )),
     );
@@ -497,7 +507,10 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
             !s.kb.inspector.history.is_empty()
         }),
         "history timeline must populate with real snapshots (focused={:?}, active_pane={}, loading={})",
-        rt.state.kb.focused_tab().map(|t| (t.id.clone(), t.rel_path.clone(), t.note_key.clone())),
+        rt.state
+            .kb
+            .focused_tab()
+            .map(|t| (t.id.clone(), t.rel_path.clone(), t.note_key.clone())),
         rt.state.kb.active_pane,
         rt.state.kb.inspector.history_loading,
     );
@@ -697,7 +710,12 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
         "moving sibling H2 back down must restore exact byte-for-byte body"
     );
     assert_eq!(
-        rt.state.kb.tab_by_id(&alpha_tab_id).unwrap().editor.view_mode,
+        rt.state
+            .kb
+            .tab_by_id(&alpha_tab_id)
+            .unwrap()
+            .editor
+            .view_mode,
         ViewMode::LivePreview
     );
 }
@@ -840,7 +858,10 @@ fn kb_workspace_and_settings_a11y_zero_nameless_controls_light_and_dark() {
     rt.frame(0.0);
     let mut nameless = Vec::new();
     collect_nameless_controls(&rt.accessibility_json(), &mut nameless);
-    assert!(nameless.is_empty(), "expanded sidebar sections a11y: {nameless:?}");
+    assert!(
+        nameless.is_empty(),
+        "expanded sidebar sections a11y: {nameless:?}"
+    );
 
     let kb_id_fixture = rt.state.kb.active_kb_id.clone().expect("fixture kb_id");
     rt.update(|s, _| {
@@ -852,7 +873,10 @@ fn kb_workspace_and_settings_a11y_zero_nameless_controls_light_and_dark() {
     rt.frame(0.0);
     let mut nameless = Vec::new();
     collect_nameless_controls(&rt.accessibility_json(), &mut nameless);
-    assert!(nameless.is_empty(), "folder context menu a11y: {nameless:?}");
+    assert!(
+        nameless.is_empty(),
+        "folder context menu a11y: {nameless:?}"
+    );
 
     rt.update(|s, _| {
         s.kb.tree_context_menu = Some(KbTreeContextMenu::Note {
@@ -890,7 +914,10 @@ fn kb_workspace_and_settings_a11y_zero_nameless_controls_light_and_dark() {
     rt.frame(0.0);
     let mut nameless = Vec::new();
     collect_nameless_controls(&rt.accessibility_json(), &mut nameless);
-    assert!(nameless.is_empty(), "pane more menu & expanded props a11y: {nameless:?}");
+    assert!(
+        nameless.is_empty(),
+        "pane more menu & expanded props a11y: {nameless:?}"
+    );
 
     rt.update(|s, _| {
         s.kb.pane_more_menu_open = None;
@@ -901,7 +928,10 @@ fn kb_workspace_and_settings_a11y_zero_nameless_controls_light_and_dark() {
         rt.frame(0.0);
         let mut nameless = Vec::new();
         collect_nameless_controls(&rt.accessibility_json(), &mut nameless);
-        assert!(nameless.is_empty(), "inspector tab {insp_tab:?} a11y: {nameless:?}");
+        assert!(
+            nameless.is_empty(),
+            "inspector tab {insp_tab:?} a11y: {nameless:?}"
+        );
     }
 
     // ⌘O shortcut opens Quick Switcher cleanly with 0 nameless controls.
@@ -1203,9 +1233,8 @@ fn kb_settings_three_tabs_instant_autosave_and_zero_intrusion() {
     });
     assert!(
         poll_until(&mut rt, Duration::from_secs(10), |s| {
-            s.kb.active_kb().is_some_and(|kb| {
-                kb.name == "研发知识库" && kb.description == "系统架构与排障记录"
-            })
+            s.kb.active_kb()
+                .is_some_and(|kb| kb.name == "研发知识库" && kb.description == "系统架构与排障记录")
         }),
         "blur/Enter commit on Name & Description must auto-save to host"
     );
@@ -1252,9 +1281,8 @@ fn kb_settings_three_tabs_instant_autosave_and_zero_intrusion() {
         }),
         "changing asset directory on Writing tab must lazily auto-save .pigcode-kb/manifest.json"
     );
-    let manifest_raw =
-        std::fs::read_to_string(kb_path.join(".pigcode-kb").join("manifest.json"))
-            .expect("read manifest.json");
+    let manifest_raw = std::fs::read_to_string(kb_path.join(".pigcode-kb").join("manifest.json"))
+        .expect("read manifest.json");
     assert!(
         manifest_raw.contains("\"media\""),
         "saved manifest.json must reflect updated assets dir (got: {manifest_raw})"
@@ -1263,9 +1291,7 @@ fn kb_settings_three_tabs_instant_autosave_and_zero_intrusion() {
 
 #[test]
 fn kb_slice5_graph_500_nodes_layout_render_and_a11y() {
-    use pigcode_protocol::kb::{
-        KbGraphEdge, KbGraphNode, KbGraphResult, KbId, KbLinkKind,
-    };
+    use pigcode_protocol::kb::{KbGraphEdge, KbGraphNode, KbGraphResult, KbId, KbLinkKind};
 
     use crate::ui::kb::graph_view::{compute_force_directed_layout, fit_graph_camera};
     use crate::ui::kb::state::{KbGraphCanvasState, KbTabState};
@@ -1324,7 +1350,9 @@ fn kb_slice5_graph_500_nodes_layout_render_and_a11y() {
     let elapsed_ms = t0.elapsed().as_millis();
     assert_eq!(positions.len(), node_count);
     assert!(
-        positions.iter().all(|p| p[0].is_finite() && p[1].is_finite()),
+        positions
+            .iter()
+            .all(|p| p[0].is_finite() && p[1].is_finite()),
         "all 520 graph positions must be finite"
     );
     assert!(
@@ -1342,12 +1370,8 @@ fn kb_slice5_graph_500_nodes_layout_render_and_a11y() {
         // Inject the 520-node graph into the active Global Graph tab to stress-test full canvas rendering!
         let kb_id = state.kb.active_kb_id.clone().expect("kb id");
         let host_id = state.kb.active_host_id.clone().expect("host id");
-        let mut gtab = KbTabState::new_global_graph(
-            "kbtab-520".into(),
-            host_id,
-            kb_id,
-            "大规模知识库",
-        );
+        let mut gtab =
+            KbTabState::new_global_graph("kbtab-520".into(), host_id, kb_id, "大规模知识库");
         let mut gs = KbGraphCanvasState {
             result: Some(res.clone()),
             positions: positions.clone(),
@@ -1425,11 +1449,20 @@ fn kb_slice5_data_view_1000_notes_table_card_board_and_live_mutations() {
         .map(|i| {
             let st = statuses[i % statuses.len()];
             let mut values = BTreeMap::new();
-            values.insert("$title".into(), Value::String(format!("ADR-{i:04} 架构条目")));
+            values.insert(
+                "$title".into(),
+                Value::String(format!("ADR-{i:04} 架构条目")),
+            );
             values.insert("status".into(), Value::String(st.into()));
             values.insert("owner".into(), Value::String(format!("架构组 {}", i % 5)));
-            values.insert("tags".into(), Value::Array(vec![Value::String("架构".into())]));
-            values.insert("$updated_at".into(), Value::String("2026-12-08T10:00:00Z".into()));
+            values.insert(
+                "tags".into(),
+                Value::Array(vec![Value::String("架构".into())]),
+            );
+            values.insert(
+                "$updated_at".into(),
+                Value::String("2026-12-08T10:00:00Z".into()),
+            );
             KbViewRow {
                 note: KbNoteSummary {
                     note_key: format!("nt_1k_{i}"),
@@ -1587,7 +1620,11 @@ fn kb_slice5_data_view_1000_notes_table_card_board_and_live_mutations() {
                 tb.data_view
                     .as_ref()
                     .and_then(|dv| dv.result.as_ref())
-                    .is_some_and(|r| r.rows.iter().any(|row| row.note.rel_path == "adr/adr-01.md"))
+                    .is_some_and(|r| {
+                        r.rows
+                            .iter()
+                            .any(|row| row.note.rel_path == "adr/adr-01.md")
+                    })
             })
         }),
         "Data View query must return adr/adr-01.md from live host"
@@ -1599,7 +1636,11 @@ fn kb_slice5_data_view_1000_notes_table_card_board_and_live_mutations() {
         .focused_tab()
         .and_then(|tb| tb.data_view.as_ref())
         .and_then(|dv| dv.result.as_ref())
-        .and_then(|r| r.rows.iter().find(|row| row.note.rel_path == "adr/adr-01.md"))
+        .and_then(|r| {
+            r.rows
+                .iter()
+                .find(|row| row.note.rel_path == "adr/adr-01.md")
+        })
         .expect("adr row")
         .note
         .revision;
@@ -1649,9 +1690,7 @@ fn kb_slice5_data_view_1000_notes_table_card_board_and_live_mutations() {
         s.kb.template_apply_draft
             .target_rel_path
             .replace_text("rfcs/rfc-applied.md");
-        s.kb.template_apply_draft
-            .title
-            .replace_text("RFC 模板实测");
+        s.kb.template_apply_draft.title.replace_text("RFC 模板实测");
         if let Some(ed) = s.kb.template_apply_draft.extra_vars.get_mut("owner") {
             ed.replace_text("核心架构组");
         }
@@ -1744,10 +1783,34 @@ fn kb_slice6_composer_kb_mentions_send_to_thread_and_live_distill() {
             .any(|m| m.target == "adr/sync-design.md")
     }));
     // All 4 hydrated kinds (KB, Note, Folder, Tag) must be available!
-    assert!(rt.state.composer.available_kb_mentions.iter().any(|m| m.kind == crate::composer::KbMentionKind::Kb));
-    assert!(rt.state.composer.available_kb_mentions.iter().any(|m| m.kind == crate::composer::KbMentionKind::Note));
-    assert!(rt.state.composer.available_kb_mentions.iter().any(|m| m.kind == crate::composer::KbMentionKind::Folder));
-    assert!(rt.state.composer.available_kb_mentions.iter().any(|m| m.kind == crate::composer::KbMentionKind::Tag));
+    assert!(
+        rt.state
+            .composer
+            .available_kb_mentions
+            .iter()
+            .any(|m| m.kind == crate::composer::KbMentionKind::Kb)
+    );
+    assert!(
+        rt.state
+            .composer
+            .available_kb_mentions
+            .iter()
+            .any(|m| m.kind == crate::composer::KbMentionKind::Note)
+    );
+    assert!(
+        rt.state
+            .composer
+            .available_kb_mentions
+            .iter()
+            .any(|m| m.kind == crate::composer::KbMentionKind::Folder)
+    );
+    assert!(
+        rt.state
+            .composer
+            .available_kb_mentions
+            .iter()
+            .any(|m| m.kind == crate::composer::KbMentionKind::Tag)
+    );
 
     // Type `@note:sync` in Composer -> candidate matches -> select -> removable chip -> submit formats prefix!
     rt.update(|s, _| {
@@ -1772,8 +1835,8 @@ fn kb_slice6_composer_kb_mentions_send_to_thread_and_live_distill() {
         sent.text
     );
     // Verify whitespace-containing paths are quoted to match `pigcode-host/src/kb/prompt.rs`.
-    let spaced_prefix = crate::composer::format_kb_mentions_instruction_prefix(&[
-        crate::composer::KbMentionRef {
+    let spaced_prefix =
+        crate::composer::format_kb_mentions_instruction_prefix(&[crate::composer::KbMentionRef {
             id: "note:kb_1:notes/My Spec.md".into(),
             kind: crate::composer::KbMentionKind::Note,
             kb_id: "kb_1".into(),
@@ -1781,8 +1844,7 @@ fn kb_slice6_composer_kb_mentions_send_to_thread_and_live_distill() {
             target: "notes/My Spec.md".into(),
             display_label: "My Spec".into(),
             description: "工程库 · notes/My Spec.md".into(),
-        },
-    ]);
+        }]);
     assert!(
         spaced_prefix.contains("@note:\"notes/My Spec.md\""),
         "paths with spaces must be quoted for Host parse_kb_prompt_mentions (got: {spaced_prefix})"
@@ -1803,7 +1865,10 @@ fn kb_slice6_composer_kb_mentions_send_to_thread_and_live_distill() {
     });
     assert_eq!(rt.state.nav, PrimaryNav::Home);
     assert_eq!(rt.state.composer.pending_kb_mentions.len(), 1);
-    assert_eq!(rt.state.composer.pending_kb_mentions[0].target, "adr/sync-design.md");
+    assert_eq!(
+        rt.state.composer.pending_kb_mentions[0].target,
+        "adr/sync-design.md"
+    );
 
     // 4. Live Thread -> KB Distill (`kb.distill.preview` + `kb.distill.commit`) roundtrip!
     let proj_dir = tempfile::tempdir().expect("temp proj dir");
@@ -1870,16 +1935,17 @@ fn kb_slice6_composer_kb_mentions_send_to_thread_and_live_distill() {
             .rel_path_edit
             .replace_text("inbox/distilled-verify.md");
         s.kb.distill.tags_edit.replace_text("架构, 沉淀");
-        s.kb.distill
-            .body_edit
-            .replace_text("验证沉淀落盘内容。\n");
+        s.kb.distill.body_edit.replace_text("验证沉淀落盘内容。\n");
         s.kb_submit_distill_commit();
     });
     assert!(
         poll_until(&mut rt, Duration::from_secs(10), |s| {
             !s.kb.distill.open
                 && s.nav == PrimaryNav::KnowledgeBase
-                && s.kb.tabs.iter().any(|t| t.rel_path == "inbox/distilled-verify.md")
+                && s.kb
+                    .tabs
+                    .iter()
+                    .any(|t| t.rel_path == "inbox/distilled-verify.md")
         }),
         "kb.distill.commit must persist note on disk and open it in KB workspace"
     );
@@ -1942,7 +2008,10 @@ fn kb_slice6_batch_approval_card_partial_exclusion_and_a11y() {
     assert!(!parsed.is_batch);
     assert!(parsed.high_risk);
     assert_eq!(parsed.items.len(), 1);
-    assert_eq!(parsed.items[0].path_label, "adr/0003.md → decisions/0003.md");
+    assert_eq!(
+        parsed.items[0].path_label,
+        "adr/0003.md → decisions/0003.md"
+    );
     assert_eq!(parsed.items[0].op_label, "重命名");
 
     let schema_del_req = PendingRequestView {
@@ -2112,7 +2181,10 @@ fn kb_slice56_verifier_regressions_ascii_slug_distill_error_and_template_vars() 
     std::fs::create_dir_all(kb_path.join(".pigcode-kb").join("templates"))
         .expect("create templates dir");
     std::fs::write(
-        kb_path.join(".pigcode-kb").join("templates").join("design.md"),
+        kb_path
+            .join(".pigcode-kb")
+            .join("templates")
+            .join("design.md"),
         "# {{title}}\n\nOwner: {{owner}}\nTeam: {{team}}\n",
     )
     .expect("write template");
@@ -2231,7 +2303,9 @@ fn kb_slice56_verifier_regressions_ascii_slug_distill_error_and_template_vars() 
 
     // 4c. Changing path to `inbox/recovered.md` and retrying commit MUST succeed cleanly!
     rt.update(|s, _| {
-        s.kb.distill.rel_path_edit.replace_text("inbox/recovered.md");
+        s.kb.distill
+            .rel_path_edit
+            .replace_text("inbox/recovered.md");
         s.kb_submit_distill_commit();
     });
     assert!(
@@ -2251,9 +2325,7 @@ fn element_rect(rt: &Runtime<DesktopState>, key: &str) -> Option<[f32; 4]> {
 
 #[test]
 fn kb_slice56_cua_overflow_and_copy_regressions() {
-    use pigcode_protocol::kb::{
-        KbSnapshotId, KbSnapshotReason, KbSnapshotSummary, KbViewLayout,
-    };
+    use pigcode_protocol::kb::{KbSnapshotId, KbSnapshotReason, KbSnapshotSummary, KbViewLayout};
 
     // 1. Global Graph filter popover with 10 tags MUST flex-wrap inside popover bounds (zero right overflow!).
     let mut g_state = DesktopState {
@@ -2301,9 +2373,11 @@ fn kb_slice56_cua_overflow_and_copy_regressions() {
             res.columns.push("$backlink_count".into());
             for row in &mut res.rows {
                 row.values.insert("$backlink_count".into(), Value::from(3));
-                row.values.insert("priority".into(), Value::String("P0-紧急核心架构".into()));
+                row.values
+                    .insert("priority".into(), Value::String("P0-紧急核心架构".into()));
                 row.values.insert("reviewed".into(), Value::Bool(true));
-                row.values.insert("quarter".into(), Value::String("2026-Q4".into()));
+                row.values
+                    .insert("quarter".into(), Value::String("2026-Q4".into()));
             }
         }
     }
@@ -2358,7 +2432,10 @@ fn kb_slice56_cua_overflow_and_copy_regressions() {
         "adjacent cards must never overlap: card_a={card_a:?}, card_b={card_b:?}"
     );
     let card_a_prefix = format!("{}/", card_a_el.path);
-    for child in dv_els.iter().filter(|el| el.path.starts_with(&card_a_prefix)) {
+    for child in dv_els
+        .iter()
+        .filter(|el| el.path.starts_with(&card_a_prefix))
+    {
         assert!(
             child.rect[0] + child.rect[2] <= card_a[0] + card_a[2] + 1.0,
             "card child `{}` ({:?}) overflowed card bounds {card_a:?}",
@@ -2377,12 +2454,16 @@ fn kb_slice56_cua_overflow_and_copy_regressions() {
     };
     d_state.load_kb_workspace_scene_fixture(false);
     let long_body = (1..=30)
-        .map(|i| format!("第 {i} 行长沉淀内容：验证多行正文严格裁切并可内部滚动，绝不遮挡底部操作栏。"))
+        .map(|i| {
+            format!("第 {i} 行长沉淀内容：验证多行正文严格裁切并可内部滚动，绝不遮挡底部操作栏。")
+        })
         .collect::<Vec<_>>()
         .join("\n");
     d_state.kb_open_distill_modal(
         pigcode_protocol::ThreadId("th_long_distill".into()),
-        Some(pigcode_protocol::RunId("run_9a40bb1f-7ae9-46c6-9f46-8093694b6de9".into())),
+        Some(pigcode_protocol::RunId(
+            "run_9a40bb1f-7ae9-46c6-9f46-8093694b6de9".into(),
+        )),
         long_body,
     );
     let mut rt_d = Runtime::new(d_state, view, (1360.0, 860.0), Env::new(true, 2.0));
@@ -2395,7 +2476,10 @@ fn kb_slice56_cua_overflow_and_copy_regressions() {
     );
     let mut nameless = Vec::new();
     collect_nameless_controls(&rt_d.accessibility_json(), &mut nameless);
-    assert!(nameless.is_empty(), "Distill modal TextArea a11y: {nameless:?}");
+    assert!(
+        nameless.is_empty(),
+        "Distill modal TextArea a11y: {nameless:?}"
+    );
 
     // 4. History inspector formats long `agent:run_<uuid>` actors concisely!
     let mut h_state = DesktopState {
@@ -2488,7 +2572,10 @@ fn kb_slice7_import_external_wizard_ui_a11y_and_entry_points() {
             .replace_text("/tmp/demo/My-Obsidian-Vault/");
         s.kb_import_on_source_path_changed();
     });
-    assert_eq!(rt.state.kb.import_modal.target_name.text, "My-Obsidian-Vault");
+    assert_eq!(
+        rt.state.kb.import_modal.target_name.text,
+        "My-Obsidian-Vault"
+    );
     rt.update(|s, _| {
         s.kb.import_modal.target_name.replace_text("自定义库名");
         s.kb.import_modal.target_name_dirty = true;
@@ -2553,11 +2640,12 @@ fn kb_slice7_import_external_live_host_roundtrip() {
 
     let app_json_bytes = br#"{"attachmentFolderPath":"assets"}"#;
     let design_md_bytes = "# 架构设计\n\n核心同步模块说明。\n".as_bytes();
-    let intro_md_bytes = "# 入门指南\n\n参见 [架构设计](../adr/design.md) 与图片 ![[diagram.png]]。\n".as_bytes();
+    let intro_md_bytes =
+        "# 入门指南\n\n参见 [架构设计](../adr/design.md) 与图片 ![[diagram.png]]。\n".as_bytes();
     let canvas_bytes = br#"{"nodes":[],"edges":[]}"#;
     let png_bytes: &[u8] = &[
-        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
-        0x44, 0x52,
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52,
     ];
 
     std::fs::write(src_dir.path().join(".obsidian/app.json"), app_json_bytes).expect("app.json");
@@ -2768,7 +2856,11 @@ fn kb_premerge_review_standards_and_edge_case_regressions() {
             );
         }
         assert_eq!(s.kb.asset_cache.len(), KB_ASSET_CACHE_MAX_ENTRIES);
-        assert!(!s.kb.asset_cache.contains_key(&(kb1.clone(), "assets/img_0.png".into())));
+        assert!(
+            !s.kb
+                .asset_cache
+                .contains_key(&(kb1.clone(), "assets/img_0.png".into()))
+        );
 
         // Inserting large 40 MiB assets evicts older ones to stay under 64 MiB.
         s.kb.insert_cached_asset(

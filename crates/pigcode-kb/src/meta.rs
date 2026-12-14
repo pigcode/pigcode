@@ -684,10 +684,7 @@ pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), Engine
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("tmp");
+    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("tmp");
     let nonce = crate::ulid::generate_ulid();
     let tmp_path = path.with_file_name(format!(".{file_name}.{nonce}.tmp"));
     fs::write(&tmp_path, bytes)?;
@@ -727,9 +724,7 @@ fn glob_match_segments(pat: &[&str], text: &[&str]) -> bool {
             glob_match_segments(&pat[1..], text)
                 || (!text.is_empty() && glob_match_segments(pat, &text[1..]))
         }
-        (Some(p), Some(t)) => {
-            segment_match(p, t) && glob_match_segments(&pat[1..], &text[1..])
-        }
+        (Some(p), Some(t)) => segment_match(p, t) && glob_match_segments(&pat[1..], &text[1..]),
         _ => false,
     }
 }

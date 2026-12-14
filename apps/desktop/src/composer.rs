@@ -989,7 +989,9 @@ impl ComposerState {
         }
 
         let mut prefix = format_mcp_instruction_prefix(&mcp_refs);
-        prefix.push_str(&format_kb_mentions_instruction_prefix(&self.pending_kb_mentions));
+        prefix.push_str(&format_kb_mentions_instruction_prefix(
+            &self.pending_kb_mentions,
+        ));
         let subagent_suffix = format_subagent_instruction_suffix(&subagent_refs);
         let mut body = if prefix.is_empty() {
             raw_body.clone()
@@ -1439,28 +1441,28 @@ impl ComposerState {
                     self.push_log(format!("附加知识库引用芯片：{label}"));
                     None
                 } else {
-                if let Some(raw_id) = item.id.strip_prefix("subagent:")
-                    && let Some(cand) = self
-                        .available_subagents
-                        .iter()
-                        .find(|s| s.id == raw_id)
-                        .cloned()
-                {
-                    self.inline_subagent_meta.insert(item.id.clone(), cand);
-                }
-                self.edit
-                    .replace_with_pill(trigger.range, &item.id, &item.insert_text);
-                self.edit.insert(" ");
-                self.push_log(format!(
-                    "插入{} Pill：{}",
-                    if item.section_id == "subagents" {
-                        "子代理"
-                    } else {
-                        "文件引用"
-                    },
-                    item.insert_text
-                ));
-                None
+                    if let Some(raw_id) = item.id.strip_prefix("subagent:")
+                        && let Some(cand) = self
+                            .available_subagents
+                            .iter()
+                            .find(|s| s.id == raw_id)
+                            .cloned()
+                    {
+                        self.inline_subagent_meta.insert(item.id.clone(), cand);
+                    }
+                    self.edit
+                        .replace_with_pill(trigger.range, &item.id, &item.insert_text);
+                    self.edit.insert(" ");
+                    self.push_log(format!(
+                        "插入{} Pill：{}",
+                        if item.section_id == "subagents" {
+                            "子代理"
+                        } else {
+                            "文件引用"
+                        },
+                        item.insert_text
+                    ));
+                    None
                 }
             }
             TriggerKind::Command => {
@@ -2156,8 +2158,20 @@ pub fn format_kb_mentions_instruction_prefix(mentions: &[KbMentionRef]) -> Strin
             ch.is_whitespace()
                 || matches!(
                     ch,
-                    '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '!' | '?' | '。' | '，' | '；'
-                        | '、' | '）' | '】'
+                    '"' | '\''
+                        | ','
+                        | ';'
+                        | ')'
+                        | ']'
+                        | '}'
+                        | '!'
+                        | '?'
+                        | '。'
+                        | '，'
+                        | '；'
+                        | '、'
+                        | '）'
+                        | '】'
                 )
         });
         if !needs_quote {

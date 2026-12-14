@@ -379,7 +379,8 @@ impl KbEngine {
 
         // Lazily index if not yet indexed (zero writes to kb_root!).
         if self.index.get_note_summary_by_path(&rel_path)?.is_none() {
-            self.index.reindex_single_file(&self.kb_root, &rel_path, None)?;
+            self.index
+                .reindex_single_file(&self.kb_root, &rel_path, None)?;
         }
 
         let content = fs::read_to_string(&abs)?;
@@ -512,7 +513,11 @@ impl KbEngine {
             if fm.updated_at().is_none() {
                 fm.set("updated_at", Value::String(now));
             }
-            let sep = if sep.is_empty() { "\n".to_string() } else { sep };
+            let sep = if sep.is_empty() {
+                "\n".to_string()
+            } else {
+                sep
+            };
             YamlFrontmatter::compose_markdown(Some(&fm), &sep, body)
         } else {
             req.content
@@ -536,7 +541,8 @@ impl KbEngine {
 
         // Ensure indexed before checking base_revision.
         if self.index.get_note_summary_by_path(&rel_path)?.is_none() {
-            self.index.reindex_single_file(&self.kb_root, &rel_path, None)?;
+            self.index
+                .reindex_single_file(&self.kb_root, &rel_path, None)?;
         }
         let current_summary = self
             .index
@@ -639,7 +645,11 @@ impl KbEngine {
             old_rel_path,
             new_rel_path,
             effective_update_links,
-            if actor.is_empty() { "user_desktop" } else { actor },
+            if actor.is_empty() {
+                "user_desktop"
+            } else {
+                actor
+            },
         )
     }
 
@@ -659,7 +669,8 @@ impl KbEngine {
         }
 
         if self.index.get_note_summary_by_path(&clean)?.is_none() {
-            self.index.reindex_single_file(&self.kb_root, &clean, None)?;
+            self.index
+                .reindex_single_file(&self.kb_root, &clean, None)?;
         }
         let summary = self
             .index
@@ -770,13 +781,19 @@ impl KbEngine {
         against_snapshot_id: Option<&str>,
     ) -> Result<SnapshotDiff, EngineError> {
         let (old_snap, old_text) = self.snapshots.read_content(&self.index, snapshot_id)?;
-        let old_label = format!("{} (rev {}, {})", old_snap.rel_path, old_snap.revision, old_snap.id);
+        let old_label = format!(
+            "{} (rev {}, {})",
+            old_snap.rel_path, old_snap.revision, old_snap.id
+        );
 
         let (new_label, new_text) = match against_snapshot_id {
             Some(other_id) => {
                 let (new_snap, txt) = self.snapshots.read_content(&self.index, other_id)?;
                 (
-                    format!("{} (rev {}, {})", new_snap.rel_path, new_snap.revision, new_snap.id),
+                    format!(
+                        "{} (rev {}, {})",
+                        new_snap.rel_path, new_snap.revision, new_snap.id
+                    ),
                     txt,
                 )
             }

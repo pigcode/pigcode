@@ -500,7 +500,8 @@ fn build_table_cells(
             let slice = &line[cs..ce];
             let trim_start = slice.len() - slice.trim_start_matches([' ', '\t']).len();
             let trim_end = slice.trim_end_matches([' ', '\t']).len().max(trim_start);
-            let raw_range = ByteRange::new(line_offset + cs + trim_start, line_offset + cs + trim_end);
+            let raw_range =
+                ByteRange::new(line_offset + cs + trim_start, line_offset + cs + trim_end);
             let outer_range = ByteRange::new(line_offset + cs, line_offset + ce);
             let trimmed = &block_raw[raw_range.start..raw_range.end];
             let text = unescape_table_pipes(trimmed);
@@ -898,30 +899,38 @@ fn parse_list_item(line: &str) -> Option<BlockKind> {
         return None;
     }
 
-    let (marker, marker_len, after_marker_space) =
-        if matches!(rbytes[0], b'-' | b'*' | b'+') && matches!(rbytes.get(1), Some(b' ' | b'\t')) {
-            (ListMarker::Unordered { bullet: rbytes[0] as char }, 1usize, 2usize)
-        } else if rbytes[0].is_ascii_digit() {
-            let digits = rbytes.iter().take_while(|b| b.is_ascii_digit()).count();
-            if digits == 0 || digits > 9 {
-                return None;
-            }
-            let delim = *rbytes.get(digits)?;
-            if (delim != b'.' && delim != b')') || !matches!(rbytes.get(digits + 1), Some(b' ' | b'\t')) {
-                return None;
-            }
-            let number = rest[..digits].parse::<u32>().ok()?;
-            (
-                ListMarker::Ordered {
-                    number,
-                    delimiter: delim as char,
-                },
-                digits + 1,
-                digits + 2,
-            )
-        } else {
+    let (marker, marker_len, after_marker_space) = if matches!(rbytes[0], b'-' | b'*' | b'+')
+        && matches!(rbytes.get(1), Some(b' ' | b'\t'))
+    {
+        (
+            ListMarker::Unordered {
+                bullet: rbytes[0] as char,
+            },
+            1usize,
+            2usize,
+        )
+    } else if rbytes[0].is_ascii_digit() {
+        let digits = rbytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 || digits > 9 {
             return None;
-        };
+        }
+        let delim = *rbytes.get(digits)?;
+        if (delim != b'.' && delim != b')') || !matches!(rbytes.get(digits + 1), Some(b' ' | b'\t'))
+        {
+            return None;
+        }
+        let number = rest[..digits].parse::<u32>().ok()?;
+        (
+            ListMarker::Ordered {
+                number,
+                delimiter: delim as char,
+            },
+            digits + 1,
+            digits + 2,
+        )
+    } else {
+        return None;
+    };
 
     let marker_range = ByteRange::new(indent_bytes, indent_bytes + marker_len);
     let mut prefix_end = indent_bytes + after_marker_space;
@@ -1268,8 +1277,7 @@ fn parse_inline_rec(src: &str, range: ByteRange, depth: usize) -> Vec<InlineNode
                         find_closing_double_delim(src, pos + 2, end, b'*', is_triple)
                     {
                         let content_range = ByteRange::new(pos + 2, close_start);
-                        let children =
-                            parse_inline_rec(src, content_range, depth + 1);
+                        let children = parse_inline_rec(src, content_range, depth + 1);
                         nodes.push(InlineNode::Bold {
                             range: ByteRange::new(pos, close_start + 2),
                             open_range: ByteRange::new(pos, pos + 2),
@@ -1293,8 +1301,7 @@ fn parse_inline_rec(src: &str, range: ByteRange, depth: usize) -> Vec<InlineNode
                         find_closing_double_delim(src, pos + 2, end, b'~', false)
                     {
                         let content_range = ByteRange::new(pos + 2, close_start);
-                        let children =
-                            parse_inline_rec(src, content_range, depth + 1);
+                        let children = parse_inline_rec(src, content_range, depth + 1);
                         nodes.push(InlineNode::Strikethrough {
                             range: ByteRange::new(pos, close_start + 2),
                             open_range: ByteRange::new(pos, pos + 2),
@@ -1318,8 +1325,7 @@ fn parse_inline_rec(src: &str, range: ByteRange, depth: usize) -> Vec<InlineNode
                         find_closing_double_delim(src, pos + 2, end, b'=', false)
                     {
                         let content_range = ByteRange::new(pos + 2, close_start);
-                        let children =
-                            parse_inline_rec(src, content_range, depth + 1);
+                        let children = parse_inline_rec(src, content_range, depth + 1);
                         nodes.push(InlineNode::Highlight {
                             range: ByteRange::new(pos, close_start + 2),
                             open_range: ByteRange::new(pos, pos + 2),
@@ -1341,8 +1347,7 @@ fn parse_inline_rec(src: &str, range: ByteRange, depth: usize) -> Vec<InlineNode
                 if failed_delims & FAIL_ITALIC_STAR == 0 {
                     if let Some(close_pos) = find_closing_single_star(src, pos + 1, end) {
                         let content_range = ByteRange::new(pos + 1, close_pos);
-                        let children =
-                            parse_inline_rec(src, content_range, depth + 1);
+                        let children = parse_inline_rec(src, content_range, depth + 1);
                         nodes.push(InlineNode::Italic {
                             range: ByteRange::new(pos, close_pos + 1),
                             open_range: ByteRange::new(pos, pos + 1),
@@ -1365,8 +1370,7 @@ fn parse_inline_rec(src: &str, range: ByteRange, depth: usize) -> Vec<InlineNode
                 if failed_delims & FAIL_ITALIC_UNDER == 0 {
                     if let Some(close_pos) = find_closing_single_underscore(src, pos + 1, end) {
                         let content_range = ByteRange::new(pos + 1, close_pos);
-                        let children =
-                            parse_inline_rec(src, content_range, depth + 1);
+                        let children = parse_inline_rec(src, content_range, depth + 1);
                         nodes.push(InlineNode::Italic {
                             range: ByteRange::new(pos, close_pos + 1),
                             open_range: ByteRange::new(pos, pos + 1),
@@ -1406,7 +1410,12 @@ fn parse_inline_rec(src: &str, range: ByteRange, depth: usize) -> Vec<InlineNode
     nodes
 }
 
-fn find_closing_backticks(bytes: &[u8], start: usize, end: usize, tick_len: usize) -> Option<usize> {
+fn find_closing_backticks(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    tick_len: usize,
+) -> Option<usize> {
     let mut i = start;
     while i < end {
         if bytes[i] == b'`' {
@@ -1564,10 +1573,7 @@ fn try_parse_autolink(src: &str, start: usize, end: usize) -> Option<(usize, Str
     let slice = &src[start..end];
     let mut len = 0usize;
     for (idx, ch) in slice.char_indices() {
-        if ch.is_whitespace()
-            || matches!(ch, '<' | '>' | '"' | '\'' | '`')
-            || !ch.is_ascii()
-        {
+        if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '`') || !ch.is_ascii() {
             break;
         }
         len = idx + ch.len_utf8();
@@ -1580,7 +1586,11 @@ fn try_parse_autolink(src: &str, start: usize, end: usize) -> Option<(usize, Str
             break;
         }
     }
-    let min_len = if trimmed.starts_with("https://") { 8 } else { 7 };
+    let min_len = if trimmed.starts_with("https://") {
+        8
+    } else {
+        7
+    };
     if trimmed.len() <= min_len {
         return None;
     }
@@ -1599,7 +1609,11 @@ fn find_closing_double_delim(
         return None;
     }
     // Reject empty `****`, `~~~~`, `====`.
-    if !opened_triple && content_start + 1 < end && bytes[content_start] == delim && bytes[content_start + 1] == delim {
+    if !opened_triple
+        && content_start + 1 < end
+        && bytes[content_start] == delim
+        && bytes[content_start + 1] == delim
+    {
         return None;
     }
 
@@ -1638,7 +1652,10 @@ fn find_closing_double_delim(
 
 fn find_closing_single_star(src: &str, content_start: usize, end: usize) -> Option<usize> {
     let bytes = src.as_bytes();
-    if content_start >= end || bytes[content_start].is_ascii_whitespace() || bytes[content_start] == b'*' {
+    if content_start >= end
+        || bytes[content_start].is_ascii_whitespace()
+        || bytes[content_start] == b'*'
+    {
         return None;
     }
     let mut i = content_start;
@@ -1682,7 +1699,10 @@ fn can_open_underscore(src: &str, scope_start: usize, pos: usize) -> bool {
 
 fn find_closing_single_underscore(src: &str, content_start: usize, end: usize) -> Option<usize> {
     let bytes = src.as_bytes();
-    if content_start >= end || bytes[content_start].is_ascii_whitespace() || bytes[content_start] == b'_' {
+    if content_start >= end
+        || bytes[content_start].is_ascii_whitespace()
+        || bytes[content_start] == b'_'
+    {
         return None;
     }
     let mut i = content_start;

@@ -5914,7 +5914,14 @@ fn build_composer_skills_strip(state: &DesktopState, t: &PigcodeTheme) -> Option
                         && open_kind == crate::composer::KbMentionKind::Note
                     {
                         let pane = s.kb.active_pane;
-                        s.kb_open_note(hid, open_kb_id.clone(), open_target.clone(), pane, false, None);
+                        s.kb_open_note(
+                            hid,
+                            open_kb_id.clone(),
+                            open_target.clone(),
+                            pane,
+                            false,
+                            None,
+                        );
                     }
                 }
             })

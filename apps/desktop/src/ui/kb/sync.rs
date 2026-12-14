@@ -14,15 +14,15 @@ use pigcode_protocol::kb::{
     KbDistillCommitParams, KbDistillPreviewParams, KbFieldDef, KbFieldKind, KbFilterExpr,
     KbFilterOp, KbGraphCluster, KbGraphEdge, KbGraphGlobalParams, KbGraphLocalParams, KbGraphNode,
     KbGraphResult, KbHistoryRestoreParams, KbId, KbImportExternalParams, KbImportReport,
-    KbImportSourceKind, KbInboxConfig, KbLinkKind, KbLinksConfig,
-    KbManifest, KbMountProjectParams, KbNoteChangeKind, KbNoteCreateParams, KbNoteDeleteParams,
-    KbNoteDetail, KbNoteRenameParams, KbNoteRestoreParams, KbNoteSource, KbNoteSummary,
-    KbNoteType, KbNoteUpdateParams, KbPropertyDiagnostic, KbRegisterParams, KbReindexParams,
-    KbSearchParams, KbSearchQuery, KbSelectOption, KbSnapshotId, KbSnapshotReason,
-    KbSortDirection, KbSortRule, KbSummary, KbTemplateApplyParams, KbTrashPurgeParams, KbTreeNode,
-    KbTreeNodeKind, KbTreeParams, KbTypeDeleteParams, KbTypeUpsertParams, KbUnmountProjectParams,
-    KbUnregisterParams, KbViewDeleteParams, KbViewGroup, KbViewLayout, KbViewQueryParams,
-    KbViewQueryResult, KbViewRow, KbViewSource, KbViewUpsertParams,
+    KbImportSourceKind, KbInboxConfig, KbLinkKind, KbLinksConfig, KbManifest, KbMountProjectParams,
+    KbNoteChangeKind, KbNoteCreateParams, KbNoteDeleteParams, KbNoteDetail, KbNoteRenameParams,
+    KbNoteRestoreParams, KbNoteSource, KbNoteSummary, KbNoteType, KbNoteUpdateParams,
+    KbPropertyDiagnostic, KbRegisterParams, KbReindexParams, KbSearchParams, KbSearchQuery,
+    KbSelectOption, KbSnapshotId, KbSnapshotReason, KbSortDirection, KbSortRule, KbSummary,
+    KbTemplateApplyParams, KbTrashPurgeParams, KbTreeNode, KbTreeNodeKind, KbTreeParams,
+    KbTypeDeleteParams, KbTypeUpsertParams, KbUnmountProjectParams, KbUnregisterParams,
+    KbViewDeleteParams, KbViewGroup, KbViewLayout, KbViewQueryParams, KbViewQueryResult, KbViewRow,
+    KbViewSource, KbViewUpsertParams,
 };
 use pigcode_protocol::{
     ApprovalDecision as ProtoApprovalDecision, HostEvent, HostId, ProjectId, RunId, ThreadId,
@@ -31,7 +31,9 @@ use rune::Tx;
 use serde_json::Value;
 
 use crate::composer::{KbMentionKind, KbMentionRef};
-use crate::host_bridge::{BridgeCommand, BridgeEvent, KbFolderPickPurpose, KbSearchPurpose, open_external_https_url};
+use crate::host_bridge::{
+    BridgeCommand, BridgeEvent, KbFolderPickPurpose, KbSearchPurpose, open_external_https_url,
+};
 use crate::state::{DesktopState, PrimaryNav};
 use crate::ui::kb::approval_card::encode_kb_batch_approval_reason;
 use crate::ui::kb::editor::{block_row_key, extract_anchors_from_doc, strip_md_ext};
@@ -39,9 +41,9 @@ use crate::ui::kb::graph_view::{compute_force_directed_layout, fit_graph_camera}
 use crate::ui::kb::state::{
     KB_AUTOSAVE_DEBOUNCE_MS, KbCachedAsset, KbConflictState, KbDataViewTabState,
     KbDistillModalState, KbEmbedPreview, KbGraphCanvasState, KbImportModalState, KbInlineRename,
-    KbInspectorTab,
-    KbManageModal, KbSettingsTab, KbSplitMode, KbTabKind, KbTabState, KbTemplateApplyDraft,
-    KbTypeEditorDraft, KbTypeFieldDraft, KbViewCreateDraft, filename_stem_from_rel_path,
+    KbInspectorTab, KbManageModal, KbSettingsTab, KbSplitMode, KbTabKind, KbTabState,
+    KbTemplateApplyDraft, KbTypeEditorDraft, KbTypeFieldDraft, KbViewCreateDraft,
+    filename_stem_from_rel_path,
 };
 
 impl DesktopState {
@@ -306,7 +308,10 @@ impl DesktopState {
         if let Some(leaf) = Path::new(raw).file_name().and_then(|s| s.to_str())
             && !leaf.trim().is_empty()
         {
-            self.kb.import_modal.target_name.replace_text(leaf.to_owned());
+            self.kb
+                .import_modal
+                .target_name
+                .replace_text(leaf.to_owned());
         }
     }
 
@@ -491,7 +496,9 @@ impl DesktopState {
         let confirm_name = if delete_files {
             let typed = self.kb.draft.unregister_confirm_name.text.trim().to_owned();
             if typed != kb_name {
-                self.show_toast(format!("请输入完整知识库名称「{kb_name}」以确认删除磁盘文件"));
+                self.show_toast(format!(
+                    "请输入完整知识库名称「{kb_name}」以确认删除磁盘文件"
+                ));
                 return;
             }
             Some(typed)
@@ -576,7 +583,11 @@ impl DesktopState {
         };
         let daily_dir = {
             let s = d.manifest_daily_dir.text.trim();
-            if s.is_empty() { "daily".to_owned() } else { s.to_owned() }
+            if s.is_empty() {
+                "daily".to_owned()
+            } else {
+                s.to_owned()
+            }
         };
         let daily_pat = {
             let s = d.manifest_daily_pattern.text.trim();
@@ -589,11 +600,19 @@ impl DesktopState {
         let daily_tpl = d.manifest_daily_template.text.trim().to_owned();
         let inbox_dir = {
             let s = d.manifest_inbox_dir.text.trim();
-            if s.is_empty() { "inbox".to_owned() } else { s.to_owned() }
+            if s.is_empty() {
+                "inbox".to_owned()
+            } else {
+                s.to_owned()
+            }
         };
         let asset_dir = {
             let s = d.manifest_asset_dir.text.trim();
-            if s.is_empty() { "assets".to_owned() } else { s.to_owned() }
+            if s.is_empty() {
+                "assets".to_owned()
+            } else {
+                s.to_owned()
+            }
         };
 
         d.committed_daily_dir = daily_dir.clone();
@@ -931,8 +950,7 @@ impl DesktopState {
             } else if cleaned.contains('/') || cleaned.contains('\\') {
                 tb.inline_title_edit.replace_text(current_stem);
                 Some(Err("标题不能包含路径分隔符 / 或 \\"))
-            } else if cleaned == current_stem
-                || tb.pending_rename_stem.as_deref() == Some(cleaned)
+            } else if cleaned == current_stem || tb.pending_rename_stem.as_deref() == Some(cleaned)
             {
                 if tb.inline_title_edit.text != cleaned {
                     tb.inline_title_edit.replace_text(cleaned.to_owned());
@@ -1127,7 +1145,11 @@ impl DesktopState {
         });
     }
 
-    pub fn kb_restore_trash_item(&mut self, kb_id: KbId, trash_id: pigcode_protocol::kb::KbTrashId) {
+    pub fn kb_restore_trash_item(
+        &mut self,
+        kb_id: KbId,
+        trash_id: pigcode_protocol::kb::KbTrashId,
+    ) {
         let Some(host_id) = self.kb.kb_by_id(&kb_id).map(|k| k.host_id.clone()) else {
             return;
         };
@@ -1319,7 +1341,11 @@ impl DesktopState {
             return;
         }
         // Save any pending dirty edits before closing cleanly.
-        if self.kb.tab_by_id(tab_id).is_some_and(|t| t.dirty && t.conflict.is_none()) {
+        if self
+            .kb
+            .tab_by_id(tab_id)
+            .is_some_and(|t| t.dirty && t.conflict.is_none())
+        {
             self.kb_save_tab_now(tab_id);
         }
         if let Some(pos) = self.kb.panes[p].tab_ids.iter().position(|id| id == tab_id) {
@@ -1339,7 +1365,10 @@ impl DesktopState {
             self.kb.tabs.retain(|t| t.id != tab_id);
         }
         // Collapse secondary pane automatically if it became empty.
-        if p == 1 && self.kb.panes[1].tab_ids.is_empty() && self.kb.split_mode != KbSplitMode::Single {
+        if p == 1
+            && self.kb.panes[1].tab_ids.is_empty()
+            && self.kb.split_mode != KbSplitMode::Single
+        {
             self.kb.split_mode = KbSplitMode::Single;
             self.kb.active_pane = 0;
         }
@@ -1415,9 +1444,7 @@ impl DesktopState {
                     && tb.conflict.is_none()
                     && tb.save_in_flight_seq.is_none()
                     && tb.editor.active_edit.preedit().is_none()
-                    && tb
-                        .dirty_since
-                        .is_some_and(|ts| ts.elapsed() >= threshold)
+                    && tb.dirty_since.is_some_and(|ts| ts.elapsed() >= threshold)
             })
             .map(|tb| tb.id.clone())
             .collect();
@@ -1977,9 +2004,8 @@ impl DesktopState {
     }
 
     pub fn kb_data_view_set_type_filter(&mut self, tab_id: &str, note_type: Option<String>) {
-        let inferred_cols: Option<(Vec<String>, Option<String>)> = note_type
-            .as_deref()
-            .and_then(|slug| {
+        let inferred_cols: Option<(Vec<String>, Option<String>)> =
+            note_type.as_deref().and_then(|slug| {
                 let kid = self.kb.tab_by_id(tab_id)?.kb_id.clone();
                 let nt = self
                     .kb
@@ -2185,7 +2211,10 @@ impl DesktopState {
         let rel_path = if resolved_folder.trim().is_empty() {
             format!("{name_stem}.md")
         } else {
-            format!("{}/{name_stem}.md", resolved_folder.trim().trim_matches('/'))
+            format!(
+                "{}/{name_stem}.md",
+                resolved_folder.trim().trim_matches('/')
+            )
         };
 
         if self.live_mode {
@@ -2304,9 +2333,7 @@ impl DesktopState {
                 });
             }
         } else {
-            let val = target_group
-                .map(Value::String)
-                .unwrap_or(Value::Null);
+            let val = target_group.map(Value::String).unwrap_or(Value::Null);
             self.kb_data_view_patch_property(
                 tab_id,
                 kb_id,
@@ -2375,18 +2402,10 @@ impl DesktopState {
         if self.live_mode {
             self.send_bridge(BridgeCommand::KbViewUpsert {
                 host_id: kb.host_id,
-                params: KbViewUpsertParams {
-                    kb_id: kb.id,
-                    view,
-                },
+                params: KbViewUpsertParams { kb_id: kb.id, view },
             });
         } else {
-            self.kb
-                .caches
-                .entry(kb.id)
-                .or_default()
-                .views
-                .push(view);
+            self.kb.caches.entry(kb.id).or_default().views.push(view);
             self.kb.sidebar_views_open = true;
             let pane = self.kb.active_pane;
             self.kb_open_data_view(Some(slug), pane);
@@ -2629,8 +2648,7 @@ impl DesktopState {
         let d = &mut self.kb.template_apply_draft;
         d.selected_slug = Some(slug.to_owned());
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M");
-        d.target_rel_path
-            .replace_text(format!("{slug}-{stamp}.md"));
+        d.target_rel_path.replace_text(format!("{slug}-{stamp}.md"));
         d.extra_vars.clear();
         if let Some(tpl) = tpl_opt {
             d.title.replace_text(tpl.name.clone());
@@ -2734,9 +2752,9 @@ impl DesktopState {
                 continue;
             }
             let visible = kb.global_enabled
-                || active_proj.as_deref().is_none_or(|pid| {
-                    kb.mounted_projects.iter().any(|m| m.project_id.0 == pid)
-                });
+                || active_proj
+                    .as_deref()
+                    .is_none_or(|pid| kb.mounted_projects.iter().any(|m| m.project_id.0 == pid));
             if !visible {
                 continue;
             }
@@ -3089,18 +3107,17 @@ impl DesktopState {
 
     /// Submits approval for a Batch KB Diff Approval Card, encoding any unchecked item indices into `reason`.
     pub fn kb_submit_batch_approval(&mut self, req_id: &str, is_batch: bool, total_count: usize) {
-        let excluded: Vec<usize> = if is_batch
-            && self.kb.approval_ui.request_id.as_deref() == Some(req_id)
-        {
-            self.kb
-                .approval_ui
-                .excluded_indices
-                .iter()
-                .copied()
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let excluded: Vec<usize> =
+            if is_batch && self.kb.approval_ui.request_id.as_deref() == Some(req_id) {
+                self.kb
+                    .approval_ui
+                    .excluded_indices
+                    .iter()
+                    .copied()
+                    .collect()
+            } else {
+                Vec::new()
+            };
         if is_batch && total_count > 0 && excluded.len() >= total_count {
             self.show_toast("请至少勾选 1 项变更，或点击「拒绝」");
             return;
@@ -3537,7 +3554,8 @@ impl DesktopState {
                         self.kb.draft.create_path.replace_text(path.clone());
                         if purpose == KbFolderPickPurpose::RegisterExisting
                             && self.kb.draft.create_name.text.trim().is_empty()
-                            && let Some(leaf) = Path::new(&path).file_name().and_then(|s| s.to_str())
+                            && let Some(leaf) =
+                                Path::new(&path).file_name().and_then(|s| s.to_str())
                         {
                             self.kb.draft.create_name.replace_text(leaf.to_owned());
                         }
@@ -3812,8 +3830,7 @@ impl DesktopState {
                     }
                     // Check if user kept typing after this save was dispatched.
                     let local_body_now = tb.editor.current_body_markdown();
-                    let body_matches_saved =
-                        local_body_now.trim_end() == detail.body.trim_end();
+                    let body_matches_saved = local_body_now.trim_end() == detail.body.trim_end();
                     // Reload editor only if properties/frontmatter changed while body wasn't edited further.
                     let fm_changed = tb.properties != detail.properties
                         || tb.note_type != detail.summary.note_type;
@@ -3864,7 +3881,9 @@ impl DesktopState {
                     });
                     tb.save_error = Some("检测到并发写入冲突，请选择合并方案".into());
                 }
-                self.show_toast("检测到版本冲突：已暂停覆盖，请在顶部选择保留本地 / 采用远端 / 另存副本");
+                self.show_toast(
+                    "检测到版本冲突：已暂停覆盖，请在顶部选择保留本地 / 采用远端 / 另存副本",
+                );
                 None
             }
             BridgeEvent::KbNoteSaveFailed {
@@ -3902,9 +3921,10 @@ impl DesktopState {
                 }
                 // Hot-reload any clean open tabs whose backlinks were auto-refactored!
                 for affected_path in &res.affected_paths {
-                    let has_clean_tab = self.kb.tabs.iter().any(|tb| {
-                        tb.kb_id == kb_id && tb.rel_path == *affected_path && !tb.dirty
-                    });
+                    let has_clean_tab =
+                        self.kb.tabs.iter().any(|tb| {
+                            tb.kb_id == kb_id && tb.rel_path == *affected_path && !tb.dirty
+                        });
                     if has_clean_tab {
                         self.send_bridge(BridgeCommand::KbNoteRead {
                             host_id: host_id.clone(),
@@ -4164,9 +4184,7 @@ impl DesktopState {
             }
             BridgeEvent::KbDistillPreviewLoaded { draft } => {
                 let dr = *draft;
-                if !self.kb.distill.open
-                    || self.kb.distill.kb_id.as_ref() != Some(&dr.kb_id)
-                {
+                if !self.kb.distill.open || self.kb.distill.kb_id.as_ref() != Some(&dr.kb_id) {
                     return None;
                 }
                 self.kb.distill.loading = false;
@@ -4175,10 +4193,7 @@ impl DesktopState {
                     .distill
                     .rel_path_edit
                     .replace_text(dr.suggested_rel_path.clone());
-                self.kb
-                    .distill
-                    .tags_edit
-                    .replace_text(dr.tags.join(", "));
+                self.kb.distill.tags_edit.replace_text(dr.tags.join(", "));
                 self.kb.distill.body_edit.replace_text(dr.body.clone());
                 self.kb.distill.draft = Some(dr);
                 None
@@ -4217,9 +4232,7 @@ impl DesktopState {
                 let key = (kb_id, asset.rel_path.clone());
                 self.kb.loading_assets.remove(&key);
                 self.kb.failed_assets.remove(&key);
-                if !not_modified
-                    && let Some(raw_bytes) = bytes
-                {
+                if !not_modified && let Some(raw_bytes) = bytes {
                     let img = self.attachment_image_cache.load(raw_bytes.to_vec());
                     self.kb.insert_cached_asset(
                         key,
@@ -4370,10 +4383,10 @@ impl DesktopState {
             .quick_switcher
             .recent
             .retain(|(_, kid, p, _)| !(kid == &kb_id && p == &rel_path));
-        self.kb.quick_switcher.recent.insert(
-            0,
-            (host_id.clone(), kb_id.clone(), rel_path.clone(), title),
-        );
+        self.kb
+            .quick_switcher
+            .recent
+            .insert(0, (host_id.clone(), kb_id.clone(), rel_path.clone(), title));
         self.kb.quick_switcher.recent.truncate(20);
 
         // Reuse existing tab in `pane_idx` if already open for the same note.
@@ -4421,8 +4434,8 @@ impl DesktopState {
     pub fn load_kb_workspace_scene_fixture(&mut self, open_settings: bool) {
         use pigcode_protocol::kb::{
             KbAnchor, KbAnchorKind, KbBacklinkItem, KbFieldDef, KbFieldKind, KbLinkKind,
-            KbNoteSummary, KbNoteType, KbOutlinkItem, KbProjectMount, KbSelectOption,
-            KbSnapshotId, KbSnapshotSummary, KbTrashId, KbTrashItem, KbTrashItemKind,
+            KbNoteSummary, KbNoteType, KbOutlinkItem, KbProjectMount, KbSelectOption, KbSnapshotId,
+            KbSnapshotSummary, KbTrashId, KbTrashItem, KbTrashItemKind,
         };
 
         self.settings.kb_enabled = true;
@@ -4843,12 +4856,7 @@ tags:
             expires_at: "2027-01-06T12:00:00Z".into(),
         }];
 
-        let mut tab1 = KbTabState::from_detail(
-            "kbtab-1".into(),
-            local_hid,
-            kb1_id,
-            detail1,
-        );
+        let mut tab1 = KbTabState::from_detail("kbtab-1".into(), local_hid, kb1_id, detail1);
         tab1.editor.view_mode = ViewMode::LivePreview;
         self.kb.tabs = vec![tab1];
         self.kb.panes[0].tab_ids = vec!["kbtab-1".into()];
@@ -4866,7 +4874,10 @@ tags:
                 subpath: None,
                 alias: None,
                 kind: KbLinkKind::Wikilink,
-                context_snippet: Some("由 [[adr/ADR-0001 知识库架构总览]] 引用；重命名笔记时自动重构全部引用路径。".into()),
+                context_snippet: Some(
+                    "由 [[adr/ADR-0001 知识库架构总览]] 引用；重命名笔记时自动重构全部引用路径。"
+                        .into(),
+                ),
                 line_no: Some(5),
             },
             KbBacklinkItem {
@@ -4956,51 +4967,275 @@ tags:
             .clone()
             .unwrap_or_else(|| HostId("host_local".into()));
 
-        type GraphFixtureSpec = (&'static str, &'static str, Option<&'static str>, Option<&'static str>, &'static [&'static str], bool);
+        type GraphFixtureSpec = (
+            &'static str,
+            &'static str,
+            Option<&'static str>,
+            Option<&'static str>,
+            &'static [&'static str],
+            bool,
+        );
         let specs: &[GraphFixtureSpec] = &[
-            ("n0", "ADR-0001 知识库架构总览", Some("adr"), Some("adr"), &["架构/知识库"], false),
-            ("n1", "并发与同步指南", Some("guide"), Some("guides"), &["架构/同步"], false),
-            ("n2", "Rune Live Preview 引擎", Some("adr"), Some("adr"), &["渲染引擎"], false),
-            ("n3", "SQLite 索引与检索架构", Some("adr"), Some("adr"), &["架构/知识库"], false),
-            ("n4", "Noise E2E 盲转传输", Some("guide"), Some("guides"), &["安全"], false),
-            ("n5", "Agent MCP 权限审批", Some("adr"), Some("adr"), &["Agent"], false),
-            ("n6", "批量变更集 Diff 规范", Some("adr"), Some("adr"), &["Agent"], false),
-            ("n7", "YAML 强类型笔记类型", Some("guide"), Some("guides"), &["数据结构"], false),
-            ("n8", "声明式三态数据视图", Some("guide"), Some("guides"), &["数据结构"], false),
-            ("n9", "力导向关系图谱设计", Some("adr"), Some("adr"), &["渲染引擎"], false),
-            ("n10", "版本快照 zstd 压缩", Some("guide"), Some("guides"), &["存储"], false),
-            ("n11", "回收站与软删除契约", Some("guide"), Some("guides"), &["存储"], false),
+            (
+                "n0",
+                "ADR-0001 知识库架构总览",
+                Some("adr"),
+                Some("adr"),
+                &["架构/知识库"],
+                false,
+            ),
+            (
+                "n1",
+                "并发与同步指南",
+                Some("guide"),
+                Some("guides"),
+                &["架构/同步"],
+                false,
+            ),
+            (
+                "n2",
+                "Rune Live Preview 引擎",
+                Some("adr"),
+                Some("adr"),
+                &["渲染引擎"],
+                false,
+            ),
+            (
+                "n3",
+                "SQLite 索引与检索架构",
+                Some("adr"),
+                Some("adr"),
+                &["架构/知识库"],
+                false,
+            ),
+            (
+                "n4",
+                "Noise E2E 盲转传输",
+                Some("guide"),
+                Some("guides"),
+                &["安全"],
+                false,
+            ),
+            (
+                "n5",
+                "Agent MCP 权限审批",
+                Some("adr"),
+                Some("adr"),
+                &["Agent"],
+                false,
+            ),
+            (
+                "n6",
+                "批量变更集 Diff 规范",
+                Some("adr"),
+                Some("adr"),
+                &["Agent"],
+                false,
+            ),
+            (
+                "n7",
+                "YAML 强类型笔记类型",
+                Some("guide"),
+                Some("guides"),
+                &["数据结构"],
+                false,
+            ),
+            (
+                "n8",
+                "声明式三态数据视图",
+                Some("guide"),
+                Some("guides"),
+                &["数据结构"],
+                false,
+            ),
+            (
+                "n9",
+                "力导向关系图谱设计",
+                Some("adr"),
+                Some("adr"),
+                &["渲染引擎"],
+                false,
+            ),
+            (
+                "n10",
+                "版本快照 zstd 压缩",
+                Some("guide"),
+                Some("guides"),
+                &["存储"],
+                false,
+            ),
+            (
+                "n11",
+                "回收站与软删除契约",
+                Some("guide"),
+                Some("guides"),
+                &["存储"],
+                false,
+            ),
             ("n12", "临时收件箱草稿", None, Some("inbox"), &[], false),
-            ("n13", "每日日记模板规范", Some("guide"), Some("daily"), &["模板"], false),
-            ("n14", "手机端离线草稿队列", Some("guide"), Some("guides"), &["移动端"], false),
-            ("n15", "资源文件分块缓存", Some("adr"), Some("adr"), &["存储"], false),
-            ("n16", "会话一键沉淀溯源", Some("adr"), Some("adr"), &["Agent"], false),
-            ("n17", "双链重命名自动重构", Some("guide"), Some("guides"), &["架构/同步"], false),
-            ("n18", "大纲标题章节重排", Some("guide"), Some("guides"), &["渲染引擎"], false),
-            ("n19", "快捷键与命令面板", Some("guide"), Some("guides"), &["体验"], false),
-            ("n20", "Obsidian 单向迁移器", Some("adr"), Some("adr"), &["迁移"], false),
+            (
+                "n13",
+                "每日日记模板规范",
+                Some("guide"),
+                Some("daily"),
+                &["模板"],
+                false,
+            ),
+            (
+                "n14",
+                "手机端离线草稿队列",
+                Some("guide"),
+                Some("guides"),
+                &["移动端"],
+                false,
+            ),
+            (
+                "n15",
+                "资源文件分块缓存",
+                Some("adr"),
+                Some("adr"),
+                &["存储"],
+                false,
+            ),
+            (
+                "n16",
+                "会话一键沉淀溯源",
+                Some("adr"),
+                Some("adr"),
+                &["Agent"],
+                false,
+            ),
+            (
+                "n17",
+                "双链重命名自动重构",
+                Some("guide"),
+                Some("guides"),
+                &["架构/同步"],
+                false,
+            ),
+            (
+                "n18",
+                "大纲标题章节重排",
+                Some("guide"),
+                Some("guides"),
+                &["渲染引擎"],
+                false,
+            ),
+            (
+                "n19",
+                "快捷键与命令面板",
+                Some("guide"),
+                Some("guides"),
+                &["体验"],
+                false,
+            ),
+            (
+                "n20",
+                "Obsidian 单向迁移器",
+                Some("adr"),
+                Some("adr"),
+                &["迁移"],
+                false,
+            ),
             ("n21", "关系图谱规划", None, Some("roadmap"), &[], true),
             ("n22", "语义向量检索扩展", None, Some("roadmap"), &[], true),
-            ("n23", "多主机远程同步排障", Some("guide"), Some("ops"), &["运维"], false),
-            ("n24", "性能压测 10k 笔记基线", Some("adr"), Some("adr"), &["性能"], false),
-            ("n25", "中文 IME 预编辑防护", Some("guide"), Some("guides"), &["渲染引擎"], false),
-            ("n26", "桌面端无框发丝线规范", Some("guide"), Some("guides"), &["体验"], false),
-            ("n27", "跨知识库多标签协作", Some("guide"), Some("guides"), &["体验"], false),
+            (
+                "n23",
+                "多主机远程同步排障",
+                Some("guide"),
+                Some("ops"),
+                &["运维"],
+                false,
+            ),
+            (
+                "n24",
+                "性能压测 10k 笔记基线",
+                Some("adr"),
+                Some("adr"),
+                &["性能"],
+                false,
+            ),
+            (
+                "n25",
+                "中文 IME 预编辑防护",
+                Some("guide"),
+                Some("guides"),
+                &["渲染引擎"],
+                false,
+            ),
+            (
+                "n26",
+                "桌面端无框发丝线规范",
+                Some("guide"),
+                Some("guides"),
+                &["体验"],
+                false,
+            ),
+            (
+                "n27",
+                "跨知识库多标签协作",
+                Some("guide"),
+                Some("guides"),
+                &["体验"],
+                false,
+            ),
         ];
 
         let raw_edges: &[(usize, usize)] = &[
-            (0, 1), (0, 2), (0, 3), (0, 5), (0, 7), (0, 9), (0, 12), (0, 21),
-            (1, 3), (1, 4), (1, 10), (1, 11), (1, 14), (1, 17),
-            (2, 9), (2, 18), (2, 19), (2, 24), (2, 25), (2, 26),
-            (3, 7), (3, 8), (3, 15), (3, 22), (3, 24),
-            (5, 6), (5, 10), (5, 16), (5, 17),
-            (6, 10), (6, 11), (6, 16),
-            (7, 8), (7, 13), (7, 20),
-            (8, 9), (8, 24), (9, 21), (9, 24),
-            (10, 11), (10, 17), (12, 13), (12, 16),
-            (14, 4), (14, 15), (15, 20), (16, 19),
-            (18, 25), (19, 26), (19, 27), (20, 3),
-            (23, 4), (23, 1), (26, 27),
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (0, 5),
+            (0, 7),
+            (0, 9),
+            (0, 12),
+            (0, 21),
+            (1, 3),
+            (1, 4),
+            (1, 10),
+            (1, 11),
+            (1, 14),
+            (1, 17),
+            (2, 9),
+            (2, 18),
+            (2, 19),
+            (2, 24),
+            (2, 25),
+            (2, 26),
+            (3, 7),
+            (3, 8),
+            (3, 15),
+            (3, 22),
+            (3, 24),
+            (5, 6),
+            (5, 10),
+            (5, 16),
+            (5, 17),
+            (6, 10),
+            (6, 11),
+            (6, 16),
+            (7, 8),
+            (7, 13),
+            (7, 20),
+            (8, 9),
+            (8, 24),
+            (9, 21),
+            (9, 24),
+            (10, 11),
+            (10, 17),
+            (12, 13),
+            (12, 16),
+            (14, 4),
+            (14, 15),
+            (15, 20),
+            (16, 19),
+            (18, 25),
+            (19, 26),
+            (19, 27),
+            (20, 3),
+            (23, 4),
+            (23, 1),
+            (26, 27),
         ];
 
         let mut degrees = vec![0u32; specs.len()];
@@ -5047,8 +5282,18 @@ tags:
             nodes: nodes.clone(),
             edges: edges.clone(),
             clusters: vec![
-                KbGraphCluster { id: "adr".into(), label: "ADR".into(), node_count: 10, color: None },
-                KbGraphCluster { id: "guides".into(), label: "指南".into(), node_count: 13, color: None },
+                KbGraphCluster {
+                    id: "adr".into(),
+                    label: "ADR".into(),
+                    node_count: 10,
+                    color: None,
+                },
+                KbGraphCluster {
+                    id: "guides".into(),
+                    label: "指南".into(),
+                    node_count: 13,
+                    color: None,
+                },
             ],
             truncated: false,
         };
@@ -5056,12 +5301,8 @@ tags:
         let canvas_size = [1044.0, 741.0];
         let positions = compute_force_directed_layout(&global_res, canvas_size);
 
-        let mut gtab = KbTabState::new_global_graph(
-            "kbtab-graph".into(),
-            host_id,
-            kb_id,
-            "工程架构知识库",
-        );
+        let mut gtab =
+            KbTabState::new_global_graph("kbtab-graph".into(), host_id, kb_id, "工程架构知识库");
         let mut graph_state = KbGraphCanvasState {
             result: Some(global_res),
             positions,
@@ -5129,16 +5370,88 @@ tags:
         }
         self.kb.sidebar_views_open = true;
 
-        type DvFixtureRow = (&'static str, &'static str, &'static str, &'static str, &'static str, &'static [&'static str], &'static str);
+        type DvFixtureRow = (
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static [&'static str],
+            &'static str,
+        );
         let sample_rows_spec: &[DvFixtureRow] = &[
-            ("adr/ADR-0001 知识库架构总览.md", "ADR-0001 知识库架构总览", "accepted", "核心架构组", "adr", &["架构/知识库", "渲染引擎"], "2026-12-08T09:15:00Z"),
-            ("adr/ADR-0002 原生行内 Live Preview 渲染策略.md", "ADR-0002 原生行内 Live Preview 渲染策略", "accepted", "Rune 引擎组", "adr", &["渲染引擎", "性能"], "2026-12-07T21:40:00Z"),
-            ("adr/ADR-0003 乐观并发冲突检测与三路合并.md", "ADR-0003 乐观并发冲突检测与三路合并", "accepted", "同步内核组", "adr", &["架构/同步"], "2026-12-07T18:20:00Z"),
-            ("adr/ADR-0004 力导向图谱空间网格加速方案.md", "ADR-0004 力导向图谱空间网格加速方案", "proposed", "图形渲染组", "adr", &["图谱", "性能"], "2026-12-08T10:05:00Z"),
-            ("adr/ADR-0005 Agent 批量 Diff 审批与整组回滚.md", "ADR-0005 Agent 批量 Diff 审批与整组回滚", "proposed", "Agent 平台组", "adr", &["Agent", "安全"], "2026-12-08T10:12:00Z"),
-            ("adr/ADR-0006 声明式三态数据视图查询引擎.md", "ADR-0006 声明式三态数据视图查询引擎", "accepted", "核心架构组", "adr", &["数据结构"], "2026-12-07T22:10:00Z"),
-            ("adr/ADR-0007 语义向量混合检索接口预留.md", "ADR-0007 语义向量混合检索接口预留", "proposed", "检索引擎组", "adr", &["检索"], "2026-12-06T16:30:00Z"),
-            ("adr/ADR-0000 旧版 Electron 知识库原型归档.md", "ADR-0000 旧版 Electron 知识库原型归档", "deprecated", "核心架构组", "adr", &["历史归档"], "2026-11-18T11:00:00Z"),
+            (
+                "adr/ADR-0001 知识库架构总览.md",
+                "ADR-0001 知识库架构总览",
+                "accepted",
+                "核心架构组",
+                "adr",
+                &["架构/知识库", "渲染引擎"],
+                "2026-12-08T09:15:00Z",
+            ),
+            (
+                "adr/ADR-0002 原生行内 Live Preview 渲染策略.md",
+                "ADR-0002 原生行内 Live Preview 渲染策略",
+                "accepted",
+                "Rune 引擎组",
+                "adr",
+                &["渲染引擎", "性能"],
+                "2026-12-07T21:40:00Z",
+            ),
+            (
+                "adr/ADR-0003 乐观并发冲突检测与三路合并.md",
+                "ADR-0003 乐观并发冲突检测与三路合并",
+                "accepted",
+                "同步内核组",
+                "adr",
+                &["架构/同步"],
+                "2026-12-07T18:20:00Z",
+            ),
+            (
+                "adr/ADR-0004 力导向图谱空间网格加速方案.md",
+                "ADR-0004 力导向图谱空间网格加速方案",
+                "proposed",
+                "图形渲染组",
+                "adr",
+                &["图谱", "性能"],
+                "2026-12-08T10:05:00Z",
+            ),
+            (
+                "adr/ADR-0005 Agent 批量 Diff 审批与整组回滚.md",
+                "ADR-0005 Agent 批量 Diff 审批与整组回滚",
+                "proposed",
+                "Agent 平台组",
+                "adr",
+                &["Agent", "安全"],
+                "2026-12-08T10:12:00Z",
+            ),
+            (
+                "adr/ADR-0006 声明式三态数据视图查询引擎.md",
+                "ADR-0006 声明式三态数据视图查询引擎",
+                "accepted",
+                "核心架构组",
+                "adr",
+                &["数据结构"],
+                "2026-12-07T22:10:00Z",
+            ),
+            (
+                "adr/ADR-0007 语义向量混合检索接口预留.md",
+                "ADR-0007 语义向量混合检索接口预留",
+                "proposed",
+                "检索引擎组",
+                "adr",
+                &["检索"],
+                "2026-12-06T16:30:00Z",
+            ),
+            (
+                "adr/ADR-0000 旧版 Electron 知识库原型归档.md",
+                "ADR-0000 旧版 Electron 知识库原型归档",
+                "deprecated",
+                "核心架构组",
+                "adr",
+                &["历史归档"],
+                "2026-11-18T11:00:00Z",
+            ),
         ];
 
         let rows: Vec<KbViewRow> = sample_rows_spec
@@ -5426,8 +5739,8 @@ tags:
     /// Populates a deterministic showcase 「导入外部知识库」 modal scene (Form or Completion Report)
     /// for headless Light/Dark GPU `--snap` inspection.
     pub fn load_kb_import_scene_fixture(&mut self, report_mode: bool) {
-        let report_mode = report_mode
-            || std::env::var("PIGCODE_KB_IMPORT_REPORT").as_deref() == Ok("1");
+        let report_mode =
+            report_mode || std::env::var("PIGCODE_KB_IMPORT_REPORT").as_deref() == Ok("1");
         self.load_kb_workspace_scene_fixture(false);
         self.kb_open_import_modal();
         self.kb.import_modal.source_kind = KbImportSourceKind::ObsidianVault;

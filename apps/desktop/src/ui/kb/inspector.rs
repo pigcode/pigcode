@@ -69,11 +69,7 @@ pub fn build_kb_right_inspector(state: &DesktopState, t: &PigcodeTheme) -> El {
                 })
                 .child(
                     icon(glyph, 13.5)
-                        .color(if active {
-                            t.text_primary
-                        } else {
-                            t.text_muted
-                        })
+                        .color(if active { t.text_primary } else { t.text_muted })
                         .a11y_hidden(),
                 ),
         );
@@ -171,10 +167,7 @@ fn build_backlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
         let hid = host_id.clone();
         let kid = kb_id.clone();
         let src_path = bl.source_rel_path.clone();
-        let line_hint = bl
-            .line_no
-            .map(|l| format!("L{l}"))
-            .unwrap_or_default();
+        let line_hint = bl.line_no.map(|l| format!("L{l}")).unwrap_or_default();
 
         list = list.child(instant_interactive(
             col()
@@ -208,9 +201,10 @@ fn build_backlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                                 .shrink()
                                 .min_w(0.0),
                         )
-                        .children((!line_hint.is_empty()).then(|| {
-                            text(line_hint).font(t.ty_small).color(t.text_muted)
-                        })),
+                        .children(
+                            (!line_hint.is_empty())
+                                .then(|| text(line_hint).font(t.ty_small).color(t.text_muted)),
+                        ),
                 )
                 .child(
                     text(bl.source_rel_path.clone())
@@ -338,9 +332,7 @@ fn build_outlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                             .truncate(),
                         ),
                 )
-                .children(is_ghost.then(|| {
-                    text("待创建").font(t.ty_small).color(t.text_muted)
-                })),
+                .children(is_ghost.then(|| text("待创建").font(t.ty_small).color(t.text_muted))),
         ));
     }
     list
@@ -462,7 +454,11 @@ fn build_outline_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                             .on_press(move |s: &mut DesktopState| {
                                 s.kb_reorder_heading(ord, true);
                             })
-                            .child(icon(&icons::ARROW_UP, 11.0).color(t.text_muted).a11y_hidden()),
+                            .child(
+                                icon(&icons::ARROW_UP, 11.0)
+                                    .color(t.text_muted)
+                                    .a11y_hidden(),
+                            ),
                     )
                 }))
                 .children(can_down.then(|| {
@@ -636,11 +632,7 @@ fn build_history_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                     .border(0.5, t.control_border)
                     .hover(t.hover)
                     .on_press(move |s: &mut DesktopState| {
-                        s.kb_restore_history_snapshot(
-                            kid_batch.clone(),
-                            None,
-                            Some(bg_id.clone()),
-                        );
+                        s.kb_restore_history_snapshot(kid_batch.clone(), None, Some(bg_id.clone()));
                     })
                     .child(text("整组回滚").font(t.ty_small).color(t.text_secondary)),
             ));

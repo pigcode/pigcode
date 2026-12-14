@@ -115,14 +115,12 @@ pub fn query_backlinks(
         let (src_key, src_path, src_title, raw_target, subpath, alias, kind, byte_start, byte_end) =
             r?;
         let context_snippet = if let (Some(bs), Some(be)) = (byte_start, byte_end) {
-            let content = file_cache
-                .entry(src_path.clone())
-                .or_insert_with(|| {
-                    resolve_path_within_root(kb_root, &src_path)
-                        .ok()
-                        .and_then(|p| fs::read_to_string(p).ok())
-                        .unwrap_or_default()
-                });
+            let content = file_cache.entry(src_path.clone()).or_insert_with(|| {
+                resolve_path_within_root(kb_root, &src_path)
+                    .ok()
+                    .and_then(|p| fs::read_to_string(p).ok())
+                    .unwrap_or_default()
+            });
             extract_line_context(content, bs, be)
         } else {
             format!("Property relation -> {raw_target}")
@@ -242,8 +240,9 @@ pub fn query_local_graph(
         let mut in_stmt = index
             .conn()
             .prepare("SELECT source_note_key, kind FROM links WHERE target_note_key = ?1")?;
-        let in_rows =
-            in_stmt.query_map(params![cur], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let in_rows = in_stmt.query_map(params![cur], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
         for r in in_rows {
             let (src_key, kind) = r?;
             if src_key != cur {
@@ -406,7 +405,8 @@ fn assemble_graph(
             let mut stmt = index
                 .conn()
                 .prepare("SELECT note_key, tag FROM note_tags ORDER BY tag ASC")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             for r in rows {
                 let (k, t) = r?;
                 if node_ids.contains(&k) {
@@ -503,8 +503,6 @@ fn extract_line_context(content: &str, byte_start: usize, byte_end: usize) -> St
     let start = clamp_to_char_boundary(content, byte_start);
     let end = clamp_to_char_boundary(content, byte_end.max(start));
     let line_start = content[..start].rfind('\n').map_or(0, |i| i + 1);
-    let line_end = content[end..]
-        .find('\n')
-        .map_or(content.len(), |i| end + i);
+    let line_end = content[end..].find('\n').map_or(content.len(), |i| end + i);
     content[line_start..line_end].trim().to_string()
 }

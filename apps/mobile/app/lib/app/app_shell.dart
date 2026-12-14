@@ -75,7 +75,9 @@ class _AppShellState extends ConsumerState<AppShell> {
   @override
   void initState() {
     super.initState();
-    _selectedIndex = widget.launchKbDirectly ? AppShell.kbTab : widget.initialTab;
+    _selectedIndex = widget.launchKbDirectly
+        ? AppShell.kbTab
+        : widget.initialTab;
     if (widget.autoBootstrap) {
       _bootstrapFuture = Future<void>.microtask(_runBootstrap);
     }
@@ -558,8 +560,9 @@ class _AppShellState extends ConsumerState<AppShell> {
           ),
           BotsPage(onNavigateToHosts: () => _switchTab(AppShell.hostsTab)),
           HostListPage(
-            onHostActivated: () =>
-                _switchTab(widget.launchKbDirectly ? AppShell.kbTab : AppShell.threadsTab),
+            onHostActivated: () => _switchTab(
+              widget.launchKbDirectly ? AppShell.kbTab : AppShell.threadsTab,
+            ),
           ),
           if (_kbTabEnabled)
             KbWorkspacePage(

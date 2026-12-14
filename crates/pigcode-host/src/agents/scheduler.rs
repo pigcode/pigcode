@@ -51,12 +51,12 @@ use crate::capabilities::skills::{
     ResolvedTurnSkill, SkillsManager, format_turn_prompt_with_skills,
 };
 use crate::capabilities::{AgentUsageManager, McpManager};
-use crate::kb::{
-    KnowledgeBaseManager, format_turn_prompt_with_kb_manifest, prepare_run_kb_context,
-};
 use crate::git::{
     CaptureCheckpointRequest, CheckpointEngine, FinalizeRunCheckpointRequest, GitError,
     RestoreCheckpointRequest, resolve_repo_layout,
+};
+use crate::kb::{
+    KnowledgeBaseManager, format_turn_prompt_with_kb_manifest, prepare_run_kb_context,
 };
 use crate::storage::{
     AgentSessionRecord, AgentSessionStatus, HandoffDelivery, HandoffStrategy, ItemAttribution,
@@ -3109,19 +3109,15 @@ impl RunScheduler {
             });
         }
 
-        let prompt_with_fallback = if !is_compact_run
-            && !job.adapter.handles_images()
-            && !job.attachments.is_empty()
-        {
-            format_prompt_with_attachment_fallback(&job.prompt, &job.attachments)
-        } else {
-            job.prompt.clone()
-        };
+        let prompt_with_fallback =
+            if !is_compact_run && !job.adapter.handles_images() && !job.attachments.is_empty() {
+                format_prompt_with_attachment_fallback(&job.prompt, &job.attachments)
+            } else {
+                job.prompt.clone()
+            };
         let prompt_with_skills =
             format_turn_prompt_with_skills(&prompt_with_fallback, &job.resolved_skills);
-        let base_prompt = if !is_compact_run
-            && let Some(kb_mgr) = self.kb_manager()
-        {
+        let base_prompt = if !is_compact_run && let Some(kb_mgr) = self.kb_manager() {
             match prepare_run_kb_context(&kb_mgr, &job.thread_id, &job.prompt).await {
                 Ok((entries, mentions)) if !entries.is_empty() => {
                     format_turn_prompt_with_kb_manifest(&prompt_with_skills, &entries, &mentions)

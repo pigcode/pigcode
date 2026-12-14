@@ -26,17 +26,17 @@ use pigcode_protocol::kb::{
     KbConflictDetail, KbCreateParams, KbCreateResult, KbDailyOpenParams, KbDailyOpenResult,
     KbDataView, KbDistillCommitParams, KbDistillCommitResult, KbDistillDraft,
     KbDistillPreviewParams, KbDistillPreviewResult, KbGraphGlobalParams, KbGraphLocalParams,
-    KbGraphResult, KbHistoryDiffParams, KbHistoryDiffResult,
-    KbHistoryListParams, KbHistoryListResult, KbHistoryRestoreParams, KbHistoryRestoreResult,
-    KbId, KbImportExternalParams, KbImportExternalResult, KbImportReport, KbLinksBacklinksParams,
-    KbLinksBacklinksResult, KbLinksOutlinksParams,
-    KbLinksOutlinksResult, KbListParams, KbListResult, KbMountProjectParams, KbMountProjectResult,
-    KbNoteCreateParams, KbNoteCreateResult, KbNoteDeleteParams, KbNoteDeleteResult, KbNoteDetail,
-    KbNoteReadParams, KbNoteReadResult, KbNoteRenameParams, KbNoteRenameResult,
-    KbNoteRestoreParams, KbNoteRestoreResult, KbNoteType, KbNoteUpdateParams, KbNoteUpdateResult,
-    KbOutlinkItem, KbRegisterParams, KbRegisterResult, KbReindexParams, KbReindexResult,
-    KbSearchHit, KbSearchParams, KbSearchResult, KbSnapshotId, KbSnapshotSummary,
-    KbSubscribeParams, KbSubscribeResult, KbSummary, KbTemplateApplyParams, KbTemplateApplyResult,
+    KbGraphResult, KbHistoryDiffParams, KbHistoryDiffResult, KbHistoryListParams,
+    KbHistoryListResult, KbHistoryRestoreParams, KbHistoryRestoreResult, KbId,
+    KbImportExternalParams, KbImportExternalResult, KbImportReport, KbLinksBacklinksParams,
+    KbLinksBacklinksResult, KbLinksOutlinksParams, KbLinksOutlinksResult, KbListParams,
+    KbListResult, KbMountProjectParams, KbMountProjectResult, KbNoteCreateParams,
+    KbNoteCreateResult, KbNoteDeleteParams, KbNoteDeleteResult, KbNoteDetail, KbNoteReadParams,
+    KbNoteReadResult, KbNoteRenameParams, KbNoteRenameResult, KbNoteRestoreParams,
+    KbNoteRestoreResult, KbNoteType, KbNoteUpdateParams, KbNoteUpdateResult, KbOutlinkItem,
+    KbRegisterParams, KbRegisterResult, KbReindexParams, KbReindexResult, KbSearchHit,
+    KbSearchParams, KbSearchResult, KbSnapshotId, KbSnapshotSummary, KbSubscribeParams,
+    KbSubscribeResult, KbSummary, KbTemplateApplyParams, KbTemplateApplyResult,
     KbTemplateListParams, KbTemplateListResult, KbTemplateSummary, KbTrashItem, KbTrashListParams,
     KbTrashListResult, KbTrashPurgeParams, KbTrashPurgeResult, KbTreeNode, KbTreeParams,
     KbTreeResult, KbTypeDeleteParams, KbTypeDeleteResult, KbTypeListParams, KbTypeListResult,
@@ -4997,21 +4997,19 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     .send(BridgeEvent::Error(format!("取消项目挂载失败: {err}"))),
             }
         }
-        BridgeCommand::KbReindex { host_id, params } => {
-            match dispatch_typed::<_, KbReindexResult>(
-                ctx,
-                &host_id,
-                desktop_only::KB_REINDEX,
-                Some(&params),
-            )
-            .await
-            {
-                Ok(result) => ctx.emitter.send(BridgeEvent::KbReindexed { result }),
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("重建索引失败: {err}"))),
-            }
-        }
+        BridgeCommand::KbReindex { host_id, params } => match dispatch_typed::<_, KbReindexResult>(
+            ctx,
+            &host_id,
+            desktop_only::KB_REINDEX,
+            Some(&params),
+        )
+        .await
+        {
+            Ok(result) => ctx.emitter.send(BridgeEvent::KbReindexed { result }),
+            Err(err) => ctx
+                .emitter
+                .send(BridgeEvent::Error(format!("重建索引失败: {err}"))),
+        },
         BridgeCommand::KbSubscribe { host_id, kb_id } => {
             let params = KbSubscribeParams { kb_id };
             drop(
@@ -5826,9 +5824,9 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                             if !chunk.has_more {
                                 break;
                             }
-                            offset = chunk
-                                .next_offset
-                                .unwrap_or_else(|| offset.saturating_add(u64::from(chunk.chunk_bytes)));
+                            offset = chunk.next_offset.unwrap_or_else(|| {
+                                offset.saturating_add(u64::from(chunk.chunk_bytes))
+                            });
                             if assembled.len() > 24 * 1024 * 1024 {
                                 emitter.send(BridgeEvent::KbAssetFailed {
                                     kb_id,

@@ -93,10 +93,7 @@ pub async fn build_distill_preview(
     })
 }
 
-fn format_distill_body(
-    instructions: Option<&str>,
-    items: &[&ThreadItem],
-) -> String {
+fn format_distill_body(instructions: Option<&str>, items: &[&ThreadItem]) -> String {
     let mut out = String::new();
 
     if let Some(instr) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
@@ -115,7 +112,9 @@ fn format_distill_body(
             continue;
         }
         match item.kind {
-            ThreadItemKind::UserMessage => prompts.push(truncate_chars(text, MAX_ITEM_EXCERPT_CHARS)),
+            ThreadItemKind::UserMessage => {
+                prompts.push(truncate_chars(text, MAX_ITEM_EXCERPT_CHARS))
+            }
             ThreadItemKind::AssistantMessage => {
                 takeaways.push(truncate_chars(text, MAX_ITEM_EXCERPT_CHARS));
             }

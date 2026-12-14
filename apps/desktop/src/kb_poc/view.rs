@@ -145,7 +145,9 @@ fn popup_layout_for_block(s: &KbPocState, bid: BlockId, item_count: usize) -> ([
         }
         let usable = (avail - POPUP_CHROME_H).max(0.0);
         let step = POPUP_ROW_H + POPUP_ROW_GAP;
-        ((usable / step).floor() as usize).clamp(1, 6).min(item_count)
+        ((usable / step).floor() as usize)
+            .clamp(1, 6)
+            .min(item_count)
     };
 
     if space_below >= space_above {
@@ -178,9 +180,27 @@ fn build_topbar(s: &KbPocState, t: &KbTheme) -> El {
         .radius(7.0)
         .fill(t.surface_subtle)
         .border(0.5, t.hairline)
-        .child(mode_tab("kb-mode-live", "实时预览", ViewMode::LivePreview, s.view_mode, t))
-        .child(mode_tab("kb-mode-source", "源码", ViewMode::Source, s.view_mode, t))
-        .child(mode_tab("kb-mode-reading", "阅读", ViewMode::Reading, s.view_mode, t));
+        .child(mode_tab(
+            "kb-mode-live",
+            "实时预览",
+            ViewMode::LivePreview,
+            s.view_mode,
+            t,
+        ))
+        .child(mode_tab(
+            "kb-mode-source",
+            "源码",
+            ViewMode::Source,
+            s.view_mode,
+            t,
+        ))
+        .child(mode_tab(
+            "kb-mode-reading",
+            "阅读",
+            ViewMode::Reading,
+            s.view_mode,
+            t,
+        ));
 
     let undo_enabled = s.doc.can_undo();
     let redo_enabled = s.doc.can_redo();
@@ -241,13 +261,11 @@ fn build_topbar(s: &KbPocState, t: &KbTheme) -> El {
                 "重做 (⇧⌘Z)",
                 redo_enabled,
                 t,
-                text("↻")
-                    .font(t.ty_caption)
-                    .color(if redo_enabled {
-                        t.text_primary
-                    } else {
-                        t.text_muted.alpha(0.45)
-                    }),
+                text("↻").font(t.ty_caption).color(if redo_enabled {
+                    t.text_primary
+                } else {
+                    t.text_muted.alpha(0.45)
+                }),
             )
             .on_press_tx(|state: &mut KbPocState, tx| {
                 state.redo(tx);
@@ -256,7 +274,11 @@ fn build_topbar(s: &KbPocState, t: &KbTheme) -> El {
         .child(
             toolbar_btn(
                 "kb-btn-theme",
-                if t.dark { "切换浅色主题" } else { "切换深色主题" },
+                if t.dark {
+                    "切换浅色主题"
+                } else {
+                    "切换深色主题"
+                },
                 true,
                 t,
                 icon(&icons::PALETTE, 13.0)
@@ -287,7 +309,11 @@ fn build_topbar(s: &KbPocState, t: &KbTheme) -> El {
             row()
                 .gap(7.0)
                 .center_y()
-                .child(icon(&icons::FILE_TEXT, 14.0).color(t.text_secondary).a11y_hidden())
+                .child(
+                    icon(&icons::FILE_TEXT, 14.0)
+                        .color(t.text_secondary)
+                        .a11y_hidden(),
+                )
                 .child(
                     text(title)
                         .font(t.ty_ui_medium)
@@ -326,7 +352,11 @@ fn mode_tab(
         })
         .border(
             if active { 0.5 } else { 0.0 },
-            if active { t.hairline } else { Color::TRANSPARENT },
+            if active {
+                t.hairline
+            } else {
+                Color::TRANSPARENT
+            },
         )
         .on_press_tx(move |s: &mut KbPocState, tx: &mut Tx| {
             s.set_view_mode(mode, tx);
@@ -460,16 +490,15 @@ fn build_virtualized_editor_body(s: &KbPocState, t: &KbTheme, pt: &PigcodeTheme)
                 let id = state.doc.blocks()[i].id.0;
                 Cow::Owned(format!("kb-row-{id}"))
             },
-            move |state: &KbPocState, i| {
-                build_block_row(state, i, &t_for_rows, &pt_for_rows)
-            },
+            move |state: &KbPocState, i| build_block_row(state, i, &t_for_rows, &pt_for_rows),
         )
         .virtual_row_heights(kb_row_height)
         .virtual_rows_version(list_version)
         .virtual_overscan(1.0, 0.5)
         .on_visible_rows(|state: &mut KbPocState, range| {
-            let initial_populate =
-                state.is_bench_scene && state.bench_metrics.d1_mounted_rows == 0 && !range.is_empty();
+            let initial_populate = state.is_bench_scene
+                && state.bench_metrics.d1_mounted_rows == 0
+                && !range.is_empty();
             state.bench_metrics.d1_mounted_rows = range.len();
             state.visible_block_range = range;
             initial_populate
@@ -541,7 +570,11 @@ fn build_bench_hud_strip(s: &KbPocState, t: &KbTheme) -> El {
         .radius(7.0)
         .fill(t.surface_subtle)
         .border(0.5, t.hairline)
-        .child(icon(&icons::ACTIVITY, 13.0).color(t.text_secondary).a11y_hidden())
+        .child(
+            icon(&icons::ACTIVITY, 13.0)
+                .color(t.text_secondary)
+                .a11y_hidden(),
+        )
         .child(
             text(summary)
                 .font(t.ty_caption)
@@ -624,7 +657,16 @@ fn build_block_row(s: &KbPocState, idx: usize, t: &KbTheme, pt: &PigcodeTheme) -
                 alias,
                 embed_kind,
                 ..
-            } => build_embed_block(s, block, target, alias.as_deref(), *embed_kind, is_active, t, pt),
+            } => build_embed_block(
+                s,
+                block,
+                target,
+                alias.as_deref(),
+                *embed_kind,
+                is_active,
+                t,
+                pt,
+            ),
             BlockKind::MathBlock { content_range, .. } => {
                 let formula = block
                     .raw
@@ -674,7 +716,8 @@ fn build_block_row(s: &KbPocState, idx: usize, t: &KbTheme, pt: &PigcodeTheme) -
         build_textual_block(s, block, is_active, cross_sel_range, t, pt)
     };
 
-    col().w_full()
+    col()
+        .w_full()
         .on_layout_tx(move |state: &mut KbPocState, rect, tx| {
             state.block_rects.insert(bid, rect);
             tx.live_only();
@@ -883,7 +926,11 @@ fn wrap_with_task_checkbox(
             },
         );
     if checked {
-        cb = cb.child(icon(&icons::CHECK, 10.0).color(t.checkbox_mark).a11y_hidden());
+        cb = cb.child(
+            icon(&icons::CHECK, 10.0)
+                .color(t.checkbox_mark)
+                .a11y_hidden(),
+        );
     }
     if mode != ViewMode::Reading {
         cb = cb
@@ -939,7 +986,14 @@ fn wrap_block_chrome_from_kind(
             .my(4.0)
             .radius(8.0)
             .fill(t.code_bg)
-            .border(0.5, if is_active { t.control_border } else { t.hairline })
+            .border(
+                0.5,
+                if is_active {
+                    t.control_border
+                } else {
+                    t.hairline
+                },
+            )
             .px(12.0)
             .py(9.0)
             .gap(4.0)
@@ -1053,7 +1107,11 @@ fn build_callout_card(
             .color(title_fg)
             .a11y_hidden(),
         )
-        .child(icon(&icons::INFO_CIRCLE, 13.0).color(title_fg).a11y_hidden())
+        .child(
+            icon(&icons::INFO_CIRCLE, 13.0)
+                .color(title_fg)
+                .a11y_hidden(),
+        )
         .child(
             text(heading_label)
                 .font(t.ty_ui_medium)
@@ -1063,10 +1121,14 @@ fn build_callout_card(
                 .min_w(0.0),
         )
         .child(
-            text(format!("{} · {} 行", callout_type.to_uppercase(), line_count))
-                .font(t.ty_small)
-                .color(t.text_muted)
-                .single_line(),
+            text(format!(
+                "{} · {} 行",
+                callout_type.to_uppercase(),
+                line_count
+            ))
+            .font(t.ty_small)
+            .color(t.text_muted)
+            .single_line(),
         );
 
     let mut card_inner = col().grow(1.0).shrink().min_w(0.0).child(header);
@@ -1075,7 +1137,12 @@ fn build_callout_card(
             .raw
             .lines()
             .skip(1)
-            .map(|l| l.trim_start().strip_prefix("> ").or_else(|| l.trim_start().strip_prefix('>')).unwrap_or(l))
+            .map(|l| {
+                l.trim_start()
+                    .strip_prefix("> ")
+                    .or_else(|| l.trim_start().strip_prefix('>'))
+                    .unwrap_or(l)
+            })
             .collect();
         let body_text = body_lines.join("\n");
         card_inner = card_inner.child(
@@ -1090,10 +1157,20 @@ fn build_callout_card(
                 })
                 .on_press_tx(move |state: &mut KbPocState, tx| {
                     if state.view_mode != ViewMode::Reading {
-                        state.activate_block_at(bid, state.doc.block(bid).map_or(0, |b| b.raw.len()), tx);
+                        state.activate_block_at(
+                            bid,
+                            state.doc.block(bid).map_or(0, |b| b.raw.len()),
+                            tx,
+                        );
                     }
                 })
-                .child(text(body_text).font(t.ty_body).color(t.text_body).w_full().wrap()),
+                .child(
+                    text(body_text)
+                        .font(t.ty_body)
+                        .color(t.text_body)
+                        .w_full()
+                        .wrap(),
+                ),
         );
     }
 
@@ -1103,7 +1180,13 @@ fn build_callout_card(
         .radius(8.0)
         .fill(if selected { t.selection_bg } else { bg_color })
         .border(0.5, t.hairline)
-        .child(el().w(3.0).min_w(3.0).self_stretch().fill(bar_color).a11y_hidden())
+        .child(
+            el().w(3.0)
+                .min_w(3.0)
+                .self_stretch()
+                .fill(bar_color)
+                .a11y_hidden(),
+        )
         .child(card_inner)
 }
 
@@ -1132,11 +1215,15 @@ fn build_gfm_table_block(
         .fill(t.table_header_bg)
         .child(icon(&icons::TABLE, 11.0).color(t.text_muted).a11y_hidden())
         .child(
-            text(format!("GFM 表格 · {} 列 × {} 行", col_count, table.rows.len()))
-                .ml(5.0)
-                .font(t.ty_small)
-                .color(t.text_muted)
-                .single_line(),
+            text(format!(
+                "GFM 表格 · {} 列 × {} 行",
+                col_count,
+                table.rows.len()
+            ))
+            .ml(5.0)
+            .font(t.ty_small)
+            .color(t.text_muted)
+            .single_line(),
         )
         .child(el().grow(1.0))
         .child(
@@ -1159,7 +1246,9 @@ fn build_gfm_table_block(
                         .single_line(),
                 ),
         );
-    tbl = tbl.child(bar).child(hairline(t.hairline).w_full().a11y_hidden());
+    tbl = tbl
+        .child(bar)
+        .child(hairline(t.hairline).w_full().a11y_hidden());
 
     // Header row
     tbl = tbl.child(build_table_row_el(
@@ -1199,13 +1288,11 @@ fn build_table_row_el(
     is_header: bool,
     t: &KbTheme,
 ) -> El {
-    let mut r = row()
-        .w_full()
-        .fill(if is_header {
-            t.table_header_bg
-        } else {
-            Color::TRANSPARENT
-        });
+    let mut r = row().w_full().fill(if is_header {
+        t.table_header_bg
+    } else {
+        Color::TRANSPARENT
+    });
 
     for (c_idx, cell) in cells.iter().enumerate() {
         if c_idx > 0 {
@@ -1226,21 +1313,29 @@ fn build_table_row_el(
                 .py(6.0)
                 .fill(t.surface_active)
                 .child(
-                    text_input(&ac.edit, if is_header { t.ty_ui_medium } else { t.ty_caption })
-                        .key(cell_key)
-                        .label(format!("表格单元格 列 {}", c_idx + 1))
-                        .single_line()
-                        .w_full()
-                        .color(t.text_primary)
-                        .caret(t.caret, t.selection_bg)
-                        .on_edit(edit_access(|state: &mut KbPocState| {
-                            &mut state
-                                .active_table_cell
-                                .as_mut()
-                                .expect("active table cell")
-                                .edit
-                        }))
-                        .on_input_key(|state: &mut KbPocState, ev: &KeyEvent, tx: &mut Tx| {
+                    text_input(
+                        &ac.edit,
+                        if is_header {
+                            t.ty_ui_medium
+                        } else {
+                            t.ty_caption
+                        },
+                    )
+                    .key(cell_key)
+                    .label(format!("表格单元格 列 {}", c_idx + 1))
+                    .single_line()
+                    .w_full()
+                    .color(t.text_primary)
+                    .caret(t.caret, t.selection_bg)
+                    .on_edit(edit_access(|state: &mut KbPocState| {
+                        &mut state
+                            .active_table_cell
+                            .as_mut()
+                            .expect("active table cell")
+                            .edit
+                    }))
+                    .on_input_key(
+                        |state: &mut KbPocState, ev: &KeyEvent, tx: &mut Tx| {
                             if state
                                 .active_table_cell
                                 .as_ref()
@@ -1264,7 +1359,8 @@ fn build_table_row_el(
                                 }
                                 _ => false,
                             }
-                        }),
+                        },
+                    ),
                 )
         } else {
             let cell_display = if cell.text.is_empty() {
@@ -1290,7 +1386,11 @@ fn build_table_row_el(
                     text(cell_display)
                         .w_full()
                         .wrap()
-                        .font(if is_header { t.ty_ui_medium } else { t.ty_caption })
+                        .font(if is_header {
+                            t.ty_ui_medium
+                        } else {
+                            t.ty_caption
+                        })
                         .color(if is_header {
                             t.text_primary
                         } else {
@@ -1329,11 +1429,14 @@ fn build_embed_block(
     let target_owned = target.to_owned();
     let preview = match kind {
         EmbedKind::Image => build_image_embed_preview(target, alias, t),
-        EmbedKind::Note => build_note_embed_preview(target, alias, t, move |state: &mut KbPocState, _tx| {
-            state.navigate_to_link(&target_owned, None);
-        }),
+        EmbedKind::Note => {
+            build_note_embed_preview(target, alias, t, move |state: &mut KbPocState, _tx| {
+                state.navigate_to_link(&target_owned, None);
+            })
+        }
     };
-    let selected = s.is_cross_block_selection() && s.doc.selection_in_block(bid, s.selection).is_some();
+    let selected =
+        s.is_cross_block_selection() && s.doc.selection_in_block(bid, s.selection).is_some();
     build_dual_source_and_preview_block(s, block, is_active, preview, selected, t, pt)
 }
 
@@ -1379,12 +1482,12 @@ fn build_dual_source_and_preview_block(
             .w_full()
             .child(preview_card);
         if s.view_mode != ViewMode::Reading {
-            clickable = clickable
-                .cursor(t.interactive_cursor)
-                .on_press_tx(move |state: &mut KbPocState, tx| {
+            clickable = clickable.cursor(t.interactive_cursor).on_press_tx(
+                move |state: &mut KbPocState, tx| {
                     let end = state.doc.block(bid).map_or(0, |b| b.raw.len());
                     state.activate_block_at(bid, end, tx);
-                });
+                },
+            );
         }
         stack = stack.child(clickable);
     }
@@ -1407,7 +1510,11 @@ fn build_statusbar(s: &KbPocState, t: &KbTheme) -> El {
         "跨块选区已激活".to_owned()
     } else if let Some(bid) = s.active_block {
         let idx = s.doc.block_index(bid).map_or(0, |i| i + 1);
-        format!("块 {idx}/{} · 字节 {}", s.doc.block_count(), s.active_edit.focus)
+        format!(
+            "块 {idx}/{} · 字节 {}",
+            s.doc.block_count(),
+            s.active_edit.focus
+        )
     } else {
         format!("共 {} 块", s.doc.block_count())
     };

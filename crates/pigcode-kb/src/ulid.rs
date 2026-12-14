@@ -188,9 +188,9 @@ pub fn normalize_rel_path(input: &str) -> Result<String, EngineError> {
 /// Returns `true` if any path segment targets a reserved internal metadata directory
 /// (`.git` or `.pigcode-kb`, case-insensitively to protect case-insensitive filesystems).
 pub fn is_reserved_internal_path(clean_rel_path: &str) -> bool {
-    clean_rel_path.split('/').any(|seg| {
-        seg.eq_ignore_ascii_case(".git") || seg.eq_ignore_ascii_case(".pigcode-kb")
-    })
+    clean_rel_path
+        .split('/')
+        .any(|seg| seg.eq_ignore_ascii_case(".git") || seg.eq_ignore_ascii_case(".pigcode-kb"))
 }
 
 /// Normalizes a user-facing note, asset, bookmark, rename, or trash-restore path, strictly
@@ -252,11 +252,10 @@ pub fn resolve_path_within_root(kb_root: &Path, rel_path: &str) -> Result<PathBu
         match std::fs::symlink_metadata(&cursor) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    let target = std::fs::canonicalize(&cursor).map_err(|_| {
-                        EngineError::PathTraversal {
+                    let target =
+                        std::fs::canonicalize(&cursor).map_err(|_| EngineError::PathTraversal {
                             path: clean.clone(),
-                        }
-                    })?;
+                        })?;
                     if !target.starts_with(&canon_root)
                         || path_targets_reserved_internal_dir(&canon_root, &target)
                     {
