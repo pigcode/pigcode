@@ -480,6 +480,16 @@ pub(crate) async fn dispatch_shared_kb_method(
                 .map_err(map_err)
                 .and_then(|r| encode_result(&r))
         }
+        shared::KB_CAPTURE => {
+            let params = match decode_required_params(params) {
+                Ok(p) => p,
+                Err(e) => return Some(Err(e)),
+            };
+            kb.capture(params, actor)
+                .await
+                .map_err(map_err)
+                .and_then(|r| encode_result(&r))
+        }
         shared::KB_TASK_LIST => {
             let params = match decode_required_params(params) {
                 Ok(p) => p,
@@ -496,6 +506,16 @@ pub(crate) async fn dispatch_shared_kb_method(
                 Err(e) => return Some(Err(e)),
             };
             kb.set_task_checked(params, actor)
+                .await
+                .map_err(map_err)
+                .and_then(|r| encode_result(&r))
+        }
+        shared::KB_TASK_SET_DUE => {
+            let params = match decode_required_params(params) {
+                Ok(p) => p,
+                Err(e) => return Some(Err(e)),
+            };
+            kb.set_task_due(params, actor)
                 .await
                 .map_err(map_err)
                 .and_then(|r| encode_result(&r))

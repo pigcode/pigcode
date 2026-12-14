@@ -1145,6 +1145,88 @@ final class KbBookmarksSetResult {
   String toString() => 'KbBookmarksSetResult(items: $items, kbId: $kbId)';
 }
 
+/// Submit an immutable quick-capture revision, or check its receipt by
+/// omitting both stem and body. Receipt probes never create notes.
+final class KbCaptureParams {
+  const KbCaptureParams({
+    this.body,
+    required this.captureId,
+    required this.kbId,
+    this.stem,
+  });
+
+  factory KbCaptureParams.fromJson(Map<String, Object?> json) {
+    return KbCaptureParams(
+      body: readOptionalJsonString(json, 'body'),
+      captureId: readJsonString(json, 'captureId'),
+      kbId: readJsonString(json, 'kbId'),
+      stem: readOptionalJsonString(json, 'stem'),
+    );
+  }
+
+  final String? body;
+  final String captureId;
+  final KbId kbId;
+  final String? stem;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (body != null) 'body': body,
+        'captureId': captureId,
+        'kbId': kbId,
+        if (stem != null) 'stem': stem,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbCaptureParams &&
+          body == other.body &&
+          captureId == other.captureId &&
+          kbId == other.kbId &&
+          stem == other.stem);
+
+  @override
+  int get hashCode => Object.hash(
+        body.hashCode,
+        captureId.hashCode,
+        kbId.hashCode,
+        stem.hashCode,
+      );
+
+  @override
+  String toString() => 'KbCaptureParams(body: $body, captureId: $captureId, kbId: $kbId, stem: $stem)';
+}
+
+final class KbCaptureResult {
+  const KbCaptureResult({
+    this.relPath,
+  });
+
+  factory KbCaptureResult.fromJson(Map<String, Object?> json) {
+    return KbCaptureResult(
+      relPath: readOptionalJsonString(json, 'relPath'),
+    );
+  }
+
+  final String? relPath;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (relPath != null) 'relPath': relPath,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbCaptureResult &&
+          relPath == other.relPath);
+
+  @override
+  int get hashCode => relPath.hashCode;
+
+  @override
+  String toString() => 'KbCaptureResult(relPath: $relPath)';
+}
+
 /// Payload for `kb.changed` notifications (registry, configuration, mount, or reindex updates).
 final class KbChangedParams {
   const KbChangedParams({
@@ -5312,6 +5394,7 @@ final class KbTaskItem {
     required this.blockIndex,
     required this.checked,
     required this.contentSha256,
+    this.dueDate,
     required this.label,
     required this.line,
     required this.relPath,
@@ -5323,6 +5406,7 @@ final class KbTaskItem {
       blockIndex: readJsonInt(json, 'blockIndex'),
       checked: readJsonBool(json, 'checked'),
       contentSha256: readJsonString(json, 'contentSha256'),
+      dueDate: readOptionalJsonString(json, 'dueDate'),
       label: readJsonString(json, 'label'),
       line: readJsonInt(json, 'line'),
       relPath: readJsonString(json, 'relPath'),
@@ -5333,6 +5417,7 @@ final class KbTaskItem {
   final int blockIndex;
   final bool checked;
   final String contentSha256;
+  final String? dueDate;
   final String label;
   final int line;
   final String relPath;
@@ -5342,6 +5427,7 @@ final class KbTaskItem {
         'blockIndex': blockIndex,
         'checked': checked,
         'contentSha256': contentSha256,
+        if (dueDate != null) 'dueDate': dueDate,
         'label': label,
         'line': line,
         'relPath': relPath,
@@ -5355,6 +5441,7 @@ final class KbTaskItem {
           blockIndex == other.blockIndex &&
           checked == other.checked &&
           contentSha256 == other.contentSha256 &&
+          dueDate == other.dueDate &&
           label == other.label &&
           line == other.line &&
           relPath == other.relPath &&
@@ -5365,6 +5452,7 @@ final class KbTaskItem {
         blockIndex.hashCode,
         checked.hashCode,
         contentSha256.hashCode,
+        dueDate.hashCode,
         label.hashCode,
         line.hashCode,
         relPath.hashCode,
@@ -5372,41 +5460,49 @@ final class KbTaskItem {
       );
 
   @override
-  String toString() => 'KbTaskItem(blockIndex: $blockIndex, checked: $checked, contentSha256: $contentSha256, label: $label, line: $line, relPath: $relPath, revision: $revision)';
+  String toString() => 'KbTaskItem(blockIndex: $blockIndex, checked: $checked, contentSha256: $contentSha256, dueDate: $dueDate, label: $label, line: $line, relPath: $relPath, revision: $revision)';
 }
 
 /// Offset is relative to the filtered task stream in source order.
 final class KbTaskListParams {
   const KbTaskListParams({
     this.checked,
+    this.due,
     required this.kbId,
     this.limit,
     this.offset,
     this.query,
+    this.today,
   });
 
   factory KbTaskListParams.fromJson(Map<String, Object?> json) {
     return KbTaskListParams(
       checked: readOptionalJsonBool(json, 'checked'),
+      due: readOptionalJsonString(json, 'due'),
       kbId: readJsonString(json, 'kbId'),
       limit: readOptionalJsonInt(json, 'limit'),
       offset: readOptionalJsonInt(json, 'offset'),
       query: readOptionalJsonString(json, 'query'),
+      today: readOptionalJsonString(json, 'today'),
     );
   }
 
   final bool? checked;
+  final String? due;
   final KbId kbId;
   final int? limit;
   final int? offset;
   final String? query;
+  final String? today;
 
   Map<String, Object?> toJson() => <String, Object?>{
         if (checked != null) 'checked': checked,
+        if (due != null) 'due': due,
         'kbId': kbId,
         if (limit != null) 'limit': limit,
         if (offset != null) 'offset': offset,
         if (query != null) 'query': query,
+        if (today != null) 'today': today,
       };
 
   @override
@@ -5414,54 +5510,66 @@ final class KbTaskListParams {
       identical(this, other) ||
       (other is KbTaskListParams &&
           checked == other.checked &&
+          due == other.due &&
           kbId == other.kbId &&
           limit == other.limit &&
           offset == other.offset &&
-          query == other.query);
+          query == other.query &&
+          today == other.today);
 
   @override
   int get hashCode => Object.hash(
         checked.hashCode,
+        due.hashCode,
         kbId.hashCode,
         limit.hashCode,
         offset.hashCode,
         query.hashCode,
+        today.hashCode,
       );
 
   @override
-  String toString() => 'KbTaskListParams(checked: $checked, kbId: $kbId, limit: $limit, offset: $offset, query: $query)';
+  String toString() => 'KbTaskListParams(checked: $checked, due: $due, kbId: $kbId, limit: $limit, offset: $offset, query: $query, today: $today)';
 }
 
 /// Counts cover all matches for the search terms, before filtering by state.
 final class KbTaskListResult {
   const KbTaskListResult({
+    this.dueToday,
     required this.items,
     required this.kbId,
     this.nextOffset,
+    this.overdue,
     required this.remaining,
     required this.total,
   });
 
   factory KbTaskListResult.fromJson(Map<String, Object?> json) {
     return KbTaskListResult(
+      dueToday: readOptionalJsonInt(json, 'dueToday'),
       items: readJsonList<KbTaskItem>(json, 'items', (item) => KbTaskItem.fromJson(coerceJsonObject(item, 'items'))),
       kbId: readJsonString(json, 'kbId'),
       nextOffset: readOptionalJsonInt(json, 'nextOffset'),
+      overdue: readOptionalJsonInt(json, 'overdue'),
       remaining: readJsonInt(json, 'remaining'),
       total: readJsonInt(json, 'total'),
     );
   }
 
+  final int? dueToday;
   final List<KbTaskItem> items;
   final KbId kbId;
   final int? nextOffset;
+  final int? overdue;
   final int remaining;
   final int total;
 
   Map<String, Object?> toJson() => <String, Object?>{
+        if (dueToday != null) 'dueToday': dueToday,
         'items': items.map((item) => item.toJson()).toList(),
         'kbId': kbId,
         if (nextOffset != null) 'nextOffset': nextOffset,
+        if (overdue != null) 'overdue': overdue,
         'remaining': remaining,
         'total': total,
       };
@@ -5470,23 +5578,27 @@ final class KbTaskListResult {
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is KbTaskListResult &&
+          dueToday == other.dueToday &&
           jsonDeepEquals(items, other.items) &&
           kbId == other.kbId &&
           nextOffset == other.nextOffset &&
+          overdue == other.overdue &&
           remaining == other.remaining &&
           total == other.total);
 
   @override
   int get hashCode => Object.hash(
+        dueToday.hashCode,
         jsonDeepHash(items),
         kbId.hashCode,
         nextOffset.hashCode,
+        overdue.hashCode,
         remaining.hashCode,
         total.hashCode,
       );
 
   @override
-  String toString() => 'KbTaskListResult(items: $items, kbId: $kbId, nextOffset: $nextOffset, remaining: $remaining, total: $total)';
+  String toString() => 'KbTaskListResult(dueToday: $dueToday, items: $items, kbId: $kbId, nextOffset: $nextOffset, overdue: $overdue, remaining: $remaining, total: $total)';
 }
 
 final class KbTaskSetCheckedParams {
@@ -5587,6 +5699,46 @@ final class KbTaskSetCheckedResult {
 
   @override
   String toString() => 'KbTaskSetCheckedResult(contentSha256: $contentSha256, revision: $revision)';
+}
+
+/// Only the deadline changes. The checked value must match the source.
+/// A missing due date explicitly clears it. Returns KbTaskSetCheckedResult.
+final class KbTaskSetDueParams {
+  const KbTaskSetDueParams({
+    this.dueDate,
+    required this.target,
+  });
+
+  factory KbTaskSetDueParams.fromJson(Map<String, Object?> json) {
+    return KbTaskSetDueParams(
+      dueDate: readOptionalJsonString(json, 'dueDate'),
+      target: KbTaskSetCheckedParams.fromJson(readJsonObject(json, 'target')),
+    );
+  }
+
+  final String? dueDate;
+  final KbTaskSetCheckedParams target;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (dueDate != null) 'dueDate': dueDate,
+        'target': target.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbTaskSetDueParams &&
+          dueDate == other.dueDate &&
+          target == other.target);
+
+  @override
+  int get hashCode => Object.hash(
+        dueDate.hashCode,
+        target.hashCode,
+      );
+
+  @override
+  String toString() => 'KbTaskSetDueParams(dueDate: $dueDate, target: $target)';
 }
 
 final class KbTemplateApplyParams {

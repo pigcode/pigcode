@@ -119,3 +119,112 @@ fn tasks_paginate_and_follow_moves_deletions_and_old_index_upgrades() {
     kb.restore_trash(&deleted.id, None).unwrap();
     assert_eq!(kb.tasks(&TaskQuery::default()).unwrap().total, 126);
 }
+
+#[test]
+fn due_dates_round_trip_without_touching_identifiers_line_endings_or_other_tasks() {
+    let (root, _d, mut kb) = library();
+    let raw = "---\r\ntitle: 发布 # 原注释\r\n---\r\n- [ ] 发布 [[手册]] #组内  ^qa-1  \r\n- [x] 完成的 📅 2024-01-02\r\n- [ ] 提及 📅 2024-01-02 的正文\r\n- [ ] 仅示例 \x60📅 2024-01-02\x60\r\n- [ ] 不合法 📅 2025-02-29\r\n";
+    write(&mut kb, "复盘 记录/发布.md", raw);
+    let task = |kb: &KbEngine| kb.tasks(&TaskQuery::default()).unwrap().items.remove(0);
+    let first = task(&kb);
+    let change = |kb: &mut KbEngine, due: Option<&str>| {
+        let previous = task(kb);
+        kb.set_task_due(
+            TaskEdit::for_item(&previous, previous.checked, "desktop"),
+            due,
+        )
+    };
+    assert!(change(&mut kb, Some("2025-02-29")).is_err());
+    let note = change(&mut kb, Some("2028-02-29")).unwrap();
+    assert_eq!(
+        note.content,
+        raw.replacen("#组内", "#组内 📅 2028-02-29", 1)
+    );
+    let item = task(&kb);
+    assert_eq!(item.due_date.as_deref(), Some("2028-02-29"));
+    assert_eq!(item.label, "发布 [[手册]] #组内");
+    assert!(
+        kb.set_task_due(TaskEdit::for_item(&first, false, "mobile"), None)
+            .is_err()
+    );
+    let query = TaskQuery {
+        today: Some("2028-02-29".into()),
+        due: Some("today".into()),
+        query: "path:\"复盘 记录/\" 发布".into(),
+        ..Default::default()
+    };
+    let page = kb.tasks(&query).unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.due_today, 1);
+    assert_eq!(page.overdue, 0);
+    change(&mut kb, Some("2027-12-31")).unwrap();
+    let overdue = kb
+        .tasks(&TaskQuery {
+            today: query.today.clone(),
+            due: Some("overdue".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(overdue.items.len(), 1);
+    assert_eq!(overdue.overdue, 1);
+    assert_eq!(overdue.due_today, 0);
+    change(&mut kb, None).unwrap();
+    assert_eq!(
+        std::fs::read(root.path().join("复盘 记录/发布.md")).unwrap(),
+        raw.as_bytes()
+    );
+    let mut stale = task(&kb);
+    stale.checked = true;
+    assert!(
+        kb.set_task_due(
+            TaskEdit::for_item(&stale, true, "mobile"),
+            Some("2028-12-12")
+        )
+        .is_err()
+    );
+    assert_eq!(
+        std::fs::read(root.path().join("复盘 记录/发布.md")).unwrap(),
+        raw.as_bytes()
+    );
+}
+
+#[test]
+fn due_counts_include_later_pages_and_existing_libraries_upgrade_without_markdown_edits() {
+    let (r, d, mut kb) = library();
+    let raw = format!(
+        "{}- [ ] 逾期 📅 2026-12-12\n- [ ] 明日 📅 2026-12-16\n- [X] 已关闭 📅 2026-12-13\n",
+        "- [ ] 当天 📅 2026-12-15\n".repeat(113)
+    );
+    write(&mut kb, "计划.md", &raw);
+    drop(kb);
+    let conn = rusqlite::Connection::open(d.path().join("index.sqlite")).unwrap();
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_tasks_due;ALTER TABLE note_tasks DROP COLUMN due_date;
+      UPDATE projection_versions SET version=1 WHERE name='markdown_tasks';",
+    )
+    .unwrap();
+    drop(conn);
+    let mut kb = KbEngine::open(r.path(), d.path(), "任务").unwrap();
+    kb.reindex_all(false).unwrap();
+    let result = kb
+        .tasks(&TaskQuery {
+            today: Some("2026-12-15".into()),
+            due: Some("today".into()),
+            offset: 110,
+            limit: 40,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        (
+            result.total,
+            result.remaining,
+            result.due_today,
+            result.overdue,
+            result.items.len()
+        ),
+        (116, 115, 113, 1, 3)
+    );
+    assert_eq!(kb.reindex_all(false).unwrap().indexed_notes, 0);
+    assert_eq!(fs::read_to_string(r.path().join("计划.md")).unwrap(), raw);
+}

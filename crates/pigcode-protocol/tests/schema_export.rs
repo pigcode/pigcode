@@ -841,14 +841,26 @@ fn kb_methods_role_authorization_and_mobile_redaction_are_strictly_enforced() {
         shared::KB_DAILY_OPEN,
         shared::KB_BOOKMARKS_LIST,
         shared::KB_BOOKMARKS_SET,
+        shared::KB_CAPTURE,
         shared::KB_TASK_LIST,
         shared::KB_TASK_SET_CHECKED,
+        shared::KB_TASK_SET_DUE,
         shared::KB_ASSET_UPLOAD_CHUNK,
         shared::KB_ASSET_READ_CHUNK,
         shared::KB_DISTILL_PREVIEW,
         shared::KB_DISTILL_COMMIT,
     ];
-    assert_eq!(kb_shared.len(), 38);
+    assert_eq!(kb_shared.len(), 40);
+    let registered = MOBILE_ALLOWED_METHODS
+        .iter()
+        .copied()
+        .filter(|m| m.starts_with("kb."))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        registered,
+        kb_shared.into_iter().collect(),
+        "cover every shared KB method"
+    );
     for method in kb_shared {
         assert_eq!(
             authorize_method(DeviceRole::Desktop, method),
@@ -1715,7 +1727,18 @@ fn kb_all_dtos_enums_rpc_payloads_and_noise_chunk_budget_roundtrip() {
         kb_id: kb_id.clone(),
         items: vec![bm.clone()],
     });
+    rt(&KbCaptureParams {
+        kb_id: kb_id.clone(),
+        capture_id: "83c2aacf-9c22-4134-9e79-d323d0b1adc0".into(),
+        stem: Some("会议".into()),
+        body: Some("记录".into()),
+    });
+    rt(&KbCaptureResult {
+        rel_path: Some("收件箱/会议.md".into()),
+    });
     rt(&KbTaskListParams {
+        today: Some("2026-12-15".into()),
+        due: Some("today".into()),
         kb_id: kb_id.clone(),
         query: Some("验收".into()),
         checked: Some(false),
@@ -1723,8 +1746,11 @@ fn kb_all_dtos_enums_rpc_payloads_and_noise_chunk_budget_roundtrip() {
         limit: Some(30),
     });
     rt(&KbTaskListResult {
+        due_today: Some(1),
+        overdue: Some(0),
         kb_id: kb_id.clone(),
         items: vec![KbTaskItem {
+            due_date: Some("2026-12-15".into()),
             rel_path: "计划.md".into(),
             label: "验收".into(),
             checked: false,
@@ -1744,6 +1770,17 @@ fn kb_all_dtos_enums_rpc_payloads_and_noise_chunk_budget_roundtrip() {
         checked: true,
         base_revision: 2,
         expected_sha256: "abc".into(),
+    });
+    rt(&KbTaskSetDueParams {
+        target: KbTaskSetCheckedParams {
+            kb_id: kb_id.clone(),
+            rel_path: "计划.md".into(),
+            block_index: 1,
+            checked: false,
+            base_revision: 5,
+            expected_sha256: "abc".into(),
+        },
+        due_date: Some("2026-12-15".into()),
     });
     rt(&KbTaskSetCheckedResult {
         revision: 3,

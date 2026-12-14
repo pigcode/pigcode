@@ -22,6 +22,7 @@
 //! - [`engine`]: high-level [`KbEngine`] facade, daily notes, and template variable expansion.
 
 pub mod benchmark;
+pub mod capture;
 pub mod document;
 pub mod engine;
 pub mod error;

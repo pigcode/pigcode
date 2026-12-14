@@ -95,6 +95,8 @@ impl DesktopState {
             tab_id: None,
             generation,
             params: KbTaskListParams {
+                today: Some(chrono::Local::now().date_naive().to_string()),
+                due: None,
                 kb_id: kb_id.clone(),
                 query: None,
                 checked: Some(false),
@@ -125,6 +127,8 @@ impl DesktopState {
             tab_id: Some(id.to_owned()),
             generation: list.generation,
             params: KbTaskListParams {
+                today: Some(chrono::Local::now().date_naive().to_string()),
+                due: None,
                 kb_id: tab.kb_id.clone(),
                 checked: list.filter.checked(),
                 offset: Some(list.offset()),

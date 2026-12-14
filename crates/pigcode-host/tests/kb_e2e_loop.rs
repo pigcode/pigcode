@@ -6310,6 +6310,37 @@ async fn kb_stale_clients_merge_independent_bookmarks_and_tasks_are_revision_gua
         (refreshed.total, refreshed.remaining, refreshed.next_offset),
         (2, 1, None)
     );
+    let remaining = &refreshed.items[0];
+    let target = json!({"kbId":kb_id,"relPath":remaining.rel_path,"blockIndex":remaining.block_index,"checked":remaining.checked,
+        "expectedSha256":remaining.content_sha256,"baseRevision":remaining.revision});
+    let due = json!({"target":target,"dueDate":"2026-12-14"});
+    let written: KbTaskSetCheckedResult = mobile_call(&host, &peer, shared::KB_TASK_SET_DUE, &due)
+        .await
+        .unwrap();
+    assert!(written.revision > remaining.revision);
+    let page: KbTaskListResult = desktop_call(
+        &host,
+        shared::KB_TASK_LIST,
+        &json!({"kbId":kb_id,"due":"overdue","today":"2026-12-15","limit":1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (page.due_today, page.overdue, page.next_offset),
+        (Some(0), Some(1), None)
+    );
+    assert_eq!(page.items[0].label, "收尾");
+    assert_eq!(page.items[0].due_date.as_deref(), Some("2026-12-14"));
+    let conflict = desktop_call::<_, KbTaskSetCheckedResult>(
+        &host,
+        shared::KB_TASK_SET_DUE,
+        &json!({"target":target}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(conflict.code, ErrorCode::Conflict);
+    let note = fs::read_to_string(path.join(&remaining.rel_path)).unwrap();
+    assert!(note.contains("- [ ] 收尾 📅 2026-12-14"));
     host.shutdown().await;
 }
 
@@ -6383,5 +6414,70 @@ async fn kb_exact_search_combines_folder_text_and_tag_while_summary_paging_omits
     assert_eq!(rows["版本里程碑/复查.md"].aliases, ["交付方案"]);
     assert_eq!(rows["引言.md"].backlink_count, 2);
     assert!(!root.join(".pigcode-kb").exists());
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn quick_capture_retries_after_a_lost_reply_never_duplicate_the_note() {
+    let profile = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    let mut host = boot_test_host(profile.path()).await;
+    let library: KbRegisterResult = desktop_call(
+        &host,
+        desktop_only::KB_REGISTER,
+        &KbRegisterParams {
+            root_path: root.path().display().to_string(),
+            name: Some("速记".into()),
+            description: None,
+            global_enabled: Some(false),
+            default_agent_policy: None,
+            trash_retention_days: None,
+        },
+    )
+    .await
+    .unwrap();
+    let id = library.kb.id;
+    let token = "83c2aacf-9c22-4134-9e79-d323d0b1adc0";
+    let check = json!({"kbId":id,"captureId":token});
+    let req = json!({"kbId":id,"captureId":token,"stem":"会议","body":"- [ ] 跟进"});
+    let existing = root.path().join("inbox");
+    fs::create_dir_all(&existing).unwrap();
+    fs::write(existing.join("会议.md"), "原文").unwrap();
+    let missing: Value = desktop_call(&host, "kb.capture", &check).await.unwrap();
+    assert!(missing["relPath"].is_null());
+    let receipt: Value = desktop_call(&host, "kb.capture", &req).await.unwrap();
+    assert_eq!(receipt["relPath"], "inbox/会议 2.md");
+    host.shutdown().await;
+    drop(host);
+
+    let mut host = boot_test_host(profile.path()).await;
+    let peer = make_mobile_peer("capture-retry");
+    let _rx = host
+        .mobile_rpc()
+        .unwrap()
+        .connect_channel(peer.clone(), 64)
+        .await;
+    let prior: Value = mobile_call(&host, &peer, "kb.capture", &check)
+        .await
+        .unwrap();
+    assert_eq!(prior, receipt);
+    let again: Value = mobile_call(&host, &peer, "kb.capture", &req).await.unwrap();
+    assert_eq!(again, receipt);
+    let mut changed = req.clone();
+    changed["body"] = json!("不能误提交");
+    assert!(
+        desktop_call::<_, Value>(&host, "kb.capture", &changed)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fs::read_to_string(existing.join("会议.md")).unwrap(),
+        "原文"
+    );
+    assert_eq!(
+        fs::read_to_string(existing.join("会议 2.md")).unwrap(),
+        "- [ ] 跟进"
+    );
+    assert_eq!(fs::read_dir(&existing).unwrap().count(), 2);
     host.shutdown().await;
 }

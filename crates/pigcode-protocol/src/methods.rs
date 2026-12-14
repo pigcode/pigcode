@@ -109,7 +109,9 @@ pub mod shared {
     pub const KB_DAILY_OPEN: &str = "kb.daily.open";
     pub const KB_BOOKMARKS_LIST: &str = "kb.bookmarks.list";
     pub const KB_BOOKMARKS_SET: &str = "kb.bookmarks.set";
+    pub const KB_CAPTURE: &str = "kb.capture";
     pub const KB_TASK_LIST: &str = "kb.task.list";
+    pub const KB_TASK_SET_DUE: &str = "kb.task.setDue";
     pub const KB_TASK_SET_CHECKED: &str = "kb.task.setChecked";
     pub const KB_ASSET_UPLOAD_CHUNK: &str = "kb.asset.uploadChunk";
     pub const KB_ASSET_READ_CHUNK: &str = "kb.asset.readChunk";
@@ -325,8 +327,10 @@ pub const MOBILE_ALLOWED_METHODS: &[&str] = &[
     shared::KB_DAILY_OPEN,
     shared::KB_BOOKMARKS_LIST,
     shared::KB_BOOKMARKS_SET,
+    shared::KB_CAPTURE,
     shared::KB_TASK_LIST,
     shared::KB_TASK_SET_CHECKED,
+    shared::KB_TASK_SET_DUE,
     shared::KB_ASSET_UPLOAD_CHUNK,
     shared::KB_ASSET_READ_CHUNK,
     shared::KB_DISTILL_PREVIEW,
@@ -1922,19 +1926,20 @@ pub use agent_catalog::*;
 pub use crate::kb::{
     KbAssetReadChunkParams, KbAssetReadChunkResult, KbAssetUploadChunkParams,
     KbAssetUploadChunkResult, KbBookmarksListParams, KbBookmarksListResult, KbBookmarksSetParams,
-    KbBookmarksSetResult, KbChangedParams, KbConfigureParams, KbConfigureResult, KbCreateParams,
-    KbCreateResult, KbDailyOpenParams, KbDailyOpenResult, KbDistillCommitParams,
-    KbDistillCommitResult, KbDistillPreviewParams, KbDistillPreviewResult, KbGraphGlobalParams,
-    KbGraphLocalParams, KbGraphResult, KbHistoryDiffParams, KbHistoryDiffResult,
-    KbHistoryListParams, KbHistoryListResult, KbHistoryRestoreParams, KbHistoryRestoreResult,
-    KbImportExternalParams, KbImportExternalResult, KbLinksBacklinksParams, KbLinksBacklinksResult,
-    KbLinksOutlinksParams, KbLinksOutlinksResult, KbListParams, KbListResult, KbMountProjectParams,
-    KbMountProjectResult, KbNoteChangedParams, KbNoteCreateParams, KbNoteCreateResult,
-    KbNoteDeleteParams, KbNoteDeleteResult, KbNoteReadParams, KbNoteReadResult, KbNoteRenameParams,
-    KbNoteRenameResult, KbNoteRestoreParams, KbNoteRestoreResult, KbNoteUpdateParams,
-    KbNoteUpdateResult, KbRegisterParams, KbRegisterResult, KbReindexParams, KbReindexResult,
-    KbSchemaChangedParams, KbSearchParams, KbSearchResult, KbSubscribeParams, KbSubscribeResult,
-    KbTaskListParams, KbTaskListResult, KbTaskSetCheckedParams, KbTaskSetCheckedResult,
+    KbBookmarksSetResult, KbCaptureParams, KbCaptureResult, KbChangedParams, KbConfigureParams,
+    KbConfigureResult, KbCreateParams, KbCreateResult, KbDailyOpenParams, KbDailyOpenResult,
+    KbDistillCommitParams, KbDistillCommitResult, KbDistillPreviewParams, KbDistillPreviewResult,
+    KbGraphGlobalParams, KbGraphLocalParams, KbGraphResult, KbHistoryDiffParams,
+    KbHistoryDiffResult, KbHistoryListParams, KbHistoryListResult, KbHistoryRestoreParams,
+    KbHistoryRestoreResult, KbImportExternalParams, KbImportExternalResult, KbLinksBacklinksParams,
+    KbLinksBacklinksResult, KbLinksOutlinksParams, KbLinksOutlinksResult, KbListParams,
+    KbListResult, KbMountProjectParams, KbMountProjectResult, KbNoteChangedParams,
+    KbNoteCreateParams, KbNoteCreateResult, KbNoteDeleteParams, KbNoteDeleteResult,
+    KbNoteReadParams, KbNoteReadResult, KbNoteRenameParams, KbNoteRenameResult,
+    KbNoteRestoreParams, KbNoteRestoreResult, KbNoteUpdateParams, KbNoteUpdateResult,
+    KbRegisterParams, KbRegisterResult, KbReindexParams, KbReindexResult, KbSchemaChangedParams,
+    KbSearchParams, KbSearchResult, KbSubscribeParams, KbSubscribeResult, KbTaskListParams,
+    KbTaskListResult, KbTaskSetCheckedParams, KbTaskSetCheckedResult, KbTaskSetDueParams,
     KbTemplateApplyParams, KbTemplateApplyResult, KbTemplateListParams, KbTemplateListResult,
     KbTrashListParams, KbTrashListResult, KbTrashPurgeParams, KbTrashPurgeResult, KbTreeParams,
     KbTreeResult, KbTypeDeleteParams, KbTypeDeleteResult, KbTypeListParams, KbTypeListResult,

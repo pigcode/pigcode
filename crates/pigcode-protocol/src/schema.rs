@@ -84,17 +84,17 @@ use crate::kb::{
     KbAssetConfig, KbAssetReadChunkParams, KbAssetReadChunkResult, KbAssetStrategy, KbAssetSummary,
     KbAssetUploadChunkParams, KbAssetUploadChunkResult, KbBacklinkItem, KbBookmarkItem,
     KbBookmarksListParams, KbBookmarksListResult, KbBookmarksSetParams, KbBookmarksSetResult,
-    KbChangeKind, KbChangedParams, KbConfigureParams, KbConfigureResult, KbConflictDetail,
-    KbCreateParams, KbCreateResult, KbDailyNotesConfig, KbDailyOpenParams, KbDailyOpenResult,
-    KbDataView, KbDiagnosticKind, KbDistillCommitParams, KbDistillCommitResult, KbDistillDraft,
-    KbDistillPreviewParams, KbDistillPreviewResult, KbFieldDef, KbFieldKind, KbFilterExpr,
-    KbFilterOp, KbGraphCluster, KbGraphEdge, KbGraphGlobalParams, KbGraphLocalParams, KbGraphNode,
-    KbGraphResult, KbHistoryDiffParams, KbHistoryDiffResult, KbHistoryListParams,
-    KbHistoryListResult, KbHistoryRestoreParams, KbHistoryRestoreResult, KbId,
-    KbImportExternalParams, KbImportExternalResult, KbImportReport, KbImportSourceKind,
-    KbInboxConfig, KbLinkKind, KbLinksBacklinksParams, KbLinksBacklinksResult, KbLinksConfig,
-    KbLinksOutlinksParams, KbLinksOutlinksResult, KbListParams, KbListResult, KbManifest,
-    KbMountProjectParams, KbMountProjectResult, KbNoteChangeKind, KbNoteChangedParams,
+    KbCaptureParams, KbCaptureResult, KbChangeKind, KbChangedParams, KbConfigureParams,
+    KbConfigureResult, KbConflictDetail, KbCreateParams, KbCreateResult, KbDailyNotesConfig,
+    KbDailyOpenParams, KbDailyOpenResult, KbDataView, KbDiagnosticKind, KbDistillCommitParams,
+    KbDistillCommitResult, KbDistillDraft, KbDistillPreviewParams, KbDistillPreviewResult,
+    KbFieldDef, KbFieldKind, KbFilterExpr, KbFilterOp, KbGraphCluster, KbGraphEdge,
+    KbGraphGlobalParams, KbGraphLocalParams, KbGraphNode, KbGraphResult, KbHistoryDiffParams,
+    KbHistoryDiffResult, KbHistoryListParams, KbHistoryListResult, KbHistoryRestoreParams,
+    KbHistoryRestoreResult, KbId, KbImportExternalParams, KbImportExternalResult, KbImportReport,
+    KbImportSourceKind, KbInboxConfig, KbLinkKind, KbLinksBacklinksParams, KbLinksBacklinksResult,
+    KbLinksConfig, KbLinksOutlinksParams, KbLinksOutlinksResult, KbListParams, KbListResult,
+    KbManifest, KbMountProjectParams, KbMountProjectResult, KbNoteChangeKind, KbNoteChangedParams,
     KbNoteCreateParams, KbNoteCreateResult, KbNoteDeleteParams, KbNoteDeleteResult, KbNoteDetail,
     KbNoteReadParams, KbNoteReadResult, KbNoteRenameParams, KbNoteRenameResult,
     KbNoteRestoreParams, KbNoteRestoreResult, KbNoteSource, KbNoteSummary, KbNoteType,
@@ -103,16 +103,16 @@ use crate::kb::{
     KbSchemaChangedParams, KbSearchHit, KbSearchParams, KbSearchQuery, KbSearchResult,
     KbSelectOption, KbSnapshotId, KbSnapshotReason, KbSnapshotSummary, KbSortDirection, KbSortRule,
     KbSubscribeParams, KbSubscribeResult, KbSummary, KbTaskItem, KbTaskListParams,
-    KbTaskListResult, KbTaskSetCheckedParams, KbTaskSetCheckedResult, KbTemplateApplyParams,
-    KbTemplateApplyResult, KbTemplateListParams, KbTemplateListResult, KbTemplateSummary,
-    KbTrashId, KbTrashItem, KbTrashItemKind, KbTrashListParams, KbTrashListResult,
-    KbTrashPurgeParams, KbTrashPurgeResult, KbTreeNode, KbTreeNodeKind, KbTreeParams, KbTreeResult,
-    KbTypeDeleteParams, KbTypeDeleteResult, KbTypeListParams, KbTypeListResult, KbTypeUpsertParams,
-    KbTypeUpsertResult, KbUnmountProjectParams, KbUnmountProjectResult, KbUnregisterParams,
-    KbUnregisterResult, KbUnsubscribeParams, KbUnsubscribeResult, KbViewDeleteParams,
-    KbViewDeleteResult, KbViewGroup, KbViewLayout, KbViewListParams, KbViewListResult,
-    KbViewQueryParams, KbViewQueryResult, KbViewRow, KbViewSource, KbViewUpsertParams,
-    KbViewUpsertResult,
+    KbTaskListResult, KbTaskSetCheckedParams, KbTaskSetCheckedResult, KbTaskSetDueParams,
+    KbTemplateApplyParams, KbTemplateApplyResult, KbTemplateListParams, KbTemplateListResult,
+    KbTemplateSummary, KbTrashId, KbTrashItem, KbTrashItemKind, KbTrashListParams,
+    KbTrashListResult, KbTrashPurgeParams, KbTrashPurgeResult, KbTreeNode, KbTreeNodeKind,
+    KbTreeParams, KbTreeResult, KbTypeDeleteParams, KbTypeDeleteResult, KbTypeListParams,
+    KbTypeListResult, KbTypeUpsertParams, KbTypeUpsertResult, KbUnmountProjectParams,
+    KbUnmountProjectResult, KbUnregisterParams, KbUnregisterResult, KbUnsubscribeParams,
+    KbUnsubscribeResult, KbViewDeleteParams, KbViewDeleteResult, KbViewGroup, KbViewLayout,
+    KbViewListParams, KbViewListResult, KbViewQueryParams, KbViewQueryResult, KbViewRow,
+    KbViewSource, KbViewUpsertParams, KbViewUpsertResult,
 };
 use crate::methods::AcpRegistryPrepareParams;
 use crate::methods::AcpRegistryPrepareResult;
@@ -868,8 +868,11 @@ struct ProtocolV1Schema {
     kb_bookmarks_set_params: KbBookmarksSetParams,
     kb_bookmarks_set_result: KbBookmarksSetResult,
     kb_task_item: KbTaskItem,
+    kb_capture_params: KbCaptureParams,
+    kb_capture_result: KbCaptureResult,
     kb_task_list_params: KbTaskListParams,
     kb_task_list_result: KbTaskListResult,
+    kb_task_set_due_params: KbTaskSetDueParams,
     kb_task_set_checked_params: KbTaskSetCheckedParams,
     kb_task_set_checked_result: KbTaskSetCheckedResult,
     kb_asset_upload_chunk_params: KbAssetUploadChunkParams,
@@ -1747,8 +1750,11 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "KbBookmarksSetParams"
         | "KbBookmarksSetResult"
         | "KbTaskItem"
+        | "KbCaptureParams"
+        | "KbCaptureResult"
         | "KbTaskListParams"
         | "KbTaskListResult"
+        | "KbTaskSetDueParams"
         | "KbTaskSetCheckedParams"
         | "KbTaskSetCheckedResult"
         | "KbAssetUploadChunkParams"
@@ -3149,7 +3155,9 @@ fn render_dart_constants() -> String {
         ("kbDailyOpen", shared::KB_DAILY_OPEN),
         ("kbBookmarksList", shared::KB_BOOKMARKS_LIST),
         ("kbBookmarksSet", shared::KB_BOOKMARKS_SET),
+        ("kbCapture", shared::KB_CAPTURE),
         ("kbTaskList", shared::KB_TASK_LIST),
+        ("kbTaskSetDue", shared::KB_TASK_SET_DUE),
         ("kbTaskSetChecked", shared::KB_TASK_SET_CHECKED),
         ("kbAssetUploadChunk", shared::KB_ASSET_UPLOAD_CHUNK),
         ("kbAssetReadChunk", shared::KB_ASSET_READ_CHUNK),

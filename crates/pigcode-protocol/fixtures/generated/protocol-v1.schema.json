@@ -7921,6 +7921,45 @@
       ],
       "type": "object"
     },
+    "KbCaptureParams": {
+      "description": "Submit an immutable quick-capture revision, or check its receipt by\nomitting both stem and body. Receipt probes never create notes.",
+      "properties": {
+        "body": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "captureId": {
+          "type": "string"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "stem": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "captureId",
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbCaptureResult": {
+      "properties": {
+        "relPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "KbChangeKind": {
       "description": "Category of Knowledge Base registry, configuration, mount, or reindex lifecycle change.",
       "enum": [
@@ -10668,6 +10707,12 @@
         "contentSha256": {
           "type": "string"
         },
+        "dueDate": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "label": {
           "type": "string"
         },
@@ -10705,6 +10750,13 @@
             "null"
           ]
         },
+        "due": {
+          "description": "Only incomplete tasks due today or overdue, relative to today.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "kbId": {
           "$ref": "#/$defs/KbId"
         },
@@ -10729,6 +10781,13 @@
             "string",
             "null"
           ]
+        },
+        "today": {
+          "description": "The viewer's local calendar date, ISO YYYY-MM-DD.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -10739,6 +10798,14 @@
     "KbTaskListResult": {
       "description": "Counts cover all matches for the search terms, before filtering by state.",
       "properties": {
+        "dueToday": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "items": {
           "items": {
             "$ref": "#/$defs/KbTaskItem"
@@ -10750,6 +10817,14 @@
         },
         "nextOffset": {
           "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "overdue": {
+          "format": "uint64",
           "minimum": 0,
           "type": [
             "integer",
@@ -10824,6 +10899,24 @@
       "required": [
         "contentSha256",
         "revision"
+      ],
+      "type": "object"
+    },
+    "KbTaskSetDueParams": {
+      "description": "Only the deadline changes. The checked value must match the source.\nA missing due date explicitly clears it. Returns KbTaskSetCheckedResult.",
+      "properties": {
+        "dueDate": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "$ref": "#/$defs/KbTaskSetCheckedParams"
+        }
+      },
+      "required": [
+        "target"
       ],
       "type": "object"
     },
@@ -18199,6 +18292,12 @@
     "kbBookmarksSetResult": {
       "$ref": "#/$defs/KbBookmarksSetResult"
     },
+    "kbCaptureParams": {
+      "$ref": "#/$defs/KbCaptureParams"
+    },
+    "kbCaptureResult": {
+      "$ref": "#/$defs/KbCaptureResult"
+    },
     "kbChangeKind": {
       "$ref": "#/$defs/KbChangeKind"
     },
@@ -18483,6 +18582,9 @@
     },
     "kbTaskSetCheckedResult": {
       "$ref": "#/$defs/KbTaskSetCheckedResult"
+    },
+    "kbTaskSetDueParams": {
+      "$ref": "#/$defs/KbTaskSetDueParams"
     },
     "kbTemplateApplyParams": {
       "$ref": "#/$defs/KbTemplateApplyParams"
@@ -19426,6 +19528,8 @@
     "kbBookmarksListResult",
     "kbBookmarksSetParams",
     "kbBookmarksSetResult",
+    "kbCaptureParams",
+    "kbCaptureResult",
     "kbChangeKind",
     "kbChangedParams",
     "kbConfigureParams",
@@ -19521,6 +19625,7 @@
     "kbTaskListResult",
     "kbTaskSetCheckedParams",
     "kbTaskSetCheckedResult",
+    "kbTaskSetDueParams",
     "kbTemplateApplyParams",
     "kbTemplateApplyResult",
     "kbTemplateListParams",

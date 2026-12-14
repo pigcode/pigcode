@@ -53,6 +53,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
     tokenize = 'trigram case_sensitive 0'
 );
 
+-- Kept across index rebuilds. Never store a draft or a note body here.
+CREATE TABLE IF NOT EXISTS capture_receipts(
+    capture_id TEXT PRIMARY KEY,
+    body_hash TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    confirmed INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS projection_versions(
     name TEXT PRIMARY KEY,
     version INTEGER NOT NULL
@@ -66,6 +74,7 @@ CREATE TABLE IF NOT EXISTS note_tasks(
     checked INTEGER NOT NULL,
     label TEXT NOT NULL,
     search_text TEXT NOT NULL,
+    due_date TEXT,
     PRIMARY KEY(note_key,block_index)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_tasks_state ON note_tasks(checked,note_key,block_index);
@@ -313,6 +322,16 @@ impl KbIndex {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(INDEX_DDL)?;
+        // Upgrade the derived task projection in place. The version marker
+        // is advanced only after the next complete, successful scan.
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('note_tasks') WHERE name='due_date')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            conn.execute_batch("ALTER TABLE note_tasks ADD COLUMN due_date TEXT;")?;
+        }
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_tasks_due ON note_tasks(due_date,note_key,block_index) WHERE checked=0 AND due_date IS NOT NULL;")?;
         Ok(Self { conn, db_path })
     }
 
@@ -338,7 +357,7 @@ impl KbIndex {
         // A new derived table must be populated even for unchanged files.
         // The marker and all projected rows commit in the same transaction.
         let force=force || !self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM projection_versions WHERE name='markdown_tasks' AND version=1)",[],|r|r.get::<_,bool>(0))?;
+            "SELECT EXISTS(SELECT 1 FROM projection_versions WHERE name='markdown_tasks' AND version=2)",[],|r|r.get::<_,bool>(0))?;
 
         // Collect all files on disk (strictly ignoring symlinks escaping kb_root & ignoreGlobs).
         let mut disk_md: HashMap<String, PathBuf> = HashMap::new();
@@ -455,7 +474,7 @@ impl KbIndex {
         let (total_links, ghost_links) = resolve_all_links_in_tx(&tx)?;
         refresh_schema_diagnostics_in_tx(&tx, &schemas, None)?;
         tx.execute(
-            "INSERT OR REPLACE INTO projection_versions(name,version) VALUES('markdown_tasks',1)",
+            "INSERT OR REPLACE INTO projection_versions(name,version) VALUES('markdown_tasks',2)",
             [],
         )?;
         tx.commit()?;
@@ -1586,9 +1605,10 @@ fn upsert_single_note_in_tx(
             let label =
                 crate::parser::split_trailing_block_id(label).map_or(label, |(text, _)| text);
             let search = format!("{rel_path}\n{label}").to_lowercase();
-            tx.prepare_cached("INSERT INTO note_tasks(note_key,block_index,line,checkbox_column,checked,label,search_text)
-                VALUES(?1,?2,?3,?4,?5,?6,?7)")?.execute(
-                params![note_key,b_idx as i64,cur_line as i64,task.checkbox_range.start as i64,task.checked,label,search])?;
+            let (label, due_date) = crate::tasks::split_deadline(label);
+            tx.prepare_cached("INSERT INTO note_tasks(note_key,block_index,line,checkbox_column,checked,label,search_text,due_date)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?.execute(
+                params![note_key,b_idx as i64,cur_line as i64,task.checkbox_range.start as i64,task.checked,label,search,due_date])?;
         }
         collect_inline_tags_and_links(&block.inline, cur_byte, &mut raw_tags, &mut extracted_links);
 

@@ -214,9 +214,14 @@ impl MasterKey {
     /// Seals arbitrary bytes into `local:v1:<iv_b64url>:<tag_b64url>:<ciphertext_b64url>`
     /// using a fresh OS CSPRNG 12-byte nonce and fixed AAD [`CREDENTIAL_AAD`].
     pub fn seal_bytes(&self, plaintext: &[u8]) -> Result<String, CryptoError> {
+        self.seal_bytes_with_aad(plaintext, CREDENTIAL_AAD)
+    }
+
+    /// Seal device-local records with a fresh nonce and their own purpose tag.
+    pub fn seal_bytes_with_aad(&self, plaintext: &[u8], aad: &[u8]) -> Result<String, CryptoError> {
         let mut nonce = [0u8; NONCE_BYTES];
         OsRng.fill_bytes(&mut nonce);
-        self.seal_bytes_with_nonce_and_aad(plaintext, nonce, CREDENTIAL_AAD)
+        self.seal_bytes_with_nonce_and_aad(plaintext, nonce, aad)
     }
 
     /// Seals a UTF-8 string (including empty strings) into `local:v1:...`.

@@ -3,6 +3,7 @@ use super::*;
 use pigcode_kb::{TaskEdit, TaskQuery};
 use pigcode_protocol::kb::{
     KbTaskItem, KbTaskListParams, KbTaskListResult, KbTaskSetCheckedParams, KbTaskSetCheckedResult,
+    KbTaskSetDueParams,
 };
 
 impl KnowledgeBaseManager {
@@ -14,6 +15,8 @@ impl KnowledgeBaseManager {
         let offset = params.offset.unwrap_or_default();
         let checked = params.checked;
         let kb = params.kb_id.clone();
+        let due = params.due.clone();
+        let calendar = params.today.is_some();
         let page = tokio::task::spawn_blocking(move || {
             let guard = managed
                 .engine
@@ -22,6 +25,8 @@ impl KnowledgeBaseManager {
             guard
                 .tasks(&TaskQuery {
                     query: params.query.unwrap_or_default(),
+                    today: params.today,
+                    due: params.due,
                     checked,
                     offset,
                     limit: params.limit.unwrap_or(40),
@@ -30,10 +35,12 @@ impl KnowledgeBaseManager {
         })
         .await
         .map_err(|e| KbManagerError::Internal(format!("task query failed: {e}")))??;
-        let filtered = match checked {
-            Some(true) => page.total.saturating_sub(page.remaining),
-            Some(false) => page.remaining,
-            None => page.total,
+        let filtered = match (due.as_deref(), checked) {
+            (Some("today"), _) => page.due_today,
+            (Some("overdue"), _) => page.overdue,
+            (_, Some(true)) => page.total.saturating_sub(page.remaining),
+            (_, Some(false)) => page.remaining,
+            (_, None) => page.total,
         };
         let mut items = Vec::new();
         // Leave envelope and transport headroom for multi-byte filenames.
@@ -46,6 +53,7 @@ impl KnowledgeBaseManager {
                 block_index: item.block_index,
                 line: item.line,
                 label: item.label,
+                due_date: item.due_date,
                 checked: item.checked,
             };
             bytes += serde_json::to_vec(&row)
@@ -63,6 +71,8 @@ impl KnowledgeBaseManager {
             items,
             total: page.total,
             remaining: page.remaining,
+            due_today: calendar.then_some(page.due_today),
+            overdue: calendar.then_some(page.overdue),
             next_offset: (next > offset && u64::from(next) < filtered).then_some(next),
         })
     }
@@ -70,6 +80,29 @@ impl KnowledgeBaseManager {
     pub async fn set_task_checked(
         &self,
         params: KbTaskSetCheckedParams,
+        actor: &str,
+    ) -> Result<KbTaskSetCheckedResult, KbManagerError> {
+        self.apply_task_edit(params, TaskMutation::Checked, actor)
+            .await
+    }
+
+    pub async fn set_task_due(
+        &self,
+        params: KbTaskSetDueParams,
+        actor: &str,
+    ) -> Result<KbTaskSetCheckedResult, KbManagerError> {
+        self.apply_task_edit(
+            params.target,
+            TaskMutation::Deadline(params.due_date),
+            actor,
+        )
+        .await
+    }
+
+    async fn apply_task_edit(
+        &self,
+        params: KbTaskSetCheckedParams,
+        operation: TaskMutation,
         actor: &str,
     ) -> Result<KbTaskSetCheckedResult, KbManagerError> {
         let (_, managed) = self.resolve_managed(&params.kb_id).await?;
@@ -97,22 +130,25 @@ impl KnowledgeBaseManager {
                     .engine
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let note = guard
-                    .set_task_checked(TaskEdit {
-                        rel_path: &path,
-                        actor: &actor_owned,
-                        base_revision,
-                        expected_sha256: &params.expected_sha256,
-                        block_index: params.block_index,
-                        checked: params.checked,
-                    })
-                    .map_err(|e| match e {
-                        EngineError::Conflict(_) => KbManagerError::Conflict {
-                            message: "笔记已有更新，本次操作未写入，请刷新后再勾选".into(),
-                            detail: None,
-                        },
-                        other => map_engine_error(&owner, None, other),
-                    })?;
+                let edit = TaskEdit {
+                    rel_path: &path,
+                    actor: &actor_owned,
+                    base_revision,
+                    expected_sha256: &params.expected_sha256,
+                    block_index: params.block_index,
+                    checked: params.checked,
+                };
+                let note = match operation {
+                    TaskMutation::Checked => guard.set_task_checked(edit),
+                    TaskMutation::Deadline(date) => guard.set_task_due(edit, date.as_deref()),
+                }
+                .map_err(|e| match e {
+                    EngineError::Conflict(_) => KbManagerError::Conflict {
+                        message: "笔记已有更新，本次操作未写入，请刷新后重试".into(),
+                        detail: None,
+                    },
+                    other => map_engine_error(&owner, None, other),
+                })?;
                 Ok::<_, KbManagerError>((
                     note.rel_path,
                     note.note_key,
@@ -140,4 +176,9 @@ impl KnowledgeBaseManager {
             content_sha256,
         })
     }
+}
+
+enum TaskMutation {
+    Checked,
+    Deadline(Option<String>),
 }

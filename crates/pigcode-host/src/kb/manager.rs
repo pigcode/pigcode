@@ -2,6 +2,7 @@
 //! (`<profileDir>/kb/<kb-id>/`), debounced FS watcher integration, real-time `HostEvent::Kb*`
 //! emission, and unified async service facade for Desktop/Mobile RPC and built-in MCP tools.
 
+mod capture;
 mod tasks;
 
 use std::collections::{BTreeMap, HashMap, HashSet};

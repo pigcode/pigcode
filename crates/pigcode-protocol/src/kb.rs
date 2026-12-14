@@ -1785,10 +1785,32 @@ pub struct KbSchemaChangedParams {
     pub removed: bool,
 }
 
+/// Submit an immutable quick-capture revision, or check its receipt by
+/// omitting both stem and body. Receipt probes never create notes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct KbCaptureParams {
+    pub kb_id: KbId,
+    pub capture_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct KbCaptureResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rel_path: Option<String>,
+}
+
 /// A checkbox in a specific saved revision, identified by its source block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct KbTaskItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_date: Option<String>,
     pub rel_path: String,
     pub block_index: u32,
     pub line: u32,
@@ -1802,6 +1824,12 @@ pub struct KbTaskItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct KbTaskListParams {
+    /// The viewer's local calendar date, ISO YYYY-MM-DD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub today: Option<String>,
+    /// Only incomplete tasks due today or overdue, relative to today.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<String>,
     pub kb_id: KbId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
@@ -1817,6 +1845,10 @@ pub struct KbTaskListParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct KbTaskListResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_today: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overdue: Option<u64>,
     pub kb_id: KbId,
     pub items: Vec<KbTaskItem>,
     pub total: u64,
@@ -1841,4 +1873,14 @@ pub struct KbTaskSetCheckedParams {
 pub struct KbTaskSetCheckedResult {
     pub revision: u64,
     pub content_sha256: String,
+}
+
+/// Only the deadline changes. The checked value must match the source.
+/// A missing due date explicitly clears it. Returns KbTaskSetCheckedResult.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct KbTaskSetDueParams {
+    pub target: KbTaskSetCheckedParams,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_date: Option<String>,
 }
