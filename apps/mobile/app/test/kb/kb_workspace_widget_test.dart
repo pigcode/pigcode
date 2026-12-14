@@ -95,7 +95,7 @@ void main() {
         final h = await createWidgetHarness();
         addTearDown(h.container.dispose);
 
-        // 1. Default AppShell exposes the 3-tab layout (会话 / 知识库 / 主机).
+        // 1. Default AppShell exposes the 4-tab layout (会话 / 助手 / 知识库 / 主机).
         expect(h.container.read(kbFeatureEnabledProvider), isTrue);
         await tester.pumpWidget(
           UncontrolledProviderScope(
@@ -108,6 +108,7 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey<String>('nav-threads-tab')), findsOneWidget);
+        expect(find.byKey(const ValueKey<String>('nav-bots-tab')), findsOneWidget);
         expect(find.byKey(const ValueKey<String>('nav-kb-tab')), findsOneWidget);
         expect(find.byKey(const ValueKey<String>('nav-hosts-tab')), findsOneWidget);
 
@@ -127,6 +128,12 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.byType(KbWorkspacePage), findsNothing);
+        expect(
+          tester.widget<IndexedStack>(find.byType(IndexedStack).first).index,
+          AppShell.threadsTab,
+        );
         expect(find.byKey(const ValueKey<String>('nav-kb-tab')), findsNothing);
         expect(find.byKey(const ValueKey<String>('nav-threads-tab')), findsOneWidget);
         expect(find.byKey(const ValueKey<String>('nav-hosts-tab')), findsOneWidget);

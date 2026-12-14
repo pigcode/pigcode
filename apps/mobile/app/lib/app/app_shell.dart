@@ -72,12 +72,28 @@ class _AppShellState extends ConsumerState<AppShell> {
 
   bool get _kbTabEnabled => widget.enableKb || widget.launchKbDirectly;
 
+  int _visibleTab(int tab) {
+    if (tab == AppShell.kbTab && _kbTabEnabled) return tab;
+    if (tab == AppShell.botsTab || tab == AppShell.hostsTab) return tab;
+    return AppShell.threadsTab;
+  }
+
+  @override
+  void didUpdateWidget(covariant AppShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // A rebuilt shell can remove the currently selected tab without replacing
+    // this State. Keep all other tabs stable when toggling the knowledge base.
+    _selectedIndex = widget.launchKbDirectly && !oldWidget.launchKbDirectly
+        ? AppShell.kbTab
+        : _visibleTab(_selectedIndex);
+  }
+
   @override
   void initState() {
     super.initState();
     _selectedIndex = widget.launchKbDirectly
         ? AppShell.kbTab
-        : widget.initialTab;
+        : _visibleTab(widget.initialTab);
     if (widget.autoBootstrap) {
       _bootstrapFuture = Future<void>.microtask(_runBootstrap);
     }

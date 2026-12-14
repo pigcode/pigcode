@@ -2320,7 +2320,7 @@ async fn run_subscription_hub(init: PendingHubInit) {
                 }
             }, if kb_bus_open => {
                 match kb_ev {
-                    Ok(event) => state.handle_host_event(event),
+                    Ok(event) => state.handle_host_event(event).await,
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!(skipped, "mobile RPC subscription hub lagged behind KB HostEvent bus");
                     }
@@ -3006,6 +3006,7 @@ mod round3_delta_redaction_tests {
             },
             sink: NotificationSink::Channel(tx),
             subscribed_threads: HashSet::new(),
+            subscribed_kbs: HashSet::new(),
             pending_deltas: HashMap::new(),
             last_emitted_delta_rev: HashMap::new(),
         };
@@ -3065,6 +3066,7 @@ mod round3_delta_redaction_tests {
             },
             sink: NotificationSink::Channel(tx),
             subscribed_threads: HashSet::from([active_tid.clone()]),
+            subscribed_kbs: HashSet::new(),
             pending_deltas: HashMap::new(),
             last_emitted_delta_rev: HashMap::new(),
         };
@@ -3145,6 +3147,7 @@ mod round3_delta_redaction_tests {
             },
             sink: NotificationSink::Channel(tx),
             subscribed_threads: HashSet::from([sub_a.clone(), sub_b.clone()]),
+            subscribed_kbs: HashSet::new(),
             pending_deltas: HashMap::new(),
             last_emitted_delta_rev: HashMap::new(),
         };
@@ -3236,6 +3239,7 @@ mod round3_delta_redaction_tests {
                 },
                 sink: NotificationSink::Channel(hub_tx),
                 subscribed_threads: HashSet::from([bot_tid.clone()]),
+                subscribed_kbs: HashSet::new(),
                 pending_deltas: HashMap::new(),
                 last_emitted_delta_rev: HashMap::new(),
             },
@@ -3314,6 +3318,7 @@ mod round3_delta_redaction_tests {
             },
             sink: NotificationSink::Channel(tx),
             subscribed_threads: HashSet::from([sub_a.clone(), sub_b.clone()]),
+            subscribed_kbs: HashSet::new(),
             pending_deltas: HashMap::new(),
             last_emitted_delta_rev: HashMap::new(),
         };

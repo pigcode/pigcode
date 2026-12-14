@@ -499,6 +499,7 @@ pub fn build_icon_rail(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
             PrimaryNav::KnowledgeBase,
             "知识库",
             &crate::ui::kb::ICON_BOOK_OPEN,
+            0,
             expanded,
             |s: &mut DesktopState| {
                 s.rail_hovered = None;

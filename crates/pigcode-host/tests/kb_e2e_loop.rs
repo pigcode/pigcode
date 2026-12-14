@@ -2481,6 +2481,10 @@ async fn kb_mcp_readonly_tools_enforce_project_scope_isolation_and_auto_approval
         initiator_kind: "user".to_owned(),
         root_run_id: None,
         handoff_depth: 0,
+        permission_mode: None,
+        plan_mode: false,
+        workspace_path: None,
+        activity_heartbeat: None,
         cancel: cancel_a,
     });
     let (_ctrl_b, cancel_b) = CancelSignal::channel();
@@ -2492,6 +2496,10 @@ async fn kb_mcp_readonly_tools_enforce_project_scope_isolation_and_auto_approval
         initiator_kind: "user".to_owned(),
         root_run_id: None,
         handoff_depth: 0,
+        permission_mode: None,
+        plan_mode: false,
+        workspace_path: None,
+        activity_heartbeat: None,
         cancel: cancel_b,
     });
 
@@ -2781,6 +2789,10 @@ async fn kb_mcp_readonly_tools_enforce_project_scope_isolation_and_auto_approval
         initiator_kind: "user".to_owned(),
         root_run_id: None,
         handoff_depth: 0,
+        permission_mode: None,
+        plan_mode: false,
+        workspace_path: None,
+        activity_heartbeat: None,
         cancel: cancel_bad,
     });
     let bad_list = mcp_post_json(
@@ -3151,6 +3163,10 @@ async fn kb_slice6_write_mcp_policy_matrix_and_approval_bridge() {
         initiator_kind: "user".to_owned(),
         root_run_id: None,
         handoff_depth: 0,
+        permission_mode: None,
+        plan_mode: false,
+        workspace_path: None,
+        activity_heartbeat: None,
         cancel,
     });
 
@@ -3598,6 +3614,10 @@ async fn kb_slice6_high_risk_forced_approval_floor_under_auto_write() {
         initiator_kind: "user".to_owned(),
         root_run_id: None,
         handoff_depth: 0,
+        permission_mode: None,
+        plan_mode: false,
+        workspace_path: None,
+        activity_heartbeat: None,
         cancel,
     });
 
@@ -3947,6 +3967,10 @@ async fn kb_slice6_batch_partial_exclusion_and_atomic_one_click_rollback() {
         initiator_kind: "user".to_owned(),
         root_run_id: None,
         handoff_depth: 0,
+        permission_mode: None,
+        plan_mode: false,
+        workspace_path: None,
+        activity_heartbeat: None,
         cancel,
     });
 
@@ -5636,6 +5660,10 @@ async fn kb_premerge_p1_mcp_schema_snapshot_rollback_and_approval_toctou() {
         initiator_kind: "user".to_owned(),
         root_run_id: None,
         handoff_depth: 0,
+        permission_mode: None,
+        plan_mode: false,
+        workspace_path: None,
+        activity_heartbeat: None,
         cancel,
     });
 

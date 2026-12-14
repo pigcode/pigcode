@@ -320,7 +320,7 @@ impl PaletteAction {
                         && state.active_bot_thread_id().is_some()
                         && !state.is_active_bot_thread_archived()
                 }
-                PrimaryNav::Usage | PrimaryNav::Settings => false,
+                PrimaryNav::Usage | PrimaryNav::Settings | PrimaryNav::KnowledgeBase => false,
             },
             Self::ToggleTerminal => state.nav == PrimaryNav::Home,
             Self::OpenDiff if state.nav == PrimaryNav::Bots => {
