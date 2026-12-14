@@ -31,7 +31,8 @@ use serde_json::Value;
 
 use crate::composer::{KbMentionKind, KbMentionRef};
 use crate::host_bridge::{
-    BridgeCommand, BridgeEvent, KbFolderPickPurpose, KbSearchPurpose, open_external_https_url,
+    BridgeCommand, BridgeEvent, KbFolderPickPurpose, KbReveal, KbSearchPurpose,
+    open_external_https_url,
 };
 use crate::state::{DesktopState, PrimaryNav};
 use crate::ui::kb::approval_card::encode_kb_batch_approval_reason;
@@ -823,6 +824,25 @@ impl DesktopState {
         open_in_new_tab: bool,
         focus_anchor: Option<String>,
     ) {
+        self.kb_open_at(
+            host_id,
+            kb_id,
+            rel_path,
+            target_pane,
+            open_in_new_tab,
+            focus_anchor.map(KbReveal::Anchor),
+        );
+    }
+
+    pub(super) fn kb_open_at(
+        &mut self,
+        host_id: HostId,
+        kb_id: KbId,
+        rel_path: String,
+        target_pane: usize,
+        open_in_new_tab: bool,
+        reveal: Option<KbReveal>,
+    ) {
         self.kb.session.cancel_restore();
         self.kb.settings_open = false;
         if self.kb.active_kb_id.as_ref() != Some(&kb_id) {
@@ -850,8 +870,8 @@ impl DesktopState {
             let same = self.kb.panes[pane_idx].active_tab_id.as_ref() == Some(&existing_tid);
             self.kb.activate(pane_idx, &existing_tid);
             self.kb_reveal_note_in_tree(&kb_id, &rel_path);
-            if let Some(anchor) = focus_anchor {
-                self.kb_reveal_anchor(pane_idx, &anchor, same);
+            if let Some(target) = reveal {
+                self.kb_reveal(pane_idx, target, same);
             }
             self.kb_refresh_inspector_for_focused();
             return;
@@ -865,7 +885,7 @@ impl DesktopState {
                 note_key: None,
                 target_pane: pane_idx,
                 open_in_new_tab,
-                focus_anchor,
+                reveal,
                 is_hot_reload: false,
                 is_embed_preview: false,
             });
@@ -1317,13 +1337,18 @@ impl DesktopState {
     }
 
     /// Queue a scroll once the virtualized rows for this note are mounted.
-    fn kb_reveal_anchor(&mut self, pane: usize, anchor: &str, same_tab: bool) {
+    fn kb_reveal(&mut self, pane: usize, target: KbReveal, same_tab: bool) {
         let Some(tab) = self.kb.pane_active_tab_mut(pane) else {
             return;
         };
-        tab.editor.pending_anchor = super::links::anchor_block(&tab.editor.doc, anchor);
+        tab.editor.pending_anchor = match &target {
+            KbReveal::Anchor(anchor) => super::links::anchor_block(&tab.editor.doc, anchor),
+            KbReveal::Reference(link) => super::links::reference_block(&tab.editor.doc, link),
+        };
         if tab.editor.pending_anchor.is_none() {
-            self.show_toast(format!("找不到对应的标题或段落「{anchor}」"));
+            if let KbReveal::Anchor(anchor) = target {
+                self.show_toast(format!("找不到对应的标题或段落「{anchor}」"));
+            }
         } else if same_tab {
             self.kb.remember_position(pane);
         }
@@ -1403,7 +1428,7 @@ impl DesktopState {
                 let target = self.kb_other_pane(pane_idx);
                 self.kb_open_note(host_id, kb_id.clone(), path, target, false, anchor_opt);
             } else if let Some(anchor) = anchor_opt {
-                self.kb_reveal_anchor(pane_idx, &anchor, true);
+                self.kb_reveal(pane_idx, KbReveal::Anchor(anchor), true);
             }
             return true;
         }
@@ -2083,6 +2108,14 @@ impl DesktopState {
 
     /// Opens or focuses the interactive Global Graph (`kb.graph.global`) in `target_pane`.
     pub fn kb_open_global_graph(&mut self, target_pane: usize) {
+        self.kb_open_analysis(target_pane, KbTabKind::GlobalGraph);
+    }
+
+    pub(super) fn kb_open_link_check(&mut self, target_pane: usize) {
+        self.kb_open_analysis(target_pane, KbTabKind::LinkCheck);
+    }
+
+    fn kb_open_analysis(&mut self, target_pane: usize, kind: KbTabKind) {
         let Some(kb) = self.kb.active_kb().cloned() else {
             self.show_toast("请先创建或选择一个知识库");
             return;
@@ -2101,7 +2134,7 @@ impl DesktopState {
             .find(|tid| {
                 self.kb
                     .tab_by_id(tid)
-                    .is_some_and(|tb| tb.kb_id == kb.id && tb.kind == KbTabKind::GlobalGraph)
+                    .is_some_and(|tb| tb.kb_id == kb.id && tb.kind == kind)
             })
             .cloned()
         {
@@ -2112,7 +2145,11 @@ impl DesktopState {
 
         let tab_id = format!("kbtab-{}", self.kb.next_tab_seq);
         self.kb.next_tab_seq = self.kb.next_tab_seq.saturating_add(1);
-        let tab = KbTabState::new_global_graph(tab_id.clone(), kb.host_id, kb.id, &kb.name);
+        let tab = if kind == KbTabKind::LinkCheck {
+            KbTabState::new_link_check(tab_id.clone(), kb.host_id, kb.id)
+        } else {
+            KbTabState::new_global_graph(tab_id.clone(), kb.host_id, kb.id, &kb.name)
+        };
         self.kb.tabs.push(tab);
         self.kb.panes[pane_idx].tab_ids.push(tab_id.clone());
         self.kb.activate(pane_idx, &tab_id);
@@ -2122,6 +2159,10 @@ impl DesktopState {
     /// Queries `kb.graph.global` with the active filter state of `tab_id`.
     pub fn kb_reload_global_graph(&mut self, tab_id: &str) {
         let query_info = self.kb.tab_by_id_mut(tab_id).and_then(|tb| {
+            if let Some(check) = tb.link_check.as_mut() {
+                let params = check.begin(tb.kb_id.clone(), self.live_mode)?;
+                return Some((tb.host_id.clone(), params));
+            }
             let gs = tb.graph.as_mut()?;
             gs.loading = self.live_mode;
             let params = KbGraphGlobalParams {
@@ -3682,7 +3723,7 @@ impl DesktopState {
                             note_key: None,
                             target_pane: 0,
                             open_in_new_tab: false,
-                            focus_anchor: None,
+                            reveal: None,
                             is_hot_reload: false,
                             is_embed_preview: true,
                         });
@@ -3894,7 +3935,7 @@ impl DesktopState {
                                 note_key: None,
                                 target_pane: 0,
                                 open_in_new_tab: false,
-                                focus_anchor: None,
+                                reveal: None,
                                 is_hot_reload: true,
                                 is_embed_preview: false,
                             });
@@ -4089,7 +4130,7 @@ impl DesktopState {
                 note,
                 target_pane,
                 open_in_new_tab,
-                focus_anchor,
+                reveal,
                 is_hot_reload,
                 is_embed_preview,
             } => {
@@ -4157,8 +4198,8 @@ impl DesktopState {
                     return None;
                 }
                 self.kb_mount_note_in_pane(host_id, kb_id, detail, target_pane, open_in_new_tab);
-                if let Some(anchor) = focus_anchor {
-                    self.kb_reveal_anchor(self.kb.active_pane, &anchor, false);
+                if let Some(target) = reveal {
+                    self.kb_reveal(self.kb.active_pane, target, false);
                 }
                 None
             }
@@ -4428,7 +4469,7 @@ impl DesktopState {
                             note_key: None,
                             target_pane: 0,
                             open_in_new_tab: false,
-                            focus_anchor: None,
+                            reveal: None,
                             is_hot_reload: true,
                             is_embed_preview: false,
                         });
@@ -4557,7 +4598,7 @@ impl DesktopState {
                         note_key: None,
                         target_pane: 0,
                         open_in_new_tab: false,
-                        focus_anchor: None,
+                        reveal: None,
                         is_hot_reload: true,
                         is_embed_preview: false,
                     });
@@ -4703,6 +4744,12 @@ impl DesktopState {
                 None
             }
             BridgeEvent::KbGraphGlobalLoaded { tab_id, result } => {
+                if let Some(tb) = self.kb.tab_by_id_mut(&tab_id)
+                    && let Some(check) = tb.link_check.as_mut()
+                {
+                    check.finish(&tb.kb_id, result);
+                    return None;
+                }
                 if let Some(tb) = self.kb.tab_by_id_mut(&tab_id)
                     && let Some(gs) = tb.graph.as_mut()
                 {
@@ -4977,7 +5024,7 @@ impl DesktopState {
                         note_key: None,
                         target_pane: 0,
                         open_in_new_tab: false,
-                        focus_anchor: None,
+                        reveal: None,
                         is_hot_reload: true,
                         is_embed_preview: false,
                     });

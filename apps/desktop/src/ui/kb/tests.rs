@@ -3378,6 +3378,7 @@ fn kb_reconnect_replaces_only_the_disconnected_hosts_subscriptions() {
 }
 
 mod chrome;
+mod link_check;
 mod navigation;
 mod recovery;
 mod session;

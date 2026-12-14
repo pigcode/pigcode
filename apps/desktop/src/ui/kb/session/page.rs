@@ -27,6 +27,7 @@ enum Page {
         caret: Option<Caret>,
     },
     Graph,
+    LinkCheck,
     View {
         slug: Option<String>,
         layout: KbViewLayout,
@@ -49,10 +50,7 @@ impl ReadingRow {
         let (bid, offset) = if let Some(pending) = ed.resume_row {
             pending
         } else {
-            let bid = ed
-                .doc
-                .block_by_index(ed.visible_block_range.clone().next()?)?
-                .id;
+            let bid = ed.doc.block_by_index(ed.first_visible_content())?.id;
             let rect = ed.block_rects.get(&bid)?;
             let offset = rect[1] - ed.viewport_rect[1];
             if offset + rect[3] < -3. || offset > ed.viewport_rect[3] {
@@ -96,6 +94,7 @@ impl SavedTab {
                     }),
             },
             KbTabKind::GlobalGraph => Page::Graph,
+            KbTabKind::LinkCheck => Page::LinkCheck,
             KbTabKind::DataView { slug } => Page::View {
                 slug: slug.clone(),
                 layout: tab
@@ -131,7 +130,7 @@ impl SavedTab {
                 key: key.starts_with("nt_").then(|| key.clone()),
             }),
             Page::View { slug: Some(id), .. } => Some(KbPageRead::View(id.clone())),
-            Page::Graph | Page::View { slug: None, .. } => None,
+            Page::Graph | Page::LinkCheck | Page::View { slug: None, .. } => None,
         }
     }
 
@@ -191,6 +190,7 @@ impl SavedTab {
                 }
                 tab
             }
+            (Page::LinkCheck, None) => KbTabState::new_link_check(id, self.host, self.library),
             (Page::Graph, None) => KbTabState::new_global_graph(id, self.host, self.library, &name),
             (Page::View { slug, layout }, content) => {
                 let mut view = match (&slug, content) {

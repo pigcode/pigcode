@@ -80,6 +80,7 @@ fn build_editor_pane(
 
     let body = if let Some(tab) = active_tab {
         match &tab.kind {
+            KbTabKind::LinkCheck => super::link_check::build(tab, pane_idx, pane_width, t),
             KbTabKind::GlobalGraph => {
                 build_global_graph_center_view(state, pane_idx, pane_width, tab, t, layer)
             }
@@ -362,6 +363,7 @@ fn build_pane_tab_bar(
         Some(KbTabKind::Note) => "更多笔记操作",
         Some(KbTabKind::DataView { .. }) => "更多视图操作",
         Some(KbTabKind::GlobalGraph) => "更多图谱操作",
+        Some(KbTabKind::LinkCheck) => "更多链接检查操作",
         None => "更多分屏操作",
     };
     actions = actions.child(

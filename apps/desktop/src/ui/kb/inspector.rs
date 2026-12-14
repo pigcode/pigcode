@@ -216,6 +216,7 @@ fn build_backlinks_view(state: &DesktopState, groups: &[Vec<usize>], t: &Pigcode
         let hid = host_id.clone();
         let kid = kb_id.clone();
         let src_path = bl.source_rel_path.clone();
+        let target = bl.raw_target.clone();
         let folder = src_path
             .rsplit_once('/')
             .map(|(dir, _)| dir.replace('/', " / "))
@@ -260,13 +261,13 @@ fn build_backlinks_view(state: &DesktopState, groups: &[Vec<usize>], t: &Pigcode
                 .on_press_tx(move |s: &mut DesktopState, tx| {
                     tx.instant();
                     let pane = s.kb_click_pane(s.kb.active_pane, tx);
-                    s.kb_open_note(
+                    s.kb_open_at(
                         hid.clone(),
                         kid.clone(),
                         src_path.clone(),
                         pane,
                         false,
-                        None,
+                        Some(crate::host_bridge::KbReveal::Reference(target.clone())),
                     );
                 })
                 .child(
@@ -554,8 +555,9 @@ fn build_outline_view(state: &DesktopState, t: &PigcodeTheme) -> El {
 
     let cursor = t.interactive_cursor();
     let editable = ed.view_mode != pigcode_kb::ViewMode::Reading;
+    let top = ed.first_visible_content();
     let current = headings
-        .partition_point(|(index, _, _)| *index <= ed.visible_block_range.start)
+        .partition_point(|(index, _, _)| *index <= top)
         .saturating_sub(1);
     let base_level = headings
         .iter()

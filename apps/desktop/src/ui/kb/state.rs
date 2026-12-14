@@ -165,6 +165,7 @@ pub enum KbTabKind {
     #[default]
     Note,
     GlobalGraph,
+    LinkCheck,
     DataView {
         /// Saved `.pigcode-kb/views/<slug>.json` slug, or `None` for ad-hoc all-notes view.
         slug: Option<String>,
@@ -497,6 +498,17 @@ pub struct KbNoteEditorState {
 }
 
 impl KbNoteEditorState {
+    pub(super) fn first_visible_content(&self) -> usize {
+        self.visible_block_range
+            .clone()
+            .find(|&idx| {
+                self.doc
+                    .block_by_index(idx)
+                    .is_some_and(|block| !block.raw.trim().is_empty())
+            })
+            .unwrap_or(self.visible_block_range.start)
+    }
+
     /// Builds a fresh editor state from a full Markdown string (with optional frontmatter).
     #[must_use]
     pub fn from_markdown(markdown: &str) -> Self {
@@ -761,6 +773,7 @@ pub struct KbTabState {
     pub graph: Option<KbGraphCanvasState>,
     /// Interactive 3-layout data view state when `kind == KbTabKind::DataView { .. }`.
     pub data_view: Option<KbDataViewTabState>,
+    pub(super) link_check: Option<Box<super::link_check::LinkCheck>>,
 }
 
 impl KbTabState {
@@ -805,66 +818,21 @@ impl KbTabState {
             editor,
             graph: None,
             data_view: None,
+            link_check: None,
         }
     }
 
-    /// Builds a center-pane Global Graph tab for `kb_id`.
-    #[must_use]
-    pub fn new_global_graph(id: String, host_id: HostId, kb_id: KbId, kb_name: &str) -> Self {
-        Self {
-            id,
-            kind: KbTabKind::GlobalGraph,
-            host_id,
-            kb_id,
-            note_key: "__kb_global_graph__".into(),
-            rel_path: "__kb_global_graph__".into(),
-            title: format!("{kb_name} · 关系图谱"),
-            inline_title_edit: TextEdit::default(),
-            inline_title_focused: false,
-            pending_rename: None,
-            pinned: false,
-            revision: 0,
-            content_sha256: String::new(),
-            note_type: None,
-            properties: BTreeMap::new(),
-            tags: Vec::new(),
-            aliases: Vec::new(),
-            diagnostics: Vec::new(),
-            anchors: Vec::new(),
-            dirty: false,
-            dirty_since: None,
-            save_in_flight_seq: None,
-            prop_draft: KbPropertyBarDraft::default(),
-            pending_properties: BTreeMap::new(),
-            save_after_ack: false,
-            close_after_ack: None,
-            next_save_seq: 1,
-            last_saved_at: None,
-            save_error: None,
-            conflict: None,
-            editor: KbNoteEditorState::from_markdown(""),
-            graph: Some(KbGraphCanvasState {
-                loading: true,
-                ..KbGraphCanvasState::default()
-            }),
-            data_view: None,
-        }
-    }
-
-    /// Builds a center-pane 3-Layout Data View tab for `view`.
-    #[must_use]
-    pub fn new_data_view(
+    fn tool(
         id: String,
         host_id: HostId,
         kb_id: KbId,
-        slug: Option<String>,
-        view: KbDataView,
+        kind: KbTabKind,
+        key: String,
+        title: String,
     ) -> Self {
-        let title = view.name.clone();
-        let key = format!("__kb_view_{}__", slug.as_deref().unwrap_or("all"));
         Self {
             id,
-            kind: KbTabKind::DataView { slug },
+            kind,
             host_id,
             kb_id,
             note_key: key.clone(),
@@ -895,6 +863,55 @@ impl KbTabState {
             conflict: None,
             editor: KbNoteEditorState::from_markdown(""),
             graph: None,
+            data_view: None,
+            link_check: None,
+        }
+    }
+
+    #[must_use]
+    pub fn new_global_graph(id: String, host_id: HostId, kb_id: KbId, kb_name: &str) -> Self {
+        Self {
+            graph: Some(KbGraphCanvasState {
+                loading: true,
+                ..Default::default()
+            }),
+            ..Self::tool(
+                id,
+                host_id,
+                kb_id,
+                KbTabKind::GlobalGraph,
+                "__kb_global_graph__".into(),
+                format!("{kb_name} · 关系图谱"),
+            )
+        }
+    }
+
+    pub(super) fn new_link_check(id: String, host_id: HostId, kb_id: KbId) -> Self {
+        Self {
+            link_check: Some(Box::default()),
+            ..Self::tool(
+                id,
+                host_id,
+                kb_id,
+                KbTabKind::LinkCheck,
+                "__kb_link_check__".into(),
+                "链接检查".into(),
+            )
+        }
+    }
+
+    /// Builds a center-pane 3-Layout Data View tab for `view`.
+    #[must_use]
+    pub fn new_data_view(
+        id: String,
+        host_id: HostId,
+        kb_id: KbId,
+        slug: Option<String>,
+        view: KbDataView,
+    ) -> Self {
+        let title = view.name.clone();
+        let key = format!("__kb_view_{}__", slug.as_deref().unwrap_or("all"));
+        Self {
             data_view: Some(KbDataViewTabState {
                 query_generation: 0,
                 query_error: None,
@@ -915,6 +932,7 @@ impl KbTabState {
                 board_move_menu: None,
                 board_drag: None,
             }),
+            ..Self::tool(id, host_id, kb_id, KbTabKind::DataView { slug }, key, title)
         }
     }
 

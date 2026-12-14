@@ -233,6 +233,7 @@ fn outline_is_read_only_while_reading_and_jumps_are_part_of_the_pane_history() {
     assert!(!rt.state.kb.focused_tab().unwrap().dirty);
     rt.click("kb-outline-jump-7");
     settle(&mut rt);
+    assert!(rt.find(&format!("kb-outline-current-{id}-7")).is_some());
     let first = y(&rt);
     assert!(first > 540.);
     rt.click("kb-outline-jump-16");

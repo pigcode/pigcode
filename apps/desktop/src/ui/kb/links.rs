@@ -229,6 +229,34 @@ pub(super) fn bind_links(
         })
 }
 
+/// Find the authored reference in its source without following a missing
+/// target. Prefer parsed links so an example in a code fence can't win.
+pub(super) fn reference_block(doc: &DocumentBuffer, raw: &str) -> Option<BlockId> {
+    fn key(value: &str) -> String {
+        let path = value
+            .split(['#', '|'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_start_matches("./");
+        path.strip_suffix(".md").unwrap_or(path).to_lowercase()
+    }
+    let target = key(raw);
+    if target.is_empty() {
+        return None;
+    }
+    doc.blocks().iter().find_map(|block| {
+        if !block.raw.contains('[') {
+            return None;
+        }
+        let proj = pigcode_kb::project_block(block, None, pigcode_kb::ViewMode::Reading);
+        proj.links
+            .iter()
+            .any(|link| key(&link.target) == target)
+            .then_some(block.id)
+    })
+}
+
 pub(super) fn anchor_block(doc: &DocumentBuffer, anchor: &str) -> Option<BlockId> {
     let anchor = anchor.trim().trim_start_matches('#').trim();
     if anchor.is_empty() {

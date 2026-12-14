@@ -566,7 +566,8 @@ fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme) -> El {
         )
         .child(build_bookmarks_section(state, &host_id, &kb_id, t))
         .child(build_views_section(state, &kb_id, t))
-        .child(build_global_graph_row(state, &kb_id, t))
+        .child(build_analysis_row(state, &kb_id, KbTabKind::GlobalGraph, t))
+        .child(build_analysis_row(state, &kb_id, KbTabKind::LinkCheck, t))
         .child(build_tags_section(state, &host_id, &kb_id, t))
         .child(build_trash_section(state, &kb_id, t));
 
@@ -1351,16 +1352,33 @@ fn build_views_section(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) -> 
     )
 }
 
-fn build_global_graph_row(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) -> El {
+fn build_analysis_row(state: &DesktopState, kb_id: &KbId, kind: KbTabKind, t: &PigcodeTheme) -> El {
+    let check = kind == KbTabKind::LinkCheck;
+    let (key, label, tooltip, glyph) = if check {
+        (
+            "kb-section-link-check",
+            "链接检查",
+            "检查未解析的链接、未关联笔记与同名文件",
+            &icons::LIST_CHECKS,
+        )
+    } else {
+        (
+            "kb-section-graph",
+            "关系图谱",
+            "打开全局关系图谱",
+            &ICON_GRAPH,
+        )
+    };
     let active = state
         .kb
         .focused_tab()
-        .is_some_and(|tb| tb.kb_id == *kb_id && tb.kind == KbTabKind::GlobalGraph);
+        .is_some_and(|tb| tb.kb_id == *kb_id && tb.kind == kind);
     let mut r = instant_interactive(
         row()
-            .key("kb-section-graph")
+            .key(key)
             .role("button")
-            .label("打开全局关系图谱")
+            .label(if check { "链接检查" } else { tooltip })
+            .help(tooltip)
             .cursor(t.interactive_cursor())
             .w_full()
             .h(30.0)
@@ -1373,19 +1391,23 @@ fn build_global_graph_row(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) 
             } else {
                 Color::TRANSPARENT
             })
-            .on_press_tx(|s: &mut DesktopState, tx| {
+            .on_press_tx(move |s: &mut DesktopState, tx| {
                 tx.instant();
                 let pane = s.kb_click_pane(s.kb.active_pane, tx);
-                s.kb_open_global_graph(pane);
+                if check {
+                    s.kb_open_link_check(pane);
+                } else {
+                    s.kb_open_global_graph(pane);
+                }
             })
             .child(el().w(10.).a11y_hidden())
             .child(
-                icon(&ICON_GRAPH, 13.)
+                icon(glyph, 13.)
                     .color(if active { t.text_primary } else { t.text_muted })
                     .a11y_hidden(),
             )
             .child(
-                text("关系图谱")
+                text(label)
                     .font(t.ty_ui)
                     .color(if active {
                         t.text_primary

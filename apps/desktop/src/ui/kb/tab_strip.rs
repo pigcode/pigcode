@@ -190,6 +190,7 @@ fn item_icon(tab: &KbTabState) -> &'static Icon {
             .as_ref()
             .map_or(&ICON_TABLE, |dv| super::chrome::view_icon(dv.view.layout)),
         KbTabKind::GlobalGraph => &ICON_GRAPH,
+        KbTabKind::LinkCheck => &icons::LIST_CHECKS,
     }
 }
 

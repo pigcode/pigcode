@@ -183,6 +183,13 @@ pub struct DesktopUiPrefs {
     pub kb_split_ratios: Option<[u16; 2]>,
 }
 
+/// Local display intent carried back unchanged after a host note read.
+#[derive(Debug)]
+pub enum KbReveal {
+    Anchor(String),
+    Reference(String),
+}
+
 /// Private reads for restoring tabs. They must not activate a pane, create
 /// a missing note or overwrite an editor via the regular open-note reducer.
 #[derive(Debug)]
@@ -979,7 +986,7 @@ pub enum BridgeCommand {
         note_key: Option<String>,
         target_pane: usize,
         open_in_new_tab: bool,
-        focus_anchor: Option<String>,
+        reveal: Option<KbReveal>,
         is_hot_reload: bool,
         is_embed_preview: bool,
     },
@@ -1806,7 +1813,7 @@ pub enum BridgeEvent {
         note: Box<KbNoteDetail>,
         target_pane: usize,
         open_in_new_tab: bool,
-        focus_anchor: Option<String>,
+        reveal: Option<KbReveal>,
         is_hot_reload: bool,
         is_embed_preview: bool,
     },
@@ -5194,7 +5201,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             note_key,
             target_pane,
             open_in_new_tab,
-            focus_anchor,
+            reveal,
             is_hot_reload,
             is_embed_preview,
         } => {
@@ -5218,7 +5225,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     note: Box::new(res.note),
                     target_pane,
                     open_in_new_tab,
-                    focus_anchor,
+                    reveal,
                     is_hot_reload,
                     is_embed_preview,
                 }),

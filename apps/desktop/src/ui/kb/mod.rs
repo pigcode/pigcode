@@ -23,6 +23,7 @@ mod home;
 pub mod import_modal;
 pub mod inspector;
 pub mod left_pane;
+mod link_check;
 mod links;
 mod navigation;
 mod pages;

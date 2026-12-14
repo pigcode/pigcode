@@ -304,9 +304,17 @@ pub fn build_live_editor_body(
             let Some(tb) = s.kb.tab_by_id_mut(&tid_for_vis) else {
                 return false;
             };
-            let old = tb.editor.visible_block_range.start;
-            let new = range.start;
+            let old = if track {
+                tb.editor.first_visible_content()
+            } else {
+                0
+            };
             tb.editor.visible_block_range = range;
+            let new = if track {
+                tb.editor.first_visible_content()
+            } else {
+                0
+            };
             // Repaint the outline only when crossing a heading.
             track
                 && old != new
