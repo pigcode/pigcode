@@ -376,3 +376,47 @@ fn quitting_directly_after_a_jump_waits_for_the_new_layout_to_reach_the_profile(
         .get();
     assert!((after - before).abs() < 24., "y:{before} -> {after}");
 }
+
+#[test]
+fn restoring_at_another_width_keeps_the_first_visible_paragraph_in_place() {
+    let root = tempfile::tempdir().unwrap();
+    let raw = (0..60)
+        .map(|i| {
+            format!(
+                "## 小节 {i}\n\n{}\n\n",
+                "这段正文在较窄的窗格里会多换几行，重开后仍需从这一段继续读。".repeat(5)
+            )
+        })
+        .collect::<String>();
+    let (profile, mut rt, id) = writing::live_note(root.path(), "窄窗阅读.md", &raw);
+    rt.update(|s, tx| {
+        s.kb_editor_set_view_mode(0, &id, ViewMode::Reading, tx);
+        s.kb.inspector.open = true;
+    });
+    rt.set_viewport((974., 684.), 2.);
+    paint(&mut rt);
+    rt.update(|s, tx| s.kb_jump_to_heading(9, tx));
+    paint(&mut rt);
+    let position = |rt: &Desk| {
+        let ed = &rt.state.kb.focused_tab().unwrap().editor;
+        let idx = ed.visible_block_range.start;
+        let rect = ed.block_rects[&ed.doc.block_by_index(idx).unwrap().id];
+        (idx, (rect[1] - ed.viewport_rect[1]).round() as i32)
+    };
+    let before = position(&rt);
+    assert!(before.0 > 25);
+    exit(&mut rt);
+    drop(rt);
+    let mut rt = desktop(profile.path());
+    assert!(poll_until(&mut rt, WAIT, |s| s.kb.focused_tab().is_some()));
+    paint(&mut rt);
+    let after = position(&rt);
+    assert_eq!(
+        before.0, after.0,
+        "first visible block {before:?} -> {after:?}"
+    );
+    assert!(
+        before.1.abs_diff(after.1) < 6,
+        "paragraph offset {before:?} -> {after:?}"
+    );
+}

@@ -446,6 +446,8 @@ pub struct KbActiveTableCell {
 /// Per-note Strategy D-1 Live Preview editor state (cleanly isolated per tab & pane).
 pub struct KbNoteEditorState {
     pub pending_anchor: Option<BlockId>,
+    // A block and its distance from the viewport top survive line wrapping.
+    pub(super) resume_row: Option<(BlockId, f32)>,
     pub(crate) find: super::find::NoteFind,
     pub doc: DocumentBuffer,
     pub view_mode: ViewMode,
@@ -524,6 +526,7 @@ impl KbNoteEditorState {
         Self {
             find: Default::default(),
             pending_anchor: None,
+            resume_row: None,
             doc,
             view_mode: ViewMode::LivePreview,
             frontmatter_expanded: false,
@@ -577,6 +580,7 @@ impl KbNoteEditorState {
         }
         self.doc = doc;
         self.pending_anchor = None;
+        self.resume_row = None;
         self.find.refresh(&self.doc);
         self.view_mode = prev_mode;
         self.frontmatter_expanded = prev_fm_expanded;
@@ -1111,6 +1115,7 @@ pub struct KbInspectorState {
     pub loaded_for_note_key: Option<String>,
     pub loaded_for_kb_id: Option<KbId>,
     pub backlinks: Vec<KbBacklinkItem>,
+    pub(super) expanded_backlinks: HashSet<String>,
     pub outlinks: Vec<KbOutlinkItem>,
     pub history: Vec<KbSnapshotSummary>,
     pub selected_snapshot_diff: Option<KbHistoryDiffResult>,

@@ -82,10 +82,20 @@ pub fn build_kb_right_inspector(state: &DesktopState, t: &PigcodeTheme) -> El {
         .focused_tab()
         .filter(|tab| tab.kind == KbTabKind::Note);
     let inspector = &state.kb.inspector;
+    let backlinks = if note.is_some() && inspector.tab == KbInspectorTab::Backlinks {
+        backlink_groups(&inspector.backlinks)
+    } else {
+        Vec::new()
+    };
+    let outbound = if note.is_some() && inspector.tab == KbInspectorTab::Outlinks {
+        outlink_groups(&inspector.outlinks)
+    } else {
+        Vec::new()
+    };
     let count = note
         .and(match inspector.tab {
-            KbInspectorTab::Backlinks => Some(inspector.backlinks.len()),
-            KbInspectorTab::Outlinks => Some(inspector.outlinks.len()),
+            KbInspectorTab::Backlinks => Some(backlinks.len()),
+            KbInspectorTab::Outlinks => Some(outbound.len()),
             KbInspectorTab::History if !inspector.history_loading => Some(inspector.history.len()),
             _ => None,
         })
@@ -98,8 +108,8 @@ pub fn build_kb_right_inspector(state: &DesktopState, t: &PigcodeTheme) -> El {
         )
     } else {
         match state.kb.inspector.tab {
-            KbInspectorTab::Backlinks => build_backlinks_view(state, t),
-            KbInspectorTab::Outlinks => build_outlinks_view(state, t),
+            KbInspectorTab::Backlinks => build_backlinks_view(state, &backlinks, t),
+            KbInspectorTab::Outlinks => build_outlinks_view(state, &outbound, t),
             KbInspectorTab::Outline => build_outline_view(state, t),
             KbInspectorTab::History => build_history_view(state, t),
             KbInspectorTab::Graph => build_local_graph_inspector_view(state, t),
@@ -129,7 +139,18 @@ pub fn build_kb_right_inspector(state: &DesktopState, t: &PigcodeTheme) -> El {
                         .color(t.text_primary),
                 )
                 .children(count.map(|n| {
-                    text(n.to_string())
+                    let label = if inspector.tab == KbInspectorTab::Backlinks
+                        && n < inspector.backlinks.len()
+                    {
+                        format!("{n} 篇 · {} 处", inspector.backlinks.len())
+                    } else if inspector.tab == KbInspectorTab::Outlinks
+                        && n < inspector.outlinks.len()
+                    {
+                        format!("{n} 项 · {} 处", inspector.outlinks.len())
+                    } else {
+                        n.to_string()
+                    };
+                    text(label)
                         .key("kb-inspector-count")
                         .font(t.ty_caption)
                         .color(t.text_secondary)
@@ -142,7 +163,23 @@ pub fn build_kb_right_inspector(state: &DesktopState, t: &PigcodeTheme) -> El {
 // 1. Backlinks (`kb.links.backlinks`)
 // ============================================================================
 
-fn build_backlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
+// Preserve the host's source order. Long notes often repeat the same link,
+// and a repeated quote provides no extra context in the inspector.
+fn backlink_groups(links: &[pigcode_protocol::kb::KbBacklinkItem]) -> Vec<Vec<usize>> {
+    let mut sources = std::collections::HashMap::new();
+    let mut groups = Vec::new();
+    for (idx, link) in links.iter().enumerate() {
+        let group = *sources.entry(&link.source_rel_path).or_insert_with(|| {
+            let group = groups.len();
+            groups.push(Vec::new());
+            group
+        });
+        groups[group].push(idx);
+    }
+    groups
+}
+
+fn build_backlinks_view(state: &DesktopState, groups: &[Vec<usize>], t: &PigcodeTheme) -> El {
     let Some(tab) = state.kb.focused_tab() else {
         return el();
     };
@@ -170,7 +207,9 @@ fn build_backlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
             stick_bottom: false,
         });
 
-    for (idx, bl) in backlinks.iter().enumerate() {
+    for group in groups {
+        let idx = group[0];
+        let bl = &backlinks[idx];
         if idx > 0 {
             list = list.child(hairline(t.hairline).w_full().a11y_hidden());
         }
@@ -181,10 +220,27 @@ fn build_backlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
             .rsplit_once('/')
             .map(|(dir, _)| dir.replace('/', " / "))
             .unwrap_or_else(|| "根目录".to_owned());
-        let source = bl
-            .line_no
-            .map(|l| format!("{folder}  ·  第 {l} 行"))
-            .unwrap_or(folder);
+        let source = if group.len() > 1 {
+            format!("{folder}  ·  引用 {} 处", group.len())
+        } else {
+            bl.line_no
+                .map(|l| format!("{folder}  ·  第 {l} 行"))
+                .unwrap_or(folder)
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut quotes = group.iter().filter_map(|&index| {
+            let quote = super::chrome::excerpt(backlinks[index].context_snippet.as_deref()?.trim());
+            (!quote.trim().is_empty() && seen.insert(quote.clone())).then_some((index, quote))
+        });
+        let preview = |(index, quote): (usize, String)| {
+            text(quote)
+                .key(format!("kb-backlink-preview-{index}"))
+                .font(t.ty_caption)
+                .color(t.text_secondary)
+                .w_full()
+                .wrap_anywhere()
+                .max_lines(3)
+        };
 
         list = list.child(instant_interactive(
             col()
@@ -233,22 +289,62 @@ fn build_backlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                                 .min_w(0.),
                         ),
                 )
-                .children(
-                    bl.context_snippet
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|snip| {
-                            text(super::chrome::excerpt(snip))
-                                .key(format!("kb-backlink-preview-{idx}"))
-                                .font(t.ty_caption)
-                                .color(t.text_secondary)
-                                .w_full()
-                                .wrap_anywhere()
-                                .max_lines(3)
-                        }),
-                )
+                .children(quotes.next().map(preview))
                 .child(text(source).font(t.ty_small).color(t.text_muted).truncate()),
         ));
+        let more = quotes.collect::<Vec<_>>();
+        if !more.is_empty() {
+            let path = bl.source_rel_path.clone();
+            let open = state.kb.inspector.expanded_backlinks.contains(&path);
+            let label = if open {
+                "收起原文".to_owned()
+            } else {
+                format!("展开另外 {} 段原文", more.len())
+            };
+            list = list.child(super::chrome::control(
+                row()
+                    .key(format!("kb-backlink-expand-{idx}"))
+                    .role("button")
+                    .label(label.clone())
+                    .expanded(open)
+                    .h(25.)
+                    .gap(5.)
+                    .px(6.)
+                    .center_y()
+                    .child(
+                        icon(
+                            if open {
+                                &icons::CHEVRON_DOWN
+                            } else {
+                                &icons::CHEVRON_RIGHT
+                            },
+                            11.,
+                        )
+                        .color(t.text_muted)
+                        .a11y_hidden(),
+                    )
+                    .child(text(label).font(t.ty_small).color(t.text_secondary))
+                    .on_press_tx(move |s: &mut DesktopState, tx| {
+                        let expanded = &mut s.kb.inspector.expanded_backlinks;
+                        if !expanded.remove(&path) {
+                            expanded.insert(path.clone());
+                        }
+                        tx.instant();
+                    }),
+                false,
+                t,
+            ));
+            if open {
+                list = list.child(
+                    col()
+                        .w_full()
+                        .px(7.)
+                        .py(6.)
+                        .gap(10.)
+                        .children(more.into_iter().map(preview)),
+                );
+            }
+        }
     }
     list
 }
@@ -257,7 +353,25 @@ fn build_backlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
 // 2. Outlinks (`kb.links.outlinks`)
 // ============================================================================
 
-fn build_outlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
+// Group identical destinations only. A link to another heading or an alias
+// can have a different purpose even if it resolves to the same document.
+fn outlink_groups(links: &[pigcode_protocol::kb::KbOutlinkItem]) -> Vec<(usize, usize)> {
+    let mut seen = std::collections::HashMap::new();
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    for (idx, link) in links.iter().enumerate() {
+        let target = link.target_rel_path.as_ref().unwrap_or(&link.raw_target);
+        let key = (target, &link.subpath, &link.alias, link.kind, link.is_ghost);
+        let pos = *seen.entry(key).or_insert_with(|| {
+            let i = groups.len();
+            groups.push((idx, 0));
+            i
+        });
+        groups[pos].1 += 1;
+    }
+    groups
+}
+
+fn build_outlinks_view(state: &DesktopState, groups: &[(usize, usize)], t: &PigcodeTheme) -> El {
     let Some(tab) = state.kb.focused_tab() else {
         return el();
     };
@@ -284,7 +398,8 @@ fn build_outlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
             stick_bottom: false,
         });
 
-    for (idx, ol) in outlinks.iter().enumerate() {
+    for &(idx, count) in groups {
+        let ol = &outlinks[idx];
         if idx > 0 {
             list = list.child(hairline(t.hairline).w_full().a11y_hidden());
         }
@@ -303,6 +418,7 @@ fn build_outlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
             raw_target.push('#');
             raw_target.push_str(anchor.trim_start_matches('#'));
         }
+        let path_label = raw_target.clone();
         let is_ghost = ol.is_ghost;
         let missing_file = is_ghost && ol.kind == pigcode_protocol::kb::KbLinkKind::MarkdownLink;
 
@@ -371,17 +487,18 @@ fn build_outlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                                 .truncate(),
                         )
                         .child(
-                            text(
-                                ol.target_rel_path
-                                    .as_deref()
-                                    .unwrap_or(&ol.raw_target)
-                                    .to_owned(),
-                            )
-                            .font(t.ty_small)
-                            .color(t.text_muted)
-                            .truncate(),
+                            text(path_label.clone())
+                                .help_when_truncated(path_label)
+                                .font(t.ty_small)
+                                .color(t.text_muted)
+                                .truncate(),
                         ),
                 )
+                .children((count > 1).then(|| {
+                    text(format!("{count} 处"))
+                        .font(t.ty_small)
+                        .color(t.text_secondary)
+                }))
                 .children(is_ghost.then(|| {
                     text(if missing_file {
                         "未找到"
@@ -404,29 +521,27 @@ fn build_outline_view(state: &DesktopState, t: &PigcodeTheme) -> El {
     let Some(tab) = state.kb.focused_tab() else {
         return el();
     };
-    let headings: Vec<(usize, u8, String)> = tab
-        .editor
+    let ed = &tab.editor;
+    let headings: Vec<_> = ed
         .doc
         .blocks()
         .iter()
-        .filter_map(|b| match &b.kind {
-            pigcode_kb::BlockKind::Heading {
+        .enumerate()
+        .filter_map(|(index, b)| {
+            let pigcode_kb::BlockKind::Heading {
                 level,
                 marker_range,
                 ..
-            } => {
-                let lbl = b
-                    .raw
-                    .get(marker_range.end..)
-                    .unwrap_or(&b.raw)
-                    .trim()
-                    .to_owned();
-                Some((*level, lbl))
-            }
-            _ => None,
+            } = &b.kind
+            else {
+                return None;
+            };
+            Some((
+                index,
+                *level,
+                b.raw.get(marker_range.end..).unwrap_or(&b.raw).trim(),
+            ))
         })
-        .enumerate()
-        .map(|(i, (lv, lbl))| (i, lv, lbl))
         .collect();
 
     if headings.is_empty() {
@@ -438,7 +553,15 @@ fn build_outline_view(state: &DesktopState, t: &PigcodeTheme) -> El {
     }
 
     let cursor = t.interactive_cursor();
-    let total = headings.len();
+    let editable = ed.view_mode != pigcode_kb::ViewMode::Reading;
+    let current = headings
+        .partition_point(|(index, _, _)| *index <= ed.visible_block_range.start)
+        .saturating_sub(1);
+    let base_level = headings
+        .iter()
+        .map(|(_, level, _)| *level)
+        .min()
+        .unwrap_or(1);
     let mut list = col()
         .key("kb-inspector-outline")
         .w_full()
@@ -451,13 +574,30 @@ fn build_outline_view(state: &DesktopState, t: &PigcodeTheme) -> El {
             stick_bottom: false,
         });
 
-    for (ord, level, label) in headings {
-        let indent = 6.0 + (level.saturating_sub(1) as f32) * 12.0;
-        let can_up = ord > 0;
-        let can_down = ord + 1 < total;
+    for (ord, &(_, level, label)) in headings.iter().enumerate() {
+        let indent = 7. + f32::from(level.saturating_sub(base_level)) * 12.;
+        let can_up = editable
+            && headings[..ord]
+                .iter()
+                .rev()
+                .find(|(_, lv, _)| *lv <= level)
+                .is_some_and(|(_, lv, _)| *lv == level);
+        let can_down = editable
+            && headings[ord + 1..]
+                .iter()
+                .find(|(_, lv, _)| *lv <= level)
+                .is_some_and(|(_, lv, _)| *lv == level);
+        let selected = current == ord;
         list = list.child(
             row()
                 .key(format!("kb-outline-item-{ord}"))
+                .hover_group()
+                .hover_motion_within(rune::Anim::INSTANT, rune::Anim::INSTANT)
+                .fill(if selected {
+                    t.selected
+                } else {
+                    Color::TRANSPARENT
+                })
                 .w_full()
                 .h(28.0)
                 .pl(indent)
@@ -470,6 +610,7 @@ fn build_outline_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                         .key(format!("kb-outline-jump-{ord}"))
                         .role("button")
                         .label(format!("跳转到标题 {label}"))
+                        .checked(selected)
                         .cursor(cursor)
                         .grow(1.0)
                         .shrink()
@@ -483,15 +624,27 @@ fn build_outline_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                         .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
                             s.kb_jump_to_heading(ord, tx);
                         })
+                        .children(selected.then(|| {
+                            el().key(format!("kb-outline-current-{}-{ord}", tab.id))
+                                .absolute(0., 0.)
+                                .size(0., 0.)
+                                .a11y_hidden()
+                                .on_mount(move |_: &mut DesktopState, tx| {
+                                    tx.scroll_into_view_in(
+                                        "kb-inspector-outline",
+                                        format!("kb-outline-item-{ord}"),
+                                    );
+                                })
+                        }))
                         .child(
-                            text(format!("H{level}"))
-                                .font(t.ty_small)
-                                .color(t.text_muted),
-                        )
-                        .child(
-                            text(label.clone())
-                                .font(t.ty_caption)
-                                .color(t.text_primary)
+                            text(label.to_owned())
+                                .help_when_truncated(label.to_owned())
+                                .font(if selected { t.ty_ui_medium } else { t.ty_ui })
+                                .color(if selected {
+                                    t.text_primary
+                                } else {
+                                    t.text_secondary
+                                })
                                 .truncate()
                                 .grow(1.0)
                                 .shrink()
@@ -501,6 +654,7 @@ fn build_outline_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .children(can_up.then(|| {
                     instant_interactive(
                         el().key(format!("kb-outline-up-{ord}"))
+                            .group_opacity(0., 1.)
                             .role("button")
                             .label(format!("上移章节 {label}"))
                             .help("上移章节")
@@ -522,6 +676,7 @@ fn build_outline_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .children(can_down.then(|| {
                     instant_interactive(
                         el().key(format!("kb-outline-down-{ord}"))
+                            .group_opacity(0., 1.)
                             .role("button")
                             .label(format!("下移章节 {label}"))
                             .help("下移章节")

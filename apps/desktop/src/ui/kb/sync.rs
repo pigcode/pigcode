@@ -2016,6 +2016,7 @@ impl DesktopState {
             || self.kb.inspector.loaded_for_note_key.as_ref() != Some(&note_key)
         {
             self.kb.inspector.backlinks.clear();
+            self.kb.inspector.expanded_backlinks.clear();
             self.kb.inspector.outlinks.clear();
             self.kb.inspector.history.clear();
             self.kb.inspector.selected_snapshot_diff = None;
@@ -3463,15 +3464,32 @@ impl DesktopState {
             Some((tb.id.clone(), block.id))
         });
         if let Some((tab_id, bid)) = target {
+            self.kb.remember_position(pane_idx);
             tx.scroll_key_to(block_row_key(pane_idx, &tab_id, bid), 16.0);
-            self.kb_editor_activate_block_at(pane_idx, &tab_id, bid, 0, tx);
+            if self
+                .kb
+                .focused_tab()
+                .is_some_and(|t| t.editor.view_mode == ViewMode::Reading)
+            {
+                tx.focus("kb-workspace-root", false);
+            } else {
+                self.kb_editor_activate_block_at(pane_idx, &tab_id, bid, 0, tx);
+            }
         }
     }
 
     /// Moves heading section `heading_ordinal` (all blocks from that heading up to the next heading
     /// of equal or higher level) up or down by one sibling heading section cleanly as an Undoable edit!
     pub fn kb_reorder_heading(&mut self, heading_ordinal: usize, move_up: bool) {
-        let Some(tab_id) = self.kb.focused_tab().map(|tb| tb.id.clone()) else {
+        let Some(tab_id) = self
+            .kb
+            .focused_tab()
+            .filter(|tab| {
+                tab.editor.view_mode != ViewMode::Reading
+                    && tab.editor.active_edit.preedit().is_none()
+            })
+            .map(|tb| tb.id.clone())
+        else {
             return;
         };
         let _ = self.kb_editor_sync_active_to_doc(&tab_id);

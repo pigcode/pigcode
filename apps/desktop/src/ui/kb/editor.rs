@@ -246,7 +246,16 @@ pub fn build_live_editor_body(
             700.0
         })
         .px(if pane_width < 480. { 20. } else { 36. })
-        .pt(if pane_width < 480. { 24. } else { 36. })
+        .pt(
+            if pane_width < 480.
+                || (state.kb.split_mode == super::state::KbSplitMode::Horizontal
+                    && !state.kb.split.zoomed)
+            {
+                24.
+            } else {
+                36.
+            },
+        )
         .pb(96.0);
 
     if let Some(extra) = header_extra {
@@ -289,10 +298,28 @@ pub fn build_live_editor_body(
         .virtual_rows_version(list_version)
         .virtual_overscan(1.0, 0.5)
         .on_visible_rows(move |s: &mut DesktopState, range| {
-            if let Some(tb) = s.kb.tab_by_id_mut(&tid_for_vis) {
-                tb.editor.visible_block_range = range;
-            }
-            false
+            let track = s.kb.inspector.open
+                && s.kb.inspector.tab == super::state::KbInspectorTab::Outline
+                && s.kb.focused_tab().is_some_and(|tab| tab.id == tid_for_vis);
+            let Some(tb) = s.kb.tab_by_id_mut(&tid_for_vis) else {
+                return false;
+            };
+            let old = tb.editor.visible_block_range.start;
+            let new = range.start;
+            tb.editor.visible_block_range = range;
+            // Repaint the outline only when crossing a heading.
+            track
+                && old != new
+                && tb
+                    .editor
+                    .doc
+                    .blocks()
+                    .get(old.min(new) + 1..=old.max(new))
+                    .is_some_and(|blocks| {
+                        blocks
+                            .iter()
+                            .any(|b| matches!(b.kind, BlockKind::Heading { .. }))
+                    })
         });
 
     page = page.child(blocks_list);
@@ -354,14 +381,22 @@ pub fn build_live_editor_body(
     let tid_move = tab_id.clone();
     let tid_click_bg = tab_id.clone();
     let viewport = format!("kb-p{pane_idx}-{tab_id}-viewport");
+    let resume_id = tab_id.clone();
     let restore_y = ed.scroll_y_cell.get();
     let restoring = ed.pending_anchor.is_none() && restore_y > 0.;
 
     col()
         .key(viewport.clone())
-        .on_mount(move |_: &mut DesktopState, tx| {
+        .on_mount(move |s: &mut DesktopState, tx| {
+            let anchor =
+                s.kb.tab_by_id_mut(&resume_id)
+                    .and_then(|tab| tab.editor.resume_row.take());
             if restoring {
-                tx.scroll_to_instant(viewport.clone(), 0., restore_y);
+                if let Some((bid, top)) = anchor {
+                    tx.scroll_key_to(block_row_key(pane_idx, &resume_id, bid), top);
+                } else {
+                    tx.scroll_to_instant(viewport.clone(), 0., restore_y);
+                }
             }
         })
         .w_full()

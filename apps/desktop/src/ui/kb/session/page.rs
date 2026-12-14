@@ -21,6 +21,8 @@ enum Page {
         path: String,
         mode: ViewMode,
         y: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        row: Option<ReadingRow>,
         expanded: bool,
         caret: Option<Caret>,
     },
@@ -29,6 +31,41 @@ enum Page {
         slug: Option<String>,
         layout: KbViewLayout,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ReadingRow {
+    revision: u64,
+    block: usize,
+    top: i32,
+}
+
+impl ReadingRow {
+    fn capture(tab: &KbTabState) -> Option<Self> {
+        let ed = &tab.editor;
+        if ed.scroll_y_cell.get() <= 0. {
+            return None;
+        }
+        let (bid, offset) = if let Some(pending) = ed.resume_row {
+            pending
+        } else {
+            let bid = ed
+                .doc
+                .block_by_index(ed.visible_block_range.clone().next()?)?
+                .id;
+            let rect = ed.block_rects.get(&bid)?;
+            let offset = rect[1] - ed.viewport_rect[1];
+            if offset + rect[3] < -3. || offset > ed.viewport_rect[3] {
+                return None;
+            }
+            (bid, offset)
+        };
+        Some(Self {
+            revision: tab.revision,
+            block: ed.doc.block_index(bid)?,
+            top: offset.round() as i32,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +84,7 @@ impl SavedTab {
                 path: tab.rel_path.clone(),
                 mode: ed.view_mode,
                 y: ed.scroll_y_cell.get().round() as u32,
+                row: ReadingRow::capture(tab),
                 expanded: ed.frontmatter_expanded,
                 caret: ed
                     .active_block
@@ -115,6 +153,7 @@ impl SavedTab {
                     path,
                     mode,
                     y,
+                    row,
                     expanded,
                     caret,
                 },
@@ -134,6 +173,12 @@ impl SavedTab {
                 ed.view_mode = mode;
                 ed.frontmatter_expanded = expanded;
                 ed.scroll_y_cell.set(y as f32);
+                if let Some(row) = row
+                    && row.revision == tab.revision
+                    && let Some(b) = ed.doc.block_by_index(row.block)
+                {
+                    ed.resume_row = Some((b.id, row.top as f32));
+                }
                 if let Some(c) = caret
                     && c.revision == tab.revision
                     && mode != ViewMode::Reading

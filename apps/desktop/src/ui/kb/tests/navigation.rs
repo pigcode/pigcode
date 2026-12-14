@@ -205,3 +205,90 @@ fn history_returns_to_the_reading_position_and_does_not_revive_a_closed_tab() {
     assert_eq!(rt.state.kb.focused_tab().unwrap().id, id);
     assert!(rt.find("kb-nav-forward-p0").is_none());
 }
+
+#[test]
+fn outline_is_read_only_while_reading_and_jumps_are_part_of_the_pane_history() {
+    let root = tempfile::tempdir().unwrap();
+    let body = (1..=42)
+        .map(|n| format!("## 第 {n} 节\n\n段落 {n}\n\n"))
+        .collect::<String>();
+    let (_profile, mut rt, id) = writing::live_note(root.path(), "章节.md", &body);
+    rt.update(|s, tx| {
+        s.kb_editor_set_view_mode(0, &id, ViewMode::Reading, tx);
+        s.kb.inspector.open = true;
+        s.kb.inspector.tab = KbInspectorTab::Outline;
+    });
+    settle(&mut rt);
+    let y = |rt: &Desk| {
+        rt.state
+            .kb
+            .focused_tab()
+            .unwrap()
+            .editor
+            .scroll_y_cell
+            .get()
+    };
+    assert!(rt.find("kb-outline-up-1").is_none());
+    rt.update(|s, _| s.kb_reorder_heading(1, true));
+    assert!(!rt.state.kb.focused_tab().unwrap().dirty);
+    rt.click("kb-outline-jump-7");
+    settle(&mut rt);
+    let first = y(&rt);
+    assert!(first > 540.);
+    rt.click("kb-outline-jump-16");
+    settle(&mut rt);
+    let second = y(&rt);
+    assert!(second > first + 550.);
+    rt.click("kb-nav-back-p0");
+    settle(&mut rt);
+    assert!((y(&rt) - first).abs() < 24., "{} vs {}", y(&rt), first);
+    rt.click("kb-nav-forward-p0");
+    settle(&mut rt);
+    assert!((y(&rt) - second).abs() < 24.);
+    rt.update(|s, tx| s.kb_editor_set_view_mode(0, &id, ViewMode::LivePreview, tx));
+    settle(&mut rt);
+    assert!(rt.find("kb-outline-up-1").is_some());
+}
+
+#[test]
+fn repeated_backlinks_share_one_source_and_keep_each_distinct_context_accessible() {
+    let mut s = DesktopState::default();
+    s.load_kb_workspace_scene_fixture(false);
+    s.kb.inspector.open = true;
+    s.kb.inspector.tab = KbInspectorTab::Backlinks;
+    let first = s.kb.inspector.backlinks[0].clone();
+    let mut second = first.clone();
+    second.context_snippet = Some("有用的另一段原文".into());
+    second.line_no = Some(50);
+    s.kb.inspector.backlinks = vec![first.clone(), first, second];
+    let mut rt = Runtime::new(s, view, (1440., 800.), Env::new(false, 1.));
+    settle(&mut rt);
+    assert!(rt.find("kb-backlink-item-0").is_some());
+    assert!(rt.find("kb-backlink-item-1").is_none());
+    assert!(rt.find("kb-backlink-item-2").is_none());
+    assert!(rt.find("kb-backlink-expand-0").is_some());
+    rt.click("kb-backlink-expand-0");
+    settle(&mut rt);
+    assert!(rt.find("kb-backlink-preview-2").is_some());
+    assert!(rt.find("kb-backlink-preview-1").is_none());
+    rt.click("kb-backlink-expand-0");
+    settle(&mut rt);
+    assert!(rt.find("kb-backlink-preview-2").is_none());
+}
+
+#[test]
+fn repeated_outgoing_links_collapse_without_hiding_different_headings() {
+    let mut s = DesktopState::default();
+    s.load_kb_workspace_scene_fixture(false);
+    s.kb.inspector.open = true;
+    s.kb.inspector.tab = KbInspectorTab::Outlinks;
+    let item = s.kb.inspector.outlinks[0].clone();
+    let mut heading = item.clone();
+    heading.subpath = Some("校对章节".into());
+    s.kb.inspector.outlinks = vec![item.clone(), item, heading];
+    let mut rt = Runtime::new(s, view, (1360., 760.), Env::new(false, 1.));
+    settle(&mut rt);
+    assert!(rt.find("kb-outlink-item-0").is_some());
+    assert!(rt.find("kb-outlink-item-1").is_none());
+    assert!(rt.find("kb-outlink-item-2").is_some());
+}
