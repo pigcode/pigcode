@@ -5199,6 +5199,7 @@ final class KbSummary {
     required this.hasMetaLayer,
     required this.hostId,
     required this.id,
+    this.inboxDir,
     this.manifest,
     this.mountedProjects = const <KbProjectMount>[],
     required this.name,
@@ -5217,6 +5218,7 @@ final class KbSummary {
       hasMetaLayer: readJsonBool(json, 'hasMetaLayer'),
       hostId: readJsonString(json, 'hostId'),
       id: readJsonString(json, 'id'),
+      inboxDir: readOptionalJsonString(json, 'inboxDir'),
       manifest: readOptionalJsonModel(json, 'manifest', KbManifest.fromJson),
       mountedProjects: readOptionalJsonList<KbProjectMount>(json, 'mountedProjects', (item) => KbProjectMount.fromJson(coerceJsonObject(item, 'mountedProjects'))) ?? const <KbProjectMount>[],
       name: readJsonString(json, 'name'),
@@ -5234,6 +5236,7 @@ final class KbSummary {
   final bool hasMetaLayer;
   final HostId hostId;
   final KbId id;
+  final String? inboxDir;
   final KbManifest? manifest;
   final List<KbProjectMount> mountedProjects;
   final String name;
@@ -5250,6 +5253,7 @@ final class KbSummary {
         'hasMetaLayer': hasMetaLayer,
         'hostId': hostId,
         'id': id,
+        if (inboxDir != null) 'inboxDir': inboxDir,
         if (manifest case final value?) 'manifest': value.toJson(),
         if (mountedProjects.isNotEmpty) 'mountedProjects': mountedProjects.map((item) => item.toJson()).toList(),
         'name': name,
@@ -5270,6 +5274,7 @@ final class KbSummary {
           hasMetaLayer == other.hasMetaLayer &&
           hostId == other.hostId &&
           id == other.id &&
+          inboxDir == other.inboxDir &&
           manifest == other.manifest &&
           jsonDeepEquals(mountedProjects, other.mountedProjects) &&
           name == other.name &&
@@ -5287,6 +5292,7 @@ final class KbSummary {
         hasMetaLayer.hashCode,
         hostId.hashCode,
         id.hashCode,
+        inboxDir.hashCode,
         manifest.hashCode,
         jsonDeepHash(mountedProjects),
         name.hashCode,
@@ -5297,7 +5303,7 @@ final class KbSummary {
       );
 
   @override
-  String toString() => 'KbSummary(createdAt: $createdAt, defaultAgentPolicy: $defaultAgentPolicy, description: $description, globalEnabled: $globalEnabled, hasMetaLayer: $hasMetaLayer, hostId: $hostId, id: $id, manifest: $manifest, mountedProjects: $mountedProjects, name: $name, noteCount: $noteCount, rootPath: $rootPath, trashRetentionDays: $trashRetentionDays, updatedAt: $updatedAt)';
+  String toString() => 'KbSummary(createdAt: $createdAt, defaultAgentPolicy: $defaultAgentPolicy, description: $description, globalEnabled: $globalEnabled, hasMetaLayer: $hasMetaLayer, hostId: $hostId, id: $id, inboxDir: $inboxDir, manifest: $manifest, mountedProjects: $mountedProjects, name: $name, noteCount: $noteCount, rootPath: $rootPath, trashRetentionDays: $trashRetentionDays, updatedAt: $updatedAt)';
 }
 
 /// A checkbox in a specific saved revision, identified by its source block.

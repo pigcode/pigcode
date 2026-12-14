@@ -790,6 +790,17 @@ impl KnowledgeBaseManager {
             default_agent_policy: record.default_agent_policy.into(),
             trash_retention_days: record.trash_retention_days,
             has_meta_layer,
+            inbox_dir: manifest.as_ref().and_then(|m| {
+                if !m.inbox.enabled {
+                    return Some(String::new());
+                }
+                let dir = pigcode_kb::normalize_folder_prefix(m.inbox.dir.trim()).ok()?;
+                if dir.is_empty() {
+                    Some(dir)
+                } else {
+                    pigcode_kb::normalize_user_rel_path(&dir).ok()
+                }
+            }),
             manifest,
             note_count,
             mounted_projects: mounts,

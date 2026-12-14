@@ -6223,6 +6223,22 @@ async fn kb_stale_clients_merge_independent_bookmarks_and_tasks_are_revision_gua
         .unwrap()
         .connect_channel(peer.clone(), 64)
         .await;
+    let mut writing = created.kb.manifest.unwrap();
+    writing.inbox.dir = "归档/移动记录".into();
+    let _: pigcode_protocol::kb::KbConfigureResult = desktop_call(
+        &host,
+        desktop_only::KB_CONFIGURE,
+        &json!({"kbId":kb_id,"manifest":writing}),
+    )
+    .await
+    .unwrap();
+    let mobile: pigcode_protocol::kb::KbListResult =
+        mobile_call(&host, &peer, shared::KB_LIST, &json!({}))
+            .await
+            .unwrap();
+    let library = mobile.kbs.iter().find(|k| k.id == kb_id).unwrap();
+    assert_eq!(library.inbox_dir.as_deref(), Some("归档/移动记录"));
+    assert!(library.root_path.is_none() && library.manifest.is_none());
     for rel in ["清单.md", "讨论.md"] {
         let _: KbNoteCreateResult = desktop_call(
             &host,

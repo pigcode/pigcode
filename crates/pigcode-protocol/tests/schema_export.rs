@@ -873,6 +873,7 @@ fn kb_methods_role_authorization_and_mobile_redaction_are_strictly_enforced() {
         default_agent_policy: KbAgentPolicy::ApprovalWrite,
         trash_retention_days: 30,
         has_meta_layer: true,
+        inbox_dir: None,
         manifest: None,
         note_count: 128,
         mounted_projects: vec![KbProjectMount {
@@ -987,6 +988,7 @@ fn kb_all_dtos_enums_rpc_payloads_and_noise_chunk_budget_roundtrip() {
         default_agent_policy: KbAgentPolicy::ApprovalWrite,
         trash_retention_days: 30,
         has_meta_layer: true,
+        inbox_dir: None,
         manifest: None,
         note_count: 10,
         mounted_projects: vec![KbProjectMount {

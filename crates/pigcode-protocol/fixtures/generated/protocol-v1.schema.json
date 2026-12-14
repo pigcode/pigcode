@@ -10591,6 +10591,13 @@
         "id": {
           "$ref": "#/$defs/KbId"
         },
+        "inboxDir": {
+          "description": "Relative quick-capture directory, also safe for mobile. An empty\nstring means the library root, older hosts omit this field.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "manifest": {
           "anyOf": [
             {

@@ -296,6 +296,10 @@ pub struct KbSummary {
     /// Older hosts may omit this field. Absence must never authorize a reset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest: Option<Box<KbManifest>>,
+    /// Relative quick-capture directory, also safe for mobile. An empty
+    /// string means the library root, older hosts omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_dir: Option<String>,
     pub note_count: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounted_projects: Vec<KbProjectMount>,
