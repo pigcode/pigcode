@@ -229,8 +229,18 @@ fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
     out
 }
 
-fn open_result(state: &mut DesktopState, host: HostId, kb: KbId, path: String, kind: ResultKind) {
-    let pane = state.kb.active_pane;
+fn open_result(
+    state: &mut DesktopState,
+    host: HostId,
+    kb: KbId,
+    path: String,
+    kind: ResultKind,
+    beside: bool,
+) {
+    let pane = state.kb_destination(
+        state.kb.active_pane,
+        beside && !matches!(kind, ResultKind::NoteType(_)),
+    );
     state.kb_close_quick_switcher();
     state.nav = crate::state::PrimaryNav::KnowledgeBase;
     if state.kb.active_kb_id.as_ref() != Some(&kb) {
@@ -288,6 +298,7 @@ pub fn handle_quick_switcher_key(state: &mut DesktopState, ev: &KeyEvent, tx: &m
                     entry.kb_id,
                     entry.rel_path,
                     entry.kind,
+                    ev.mods.cmd || ev.mods.ctrl,
                 );
             }
         }
@@ -421,9 +432,39 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
             let kid = entry.kb_id.clone();
             let rel = entry.rel_path.clone();
             let kind = entry.kind.clone();
+            let beside = (!matches!(kind, ResultKind::NoteType(_))).then(|| {
+                let (host, kb, path, kind) = (hid.clone(), kid.clone(), rel.clone(), kind.clone());
+                let button = super::chrome::toolbar_button(
+                    format!("kb-qs-beside-{idx}"),
+                    "在另一侧打开",
+                    &super::ICON_SPLIT_H,
+                    false,
+                    t,
+                )
+                .label(format!("在另一侧打开 {}", entry.title))
+                .on_press_tx(move |s: &mut DesktopState, tx| {
+                    tx.instant();
+                    open_result(
+                        s,
+                        host.clone(),
+                        kb.clone(),
+                        path.clone(),
+                        kind.clone(),
+                        true,
+                    );
+                });
+                if active {
+                    button
+                } else {
+                    button
+                        .group_opacity(0., 1.)
+                        .group_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+                }
+            });
             let mut item = instant_interactive(
                 row()
                     .key(format!("kb-qs-item-{idx}"))
+                    .hover_group_pointer()
                     .role("option")
                     .checked(active)
                     .label(format!(
@@ -447,7 +488,14 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                     })
                     .on_press_tx(move |s: &mut DesktopState, tx| {
                         tx.instant();
-                        open_result(s, hid.clone(), kid.clone(), rel.clone(), kind.clone());
+                        open_result(
+                            s,
+                            hid.clone(),
+                            kid.clone(),
+                            rel.clone(),
+                            kind.clone(),
+                            tx.mods().cmd || tx.mods().ctrl,
+                        );
                     })
                     .child(
                         icon(
@@ -507,10 +555,7 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                                 .truncate(),
                         )
                     }))
-                    .children(
-                        (active && !qs.scope_all_kbs)
-                            .then(|| text("↵").font(t.ty_ui).color(t.text_muted).a11y_hidden()),
-                    ),
+                    .children(beside),
             );
             if !active {
                 item = item.hover(t.hover).press(t.selected);
@@ -536,13 +581,17 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
         .gap(8.0)
         .center_y()
         .child(
-            text("↑↓ 选择 · ↵ 打开 · Tab 切换范围 · Esc 关闭")
-                .font(t.ty_small)
-                .color(t.text_muted)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
+            text(if cfg!(target_os = "macos") {
+                "↑↓ 选择 · ↵ 打开 · ⌘↵ 在另一侧打开 · Tab 切换范围 · Esc 关闭"
+            } else {
+                "↑↓ 选择 · Enter 打开 · Ctrl+Enter 在另一侧打开 · Tab 切换范围 · Esc 关闭"
+            })
+            .font(t.ty_small)
+            .color(t.text_muted)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .truncate(),
         )
         .child(text(status).font(t.ty_small).color(t.text_secondary))
         .children((!busy && !qs.next_pages.is_empty()).then(|| {
@@ -664,7 +713,7 @@ mod tests {
             .into_iter()
             .find(|e| matches!(e.kind, ResultKind::View(_)))
             .unwrap();
-        open_result(&mut state, v.host_id, v.kb_id, v.rel_path, v.kind);
+        open_result(&mut state, v.host_id, v.kb_id, v.rel_path, v.kind, false);
         assert!(
             matches!(&state.kb.focused_tab().unwrap().kind,KbTabKind::DataView{slug:Some(s)} if s==&view.slug)
         );
@@ -680,6 +729,7 @@ mod tests {
             item.kb_id,
             item.rel_path,
             item.kind,
+            false,
         );
         assert_eq!(state.kb.manage_modal, Some(KbManageModal::ManageTypes));
         assert_eq!(

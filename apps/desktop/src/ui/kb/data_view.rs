@@ -878,6 +878,7 @@ fn build_table_cell_el(
                 .hover(t.hover)
                 .on_press_tx(move |s: &mut DesktopState, tx| {
                     tx.instant();
+                    let pane_idx = s.kb_click_pane(pane_idx, tx);
                     s.kb_open_note(
                         host_id.clone(),
                         kb_id.clone(),
@@ -1353,6 +1354,7 @@ fn build_card_layout(
                     .press(t.selected)
                     .on_press_tx(move |s: &mut DesktopState, tx| {
                         tx.instant();
+                        let pane_idx = s.kb_click_pane(pane_idx, tx);
                         s.kb_open_note(
                             hid.clone(),
                             kid.clone(),
@@ -1591,6 +1593,7 @@ fn build_board_layout(
                         .min_w(0.0)
                         .on_press_tx(move |s: &mut DesktopState, tx| {
                             tx.instant();
+                            let pane_idx = s.kb_click_pane(pane_idx, tx);
                             s.kb_open_note(
                                 hid.clone(),
                                 kid.clone(),

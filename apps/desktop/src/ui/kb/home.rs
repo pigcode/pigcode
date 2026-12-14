@@ -223,7 +223,8 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El
                         .center_y()
                         .on_press_tx(move |s: &mut DesktopState, tx| {
                             tx.instant();
-                            s.kb_open_data_view(Some(slug.clone()), pane);
+                            let target = s.kb_click_pane(pane, tx);
+                            s.kb_open_data_view(Some(slug.clone()), target);
                         })
                         .child(
                             icon(super::chrome::view_icon(view.layout), 14.)
@@ -310,7 +311,8 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El
                                 .gap(4.)
                                 .on_press_tx(move |s: &mut DesktopState, tx| {
                                     tx.instant();
-                                    s.kb_open_data_view(None, pane);
+                                    let target = s.kb_click_pane(pane, tx);
+                                    s.kb_open_data_view(None, target);
                                 })
                                 .child(text("全部笔记").font(t.ty_caption).color(t.text_secondary))
                                 .child(
@@ -344,6 +346,7 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El
                         .hover(t.hover)
                         .on_press_tx(move |s: &mut DesktopState, tx| {
                             tx.instant();
+                            let pane = s.kb_click_pane(pane, tx);
                             s.kb_open_note(
                                 host.clone(),
                                 id.clone(),

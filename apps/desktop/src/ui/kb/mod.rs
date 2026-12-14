@@ -24,6 +24,7 @@ pub mod import_modal;
 pub mod inspector;
 pub mod left_pane;
 mod links;
+mod navigation;
 mod pages;
 mod properties;
 pub mod quick_switcher;
@@ -257,6 +258,9 @@ pub fn build_kb_workspace(
         && !state.kb.settings_open
     {
         layer.push(drag.preview(state, t));
+    }
+    if !state.kb.settings_open {
+        links::show_menu(state, t, layer);
     }
     settings_panel::mount_kb_manage_modal(state, t, layer);
 

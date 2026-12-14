@@ -2097,7 +2097,12 @@ impl DesktopState {
                         .iter()
                         .find(|l| l.range.contains_closed(authored_off))
                 {
-                    s.kb_follow_note_link(&kb_id, &link.target, pane_idx, false, link.kind, true);
+                    let action = if shift {
+                        super::links::Action::Beside
+                    } else {
+                        super::links::Action::Follow
+                    };
+                    s.kb_follow_note_link(&kb_id, &link.target, pane_idx, link.kind, action);
                     return;
                 }
 
@@ -2719,8 +2724,15 @@ impl DesktopState {
         let explicit = tx.mods().cmd || tx.mods().ctrl || view_mode == ViewMode::Reading;
         let preview =
             !is_active && view_mode == ViewMode::LivePreview && !tx.mods().shift && !tx.mods().alt;
+        let action = if (tx.mods().cmd || tx.mods().ctrl) && tx.mods().shift {
+            super::links::Action::Beside
+        } else if explicit {
+            super::links::Action::Follow
+        } else {
+            super::links::Action::Preview
+        };
         if (explicit || preview)
-            && self.kb_follow_note_link(&kb_id, &link.target, pane_idx, false, link.kind, explicit)
+            && self.kb_follow_note_link(&kb_id, &link.target, pane_idx, link.kind, action)
         {
             return;
         }

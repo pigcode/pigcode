@@ -1443,7 +1443,9 @@ fn build_interactive_graph_canvas(
                         if let Some(rel) = node.rel_path {
                             if let Some(host_id) = s.kb.kb_by_id(&kb_id).map(|k| k.host_id.clone())
                             {
-                                s.kb_open_note(host_id, kb_id, rel, pane, false, None);
+                                let mods = drag.press_mods();
+                                let target = s.kb_destination(pane, mods.cmd || mods.ctrl);
+                                s.kb_open_note(host_id, kb_id, rel, target, false, None);
                             }
                         } else if node.is_ghost {
                             s.kb_navigate_wikilink(&kb_id, &node.label, pane, false);

@@ -72,6 +72,7 @@ impl KbWorkspaceState {
             || self.manage_modal.is_some()
             || self.pane_more_menu_open.is_some()
             || self.tree_context_menu.is_some()
+            || self.link_menu.is_some()
             || self.type_menu_for.is_some()
             || self.kb_switcher_open
             || self.left_more_menu_open

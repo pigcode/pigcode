@@ -203,8 +203,15 @@ fn build_backlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .press(t.selected)
                 .on_press_tx(move |s: &mut DesktopState, tx| {
                     tx.instant();
-                    let pane = s.kb.active_pane;
-                    s.kb_open_note(hid.clone(), kid.clone(), src_path.clone(), pane, true, None);
+                    let pane = s.kb_click_pane(s.kb.active_pane, tx);
+                    s.kb_open_note(
+                        hid.clone(),
+                        kid.clone(),
+                        src_path.clone(),
+                        pane,
+                        false,
+                        None,
+                    );
                 })
                 .child(
                     row()
@@ -323,18 +330,17 @@ fn build_outlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .on_press_tx(move |s: &mut DesktopState, tx| {
                     tx.instant();
                     let pane = s.kb.active_pane;
-                    if missing_file {
-                        s.kb_follow_note_link(
-                            &kid,
-                            &raw_target,
-                            pane,
-                            true,
-                            pigcode_kb::LinkKind::External,
-                            true,
-                        );
+                    let action = if tx.mods().cmd || tx.mods().ctrl {
+                        super::links::Action::Beside
                     } else {
-                        s.kb_navigate_wikilink(&kid, &raw_target, pane, true);
-                    }
+                        super::links::Action::NewTab
+                    };
+                    let kind = if missing_file {
+                        pigcode_kb::LinkKind::External
+                    } else {
+                        pigcode_kb::LinkKind::Wikilink
+                    };
+                    s.kb_follow_note_link(&kid, &raw_target, pane, kind, action);
                 })
                 .child(
                     icon(

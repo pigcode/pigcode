@@ -1334,9 +1334,12 @@ impl DesktopState {
             kb_id,
             raw_target,
             pane_idx,
-            open_in_new_tab,
             pigcode_kb::LinkKind::Wikilink,
-            true,
+            if open_in_new_tab {
+                super::links::Action::NewTab
+            } else {
+                super::links::Action::Follow
+            },
         );
     }
 
@@ -1346,11 +1349,13 @@ impl DesktopState {
         kb_id: &KbId,
         raw_target: &str,
         pane_idx: usize,
-        open_in_new_tab: bool,
         kind: pigcode_kb::LinkKind,
-        explicit: bool,
+        action: super::links::Action,
     ) -> bool {
+        use super::links::Action;
         use pigcode_kb::LinkKind;
+        let explicit = action != Action::Preview;
+        let beside = action == Action::Beside;
         let trimmed = raw_target.trim();
         if kind == LinkKind::Tag {
             if self.kb.active_kb_id.as_ref() != Some(kb_id) {
@@ -1387,7 +1392,11 @@ impl DesktopState {
             None => (without_alias, None),
         };
         if path_part.is_empty() {
-            if let Some(anchor) = anchor_opt {
+            if beside && let Some(tab) = self.kb.pane_active_tab(pane_idx) {
+                let path = tab.rel_path.clone();
+                let target = self.kb_other_pane(pane_idx);
+                self.kb_open_note(host_id, kb_id.clone(), path, target, false, anchor_opt);
+            } else if let Some(anchor) = anchor_opt {
                 self.kb_reveal_anchor(pane_idx, &anchor);
             }
             return true;
@@ -1445,15 +1454,21 @@ impl DesktopState {
             return true;
         }
         if let Target::Unique(rel_path) = target {
+            // Resolve relative paths against the source, then choose where to open.
+            let dest = self.kb_destination(pane_idx, beside);
             self.kb_open_note(
                 host_id,
                 kb_id.clone(),
                 rel_path,
-                pane_idx,
-                open_in_new_tab,
+                dest,
+                action == Action::NewTab,
                 anchor_opt,
             );
         } else {
+            if beside {
+                self.show_toast("未找到目标笔记，无法在另一侧打开");
+                return true;
+            }
             if !explicit {
                 return false;
             }

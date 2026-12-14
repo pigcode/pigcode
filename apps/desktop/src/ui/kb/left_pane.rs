@@ -757,7 +757,7 @@ fn append_tree_node(
                     .on_press_tx(move |s: &mut DesktopState, tx| {
                         tx.instant();
                         s.kb.tree_context_menu = None;
-                        let pane = s.kb.active_pane;
+                        let pane = s.kb_click_pane(s.kb.active_pane, tx);
                         s.kb_open_note(
                             hid_open.clone(),
                             kid_open.clone(),
@@ -893,6 +893,8 @@ fn mount_kb_tree_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 .caches
                 .get(kb_id)
                 .is_some_and(|c| c.bookmarks.iter().any(|b| b.target == *rel_path));
+            let kid_side = kb_id.clone();
+            let path_side = rel_path.clone();
             let kid_ren = kb_id.clone();
             let path_ren = rel_path.clone();
             let kid_bm = kb_id.clone();
@@ -905,6 +907,26 @@ fn mount_kb_tree_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 .at(point.x, point.y)
                 .open(true)
                 .min_width(172.0)
+                .item(
+                    MenuItem::new("在另一侧打开")
+                        .icon(&super::ICON_SPLIT_H)
+                        .on_select(move |s: &mut DesktopState| {
+                            s.kb.tree_context_menu = None;
+                            if let Some(host) =
+                                s.kb.kb_by_id(&kid_side).map(|kb| kb.host_id.clone())
+                            {
+                                let pane = s.kb_other_pane(s.kb.active_pane);
+                                s.kb_open_note(
+                                    host,
+                                    kid_side.clone(),
+                                    path_side.clone(),
+                                    pane,
+                                    false,
+                                    None,
+                                );
+                            }
+                        }),
+                )
                 .item(
                     MenuItem::new("重命名或移动…")
                         .icon(&icons::PENCIL)
@@ -1136,11 +1158,12 @@ fn build_bookmarks_section(
                     .description(target.clone())
                     .on_press_tx(move |s: &mut DesktopState, tx| {
                         tx.instant();
+                        let pane = s.kb_click_pane(s.kb.active_pane, tx);
                         s.kb_open_note(
                             host.clone(),
                             kid.clone(),
                             target.clone(),
-                            s.kb.active_pane,
+                            pane,
                             false,
                             None,
                         );
@@ -1233,7 +1256,8 @@ fn build_views_section(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) -> 
             .center_y()
             .on_press_tx(move |s: &mut DesktopState, tx| {
                 tx.instant();
-                s.kb_open_data_view(slug.clone(), s.kb.active_pane);
+                let pane = s.kb_click_pane(s.kb.active_pane, tx);
+                s.kb_open_data_view(slug.clone(), pane);
             })
             .child(
                 icon(glyph, 13.)
@@ -1333,7 +1357,7 @@ fn build_global_graph_row(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) 
             })
             .on_press_tx(|s: &mut DesktopState, tx| {
                 tx.instant();
-                let pane = s.kb.active_pane;
+                let pane = s.kb_click_pane(s.kb.active_pane, tx);
                 s.kb_open_global_graph(pane);
             })
             .child(el().w(10.).a11y_hidden())
@@ -1524,7 +1548,7 @@ fn build_tags_section(
                     .press(t.selected)
                     .on_press_tx(move |s: &mut DesktopState, tx| {
                         tx.instant();
-                        let pane = s.kb.active_pane;
+                        let pane = s.kb_click_pane(s.kb.active_pane, tx);
                         s.kb_open_note(
                             hid.clone(),
                             kid.clone(),

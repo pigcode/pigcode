@@ -1151,6 +1151,7 @@ pub struct KbWorkspaceState {
     pub sidebar_tags_open: bool,
     pub sidebar_trash_open: bool,
     pub tree_context_menu: Option<KbTreeContextMenu>,
+    pub(super) link_menu: Option<super::links::LinkMenu>,
     pub selected_tag: Option<String>,
     pub inline_rename: Option<KbInlineRename>,
 
@@ -1228,6 +1229,7 @@ impl Default for KbWorkspaceState {
             sidebar_tags_open: false,
             sidebar_trash_open: false,
             tree_context_menu: None,
+            link_menu: None,
             selected_tag: None,
             inline_rename: None,
             pending_new_blank_note_rel: None,

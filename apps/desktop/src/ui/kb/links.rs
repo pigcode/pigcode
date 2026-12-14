@@ -5,9 +5,84 @@ use std::collections::BTreeSet;
 
 use super::state::KbTabState;
 use crate::state::DesktopState;
+use crate::ui::{icons, theme::PigcodeTheme};
 use pigcode_kb::{BlockId, BlockKind, DocumentBuffer, LinkKind, LinkRange};
 use pigcode_protocol::kb::{KbTreeNode, KbTreeNodeKind};
 use rune::{El, Link};
+use rune_kit::{Menu, MenuItem};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Action {
+    Preview,
+    Follow,
+    NewTab,
+    Beside,
+}
+
+pub(super) struct LinkMenu {
+    pane: usize,
+    tab_id: String,
+    span: LinkRange,
+    point: rune::PointerPress,
+}
+
+pub(super) fn show_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
+    let Some(ctx) = state.kb.link_menu.as_ref() else {
+        return;
+    };
+    let pane = ctx.pane;
+    let Some(tab) = state
+        .kb
+        .pane_active_tab(pane)
+        .filter(|tab| tab.id == ctx.tab_id)
+    else {
+        return;
+    };
+    let span = &ctx.span;
+    let local = span.kind != LinkKind::Tag
+        && !span.target.starts_with("//")
+        && (span.target.starts_with("path:") || url::Url::parse(&span.target).is_err());
+    let mut menu = Menu::new("kb-link-menu")
+        .at(ctx.point.x, ctx.point.y)
+        .open(true)
+        .min_width(170.);
+    let kb = tab.kb_id.clone();
+    let open = |label: &'static str, icon: &'static rune::Icon, action: Action| {
+        let kb = kb.clone();
+        let link = span.clone();
+        MenuItem::new(label)
+            .icon(icon)
+            .on_select_tx(move |s: &mut DesktopState, tx| {
+                s.kb.link_menu = None;
+                tx.instant();
+                s.kb_follow_note_link(&kb, &link.target, pane, link.kind, action);
+            })
+    };
+    if local {
+        menu = menu.item(open("在另一侧打开", &super::ICON_SPLIT_H, Action::Beside));
+    }
+    let (label, icon) = if span.kind == LinkKind::Tag {
+        ("搜索标签", &icons::SEARCH)
+    } else if local {
+        ("在当前窗格打开", &icons::FILE_TEXT)
+    } else {
+        ("打开链接", &icons::ARROW_UP)
+    };
+    let target = span.target.clone();
+    let _ = menu
+        .item(open(label, icon, Action::Follow))
+        .separator()
+        .item(
+            MenuItem::new("复制链接目标")
+                .icon(&icons::COPY)
+                .on_select_tx(move |s: &mut DesktopState, tx| {
+                    s.kb.link_menu = None;
+                    tx.copy(target.clone());
+                }),
+        )
+        .on_close(|s: &mut DesktopState| s.kb.link_menu = None)
+        .build(&t.kit, layer);
+}
 
 use super::editor::strip_md_ext;
 use super::state::KbDataCache;
@@ -121,12 +196,26 @@ pub(super) fn bind_links(
     }
     let clicks = std::rc::Rc::new(by_id);
     let hover = clicks.clone();
+    let context = clicks.clone();
+    let context_id = tab.id.clone();
     let id = tab.id.clone();
     let hover_id = id.clone();
     element
         .on_link(move |s: &mut DesktopState, key, tx| {
             if let Some(span) = clicks.get(key) {
                 s.kb_editor_on_link_click(pane, &id, block, span, tx);
+            }
+        })
+        .on_link_secondary(move |s: &mut DesktopState, key, point, tx| {
+            if let Some(link) = context.get(key) {
+                s.kb_focus_pane(pane);
+                s.kb.link_menu = Some(LinkMenu {
+                    pane,
+                    tab_id: context_id.clone(),
+                    span: link.clone(),
+                    point,
+                });
+                tx.instant();
             }
         })
         .on_link_hover(move |s: &mut DesktopState, key, rect, tx| {

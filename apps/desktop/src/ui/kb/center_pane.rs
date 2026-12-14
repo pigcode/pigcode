@@ -1222,9 +1222,8 @@ fn build_frontmatter_property_bar(
                                 &kb_id,
                                 &tag,
                                 pane_idx,
-                                false,
                                 pigcode_kb::LinkKind::Tag,
-                                false,
+                                super::links::Action::Preview,
                             );
                         })
                         .child(
