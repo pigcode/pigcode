@@ -10570,6 +10570,17 @@
         "id": {
           "$ref": "#/$defs/KbId"
         },
+        "manifest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbManifest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Effective writing preferences on the owning host. Desktop only.\nOlder hosts may omit this field. Absence must never authorize a reset."
+        },
         "mountedProjects": {
           "items": {
             "$ref": "#/$defs/KbProjectMount"

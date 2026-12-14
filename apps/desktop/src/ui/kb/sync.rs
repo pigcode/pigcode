@@ -181,8 +181,7 @@ impl DesktopState {
         });
     }
 
-    /// Populates `self.kb.draft` settings fields from `summary` and (read-only on local disk)
-    /// `.pigcode-kb/manifest.json` if it already exists.
+    /// Only the host that owns the KB can interpret the root path.
     pub fn kb_load_settings_draft(&mut self, summary: &KbSummary) {
         let d = &mut self.kb.draft;
         d.loaded_kb_id = Some(summary.id.clone());
@@ -192,25 +191,16 @@ impl DesktopState {
         d.settings_policy = summary.default_agent_policy;
         d.settings_trash_days = summary.trash_retention_days;
 
-        // Read-only zero-intrusion inspect of existing `.pigcode-kb/manifest.json` on local host.
-        let mut loaded_manifest: Option<KbManifest> = None;
-        if let Some(root) = &summary.root_path {
-            let manifest_file = Path::new(root).join(".pigcode-kb").join("manifest.json");
-            if let Ok(raw) = std::fs::read_to_string(&manifest_file)
-                && let Ok(parsed) = serde_json::from_str::<KbManifest>(&raw)
-            {
-                loaded_manifest = Some(parsed);
-            }
-        }
-        if let Some(m) = loaded_manifest {
+        if let Some(m) = summary.manifest.as_deref().cloned() {
             d.manifest_daily_enabled = m.daily_notes.enabled;
             d.committed_daily_dir = m.daily_notes.dir.clone();
             d.manifest_daily_dir.replace_text(m.daily_notes.dir);
             d.committed_daily_pattern = m.daily_notes.filename_pattern.clone();
             d.manifest_daily_pattern
                 .replace_text(m.daily_notes.filename_pattern);
+            d.committed_daily_template = m.daily_notes.template.unwrap_or_default();
             d.manifest_daily_template
-                .replace_text(m.daily_notes.template.unwrap_or_default());
+                .replace_text(d.committed_daily_template.clone());
             d.manifest_inbox_enabled = m.inbox.enabled;
             d.committed_inbox_dir = m.inbox.dir.clone();
             d.manifest_inbox_dir.replace_text(m.inbox.dir);
@@ -226,6 +216,7 @@ impl DesktopState {
             d.committed_daily_pattern = "{{YYYY}}/{{YYYY}}-{{MM}}-{{DD}}.md".into();
             d.manifest_daily_pattern
                 .replace_text("{{YYYY}}/{{YYYY}}-{{MM}}-{{DD}}.md");
+            d.committed_daily_template.clear();
             d.manifest_daily_template.replace_text("");
             d.manifest_inbox_enabled = true;
             d.committed_inbox_dir = "inbox".into();
@@ -586,12 +577,14 @@ impl DesktopState {
         let Some(kb) = self.kb.active_kb().cloned() else {
             return;
         };
+        if self.live_mode && kb.manifest.is_none() {
+            self.show_toast("未能读取主机上的写作设置，已保留原配置。请刷新知识库或更新主机。");
+            return;
+        }
         let d = &mut self.kb.draft;
-        let name = if d.settings_name.text.trim().is_empty() {
-            kb.name.clone()
-        } else {
-            d.settings_name.text.trim().to_owned()
-        };
+        if d.loaded_kb_id.as_ref() != Some(&kb.id) {
+            return;
+        }
         let daily_dir = {
             let s = d.manifest_daily_dir.text.trim();
             if s.is_empty() {
@@ -628,6 +621,7 @@ impl DesktopState {
 
         d.committed_daily_dir = daily_dir.clone();
         d.committed_daily_pattern = daily_pat.clone();
+        d.committed_daily_template = daily_tpl.clone();
         d.committed_inbox_dir = inbox_dir.clone();
         d.committed_asset_dir = asset_dir.clone();
         d.manifest_daily_dir.replace_text(daily_dir.clone());
@@ -636,10 +630,22 @@ impl DesktopState {
         d.manifest_asset_dir.replace_text(asset_dir.clone());
 
         let manifest = KbManifest {
-            schema_version: KB_SCHEMA_VERSION,
-            format: "pigcode-kb/v1".into(),
-            name,
-            description: d.settings_desc.text.trim().to_owned(),
+            schema_version: kb
+                .manifest
+                .as_ref()
+                .map_or(KB_SCHEMA_VERSION, |m| m.schema_version),
+            format: kb
+                .manifest
+                .as_ref()
+                .map_or_else(|| "pigcode-kb/v1".into(), |m| m.format.clone()),
+            name: kb
+                .manifest
+                .as_ref()
+                .map_or_else(|| kb.name.clone(), |m| m.name.clone()),
+            description: kb
+                .manifest
+                .as_ref()
+                .map_or_else(|| kb.description.clone(), |m| m.description.clone()),
             assets: KbAssetConfig {
                 strategy: d.manifest_asset_strategy,
                 dir: asset_dir,
@@ -658,7 +664,10 @@ impl DesktopState {
             links: KbLinksConfig {
                 auto_update_on_rename: d.manifest_auto_update_links,
             },
-            ignore_globs: pigcode_kb::default_ignore_globs(),
+            ignore_globs: kb
+                .manifest
+                .as_ref()
+                .map_or_else(pigcode_kb::default_ignore_globs, |m| m.ignore_globs.clone()),
         };
         if self.live_mode {
             self.send_bridge(BridgeCommand::KbConfigure {
@@ -704,6 +713,7 @@ impl DesktopState {
         };
         if cur_daily_dir == d.committed_daily_dir
             && cur_daily_pat == d.committed_daily_pattern
+            && d.manifest_daily_template.text.trim() == d.committed_daily_template
             && cur_inbox_dir == d.committed_inbox_dir
             && cur_asset_dir == d.committed_asset_dir
         {
@@ -1056,6 +1066,10 @@ impl DesktopState {
             self.show_toast("请先创建或选择一个知识库");
             return;
         };
+        if kb.manifest.as_ref().is_some_and(|m| !m.daily_notes.enabled) {
+            self.show_toast("每日日记已关闭，可在知识库设置的「写作」页开启");
+            return;
+        }
         self.kb.settings_open = false;
         self.send_bridge(BridgeCommand::KbDailyOpen {
             host_id: kb.host_id,
@@ -4877,6 +4891,7 @@ impl DesktopState {
             default_agent_policy: KbAgentPolicy::ApprovalWrite,
             trash_retention_days: 30,
             has_meta_layer: true,
+            manifest: None,
             note_count: 5,
             mounted_projects: vec![KbProjectMount {
                 project_id: ProjectId("proj_pigcode".into()),
@@ -4896,6 +4911,7 @@ impl DesktopState {
             default_agent_policy: KbAgentPolicy::ReadOnly,
             trash_retention_days: 14,
             has_meta_layer: false,
+            manifest: None,
             note_count: 3,
             mounted_projects: Vec::new(),
             created_at: "2026-12-03T10:00:00Z".into(),
@@ -6105,6 +6121,7 @@ tags:
                 default_agent_policy: KbAgentPolicy::ApprovalWrite,
                 trash_retention_days: 30,
                 has_meta_layer: true,
+                manifest: None,
                 note_count: 8,
                 mounted_projects: Vec::new(),
                 created_at: "2026-12-01T00:00:00Z".into(),
@@ -6153,6 +6170,7 @@ tags:
                 default_agent_policy: KbAgentPolicy::ReadOnly,
                 trash_retention_days: KB_DEFAULT_TRASH_RETENTION_DAYS,
                 has_meta_layer: true,
+                manifest: None,
                 note_count: 128,
                 mounted_projects: Vec::new(),
                 created_at: "2026-12-08T13:20:00Z".into(),

@@ -1,11 +1,5 @@
-//! Flat hairline Knowledge Base Settings & Management panel + modals, strictly adhering to
-//! `agents/desktop-settings-style.md` (ChatGPT 2026 flat hairline language):
-//! - Single unified `t.content_bg` canvas, `max_w(720.0)` unless `appearance.full_width_page`,
-//!   `px(32.0)` `py(24.0)`.
-//! - ZERO outer bordered cards, ZERO nested cards, ZERO manual Save buttons.
-//! - 3 quiet inline sub-tabs (`常规` | `Agent` | `写作`) with instant auto-save on toggles/choices
-//!   and commit-on-Enter/blur for text fields.
-//! - Progressive disclosure for Daily Notes / Inbox inputs and zero verbose internal jargon.
+//! Knowledge base settings share the application controls. Switches commit
+//! immediately. Text fields commit only after the user changes their value.
 
 use pigcode_protocol::ProjectId;
 use pigcode_protocol::kb::KbAgentPolicy;
@@ -460,6 +454,12 @@ fn build_writing_tab(state: &DesktopState, t: &PigcodeTheme) -> El {
         return empty_settings_tab_placeholder("暂无知识库", t);
     }
 
+    if state.live_mode && state.kb.active_kb().is_none_or(|kb| kb.manifest.is_none()) {
+        return empty_settings_tab_placeholder(
+            "主机未返回写作设置，请刷新知识库并检查主机版本与配置文件。",
+            t,
+        );
+    }
     let daily_on = state.kb.draft.manifest_daily_enabled;
     let inbox_on = state.kb.draft.manifest_inbox_enabled;
 
@@ -483,41 +483,54 @@ fn build_writing_tab(state: &DesktopState, t: &PigcodeTheme) -> El {
 
     if daily_on {
         list = list.child(
-            row()
+            col()
                 .key("kb-settings-daily-fields")
                 .w_full()
-                .pb(12.0)
-                .gap(12.0)
-                .center_y()
-                .child(
-                    text("目录 / 命名格式")
-                        .font(t.ty_caption)
-                        .color(t.text_muted)
-                        .grow(1.0),
-                )
-                .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(kb_autosave_input(
-                            Some(88.0),
-                            &state.kb.draft.manifest_daily_dir,
-                            "日记目录",
-                            "daily",
-                            t,
-                            |s| &mut s.kb.draft.manifest_daily_dir,
-                            |s| s.kb_commit_manifest_text_if_changed(),
-                        ))
-                        .child(kb_autosave_input(
-                            Some(268.0),
-                            &state.kb.draft.manifest_daily_pattern,
-                            "日记命名格式",
-                            "{{YYYY}}/{{YYYY}}-{{MM}}-{{DD}}.md",
-                            t,
-                            |s| &mut s.kb.draft.manifest_daily_pattern,
-                            |s| s.kb_commit_manifest_text_if_changed(),
-                        )),
-                ),
+                .child(hairline(t.hairline).w_full().a11y_hidden())
+                .child(kb_clean_row(
+                    "日记目录",
+                    None,
+                    kb_autosave_input(
+                        Some(260.),
+                        &state.kb.draft.manifest_daily_dir,
+                        "日记目录",
+                        "daily",
+                        t,
+                        |s| &mut s.kb.draft.manifest_daily_dir,
+                        |s| s.kb_commit_manifest_text_if_changed(),
+                    ),
+                    t,
+                ))
+                .child(hairline(t.hairline).w_full().a11y_hidden())
+                .child(kb_clean_row(
+                    "命名格式",
+                    Some("使用年、月和日生成文件名"),
+                    kb_autosave_input(
+                        Some(300.),
+                        &state.kb.draft.manifest_daily_pattern,
+                        "日记命名格式",
+                        "{{YYYY}}/{{YYYY}}-{{MM}}-{{DD}}.md",
+                        t,
+                        |s| &mut s.kb.draft.manifest_daily_pattern,
+                        |s| s.kb_commit_manifest_text_if_changed(),
+                    ),
+                    t,
+                ))
+                .child(hairline(t.hairline).w_full().a11y_hidden())
+                .child(kb_clean_row(
+                    "日记模板",
+                    Some("填写模板名，留空创建空白日记"),
+                    kb_autosave_input(
+                        Some(260.),
+                        &state.kb.draft.manifest_daily_template,
+                        "日记模板",
+                        "例如 daily",
+                        t,
+                        |s| &mut s.kb.draft.manifest_daily_template,
+                        |s| s.kb_commit_manifest_text_if_changed(),
+                    ),
+                    t,
+                )),
         );
     }
 
@@ -539,29 +552,25 @@ fn build_writing_tab(state: &DesktopState, t: &PigcodeTheme) -> El {
         ));
 
     if inbox_on {
-        list = list.child(
-            row()
-                .key("kb-settings-inbox-fields")
-                .w_full()
-                .pb(12.0)
-                .gap(12.0)
-                .center_y()
-                .child(
-                    text("收件箱目录")
-                        .font(t.ty_caption)
-                        .color(t.text_muted)
-                        .grow(1.0),
-                )
-                .child(kb_autosave_input(
-                    Some(180.0),
-                    &state.kb.draft.manifest_inbox_dir,
+        list = list
+            .child(hairline(t.hairline).w_full().a11y_hidden())
+            .child(
+                kb_clean_row(
                     "收件箱目录",
-                    "inbox",
+                    None,
+                    kb_autosave_input(
+                        Some(260.),
+                        &state.kb.draft.manifest_inbox_dir,
+                        "收件箱目录",
+                        "inbox",
+                        t,
+                        |s| &mut s.kb.draft.manifest_inbox_dir,
+                        |s| s.kb_commit_manifest_text_if_changed(),
+                    ),
                     t,
-                    |s| &mut s.kb.draft.manifest_inbox_dir,
-                    |s| s.kb_commit_manifest_text_if_changed(),
-                )),
-        );
+                )
+                .key("kb-settings-inbox-fields"),
+            );
     }
 
     list = list
@@ -570,7 +579,7 @@ fn build_writing_tab(state: &DesktopState, t: &PigcodeTheme) -> El {
             "资源目录",
             None,
             kb_autosave_input(
-                Some(180.0),
+                Some(260.0),
                 &state.kb.draft.manifest_asset_dir,
                 "资源目录",
                 "assets",
@@ -618,7 +627,7 @@ fn build_writing_tab(state: &DesktopState, t: &PigcodeTheme) -> El {
 // ============================================================================
 
 fn kb_clean_row(title: impl Into<String>, desc: Option<&str>, control: El, t: &PigcodeTheme) -> El {
-    let mut left = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
+    let mut left = col().grow(1.0).shrink().min_w(124.).gap(2.0).child(
         text(title.into())
             .font(t.ty_ui_medium)
             .color(t.text_primary),
@@ -628,9 +637,11 @@ fn kb_clean_row(title: impl Into<String>, desc: Option<&str>, control: El, t: &P
     }
     row()
         .w_full()
-        .min_h(if desc.is_some() { 56.0 } else { 52.0 })
-        .py(10.0)
-        .gap(16.0)
+        .min_h(54.)
+        .py(11.)
+        .gaps(8., 16.)
+        .flex_wrap()
+        .justify_end()
         .center_y()
         .child(left)
         .child(control)
@@ -649,7 +660,7 @@ fn kb_autosave_input(
         .plain()
         .label(label)
         .placeholder(placeholder)
-        .text_style(t.ty_caption)
+        .text_style(t.ty_ui)
         .height(26.0)
         .width(None)
         .on_edit(on_edit)
@@ -670,7 +681,7 @@ fn kb_autosave_input(
         .border(0.5, t.control_border)
         .child(input);
     if let Some(w) = width {
-        wrap = wrap.w(w);
+        wrap = wrap.w(w).shrink().min_w(136.);
     } else {
         wrap = wrap.grow(1.0).shrink().min_w(0.0);
     }

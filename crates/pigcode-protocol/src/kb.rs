@@ -292,6 +292,10 @@ pub struct KbSummary {
     pub default_agent_policy: KbAgentPolicy,
     pub trash_retention_days: u32,
     pub has_meta_layer: bool,
+    /// Effective writing preferences on the owning host. Desktop only.
+    /// Older hosts may omit this field. Absence must never authorize a reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<Box<KbManifest>>,
     pub note_count: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounted_projects: Vec<KbProjectMount>,
@@ -306,6 +310,7 @@ impl KbSummary {
         let mut copy = self.clone();
         if role == DeviceRole::Mobile {
             copy.root_path = None;
+            copy.manifest = None;
         }
         copy
     }

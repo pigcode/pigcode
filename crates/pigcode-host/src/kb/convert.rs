@@ -370,11 +370,7 @@ pub fn manifest_from_wire(m: &KbManifest) -> CoreManifest {
         links: LinksConfig {
             auto_update_on_rename: m.links.auto_update_on_rename,
         },
-        ignore_globs: if m.ignore_globs.is_empty() {
-            pigcode_kb::default_ignore_globs()
-        } else {
-            m.ignore_globs.clone()
-        },
+        ignore_globs: m.ignore_globs.clone(),
     }
 }
 

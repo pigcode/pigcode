@@ -468,7 +468,15 @@ impl MetaStore {
         let dir = Self::meta_dir(kb_root);
         fs::create_dir_all(&dir)?;
         let path = dir.join(MANIFEST_FILE_NAME);
-        let json = serde_json::to_string_pretty(manifest)?;
+        let mut value = serde_json::to_value(manifest)?;
+        if path.try_exists()? {
+            // Preserve optional extension keys (including nested ones) owned
+            // by other clients. A malformed config must not be overwritten.
+            let old = fs::read_to_string(&path)?;
+            let _: KbManifest = serde_json::from_str(&old)?;
+            merge_manifest_extensions(&mut value, serde_json::from_str(&old)?);
+        }
+        let json = serde_json::to_string_pretty(&value)?;
         atomic_write_text(&path, &format!("{json}\n"))
     }
 
@@ -672,6 +680,18 @@ impl MetaStore {
         }
         fs::remove_file(&path)?;
         Ok(true)
+    }
+}
+
+fn merge_manifest_extensions(current: &mut serde_json::Value, previous: serde_json::Value) {
+    if let (Some(object), serde_json::Value::Object(old)) = (current.as_object_mut(), previous) {
+        for (key, value) in old {
+            if let Some(child) = object.get_mut(&key) {
+                merge_manifest_extensions(child, value);
+            } else {
+                object.insert(key, value);
+            }
+        }
     }
 }
 

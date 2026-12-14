@@ -335,3 +335,44 @@ fn unregister_refuses_unsaved_work_and_a_late_success_keeps_newer_edits() {
         "本地输入"
     );
 }
+
+#[test]
+fn host_manifest_controls_writing_settings_and_retains_other_fields() {
+    let root = tempfile::tempdir().unwrap();
+    let meta = root.path().join(".pigcode-kb");
+    std::fs::create_dir(&meta).unwrap();
+    let path = meta.join("manifest.json");
+    let fixture = serde_json::json!({
+        "schemaVersion":1,"format":"pigcode-kb/v1","name":"小团队发布手册",
+        "dailyNotes":{"dir":"日记","template":"日报","customProperty":"模板参数"},
+        "inbox":{"dir":"收件箱"},"ignoreGlobs":["私密/**"],
+        "extensions":{"color":"teal"}
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&fixture).unwrap()).unwrap();
+    let (_profile, mut rt, _id) = live_note(root.path(), "示例.md", "一行正文");
+    // A path from a remote host must never be read on this client.
+    rt.update(|s, _| {
+        let mut summary = s.kb.active_kb().unwrap().clone();
+        summary.root_path = Some("/remote-only/does-not-exist".into());
+        s.kb_load_settings_draft(&summary);
+    });
+    assert_eq!(rt.state.kb.draft.manifest_daily_dir.text, "日记");
+    assert_eq!(rt.state.kb.draft.manifest_inbox_dir.text, "收件箱");
+    assert_eq!(rt.state.kb.draft.manifest_daily_template.text, "日报");
+    rt.update(|s, _| {
+        s.kb.draft.manifest_auto_update_links = false;
+        s.kb_save_manifest_settings();
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(5), |_| {
+        let conf: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        conf["links"]["autoUpdateOnRename"] == false
+    }));
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["ignoreGlobs"], fixture["ignoreGlobs"]);
+    assert_eq!(saved["extensions"], fixture["extensions"]);
+    assert_eq!(saved["dailyNotes"]["customProperty"], "模板参数");
+    assert_eq!(saved["dailyNotes"]["template"], "日报");
+    assert_eq!(saved["dailyNotes"]["dir"], "日记");
+    assert_eq!(saved["inbox"]["dir"], "收件箱");
+    assert_eq!(saved["name"], fixture["name"]);
+}

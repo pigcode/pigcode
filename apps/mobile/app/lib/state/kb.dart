@@ -490,7 +490,7 @@ final class PigcodeKbRpcClient implements KbRpcClient {
 /// Strips `rootPath` defensively so Mobile UI and caches can never see or leak
 /// host absolute filesystem paths.
 KbSummary sanitizeKbSummaryForMobile(KbSummary kb) {
-  if (kb.rootPath == null) {
+  if (kb.rootPath == null && kb.manifest == null) {
     return kb;
   }
   return KbSummary(

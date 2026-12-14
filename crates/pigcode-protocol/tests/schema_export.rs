@@ -871,6 +871,7 @@ fn kb_methods_role_authorization_and_mobile_redaction_are_strictly_enforced() {
         default_agent_policy: KbAgentPolicy::ApprovalWrite,
         trash_retention_days: 30,
         has_meta_layer: true,
+        manifest: None,
         note_count: 128,
         mounted_projects: vec![KbProjectMount {
             project_id: ProjectId("proj_1".into()),
@@ -917,7 +918,9 @@ fn kb_methods_role_authorization_and_mobile_redaction_are_strictly_enforced() {
 fn kb_all_dtos_enums_rpc_payloads_and_noise_chunk_budget_roundtrip() {
     use base64::Engine as _;
     use pigcode_protocol::kb::*;
-    use pigcode_protocol::{HostId, ProjectId, RpcRequest, RpcSuccess, RunId, ThreadId};
+    use pigcode_protocol::{
+        DeviceRole, HostId, ProjectId, RpcRequest, RpcSuccess, RunId, ThreadId,
+    };
     use serde_json::json;
     use std::collections::BTreeMap;
 
@@ -982,6 +985,7 @@ fn kb_all_dtos_enums_rpc_payloads_and_noise_chunk_budget_roundtrip() {
         default_agent_policy: KbAgentPolicy::ApprovalWrite,
         trash_retention_days: 30,
         has_meta_layer: true,
+        manifest: None,
         note_count: 10,
         mounted_projects: vec![KbProjectMount {
             project_id: ProjectId("proj_1".into()),
@@ -1017,6 +1021,21 @@ fn kb_all_dtos_enums_rpc_payloads_and_noise_chunk_budget_roundtrip() {
         ignore_globs: vec![".git/**".into(), "target/**".into()],
     };
     rt(&manifest);
+    let mut with_manifest = summary.clone();
+    with_manifest.manifest = Some(Box::new(manifest.clone()));
+    assert!(
+        with_manifest
+            .for_role(DeviceRole::Mobile)
+            .manifest
+            .is_none()
+    );
+    assert_eq!(
+        with_manifest
+            .for_role(DeviceRole::Desktop)
+            .manifest
+            .as_deref(),
+        Some(&manifest)
+    );
 
     // 2. Schema, diagnostics, tree, note, conflict
     let note_type = KbNoteType {

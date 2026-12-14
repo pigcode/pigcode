@@ -2029,6 +2029,7 @@ mod tests {
             default_agent_policy: kb::KbAgentPolicy::ApprovalWrite,
             trash_retention_days: 30,
             has_meta_layer: true,
+            manifest: None,
             note_count: 2,
             mounted_projects: Vec::new(),
             created_at: "2026-12-07T00:00:00Z".into(),

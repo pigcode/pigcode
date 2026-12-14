@@ -5181,6 +5181,7 @@ final class KbSummary {
     required this.hasMetaLayer,
     required this.hostId,
     required this.id,
+    this.manifest,
     this.mountedProjects = const <KbProjectMount>[],
     required this.name,
     required this.noteCount,
@@ -5198,6 +5199,7 @@ final class KbSummary {
       hasMetaLayer: readJsonBool(json, 'hasMetaLayer'),
       hostId: readJsonString(json, 'hostId'),
       id: readJsonString(json, 'id'),
+      manifest: readOptionalJsonModel(json, 'manifest', KbManifest.fromJson),
       mountedProjects: readOptionalJsonList<KbProjectMount>(json, 'mountedProjects', (item) => KbProjectMount.fromJson(coerceJsonObject(item, 'mountedProjects'))) ?? const <KbProjectMount>[],
       name: readJsonString(json, 'name'),
       noteCount: readJsonInt(json, 'noteCount'),
@@ -5214,6 +5216,7 @@ final class KbSummary {
   final bool hasMetaLayer;
   final HostId hostId;
   final KbId id;
+  final KbManifest? manifest;
   final List<KbProjectMount> mountedProjects;
   final String name;
   final int noteCount;
@@ -5229,6 +5232,7 @@ final class KbSummary {
         'hasMetaLayer': hasMetaLayer,
         'hostId': hostId,
         'id': id,
+        if (manifest case final value?) 'manifest': value.toJson(),
         if (mountedProjects.isNotEmpty) 'mountedProjects': mountedProjects.map((item) => item.toJson()).toList(),
         'name': name,
         'noteCount': noteCount,
@@ -5248,6 +5252,7 @@ final class KbSummary {
           hasMetaLayer == other.hasMetaLayer &&
           hostId == other.hostId &&
           id == other.id &&
+          manifest == other.manifest &&
           jsonDeepEquals(mountedProjects, other.mountedProjects) &&
           name == other.name &&
           noteCount == other.noteCount &&
@@ -5264,6 +5269,7 @@ final class KbSummary {
         hasMetaLayer.hashCode,
         hostId.hashCode,
         id.hashCode,
+        manifest.hashCode,
         jsonDeepHash(mountedProjects),
         name.hashCode,
         noteCount.hashCode,
@@ -5273,7 +5279,7 @@ final class KbSummary {
       );
 
   @override
-  String toString() => 'KbSummary(createdAt: $createdAt, defaultAgentPolicy: $defaultAgentPolicy, description: $description, globalEnabled: $globalEnabled, hasMetaLayer: $hasMetaLayer, hostId: $hostId, id: $id, mountedProjects: $mountedProjects, name: $name, noteCount: $noteCount, rootPath: $rootPath, trashRetentionDays: $trashRetentionDays, updatedAt: $updatedAt)';
+  String toString() => 'KbSummary(createdAt: $createdAt, defaultAgentPolicy: $defaultAgentPolicy, description: $description, globalEnabled: $globalEnabled, hasMetaLayer: $hasMetaLayer, hostId: $hostId, id: $id, manifest: $manifest, mountedProjects: $mountedProjects, name: $name, noteCount: $noteCount, rootPath: $rootPath, trashRetentionDays: $trashRetentionDays, updatedAt: $updatedAt)';
 }
 
 final class KbTemplateApplyParams {

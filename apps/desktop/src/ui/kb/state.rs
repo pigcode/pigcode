@@ -969,6 +969,7 @@ pub struct KbManageDraft {
     // Last committed manifest text snapshots so untouched blur never triggers disk writes.
     pub committed_daily_dir: String,
     pub committed_daily_pattern: String,
+    pub committed_daily_template: String,
     pub committed_inbox_dir: String,
     pub committed_asset_dir: String,
 }
@@ -1010,6 +1011,7 @@ impl Default for KbManageDraft {
             manifest_asset_dedup: false,
             manifest_auto_update_links: true,
             committed_daily_dir: "daily".into(),
+            committed_daily_template: String::new(),
             committed_daily_pattern: "{{YYYY}}/{{YYYY}}-{{MM}}-{{DD}}.md".into(),
             committed_inbox_dir: "inbox".into(),
             committed_asset_dir: "assets".into(),

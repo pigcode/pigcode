@@ -64,10 +64,10 @@ use super::batch::{
 use super::bookmarks::{KbBookmarksError, load_bookmarks, move_bookmarks, save_bookmarks};
 use super::convert::{
     backlink_to_wire, data_view_from_wire, data_view_to_wire, diagnostic_to_wire,
-    graph_result_to_wire, manifest_from_wire, note_detail_to_wire, note_source_to_value,
-    note_summary_to_wire, note_type_from_wire, note_type_to_wire, outlink_to_wire,
-    snapshot_reason_from_wire, snapshot_summary_to_wire, template_def_to_wire, trash_item_to_wire,
-    tree_nodes_to_wire, view_query_result_to_wire, watched_schema_to_wire,
+    graph_result_to_wire, manifest_from_wire, manifest_to_wire, note_detail_to_wire,
+    note_source_to_value, note_summary_to_wire, note_type_from_wire, note_type_to_wire,
+    outlink_to_wire, snapshot_reason_from_wire, snapshot_summary_to_wire, template_def_to_wire,
+    trash_item_to_wire, tree_nodes_to_wire, view_query_result_to_wire, watched_schema_to_wire,
 };
 use super::distill::{build_distill_preview, slugify_note_name};
 use super::path::{
@@ -658,25 +658,34 @@ impl KnowledgeBaseManager {
             .map(|m| m.to_wire())
             .collect();
 
-        let (has_meta_layer, note_count) = match self.ensure_engine_for_record(record).await {
-            Ok(managed) => {
-                let engine_arc = Arc::clone(&managed.engine);
-                tokio::task::spawn_blocking(move || {
-                    let guard = engine_arc
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let has_meta = guard.has_meta_dir();
-                    let count = guard
-                        .list_notes(None)
-                        .map(|notes| notes.len() as u64)
-                        .unwrap_or(0);
-                    (has_meta, count)
-                })
-                .await
-                .unwrap_or((false, 0))
-            }
-            Err(_) => (Path::new(&record.root_path).join(".pigcode-kb").is_dir(), 0),
-        };
+        let (has_meta_layer, note_count, manifest) =
+            match self.ensure_engine_for_record(record).await {
+                Ok(managed) => {
+                    let engine_arc = Arc::clone(&managed.engine);
+                    tokio::task::spawn_blocking(move || {
+                        let guard = engine_arc
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let has_meta = guard.has_meta_dir();
+                        let count = guard
+                            .list_notes(None)
+                            .map(|notes| notes.len() as u64)
+                            .unwrap_or(0);
+                        let manifest = guard
+                            .manifest()
+                            .ok()
+                            .map(|m| Box::new(manifest_to_wire(&m)));
+                        (has_meta, count, manifest)
+                    })
+                    .await
+                    .unwrap_or((false, 0, None))
+                }
+                Err(_) => (
+                    Path::new(&record.root_path).join(".pigcode-kb").is_dir(),
+                    0,
+                    None,
+                ),
+            };
 
         Ok(KbSummary {
             id: KbId(record.id.clone()),
@@ -688,6 +697,7 @@ impl KnowledgeBaseManager {
             default_agent_policy: record.default_agent_policy.into(),
             trash_retention_days: record.trash_retention_days,
             has_meta_layer,
+            manifest,
             note_count,
             mounted_projects: mounts,
             created_at: record.created_at.clone(),

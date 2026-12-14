@@ -1197,6 +1197,11 @@ impl KbEngine {
         actor: &str,
     ) -> Result<DailyNoteResult, EngineError> {
         let manifest = self.manifest()?;
+        if !manifest.daily_notes.enabled {
+            return Err(EngineError::InvalidQuery(
+                "此知识库未启用每日日记，请在写作设置中开启。".into(),
+            ));
+        }
         let target_date = date.unwrap_or_else(|| Local::now().date_naive());
         let vars = TemplateVars {
             title: Some(target_date.format("%Y-%m-%d").to_string()),
