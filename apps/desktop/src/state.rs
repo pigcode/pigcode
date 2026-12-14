@@ -6614,7 +6614,7 @@ pub struct DesktopState {
     pub toast_expires_at: Option<Instant>,
     // Knowledge Base workspace (enabled by default as of Slice 7; optionally overridden by `PIGCODE_ENABLE_KB`)
     pub kb_env_override: Option<bool>,
-    pub kb: crate::ui::kb::state::KbWorkspaceState,
+    pub kb: Box<crate::ui::kb::state::KbWorkspaceState>,
 }
 
 impl Default for DesktopState {
@@ -7149,7 +7149,7 @@ impl Default for DesktopState {
             toast_message: None,
             toast_expires_at: None,
             kb_env_override: None,
-            kb: crate::ui::kb::state::KbWorkspaceState::default(),
+            kb: Box::default(),
         };
         state.sync_composer_thread_mentions();
         state
@@ -7425,7 +7425,7 @@ impl DesktopState {
                     _ => None,
                 }
             }),
-            kb: crate::ui::kb::state::KbWorkspaceState::default(),
+            kb: Box::default(),
         }
     }
     #[must_use]

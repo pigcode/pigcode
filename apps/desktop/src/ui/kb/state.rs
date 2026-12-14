@@ -315,6 +315,8 @@ pub struct KbTemplateApplyDraft {
 /// Modal state for Thread -> Knowledge Base one-click Distill (`kb.distill.{preview,commit}`).
 #[derive(Debug, Clone, Default)]
 pub struct KbDistillModalState {
+    pub request_id: Option<uuid::Uuid>,
+    pub preview_baseline: Option<Box<KbDistillInputs>>,
     pub open: bool,
     pub loading: bool,
     pub committing: bool,
@@ -331,6 +333,15 @@ pub struct KbDistillModalState {
     pub draft: Option<KbDistillDraft>,
     pub kb_picker_open: bool,
     pub type_picker_open: bool,
+}
+
+/// Last suggested values. A late preview may only update untouched fields.
+#[derive(Debug, Clone)]
+pub struct KbDistillInputs {
+    pub title: String,
+    pub path: String,
+    pub tags: String,
+    pub body: String,
 }
 
 /// UI state for the Slice 7 one-way 「导入外部知识库」 modal (`kb.importExternal`).

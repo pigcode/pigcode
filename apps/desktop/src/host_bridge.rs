@@ -1050,10 +1050,12 @@ pub enum BridgeCommand {
         refresh_view_tab_id: Option<String>,
     },
     KbDistillPreview {
+        request_id: Uuid,
         host_id: HostId,
         params: KbDistillPreviewParams,
     },
     KbDistillCommit {
+        request_id: Uuid,
         host_id: HostId,
         params: KbDistillCommitParams,
     },
@@ -1826,11 +1828,13 @@ pub enum BridgeEvent {
         toast: String,
     },
     KbGraphLocalLoaded {
-        result: Box<KbGraphResult>,
+        kb_id: KbId,
+        note_key: Option<String>,
+        result: Result<Box<KbGraphResult>, String>,
     },
     KbGraphGlobalLoaded {
         tab_id: String,
-        result: Box<KbGraphResult>,
+        result: Result<Box<KbGraphResult>, String>,
     },
     KbViewsLoaded {
         kb_id: KbId,
@@ -1838,7 +1842,7 @@ pub enum BridgeEvent {
     },
     KbViewQueried {
         tab_id: String,
-        result: Box<KbViewQueryResult>,
+        result: Result<Box<KbViewQueryResult>, String>,
     },
     KbViewMutated {
         kb_id: KbId,
@@ -1852,12 +1856,14 @@ pub enum BridgeEvent {
         refresh_view_tab_id: Option<String>,
     },
     KbDistillPreviewLoaded {
-        draft: Box<KbDistillDraft>,
+        request_id: Uuid,
+        draft: Result<Box<KbDistillDraft>, String>,
     },
     KbDistillCommitted {
+        request_id: Uuid,
         host_id: HostId,
         kb_id: KbId,
-        note: Box<KbNoteDetail>,
+        note: Result<Box<KbNoteDetail>, String>,
     },
     KbTemplatesLoaded {
         kb_id: KbId,
@@ -5448,43 +5454,35 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             }
         }
         BridgeCommand::KbGraphLocal { host_id, params } => {
-            match dispatch_typed::<_, KbGraphResult>(
+            let result = dispatch_typed::<_, KbGraphResult>(
                 ctx,
                 &host_id,
                 shared::KB_GRAPH_LOCAL,
                 Some(&params),
             )
             .await
-            {
-                Ok(res) => ctx.emitter.send(BridgeEvent::KbGraphLocalLoaded {
-                    result: Box::new(res),
-                }),
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("加载局部图谱失败: {err}"))),
-            }
+            .map(Box::new);
+            ctx.emitter.send(BridgeEvent::KbGraphLocalLoaded {
+                kb_id: params.kb_id,
+                note_key: params.note_key,
+                result,
+            });
         }
         BridgeCommand::KbGraphGlobal {
             host_id,
             params,
             tab_id,
         } => {
-            match dispatch_typed::<_, KbGraphResult>(
+            let result = dispatch_typed::<_, KbGraphResult>(
                 ctx,
                 &host_id,
                 shared::KB_GRAPH_GLOBAL,
                 Some(&params),
             )
             .await
-            {
-                Ok(res) => ctx.emitter.send(BridgeEvent::KbGraphGlobalLoaded {
-                    tab_id,
-                    result: Box::new(res),
-                }),
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("加载全局图谱失败: {err}"))),
-            }
+            .map(Box::new);
+            ctx.emitter
+                .send(BridgeEvent::KbGraphGlobalLoaded { tab_id, result });
         }
         BridgeCommand::KbViewList { host_id, kb_id } => {
             let params = KbViewListParams {
@@ -5509,22 +5507,16 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             params,
             tab_id,
         } => {
-            match dispatch_typed::<_, KbViewQueryResult>(
+            let result = dispatch_typed::<_, KbViewQueryResult>(
                 ctx,
                 &host_id,
                 shared::KB_VIEW_QUERY,
                 Some(&params),
             )
             .await
-            {
-                Ok(res) => ctx.emitter.send(BridgeEvent::KbViewQueried {
-                    tab_id,
-                    result: Box::new(res),
-                }),
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("查询数据视图失败: {err}"))),
-            }
+            .map(Box::new);
+            ctx.emitter
+                .send(BridgeEvent::KbViewQueried { tab_id, result });
         }
         BridgeCommand::KbViewUpsert { host_id, params } => {
             let kb_id = params.kb_id.clone();
@@ -5595,42 +5587,42 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     .send(BridgeEvent::Error(format!("更新属性失败: {err}"))),
             }
         }
-        BridgeCommand::KbDistillPreview { host_id, params } => {
-            match dispatch_typed::<_, KbDistillPreviewResult>(
+        BridgeCommand::KbDistillPreview {
+            request_id,
+            host_id,
+            params,
+        } => {
+            let draft = dispatch_typed::<_, KbDistillPreviewResult>(
                 ctx,
                 &host_id,
                 shared::KB_DISTILL_PREVIEW,
                 Some(&params),
             )
             .await
-            {
-                Ok(res) => ctx.emitter.send(BridgeEvent::KbDistillPreviewLoaded {
-                    draft: Box::new(res.draft),
-                }),
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("生成沉淀预览失败: {err}"))),
-            }
+            .map(|res| Box::new(res.draft));
+            ctx.emitter
+                .send(BridgeEvent::KbDistillPreviewLoaded { request_id, draft });
         }
-        BridgeCommand::KbDistillCommit { host_id, params } => {
+        BridgeCommand::KbDistillCommit {
+            request_id,
+            host_id,
+            params,
+        } => {
             let kb_id = params.kb_id.clone();
-            match dispatch_typed::<_, KbDistillCommitResult>(
+            let note = dispatch_typed::<_, KbDistillCommitResult>(
                 ctx,
                 &host_id,
                 shared::KB_DISTILL_COMMIT,
                 Some(&params),
             )
             .await
-            {
-                Ok(res) => ctx.emitter.send(BridgeEvent::KbDistillCommitted {
-                    host_id,
-                    kb_id,
-                    note: Box::new(res.note),
-                }),
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("沉淀到知识库失败: {err}"))),
-            }
+            .map(|res| Box::new(res.note));
+            ctx.emitter.send(BridgeEvent::KbDistillCommitted {
+                request_id,
+                host_id,
+                kb_id,
+                note,
+            });
         }
         BridgeCommand::KbTemplateList { host_id, kb_id } => {
             let params = KbTemplateListParams {

@@ -39,7 +39,7 @@ use crate::ui::kb::approval_card::encode_kb_batch_approval_reason;
 use crate::ui::kb::editor::{block_row_key, extract_anchors_from_doc, strip_md_ext};
 use crate::ui::kb::graph_view::{compute_force_directed_layout, fit_graph_camera};
 use crate::ui::kb::state::{
-    KB_AUTOSAVE_DEBOUNCE_MS, KbCachedAsset, KbConflictState, KbDataViewTabState,
+    KB_AUTOSAVE_DEBOUNCE_MS, KbCachedAsset, KbConflictState, KbDataViewTabState, KbDistillInputs,
     KbDistillModalState, KbEmbedPreview, KbGraphCanvasState, KbImportModalState, KbInlineRename,
     KbInspectorTab, KbManageModal, KbSettingsTab, KbSplitMode, KbTabKind, KbTabState,
     KbTemplateApplyDraft, KbTypeEditorDraft, KbTypeFieldDraft, KbViewCreateDraft,
@@ -2871,7 +2871,7 @@ impl DesktopState {
         if !self.kb_feature_enabled() {
             return;
         }
-        // Pick same-host KB matching active thread if available, else active/first KB.
+        // A thread and its source metadata belong to one host.
         let thread_host = self
             .threads
             .iter()
@@ -2884,11 +2884,15 @@ impl DesktopState {
             .active_kb()
             .filter(|k| thread_host.is_empty() || k.host_id.0 == thread_host)
             .or_else(|| self.kb.kbs.iter().find(|k| k.host_id.0 == thread_host))
-            .or_else(|| self.kb.kbs.first())
+            .or_else(|| {
+                (!self.live_mode || thread_host.is_empty())
+                    .then(|| self.kb.kbs.first())
+                    .flatten()
+            })
             .cloned();
 
         let Some(kb) = chosen_kb else {
-            self.show_toast("请先在「知识库」空间新建或挂载一个知识库");
+            self.show_toast("请先在会话所在的主机上新建或挂载知识库");
             return;
         };
 
@@ -2922,6 +2926,12 @@ impl DesktopState {
             sanitize_kb_filename_stem(&thread_title, "distill")
         ));
         d.body_edit.replace_text(fallback_markdown);
+        d.preview_baseline = Some(Box::new(KbDistillInputs {
+            title: d.title_edit.text.clone(),
+            path: d.rel_path_edit.text.clone(),
+            tags: d.tags_edit.text.clone(),
+            body: d.body_edit.text.clone(),
+        }));
         self.kb.distill = d;
         self.kb_ensure_types_loaded_for(&kb.host_id, &kb.id);
         self.kb_refresh_distill_preview();
@@ -2939,6 +2949,7 @@ impl DesktopState {
     }
 
     pub fn kb_close_distill_modal(&mut self) {
+        self.kb.distill.request_id = None;
         self.kb.distill.open = false;
         self.kb.distill.kb_picker_open = false;
         self.kb.distill.type_picker_open = false;
@@ -2960,8 +2971,15 @@ impl DesktopState {
         let Some(thread_id) = self.kb.distill.thread_id.clone() else {
             return;
         };
+        if self.kb.distill.committing {
+            return;
+        }
+        let request_id = uuid::Uuid::new_v4();
+        self.kb.distill.request_id = Some(request_id);
+        self.kb.distill.draft = None;
         self.kb.distill.loading = true;
         self.send_bridge(BridgeCommand::KbDistillPreview {
+            request_id,
             host_id,
             params: KbDistillPreviewParams {
                 kb_id,
@@ -3044,8 +3062,12 @@ impl DesktopState {
             .filter(|p| !p.is_empty());
 
         if self.live_mode {
+            let request_id = uuid::Uuid::new_v4();
+            self.kb.distill.request_id = Some(request_id);
+            self.kb.distill.loading = false;
             self.kb.distill.committing = true;
             self.send_bridge(BridgeCommand::KbDistillCommit {
+                request_id,
                 host_id,
                 params: KbDistillCommitParams {
                     kb_id,
@@ -4102,8 +4124,24 @@ impl DesktopState {
                 self.show_toast(toast);
                 None
             }
-            BridgeEvent::KbGraphLocalLoaded { result } => {
-                let res = *result;
+            BridgeEvent::KbGraphLocalLoaded {
+                kb_id,
+                note_key,
+                result,
+            } => {
+                if !self.kb.focused_tab().is_some_and(|tab| {
+                    tab.kb_id == kb_id && note_key.as_ref() == Some(&tab.note_key)
+                }) {
+                    return None;
+                }
+                let res = match result {
+                    Ok(res) => *res,
+                    Err(err) => {
+                        self.kb.inspector.local_graph.loading = false;
+                        self.show_toast(format!("加载局部图谱失败：{err}"));
+                        return None;
+                    }
+                };
                 let size = self.kb.inspector.local_graph.canvas_size;
                 let positions = compute_force_directed_layout(&res, size);
                 self.kb.inspector.local_graph.result = Some(res);
@@ -4115,10 +4153,17 @@ impl DesktopState {
                 None
             }
             BridgeEvent::KbGraphGlobalLoaded { tab_id, result } => {
-                let res = *result;
                 if let Some(tb) = self.kb.tab_by_id_mut(&tab_id)
                     && let Some(gs) = tb.graph.as_mut()
                 {
+                    let res = match result {
+                        Ok(res) => *res,
+                        Err(err) => {
+                            gs.loading = false;
+                            self.show_toast(format!("加载全局图谱失败：{err}"));
+                            return None;
+                        }
+                    };
                     let positions = compute_force_directed_layout(&res, gs.canvas_size);
                     gs.result = Some(res);
                     gs.positions = positions;
@@ -4134,10 +4179,17 @@ impl DesktopState {
                 None
             }
             BridgeEvent::KbViewQueried { tab_id, result } => {
-                let res = *result;
                 if let Some(tb) = self.kb.tab_by_id_mut(&tab_id)
                     && let Some(dv) = tb.data_view.as_mut()
                 {
+                    let res = match result {
+                        Ok(res) => *res,
+                        Err(err) => {
+                            dv.loading = false;
+                            self.show_toast(format!("查询数据视图失败：{err}"));
+                            return None;
+                        }
+                    };
                     if let Some(v) = &res.view {
                         dv.view = v.clone();
                     }
@@ -4182,28 +4234,67 @@ impl DesktopState {
                 self.kb_refresh_kb_contents(&kb_id);
                 None
             }
-            BridgeEvent::KbDistillPreviewLoaded { draft } => {
-                let dr = *draft;
-                if !self.kb.distill.open || self.kb.distill.kb_id.as_ref() != Some(&dr.kb_id) {
+            BridgeEvent::KbDistillPreviewLoaded { request_id, draft } => {
+                let modal = &mut self.kb.distill;
+                if !modal.open || modal.request_id != Some(request_id) {
                     return None;
                 }
-                self.kb.distill.loading = false;
-                self.kb.distill.title_edit.replace_text(dr.title.clone());
-                self.kb
-                    .distill
-                    .rel_path_edit
-                    .replace_text(dr.suggested_rel_path.clone());
-                self.kb.distill.tags_edit.replace_text(dr.tags.join(", "));
-                self.kb.distill.body_edit.replace_text(dr.body.clone());
-                self.kb.distill.draft = Some(dr);
+                modal.request_id = None;
+                modal.loading = false;
+                let dr = match draft {
+                    Ok(dr) => *dr,
+                    Err(err) => {
+                        self.show_toast(format!("生成沉淀预览失败：{err}"));
+                        return None;
+                    }
+                };
+                if modal.kb_id.as_ref() != Some(&dr.kb_id) {
+                    return None;
+                }
+                let next = KbDistillInputs {
+                    title: dr.title.clone(),
+                    path: dr.suggested_rel_path.clone(),
+                    tags: dr.tags.join(", "),
+                    body: dr.body.clone(),
+                };
+                if let Some(old) = modal.preview_baseline.as_ref() {
+                    for (edit, before, after) in [
+                        (&mut modal.title_edit, &old.title, &next.title),
+                        (&mut modal.rel_path_edit, &old.path, &next.path),
+                        (&mut modal.tags_edit, &old.tags, &next.tags),
+                        (&mut modal.body_edit, &old.body, &next.body),
+                    ] {
+                        if &edit.text == before && edit.preedit().is_none() {
+                            edit.replace_text(after.clone());
+                        }
+                    }
+                }
+                modal.preview_baseline = Some(Box::new(next));
+                modal.draft = Some(dr);
                 None
             }
             BridgeEvent::KbDistillCommitted {
+                request_id,
                 host_id,
                 kb_id,
                 note,
             } => {
-                let detail = *note;
+                let modal = &mut self.kb.distill;
+                if !modal.open || modal.request_id != Some(request_id) {
+                    if note.is_ok() {
+                        self.kb_refresh_kb_contents(&kb_id);
+                    }
+                    return None;
+                }
+                modal.request_id = None;
+                modal.committing = false;
+                let detail = match note {
+                    Ok(note) => *note,
+                    Err(err) => {
+                        self.show_toast(format!("沉淀到知识库失败：{err}"));
+                        return None;
+                    }
+                };
                 let title = detail.summary.title.clone();
                 self.kb_close_distill_modal();
                 self.kb.active_kb_id = Some(kb_id.clone());

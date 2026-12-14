@@ -721,7 +721,7 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
 }
 
 #[test]
-fn kb_workspace_and_settings_a11y_zero_nameless_controls_light_and_dark() {
+fn kb_workspace_a11y_zero_nameless_controls_light_and_dark() {
     for mode in [ThemeMode::Light, ThemeMode::Dark] {
         // Workspace default view
         let mut ws_state = DesktopState {
@@ -737,8 +737,12 @@ fn kb_workspace_and_settings_a11y_zero_nameless_controls_light_and_dark() {
             ws_nameless.is_empty(),
             "Found nameless interactive a11y controls in workspace (mode={mode:?}): {ws_nameless:?}"
         );
+    }
+}
 
-        // Settings view across all 3 flat hairline tabs (`常规` | `Agent` | `写作`)
+#[test]
+fn kb_settings_a11y_zero_nameless_controls_light_and_dark() {
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
         let mut st_state = DesktopState {
             theme_mode: mode,
             ..DesktopState::default()
@@ -798,7 +802,10 @@ fn kb_workspace_and_settings_a11y_zero_nameless_controls_light_and_dark() {
             "Inbox directory row must hide when Inbox is OFF"
         );
     }
+}
 
+#[test]
+fn kb_workspace_navigation_and_inspector_accessibility() {
     // Quiet defaults: inspector starts collapsed & YAML frontmatter starts collapsed.
     let mut state = DesktopState {
         theme_mode: ThemeMode::Light,
@@ -2272,7 +2279,8 @@ fn kb_slice56_verifier_regressions_ascii_slug_distill_error_and_template_vars() 
         s.kb.distill.title_edit.replace_text("保留的用户标题");
         s.kb.distill.body_edit.replace_text("保留的用户正文");
         let _ = s.kb_apply_bridge_event(BridgeEvent::KbDistillPreviewLoaded {
-            draft: Box::new(KbDistillDraft {
+            request_id: uuid::Uuid::new_v4(),
+            draft: Ok(Box::new(KbDistillDraft {
                 kb_id: KbId("kb_stale_other".into()),
                 suggested_rel_path: "inbox/stale.md".into(),
                 title: "过期标题".into(),
@@ -2282,7 +2290,7 @@ fn kb_slice56_verifier_regressions_ascii_slug_distill_error_and_template_vars() 
                 body: "过期正文".into(),
                 source: KbNoteSource::default(),
                 diagnostics: Vec::new(),
-            }),
+            })),
         });
     });
     assert_eq!(rt.state.kb.distill.title_edit.text, "保留的用户标题");
@@ -2292,6 +2300,17 @@ fn kb_slice56_verifier_regressions_ascii_slug_distill_error_and_template_vars() 
     rt.update(|s, _| {
         s.kb.distill.rel_path_edit.replace_text("inbox/existing.md");
         s.kb_submit_distill_commit();
+    });
+    assert!(rt.state.kb.distill.committing);
+    // Neither a background failure nor the previous modal's response may end this commit.
+    rt.update(|s, _| {
+        s.apply_bridge_event(BridgeEvent::Error("后台刷新失败".into()));
+        let _ = s.kb_apply_bridge_event(BridgeEvent::KbDistillCommitted {
+            request_id: uuid::Uuid::new_v4(),
+            host_id: s.kb.distill.host_id.clone().unwrap(),
+            kb_id: s.kb.distill.kb_id.clone().unwrap(),
+            note: Err("上一份草稿".into()),
+        });
     });
     assert!(rt.state.kb.distill.committing);
     assert!(
@@ -2324,9 +2343,7 @@ fn element_rect(rt: &Runtime<DesktopState>, key: &str) -> Option<[f32; 4]> {
 }
 
 #[test]
-fn kb_slice56_cua_overflow_and_copy_regressions() {
-    use pigcode_protocol::kb::{KbSnapshotId, KbSnapshotReason, KbSnapshotSummary, KbViewLayout};
-
+fn kb_graph_filter_tags_wrap_in_popover() {
     // 1. Global Graph filter popover with 10 tags MUST flex-wrap inside popover bounds (zero right overflow!).
     let mut g_state = DesktopState {
         theme_mode: ThemeMode::Light,
@@ -2358,7 +2375,11 @@ fn kb_slice56_cua_overflow_and_copy_regressions() {
         checked_tags >= 4,
         "expected >=4 tag chips in graph filter popover, found {checked_tags}"
     );
+}
 
+#[test]
+fn kb_data_view_card_clips_properties_and_localizes_counts() {
+    use pigcode_protocol::kb::KbViewLayout;
     // 2. Data View Card mode with 5+ properties + tags MUST stay inside card bounds & map `$backlink_count` -> `反链`!
     let mut dv_state = DesktopState {
         theme_mode: ThemeMode::Light,
@@ -2446,7 +2467,10 @@ fn kb_slice56_cua_overflow_and_copy_regressions() {
     let mut nameless = Vec::new();
     collect_nameless_controls(&rt_dv.accessibility_json(), &mut nameless);
     assert!(nameless.is_empty(), "Card view a11y: {nameless:?}");
+}
 
+#[test]
+fn kb_distill_long_body_leaves_actions_visible() {
     // 3. Distill modal with 30-line body MUST clip inside `kb-distill-body-wrap` above footer buttons!
     let mut d_state = DesktopState {
         theme_mode: ThemeMode::Light,
@@ -2480,7 +2504,11 @@ fn kb_slice56_cua_overflow_and_copy_regressions() {
         nameless.is_empty(),
         "Distill modal TextArea a11y: {nameless:?}"
     );
+}
 
+#[test]
+fn kb_history_shortens_agent_identifiers() {
+    use pigcode_protocol::kb::{KbSnapshotId, KbSnapshotReason, KbSnapshotSummary};
     // 4. History inspector formats long `agent:run_<uuid>` actors concisely!
     let mut h_state = DesktopState {
         theme_mode: ThemeMode::Light,

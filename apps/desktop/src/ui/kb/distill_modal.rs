@@ -329,7 +329,12 @@ pub fn mount_kb_distill_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             .scroll(ScrollSpec {
                 stick_bottom: false,
             });
-        for kb in &state.kb.kbs {
+        for kb in state
+            .kb
+            .kbs
+            .iter()
+            .filter(|kb| d.host_id.as_ref() == Some(&kb.host_id))
+        {
             let selected = d.kb_id.as_ref() == Some(&kb.id);
             let kid = kb.id.clone();
             let hid = kb.host_id.clone();
