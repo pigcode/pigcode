@@ -7,6 +7,7 @@ import 'package:pigcode_protocol_dart/pigcode_protocol.dart';
 import '../../app/theme.dart';
 import '../../state/kb.dart';
 import 'kb_editor_view.dart';
+import 'kb_property_value.dart';
 
 /// Builds a default ad-hoc Data View displaying all notes in the active KB.
 KbDataView buildDefaultAllNotesView({
@@ -442,7 +443,7 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
 
     // Generic text / number / date / url inline dialog editor.
     final ctrl = TextEditingController(
-      text: currentVal == null ? '' : currentVal.toString(),
+      text: kbPropertyText(currentVal),
     );
     final submitted = await showDialog<String?>(
       context: context,
@@ -478,13 +479,13 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
     if (submitted == null || !mounted) {
       return;
     }
+    if (submitted == kbPropertyText(currentVal)) return;
     Object? parsedValue;
-    if (submitted.isEmpty) {
-      parsedValue = null;
-    } else if (def?.kind == KbFieldKind.number) {
-      parsedValue = num.tryParse(submitted) ?? submitted;
-    } else {
-      parsedValue = submitted;
+    try {
+      parsedValue=kbPropertyFromText(col,submitted,original:currentVal,field:def);
+    } on FormatException catch (err) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content:Text(err.message)));
+      return;
     }
     setState(() => _mutatingNotePath = row.note.relPath);
     await notifier.updateNotePropertiesByPath(

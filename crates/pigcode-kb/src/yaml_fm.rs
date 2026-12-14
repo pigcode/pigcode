@@ -222,7 +222,20 @@ impl YamlFrontmatter {
                     if !dirty && !raw_lines.is_empty() {
                         lines.extend(raw_lines.iter().cloned());
                     } else {
-                        lines.extend(format_yaml_field(key, value, 0));
+                        let mut changed = format_yaml_field(key, value, 0);
+                        // Keep the original separator and comment. A quoted '#'
+                        // is part of the scalar, not a comment delimiter.
+                        if let Some(original) = raw_lines.first()
+                            && let Some((_, rest)) = split_yaml_key_value(strip_cr(original))
+                            && let Some(suffix) = rest.get(strip_inline_comment(rest).len()..)
+                            && suffix.trim_start().starts_with('#')
+                        {
+                            if suffix.starts_with('#') {
+                                changed[0].push(' ');
+                            }
+                            changed[0].push_str(suffix);
+                        }
+                        lines.extend(changed);
                     }
                 }
             }
@@ -1215,7 +1228,9 @@ fn needs_yaml_quotes(s: &str) -> bool {
         || s.starts_with('\t')
         || s.ends_with('\t')
         || matches!(s, "true" | "false" | "null" | "~" | "yes" | "no")
-        || is_yaml_int(s)
+        // Quote digit strings, including leading-zero codes. Other YAML
+        // readers may coerce an unquoted 002 to an integer.
+        || s.bytes().all(|b| b.is_ascii_digit())
         || is_yaml_float(s)
     {
         return true;

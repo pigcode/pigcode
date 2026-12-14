@@ -4,6 +4,7 @@ import 'package:pigcode_protocol_dart/pigcode_protocol.dart';
 
 import '../../app/theme.dart';
 import '../../state/kb.dart';
+import 'kb_property_value.dart';
 
 /// Concrete schema-validated value produced by [resolveKbDiagnosticQuickFix]
 /// when a diagnostic can be repaired safely without writing host prose into
@@ -330,6 +331,7 @@ class _KbFrontmatterEditorState extends State<KbFrontmatterEditor> {
     Object? currentValue, {
     String? label,
   }) async {
+    final tabKey=widget.tab.key;
     final result = await showDialog<String?>(
       context: context,
       builder: (_) => _EditScalarPropertyDialog(
@@ -338,36 +340,34 @@ class _KbFrontmatterEditorState extends State<KbFrontmatterEditor> {
         initialValue: currentValue == null ? '' : _stringifyValue(currentValue),
       ),
     );
-    if (result == null || !mounted) {
-      return;
+    if (result == null || !mounted || widget.tab.key!=tabKey) return;
+    if (result==kbPropertyText(currentValue)) return;
+    await _saveText(key,result,currentValue);
+  }
+
+  Future<void> _saveText(String key,String raw,Object? original) async {
+    try {
+      final next=kbPropertyFromText(key,raw,original:original,field:_findSchemaField(_activeTypeDef,key));
+      await widget.onSaveProperties(<String, Object?>{key:next});
+    } on FormatException catch(e) {
+      if(mounted) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content:Text(e.message)));
+      }
     }
-    final trimmed = result.trim();
-    Object? nextValue;
-    if (trimmed.isEmpty) {
-      nextValue = null;
-    } else if (key == 'tags' || key == 'aliases') {
-      nextValue = trimmed
-          .split(',')
-          .map((s) => s.trim())
-          .where((s) => s.isNotEmpty)
-          .toList();
-    } else {
-      nextValue = trimmed;
-    }
-    await widget.onSaveProperties(<String, Object?>{key: nextValue});
   }
 
   Future<void> _addProperty() async {
+    final tabKey=widget.tab.key;
     final submitted = await showDialog<({String key, String value})?>(
       context: context,
       builder: (_) => const _AddPropertyDialog(),
     );
-    if (submitted == null || !mounted) {
+    if (submitted == null || !mounted || widget.tab.key!=tabKey) return;
+    if (kbInternalPropertyKeys.contains(submitted.key)||widget.tab.workingProperties.containsKey(submitted.key)) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(const SnackBar(content:Text('属性名已存在或属于系统保留字段。')));
       return;
     }
-    await widget.onSaveProperties(<String, Object?>{
-      submitted.key: submitted.value,
-    });
+    await _saveText(submitted.key,submitted.value,null);
   }
 
   @override
@@ -773,15 +773,7 @@ class _KbFrontmatterEditorState extends State<KbFrontmatterEditor> {
     );
   }
 
-  String _stringifyValue(Object? value) {
-    if (value == null) {
-      return '';
-    }
-    if (value is List<Object?>) {
-      return value.map((e) => e.toString()).join(', ');
-    }
-    return value.toString();
-  }
+  String _stringifyValue(Object? value) => kbPropertyText(value);
 }
 
 class _DiagnosticRow extends StatelessWidget {

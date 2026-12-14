@@ -2224,3 +2224,22 @@ fn disabled_daily_notes_do_not_create_files() {
     assert!(engine.open_daily_note(None, None, "user_desktop").is_err());
     assert!(!root.path().join("daily").exists());
 }
+
+#[test]
+fn edited_yaml_keeps_inline_comments_without_mistaking_quoted_hashes() {
+    let raw = "---\nstatus: todo   # 排期\nowner: \"甲 # 乙\" # 备注\ntags: [one, two] # 分类\ncode: \"001\"\n---\n这是正文";
+    let (orig, sep, body) = YamlFrontmatter::split_markdown(raw);
+    let mut fm = orig.unwrap();
+    fm.set("status", json!("done"));
+    fm.set("owner", json!("丙 # 丁"));
+    fm.set("tags", json!(["one", "three"]));
+    let changed = YamlFrontmatter::compose_markdown(Some(&fm), &sep, body);
+    assert!(changed.contains("status: done   # 排期"), "{changed}");
+    assert!(changed.contains("\"丙 # 丁\" # 备注"), "{changed}");
+    assert!(changed.contains("tags: # 分类"), "{changed}");
+    let (next, _, new_body) = YamlFrontmatter::split_markdown(&changed);
+    let next = next.unwrap();
+    assert_eq!(next.get("code"), Some(&json!("001")));
+    assert_eq!(next.get("tags"), Some(&json!(["one", "three"])));
+    assert_eq!(new_body, body);
+}

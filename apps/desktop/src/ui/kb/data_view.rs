@@ -700,7 +700,8 @@ fn build_table_cell_el(
         let tid_edit = tab_id.clone();
         let tid_key = tab_id.clone();
         let kid_key = kb_id.clone();
-        let col_kind = field_kind.unwrap_or(KbFieldKind::Text);
+        let field = field_def.cloned();
+        let original = val.cloned();
         return el()
             .key(format!("kb-dv-cell-edit-{rel_path}-{col_key}"))
             .w(w)
@@ -735,8 +736,27 @@ fn build_table_cell_el(
                                     .and_then(|tb| tb.data_view.as_mut())
                                     .and_then(|d| d.editing_cell.take());
                             if let Some(edit_state) = taken {
-                                let parsed =
-                                    parse_typed_cell_value(&edit_state.edit.text, col_kind);
+                                let parsed = match super::properties::parse_value(
+                                    &edit_state.col_key,
+                                    &edit_state.edit.text,
+                                    original.as_ref(),
+                                    field.as_ref(),
+                                ) {
+                                    Ok(value) => value,
+                                    Err(msg) => {
+                                        if let Some(view) =
+                                            s.kb.tab_by_id_mut(&tid_key)
+                                                .and_then(|tb| tb.data_view.as_mut())
+                                        {
+                                            view.editing_cell = Some(edit_state);
+                                        }
+                                        s.show_toast(msg);
+                                        return true;
+                                    }
+                                };
+                                if original.as_ref() == Some(&parsed) {
+                                    return true;
+                                }
                                 s.kb_data_view_patch_property(
                                     &tid_key,
                                     &kid_key,
@@ -761,7 +781,7 @@ fn build_table_cell_el(
             );
     }
 
-    let raw_str = val.map_or_else(String::new, format_cell_value);
+    let raw_str = val.map_or_else(String::new, super::properties::display_value);
     let display = if raw_str.is_empty() {
         "—".into()
     } else {
@@ -2378,29 +2398,4 @@ fn format_cell_value_with_schema(
         return opt.label.clone();
     }
     format_cell_value(v)
-}
-
-fn parse_typed_cell_value(raw: &str, kind: KbFieldKind) -> Value {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Value::Null;
-    }
-    match kind {
-        KbFieldKind::Boolean => {
-            Value::Bool(trimmed.eq_ignore_ascii_case("true") || trimmed == "1" || trimmed == "是")
-        }
-        KbFieldKind::Number => {
-            if let Ok(i) = trimmed.parse::<i64>() {
-                Value::from(i)
-            } else if let Ok(f) = trimmed.parse::<f64>()
-                && f.is_finite()
-            {
-                serde_json::Number::from_f64(f)
-                    .map_or_else(|| Value::String(trimmed.to_owned()), Value::Number)
-            } else {
-                Value::String(trimmed.to_owned())
-            }
-        }
-        _ => Value::String(trimmed.to_owned()),
-    }
 }

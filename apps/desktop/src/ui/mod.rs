@@ -1101,12 +1101,12 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
         if state.kb.kb_switcher_open
             || state.kb.left_more_menu_open
             || state.kb.pane_more_menu_open.is_some()
-            || state.kb.prop_draft.type_menu_open
+            || state.kb.type_menu_for.is_some()
         {
             state.kb.kb_switcher_open = false;
             state.kb.left_more_menu_open = false;
             state.kb.pane_more_menu_open = None;
-            state.kb.prop_draft.type_menu_open = false;
+            state.kb.type_menu_for = None;
             return true;
         }
         if state.nav == PrimaryNav::KnowledgeBase

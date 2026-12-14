@@ -376,3 +376,54 @@ fn host_manifest_controls_writing_settings_and_retains_other_fields() {
     assert_eq!(saved["inbox"]["dir"], "收件箱");
     assert_eq!(saved["name"], fixture["name"]);
 }
+
+#[test]
+fn property_edit_stays_on_its_tab_and_round_trips_typed_values() {
+    let root = tempfile::tempdir().unwrap();
+    let body = "---\nowner: \"001\" # 员工号\ntags: [one, two] # 标签\n---\n内容";
+    std::fs::write(root.path().join("B.md"), body).unwrap();
+    let (_profile, mut rt, a) = live_note(root.path(), "A.md", body);
+    let tab = rt.state.kb.tab_by_id(&a).unwrap();
+    let (host, kb) = (tab.host_id.clone(), tab.kb_id.clone());
+    rt.update(|s, _| {
+        let tab = s.kb.tab_by_id_mut(&a).unwrap();
+        tab.prop_draft.editing_key = Some("owner".into());
+        tab.prop_draft.editing_val.replace_text("002");
+        s.kb_open_note(host, kb, "B.md".into(), 0, true, None);
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(6), |s| s
+        .kb
+        .focused_tab()
+        .is_some_and(|t| t.rel_path == "B.md")));
+    assert!(
+        rt.state
+            .kb
+            .focused_tab()
+            .unwrap()
+            .prop_draft
+            .editing_key
+            .is_none()
+    );
+    rt.update(|s, _| {
+        s.kb_select_tab(0, &a);
+        s.kb_submit_property(&a, Some("owner"));
+        let tab = s.kb.tab_by_id_mut(&a).unwrap();
+        tab.prop_draft.editing_key = Some("tags".into());
+        tab.prop_draft.editing_val.replace_text("新建， 研发");
+        s.kb_submit_property(&a, Some("tags"));
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(6), |s| s
+        .kb
+        .tab_by_id(&a)
+        .is_some_and(|t| !t.dirty && t.save_in_flight_seq.is_none())));
+    let text = std::fs::read_to_string(root.path().join("A.md")).unwrap();
+    assert!(text.contains("owner: \"002\" # 员工号"), "{text}");
+    let yaml = pigcode_kb::YamlFrontmatter::split_markdown(&text)
+        .0
+        .unwrap();
+    assert_eq!(yaml.get("tags"), Some(&serde_json::json!(["新建", "研发"])));
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("B.md")).unwrap(),
+        body
+    );
+}

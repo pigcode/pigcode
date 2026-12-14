@@ -708,6 +708,7 @@ pub struct KbTabState {
     pub dirty_since: Option<Instant>,
     pub save_in_flight_seq: Option<u64>,
     /// Retain patches until the host acknowledges the exact values sent.
+    pub prop_draft: KbPropertyBarDraft,
     pub pending_properties: BTreeMap<String, Value>,
     pub save_after_ack: bool,
     pub close_after_ack: Option<usize>,
@@ -753,6 +754,7 @@ impl KbTabState {
             dirty: false,
             dirty_since: None,
             save_in_flight_seq: None,
+            prop_draft: KbPropertyBarDraft::default(),
             pending_properties: BTreeMap::new(),
             save_after_ack: false,
             close_after_ack: None,
@@ -792,6 +794,7 @@ impl KbTabState {
             dirty: false,
             dirty_since: None,
             save_in_flight_seq: None,
+            prop_draft: KbPropertyBarDraft::default(),
             pending_properties: BTreeMap::new(),
             save_after_ack: false,
             close_after_ack: None,
@@ -842,6 +845,7 @@ impl KbTabState {
             dirty: false,
             dirty_since: None,
             save_in_flight_seq: None,
+            prop_draft: KbPropertyBarDraft::default(),
             pending_properties: BTreeMap::new(),
             save_after_ack: false,
             close_after_ack: None,
@@ -1044,7 +1048,6 @@ pub struct KbPropertyBarDraft {
     pub adding_open: bool,
     pub adding_key: TextEdit,
     pub adding_val: TextEdit,
-    pub type_menu_open: bool,
 }
 
 /// Right inspector cached state for the currently focused note.
@@ -1111,8 +1114,7 @@ pub struct KbWorkspaceState {
     pub pane_more_menu_open: Option<usize>,
     pub next_tab_seq: u64,
 
-    // Property bar inline editor
-    pub prop_draft: KbPropertyBarDraft,
+    pub type_menu_for: Option<String>,
 
     // Right collapsible inspector
     pub inspector: KbInspectorState,
@@ -1179,7 +1181,7 @@ impl Default for KbWorkspaceState {
             split_mode: KbSplitMode::Single,
             pane_more_menu_open: None,
             next_tab_seq: 1,
-            prop_draft: KbPropertyBarDraft::default(),
+            type_menu_for: None,
             inspector: KbInspectorState {
                 open: false,
                 width: KB_RIGHT_DEFAULT_W,

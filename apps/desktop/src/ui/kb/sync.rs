@@ -1028,10 +1028,10 @@ impl DesktopState {
     pub fn kb_start_add_property(&mut self, pane_idx: usize) {
         self.kb.active_pane = pane_idx.min(1);
         self.kb.pane_more_menu_open = None;
-        self.kb.prop_draft.adding_open = true;
-        self.kb.prop_draft.adding_key.replace_text(String::new());
-        self.kb.prop_draft.adding_val.replace_text(String::new());
         if let Some(tb) = self.kb.pane_active_tab_mut(pane_idx.min(1)) {
+            tb.prop_draft.adding_open = true;
+            tb.prop_draft.adding_key.replace_text(String::new());
+            tb.prop_draft.adding_val.replace_text(String::new());
             tb.editor.frontmatter_expanded = true;
         }
     }
@@ -1705,7 +1705,7 @@ impl DesktopState {
 
     /// Sets or clears the `type` schema of `tab_id` via `kb.note.update`.
     pub fn kb_set_note_type(&mut self, tab_id: &str, note_type: Option<String>) {
-        self.kb.prop_draft.type_menu_open = false;
+        self.kb.type_menu_for = None;
         let val = match note_type {
             Some(slug) if !slug.is_empty() => Value::String(slug),
             _ => Value::Null,

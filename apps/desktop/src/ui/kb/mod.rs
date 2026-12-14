@@ -21,6 +21,7 @@ pub mod import_modal;
 pub mod inspector;
 pub mod left_pane;
 mod links;
+mod properties;
 pub mod quick_switcher;
 pub mod settings_panel;
 pub mod state;

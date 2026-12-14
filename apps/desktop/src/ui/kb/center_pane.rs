@@ -1406,7 +1406,9 @@ fn build_frontmatter_property_bar(
 
     let tid_toggle = tab_id.clone();
     let type_trigger_key = format!("kb-prop-type-trigger-p{pane_idx}");
-    let type_menu_open = state.kb.prop_draft.type_menu_open && state.kb.active_pane == pane_idx;
+    let type_menu_open =
+        state.kb.type_menu_for.as_ref() == Some(&tab_id) && state.kb.active_pane == pane_idx;
+    let tid_type = tab_id.clone();
 
     let type_pill = instant_interactive(
         row()
@@ -1427,7 +1429,7 @@ fn build_frontmatter_property_bar(
             .border(0.5, t.hairline)
             .on_press(move |s: &mut DesktopState| {
                 s.kb.active_pane = pane_idx;
-                s.kb.prop_draft.type_menu_open = !s.kb.prop_draft.type_menu_open;
+                s.kb.type_menu_for = (!type_menu_open).then(|| tid_type.clone());
             })
             .child(
                 text(note_type_label)
@@ -1530,7 +1532,7 @@ fn build_frontmatter_property_bar(
         }
         layer.push(
             scrim::<DesktopState>("kb-prop-type-scrim", |s| {
-                s.kb.prop_draft.type_menu_open = false;
+                s.kb.type_menu_for = None;
             })
             .fill(Color::TRANSPARENT),
         );
@@ -1656,10 +1658,8 @@ fn build_frontmatter_property_bar(
                 .hover(t.hover)
                 .on_press(move |s: &mut DesktopState| {
                     s.kb.active_pane = pane_idx;
-                    s.kb.prop_draft.adding_open = !s.kb.prop_draft.adding_open;
-                    s.kb.prop_draft.adding_key.replace_text(String::new());
-                    s.kb.prop_draft.adding_val.replace_text(String::new());
                     if let Some(tb) = s.kb.pane_active_tab_mut(pane_idx) {
+                        tb.prop_draft.adding_open = !tb.prop_draft.adding_open;
                         tb.editor.frontmatter_expanded = true;
                     }
                 })
@@ -1685,8 +1685,9 @@ fn build_frontmatter_property_bar(
     // Existing property rows (click value to inline-edit and commit via `kb.note.update`)
     for (key, val) in display_props {
         let is_editing = state.kb.active_pane == pane_idx
-            && state.kb.prop_draft.editing_key.as_deref() == Some(key.as_str());
-        let val_str = format_yaml_value(val);
+            && tab.prop_draft.editing_key.as_deref() == Some(key.as_str());
+        let val_str =
+            super::properties::display_value(tab.pending_properties.get(key).unwrap_or(val));
         let key_owned = key.clone();
         let val_for_edit = val_str.clone();
         let tid_commit = tab_id.clone();
@@ -1695,6 +1696,7 @@ fn build_frontmatter_property_bar(
         let value_control = if is_editing {
             let tid_enter = tab_id.clone();
             let key_enter = key.clone();
+            let tid_edit = tab_id.clone();
             row()
                 .grow(1.0)
                 .gap(6.0)
@@ -1707,30 +1709,32 @@ fn build_frontmatter_property_bar(
                         .border(0.5, t.control_border)
                         .center_y()
                         .child(
-                            text_input(&state.kb.prop_draft.editing_val, t.ty_caption)
+                            text_input(&tab.prop_draft.editing_val, t.ty_caption)
                                 .key(format!("kb-prop-edit-input-{key}"))
                                 .label(format!("编辑属性 {key} 的值"))
                                 .single_line()
                                 .w_full()
                                 .color(t.text_primary)
                                 .caret(t.text_primary, t.selection_bg)
-                                .on_edit(|s: &mut DesktopState| &mut s.kb.prop_draft.editing_val)
+                                .on_edit(edit_access(move |s: &mut DesktopState| {
+                                    if let Some(tb) =
+                                        s.kb.tabs.iter_mut().find(|t| t.id == tid_edit)
+                                    {
+                                        &mut tb.prop_draft.editing_val
+                                    } else {
+                                        &mut s.kb.fallback_edit
+                                    }
+                                }))
                                 .on_input_key(
                                     move |s: &mut DesktopState, ev, _tx: &mut Tx| match ev.key {
                                         Key::Enter => {
-                                            let parsed = parse_property_input(
-                                                &s.kb.prop_draft.editing_val.text,
-                                            );
-                                            s.kb.prop_draft.editing_key = None;
-                                            s.kb_patch_note_property(
-                                                &tid_enter,
-                                                key_enter.clone(),
-                                                parsed,
-                                            );
+                                            s.kb_submit_property(&tid_enter, Some(&key_enter));
                                             true
                                         }
                                         Key::Escape => {
-                                            s.kb.prop_draft.editing_key = None;
+                                            if let Some(tb) = s.kb.tab_by_id_mut(&tid_enter) {
+                                                tb.prop_draft.editing_key = None;
+                                            }
                                             true
                                         }
                                         _ => false,
@@ -1749,9 +1753,7 @@ fn build_frontmatter_property_bar(
                         .center()
                         .fill(t.primary_bg)
                         .on_press(move |s: &mut DesktopState| {
-                            let parsed = parse_property_input(&s.kb.prop_draft.editing_val.text);
-                            s.kb.prop_draft.editing_key = None;
-                            s.kb_patch_note_property(&tid_commit, key_commit.clone(), parsed);
+                            s.kb_submit_property(&tid_commit, Some(&key_commit));
                         })
                         .child(text("确定").font(t.ty_small).color(t.primary_fg)),
                 ))
@@ -1768,13 +1770,17 @@ fn build_frontmatter_property_bar(
                     .radius(5.0)
                     .center_y()
                     .hover(t.hover)
-                    .on_press(move |s: &mut DesktopState| {
+                    .on_press_tx(move |s: &mut DesktopState, tx| {
                         s.kb.active_pane = pane_idx;
-                        s.kb.prop_draft.editing_key = Some(key_owned.clone());
-                        s.kb.prop_draft
-                            .editing_val
-                            .replace_text(val_for_edit.clone());
-                        s.kb.prop_draft.editing_val.focused = true;
+                        if let Some(tab) = s.kb.pane_active_tab_mut(pane_idx) {
+                            tab.prop_draft.editing_key = Some(key_owned.clone());
+                            tab.prop_draft
+                                .editing_val
+                                .replace_text(val_for_edit.clone());
+                            tab.prop_draft.editing_val.anchor = 0;
+                            tab.prop_draft.editing_val.focus = val_for_edit.len();
+                            tx.focus_when_shown(format!("kb-prop-edit-input-{key_owned}"), false);
+                        }
                     })
                     .child(
                         text(if val_str.is_empty() {
@@ -1811,7 +1817,10 @@ fn build_frontmatter_property_bar(
     }
 
     // Inline "+ 添加属性" row
-    if state.kb.prop_draft.adding_open && state.kb.active_pane == pane_idx {
+    if tab.prop_draft.adding_open && state.kb.active_pane == pane_idx {
+        let tid_name = tab_id.clone();
+        let tid_value = tab_id.clone();
+        let tid_enter = tab_id.clone();
         let tid_add = tab_id;
         body = body.child(
             row()
@@ -1829,7 +1838,7 @@ fn build_frontmatter_property_bar(
                         .border(0.5, t.control_border)
                         .center_y()
                         .child(
-                            text_input(&state.kb.prop_draft.adding_key, t.ty_caption)
+                            text_input(&tab.prop_draft.adding_key, t.ty_caption)
                                 .key("kb-prop-add-key-input")
                                 .label("新属性名称")
                                 .placeholder("键名 (如 status)", t.text_muted)
@@ -1837,7 +1846,15 @@ fn build_frontmatter_property_bar(
                                 .w_full()
                                 .color(t.text_primary)
                                 .caret(t.text_primary, t.selection_bg)
-                                .on_edit(|s: &mut DesktopState| &mut s.kb.prop_draft.adding_key),
+                                .on_edit(edit_access(move |s: &mut DesktopState| {
+                                    if let Some(tb) =
+                                        s.kb.tabs.iter_mut().find(|t| t.id == tid_name)
+                                    {
+                                        &mut tb.prop_draft.adding_key
+                                    } else {
+                                        &mut s.kb.fallback_edit
+                                    }
+                                })),
                         ),
                 )
                 .child(
@@ -1848,7 +1865,7 @@ fn build_frontmatter_property_bar(
                         .border(0.5, t.control_border)
                         .center_y()
                         .child(
-                            text_input(&state.kb.prop_draft.adding_val, t.ty_caption)
+                            text_input(&tab.prop_draft.adding_val, t.ty_caption)
                                 .key("kb-prop-add-val-input")
                                 .label("新属性值")
                                 .placeholder("值 (如 accepted)", t.text_muted)
@@ -1856,7 +1873,23 @@ fn build_frontmatter_property_bar(
                                 .w_full()
                                 .color(t.text_primary)
                                 .caret(t.text_primary, t.selection_bg)
-                                .on_edit(|s: &mut DesktopState| &mut s.kb.prop_draft.adding_val),
+                                .on_edit(edit_access(move |s: &mut DesktopState| {
+                                    if let Some(tb) =
+                                        s.kb.tabs.iter_mut().find(|t| t.id == tid_value)
+                                    {
+                                        &mut tb.prop_draft.adding_val
+                                    } else {
+                                        &mut s.kb.fallback_edit
+                                    }
+                                }))
+                                .on_input_key(move |s: &mut DesktopState, ev, _| {
+                                    if ev.key == Key::Enter {
+                                        s.kb_submit_property(&tid_enter, None);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }),
                         ),
                 )
                 .child(instant_interactive(
@@ -1870,13 +1903,7 @@ fn build_frontmatter_property_bar(
                         .center()
                         .fill(t.primary_bg)
                         .on_press(move |s: &mut DesktopState| {
-                            let k = s.kb.prop_draft.adding_key.text.trim().to_owned();
-                            if k.is_empty() {
-                                return;
-                            }
-                            let v = parse_property_input(&s.kb.prop_draft.adding_val.text);
-                            s.kb.prop_draft.adding_open = false;
-                            s.kb_patch_note_property(&tid_add, k, v);
+                            s.kb_submit_property(&tid_add, None);
                         })
                         .child(text("添加").font(t.ty_small).color(t.primary_fg)),
                 )),
@@ -1960,44 +1987,6 @@ fn build_diagnostic_row(
                         .single_line(),
                 ),
         ))
-}
-
-fn format_yaml_value(val: &Value) -> String {
-    match val {
-        Value::Null => String::new(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        Value::Array(arr) => arr
-            .iter()
-            .map(format_yaml_value)
-            .collect::<Vec<_>>()
-            .join(", "),
-        Value::Object(_) => val.to_string(),
-    }
-}
-
-fn parse_property_input(raw: &str) -> Value {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Value::Null;
-    }
-    if trimmed.eq_ignore_ascii_case("true") {
-        return Value::Bool(true);
-    }
-    if trimmed.eq_ignore_ascii_case("false") {
-        return Value::Bool(false);
-    }
-    if let Ok(i) = trimmed.parse::<i64>() {
-        return Value::from(i);
-    }
-    if let Ok(f) = trimmed.parse::<f64>()
-        && f.is_finite()
-    {
-        return serde_json::Number::from_f64(f)
-            .map_or_else(|| Value::String(trimmed.to_owned()), Value::Number);
-    }
-    Value::String(trimmed.to_owned())
 }
 
 // ============================================================================
