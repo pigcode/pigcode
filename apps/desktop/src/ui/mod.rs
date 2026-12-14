@@ -1254,6 +1254,16 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
                     return true;
                 }
             }
+            ('w', false)
+                if state.nav == PrimaryNav::KnowledgeBase
+                    && !state.kb.settings_open
+                    && state.kb.manage_modal.is_none()
+                    && !state.kb.quick_switcher.open
+                    && let Some(id) = state.kb.focused_tab().map(|tab| tab.id.clone()) =>
+            {
+                state.kb_close_tab(state.kb.active_pane, &id);
+                return true;
+            }
             ('s', false) => {
                 if state.nav == PrimaryNav::KnowledgeBase
                     && let Some(tid) = state.kb.focused_tab().map(|tb| tb.id.clone())

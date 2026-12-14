@@ -429,8 +429,24 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
         "inline conflict resolution banner must render in UI"
     );
 
+    // Closing a conflict is not a discard operation. Do not adopt the
+    // remote version before a copy has actually been acknowledged.
+    rt.update(|s, _| {
+        s.kb_close_tab(0, &alpha_tab_id);
+        let tb = s.kb.tab_by_id(&alpha_tab_id).unwrap();
+        assert!(tb.conflict.is_some() && tb.dirty);
+    });
     // Verify 另存为冲突副本 creates conflict copy on disk AND preserves remote in original!
-    rt.update(|s, _| s.kb_resolve_conflict_save_copy(&alpha_tab_id));
+    rt.update(|s, _| {
+        s.kb_resolve_conflict_save_copy(&alpha_tab_id);
+        let tb = s.kb.tab_by_id(&alpha_tab_id).unwrap();
+        assert!(tb.conflict.is_some() && tb.dirty);
+        assert!(
+            tb.editor
+                .current_body_markdown()
+                .contains("本地冲突修改内容")
+        );
+    });
     assert!(
         poll_until(&mut rt, Duration::from_secs(10), |s| {
             s.kb.tab_by_id(&alpha_tab_id)
@@ -1186,6 +1202,27 @@ fn kb_obsidian_simplicity_blank_note_inline_title_and_zero_px_properties() {
         rt.find("kb-prop-bar-p0").is_some(),
         "note with real user properties must show collapsed disclosure below Inline Title"
     );
+
+    // Queue close before the first reply. The second edit changes only a
+    // Markdown hard break and must be persisted along with the property patch.
+    rt.update(|s, _| {
+        let tb = s.kb.tab_by_id_mut(&untitled_tab_id).unwrap();
+        tb.editor.reload_markdown("笔记最后一行");
+        s.kb_mark_tab_dirty(&untitled_tab_id);
+        s.kb_save_tab_now(&untitled_tab_id);
+        let tb = s.kb.tab_by_id_mut(&untitled_tab_id).unwrap();
+        tb.editor.reload_markdown("笔记最后一行  ");
+        s.kb_mark_tab_dirty(&untitled_tab_id);
+        s.kb_patch_note_property(&untitled_tab_id, "status".into(), Value::from("done"));
+        s.kb_close_tab(0, &untitled_tab_id);
+        assert!(s.kb.tab_by_id(&untitled_tab_id).is_some());
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(5), |s| {
+        s.kb.tab_by_id(&untitled_tab_id).is_none()
+    }));
+    let saved = std::fs::read_to_string(kb_path.join("架构速记.md")).unwrap();
+    assert!(saved.ends_with("笔记最后一行  "), "{saved:?}");
+    assert!(saved.contains("status: done"), "{saved:?}");
 }
 
 #[test]
@@ -2946,4 +2983,65 @@ fn kb_premerge_review_standards_and_edge_case_regressions() {
         !ax.contains("文档标题") && !ax.contains("文档属性") && !ax.contains("文档路径"),
         "KB workspace a11y labels must use 笔记 instead of 文档"
     );
+}
+
+fn dirty_note_scene() -> (DesktopState, String) {
+    let mut state = DesktopState::default();
+    state.load_kb_workspace_scene_fixture(false);
+    let tab_id = state.kb.focused_tab().unwrap().id.clone();
+    let tab = state.kb.tab_by_id_mut(&tab_id).unwrap();
+    tab.pinned = false;
+    tab.editor.reload_markdown("本地输入");
+    state.kb_mark_tab_dirty(&tab_id);
+    (state, tab_id)
+}
+
+#[test]
+fn kb_close_waits_for_ack_and_preserves_edits_after_a_failure() {
+    use crate::host_bridge::BridgeEvent;
+    let (mut state, id) = dirty_note_scene();
+    let pane = state.kb.active_pane;
+    state.kb_close_tab(pane, &id);
+    let tab = state
+        .kb
+        .tab_by_id(&id)
+        .expect("retain draft until acknowledged");
+    let seq = tab.save_in_flight_seq.expect("send final save");
+    state.apply_bridge_event(BridgeEvent::KbNoteSaveFailed {
+        tab_id: id.clone(),
+        request_seq: seq,
+        error: "连接已关闭".into(),
+    });
+    let tab = state.kb.tab_by_id(&id).unwrap();
+    assert!(tab.dirty);
+    assert!(tab.save_in_flight_seq.is_none());
+    assert!(
+        tab.dirty_since.is_none(),
+        "do not retry a failed save every frame"
+    );
+    assert!(tab.editor.current_body_markdown().contains("本地输入"));
+    assert!(tab.save_error.is_some());
+    let mut rt = Runtime::new(state, view, (960.0, 620.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find(&format!("kb-retry-save-{id}")).is_some());
+}
+
+#[test]
+fn kb_manual_save_and_properties_wait_for_previous_ack_and_ignore_stale_errors() {
+    use crate::host_bridge::BridgeEvent;
+    let (mut state, id) = dirty_note_scene();
+    state.kb_save_tab_now(&id);
+    let seq = state.kb.tab_by_id(&id).unwrap().save_in_flight_seq.unwrap();
+    state.kb_patch_note_property(&id, "status".into(), Value::from("done"));
+    state.kb_save_tab_now(&id);
+    assert_eq!(
+        state.kb.tab_by_id(&id).unwrap().save_in_flight_seq,
+        Some(seq)
+    );
+    state.apply_bridge_event(BridgeEvent::KbNoteSaveFailed {
+        tab_id: id.clone(),
+        request_seq: seq - 1,
+        error: "旧请求".into(),
+    });
+    assert!(state.kb.tab_by_id(&id).unwrap().save_error.is_none());
 }

@@ -89,6 +89,34 @@ fn build_left_header_row(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         trigger = trigger.hover(t.hover).press(t.selected);
     }
 
+    let search_btn = instant_interactive(
+        el().key("kb-search-notes")
+            .role("button")
+            .label("搜索知识库笔记")
+            .help(if cfg!(target_os = "macos") {
+                "搜索笔记 (⌘O)"
+            } else {
+                "搜索笔记 (Ctrl+O)"
+            })
+            .cursor(cursor)
+            .size(24.0, 24.0)
+            .radius(6.0)
+            .center()
+            .hover(t.hover)
+            .press(t.selected)
+            .on_press_tx(|s: &mut DesktopState, tx| {
+                s.kb.left_more_menu_open = false;
+                s.kb.kb_switcher_open = false;
+                s.kb.tree_context_menu = None;
+                s.kb_open_quick_switcher(tx);
+            })
+            .child(
+                icon(&icons::SEARCH, 13.5)
+                    .color(t.text_secondary)
+                    .a11y_hidden(),
+            ),
+    );
+
     let new_note_btn = instant_interactive(
         el().key("kb-action-new-note")
             .role("button")
@@ -408,6 +436,7 @@ fn build_left_header_row(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         .gap(2.0)
         .center_y()
         .child(trigger)
+        .child(search_btn)
         .child(new_note_btn)
         .child(more_btn)
 }

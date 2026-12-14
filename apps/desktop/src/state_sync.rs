@@ -3060,6 +3060,7 @@ impl DesktopState {
             | BridgeEvent::KbTreeLoaded { .. }
             | BridgeEvent::KbNoteLoaded { .. }
             | BridgeEvent::KbNoteCreated { .. }
+            | BridgeEvent::KbNoteCopySaved { .. }
             | BridgeEvent::KbNoteUpdated { .. }
             | BridgeEvent::KbNoteConflict { .. }
             | BridgeEvent::KbNoteSaveFailed { .. }

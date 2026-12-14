@@ -1860,6 +1860,7 @@ impl DesktopState {
     pub fn kb_mark_tab_dirty(&mut self, tab_id: &str) {
         if let Some(tb) = self.kb.tab_by_id_mut(tab_id) {
             tb.dirty = true;
+            tb.close_after_ack = None;
             tb.dirty_since = Some(std::time::Instant::now());
             tb.save_error = None;
             // Re-extract live heading anchors from DocumentBuffer so Outline stays live!

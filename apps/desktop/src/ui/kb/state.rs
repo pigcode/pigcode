@@ -674,8 +674,6 @@ impl KbNoteEditorState {
 #[derive(Debug, Clone)]
 pub struct KbConflictState {
     pub detail: KbConflictDetail,
-    pub local_raw: String,
-    pub local_body: String,
     pub unified_diff: String,
 }
 
@@ -705,6 +703,10 @@ pub struct KbTabState {
     pub dirty: bool,
     pub dirty_since: Option<Instant>,
     pub save_in_flight_seq: Option<u64>,
+    /// Retain patches until the host acknowledges the exact values sent.
+    pub pending_properties: BTreeMap<String, Value>,
+    pub save_after_ack: bool,
+    pub close_after_ack: Option<usize>,
     pub next_save_seq: u64,
     pub last_saved_at: Option<String>,
     pub save_error: Option<String>,
@@ -747,6 +749,9 @@ impl KbTabState {
             dirty: false,
             dirty_since: None,
             save_in_flight_seq: None,
+            pending_properties: BTreeMap::new(),
+            save_after_ack: false,
+            close_after_ack: None,
             next_save_seq: 1,
             last_saved_at: Some(detail.summary.updated_at),
             save_error: None,
@@ -783,6 +788,9 @@ impl KbTabState {
             dirty: false,
             dirty_since: None,
             save_in_flight_seq: None,
+            pending_properties: BTreeMap::new(),
+            save_after_ack: false,
+            close_after_ack: None,
             next_save_seq: 1,
             last_saved_at: None,
             save_error: None,
@@ -830,6 +838,9 @@ impl KbTabState {
             dirty: false,
             dirty_since: None,
             save_in_flight_seq: None,
+            pending_properties: BTreeMap::new(),
+            save_after_ack: false,
+            close_after_ack: None,
             next_save_seq: 1,
             last_saved_at: None,
             save_error: None,

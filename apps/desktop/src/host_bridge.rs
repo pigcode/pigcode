@@ -952,12 +952,16 @@ pub enum BridgeCommand {
         params: KbNoteCreateParams,
         target_pane: usize,
     },
+    KbNoteSaveCopy {
+        host_id: HostId,
+        tab_id: String,
+        params: KbNoteCreateParams,
+        request_seq: u64,
+    },
     KbNoteUpdate {
         host_id: HostId,
         tab_id: String,
         params: KbNoteUpdateParams,
-        local_raw: String,
-        local_body: String,
         request_seq: u64,
     },
     KbNoteRename {
@@ -1756,17 +1760,23 @@ pub enum BridgeEvent {
         target_pane: usize,
         toast: Option<String>,
     },
+    KbNoteCopySaved {
+        tab_id: String,
+        request_seq: u64,
+        sent_raw: String,
+        note: Box<KbNoteDetail>,
+    },
     KbNoteUpdated {
         kb_id: KbId,
         tab_id: String,
         note: Box<KbNoteDetail>,
+        sent_body: String,
+        sent_properties: Option<std::collections::BTreeMap<String, Value>>,
         request_seq: u64,
     },
     KbNoteConflict {
         tab_id: String,
         conflict: Box<KbConflictDetail>,
-        local_raw: String,
-        local_body: String,
         request_seq: u64,
     },
     KbNoteSaveFailed {
@@ -5115,12 +5125,51 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     .send(BridgeEvent::Error(format!("新建笔记失败: {err}"))),
             }
         }
+        BridgeCommand::KbNoteSaveCopy {
+            host_id,
+            tab_id,
+            mut params,
+            request_seq,
+        } => {
+            let stem = params.rel_path.trim_end_matches(".md").to_owned();
+            // Two conflicts on the same note can occur within one minute.
+            for attempt in 1..=20 {
+                if attempt > 1 {
+                    params.rel_path = format!("{stem}-{attempt}.md");
+                }
+                match dispatch_typed_detailed::<_, KbNoteCreateResult>(
+                    ctx,
+                    &host_id,
+                    shared::KB_NOTE_CREATE,
+                    Some(&params),
+                )
+                .await
+                {
+                    Ok(res) => {
+                        ctx.emitter.send(BridgeEvent::KbNoteCopySaved {
+                            tab_id,
+                            request_seq,
+                            sent_raw: params.body,
+                            note: Box::new(res.note),
+                        });
+                        break;
+                    }
+                    Err(err) if err.code == Some(ErrorCode::Conflict) && attempt < 20 => continue,
+                    Err(err) => {
+                        ctx.emitter.send(BridgeEvent::KbNoteSaveFailed {
+                            tab_id,
+                            request_seq,
+                            error: err.message,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
         BridgeCommand::KbNoteUpdate {
             host_id,
             tab_id,
             params,
-            local_raw,
-            local_body,
             request_seq,
         } => {
             let kb_id = params.kb_id.clone();
@@ -5135,6 +5184,8 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 Ok(res) => ctx.emitter.send(BridgeEvent::KbNoteUpdated {
                     kb_id,
                     tab_id,
+                    sent_body: params.body.unwrap_or_default(),
+                    sent_properties: params.properties,
                     note: Box::new(res.note),
                     request_seq,
                 }),
@@ -5146,8 +5197,6 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                         ctx.emitter.send(BridgeEvent::KbNoteConflict {
                             tab_id,
                             conflict: Box::new(conflict),
-                            local_raw,
-                            local_body,
                             request_seq,
                         });
                     } else {

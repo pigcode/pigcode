@@ -1135,12 +1135,25 @@ impl DesktopState {
         let Some(host_id) = self.kb.kb_by_id(&kb_id).map(|k| k.host_id.clone()) else {
             return;
         };
+        let mut base_revision = None;
+        for tab in self
+            .kb
+            .tabs
+            .iter()
+            .filter(|t| t.kb_id == kb_id && t.rel_path == rel_path)
+        {
+            if tab.dirty || tab.conflict.is_some() || tab.save_in_flight_seq.is_some() {
+                self.show_toast("笔记仍有未保存的内容，请保存后再移入回收站");
+                return;
+            }
+            base_revision = Some(tab.revision);
+        }
         self.send_bridge(BridgeCommand::KbNoteDelete {
             host_id,
             params: KbNoteDeleteParams {
                 kb_id,
                 rel_path,
-                base_revision: None,
+                base_revision,
             },
         });
     }
@@ -1340,13 +1353,30 @@ impl DesktopState {
             self.show_toast("已钉选标签页需先取消钉选才能关闭");
             return;
         }
-        // Save any pending dirty edits before closing cleanly.
+        if !self.kb.panes[p].tab_ids.iter().any(|id| id == tab_id) {
+            return;
+        }
         if self
             .kb
             .tab_by_id(tab_id)
-            .is_some_and(|t| t.dirty && t.conflict.is_none())
+            .is_some_and(|tb| tb.kind == KbTabKind::Note)
         {
-            self.kb_save_tab_now(tab_id);
+            if !self.kb_prepare_note_save(tab_id) {
+                return;
+            }
+            let Some(tab) = self.kb.tab_by_id_mut(tab_id) else {
+                return;
+            };
+            if tab.conflict.is_some() {
+                self.kb_select_tab(p, tab_id);
+                self.show_toast("请先处理笔记冲突，或将本地内容另存为副本");
+                return;
+            }
+            if tab.dirty || tab.save_in_flight_seq.is_some() {
+                tab.close_after_ack = Some(p);
+                self.kb_dispatch_save_tab(tab_id, KbSnapshotReason::Manual);
+                return;
+            }
         }
         if let Some(pos) = self.kb.panes[p].tab_ids.iter().position(|id| id == tab_id) {
             self.kb.panes[p].tab_ids.remove(pos);
@@ -1457,189 +1487,165 @@ impl DesktopState {
         true
     }
 
-    /// Immediately saves `tab_id` (`⌘S` or toolbar Save button).
-    pub fn kb_save_tab_now(&mut self, tab_id: &str) {
+    /// Synchronize the active editor before taking a snapshot. Never close or
+    /// persist a tab while the platform still owns an IME composition.
+    fn kb_prepare_note_save(&mut self, tab_id: &str) -> bool {
+        let Some(tb) = self.kb.tab_by_id(tab_id) else {
+            return false;
+        };
+        if tb.kind != KbTabKind::Note {
+            return false;
+        }
+        if tb.editor.active_edit.preedit().is_some()
+            || tb
+                .editor
+                .active_table_cell
+                .as_ref()
+                .is_some_and(|c| c.edit.preedit().is_some())
+        {
+            self.show_toast("请先完成输入法选词");
+            return false;
+        }
         self.kb_editor_flush_table_cell(tab_id);
-        let _ = self.kb_editor_sync_active_to_doc(tab_id);
-        self.kb_dispatch_save_tab(tab_id, KbSnapshotReason::Manual);
+        if self.kb_editor_sync_active_to_doc(tab_id) {
+            self.kb_mark_tab_dirty(tab_id);
+        }
+        true
+    }
+
+    pub fn kb_save_tab_now(&mut self, tab_id: &str) {
+        if self.kb_prepare_note_save(tab_id) {
+            self.kb_dispatch_save_tab(tab_id, KbSnapshotReason::Manual);
+        }
     }
 
     fn kb_dispatch_save_tab(&mut self, tab_id: &str, reason: KbSnapshotReason) {
         let Some(tb) = self.kb.tab_by_id_mut(tab_id) else {
             return;
         };
-        if tb.conflict.is_some() {
+        if tb.kind != KbTabKind::Note || tb.conflict.is_some() {
             return;
         }
-        let host_id = tb.host_id.clone();
-        let kb_id = tb.kb_id.clone();
-        let rel_path = tb.rel_path.clone();
-        let base_revision = tb.revision;
-        let local_raw = tb.editor.current_raw_markdown();
-        let local_body = tb.editor.current_body_markdown();
+        if tb.save_in_flight_seq.is_some() {
+            tb.save_after_ack = true;
+            return;
+        }
+        if !tb.dirty && tb.pending_properties.is_empty() {
+            return;
+        }
         let seq = tb.next_save_seq;
         tb.next_save_seq = tb.next_save_seq.saturating_add(1);
         tb.save_in_flight_seq = Some(seq);
+        tb.save_after_ack = false;
         tb.save_error = None;
-
-        if self.live_mode {
-            self.send_bridge(BridgeCommand::KbNoteUpdate {
-                host_id,
-                tab_id: tab_id.to_owned(),
-                params: KbNoteUpdateParams {
-                    kb_id,
-                    rel_path,
-                    base_revision,
-                    raw_content: None,
-                    body: Some(local_body.clone()),
-                    properties: None,
-                    note_type: None,
-                    expected_sha256: None,
-                    snapshot_reason: Some(reason),
-                },
-                local_raw,
-                local_body,
-                request_seq: seq,
-            });
-        }
+        let cmd = BridgeCommand::KbNoteUpdate {
+            host_id: tb.host_id.clone(),
+            tab_id: tab_id.to_owned(),
+            params: KbNoteUpdateParams {
+                kb_id: tb.kb_id.clone(),
+                rel_path: tb.rel_path.clone(),
+                base_revision: tb.revision,
+                raw_content: None,
+                body: Some(tb.editor.current_body_markdown()),
+                properties: (!tb.pending_properties.is_empty())
+                    .then(|| tb.pending_properties.clone()),
+                note_type: None,
+                expected_sha256: Some(tb.content_sha256.clone()),
+                snapshot_reason: Some(reason),
+            },
+            request_seq: seq,
+        };
+        self.send_bridge(cmd);
     }
 
-    /// Conflict Action 1: 保留本地 — force-saves local content on top of the latest remote revision.
+    /// Explicitly retry against the revision actually reviewed by the user.
     pub fn kb_resolve_conflict_keep_local(&mut self, tab_id: &str) {
+        if !self.kb_prepare_note_save(tab_id) {
+            return;
+        }
         let Some(tb) = self.kb.tab_by_id_mut(tab_id) else {
             return;
         };
+        if tb.save_in_flight_seq.is_some() {
+            return;
+        }
         let Some(conflict) = tb.conflict.take() else {
             return;
         };
-        let host_id = tb.host_id.clone();
-        let kb_id = tb.kb_id.clone();
-        let rel_path = tb.rel_path.clone();
-        let new_base = conflict.detail.current_revision;
-        let local_raw = conflict.local_raw;
-        let local_body = conflict.local_body;
-        let seq = tb.next_save_seq;
-        tb.next_save_seq = tb.next_save_seq.saturating_add(1);
-        tb.save_in_flight_seq = Some(seq);
-        tb.revision = new_base;
-        self.send_bridge(BridgeCommand::KbNoteUpdate {
-            host_id,
-            tab_id: tab_id.to_owned(),
-            params: KbNoteUpdateParams {
-                kb_id,
-                rel_path,
-                base_revision: new_base,
-                raw_content: None,
-                body: Some(local_body.clone()),
-                properties: None,
-                note_type: None,
-                expected_sha256: None,
-                snapshot_reason: Some(KbSnapshotReason::Manual),
-            },
-            local_raw,
-            local_body,
-            request_seq: seq,
-        });
-        self.show_toast("已按本地内容覆盖保存（旧版本已保留快照）");
+        tb.revision = conflict.detail.current_revision;
+        tb.content_sha256 = conflict.detail.remote_note.content_sha256;
+        tb.dirty = true;
+        self.kb_dispatch_save_tab(tab_id, KbSnapshotReason::Manual);
     }
 
-    /// Conflict Action 2: 采用远端 — discards conflicting local edits and loads remote revision.
     pub fn kb_resolve_conflict_use_remote(&mut self, tab_id: &str) {
         let Some(tb) = self.kb.tab_by_id_mut(tab_id) else {
             return;
         };
+        if tb.save_in_flight_seq.is_some() {
+            return;
+        }
         let Some(conflict) = tb.conflict.take() else {
             return;
         };
+        tb.pending_properties.clear();
         tb.apply_saved_detail(conflict.detail.remote_note, true);
-        tb.save_in_flight_seq = None;
-        self.show_toast("已采用远端最新版本");
+        self.show_toast("已采用远端版本");
     }
 
-    /// Conflict Action 3: 另存为冲突副本 — writes local content to a conflict copy file AND
-    /// reloads the original tab with the remote revision so zero edits are lost!
+    /// Hold on to both versions until the host confirms the copy was created.
     pub fn kb_resolve_conflict_save_copy(&mut self, tab_id: &str) {
+        if !self.kb_prepare_note_save(tab_id) {
+            return;
+        }
         let Some(tb) = self.kb.tab_by_id_mut(tab_id) else {
             return;
         };
-        let Some(conflict) = tb.conflict.take() else {
+        if tb.conflict.is_none() || tb.save_in_flight_seq.is_some() {
             return;
-        };
-        let host_id = tb.host_id.clone();
-        let kb_id = tb.kb_id.clone();
+        }
         let stem = strip_md_ext(&tb.rel_path);
         let stamp = chrono::Local::now().format("%Y-%m-%d %H-%M");
-        let copy_rel_path = format!("{stem} (冲突 {stamp}).md");
-        let local_body = conflict.local_body;
-        tb.apply_saved_detail(conflict.detail.remote_note, true);
-        tb.save_in_flight_seq = None;
-
-        let target_pane = self.kb.active_pane;
-        self.send_bridge(BridgeCommand::KbNoteCreate {
-            host_id,
+        let seq = tb.next_save_seq;
+        tb.next_save_seq = tb.next_save_seq.saturating_add(1);
+        tb.save_in_flight_seq = Some(seq);
+        tb.save_error = None;
+        let cmd = BridgeCommand::KbNoteSaveCopy {
+            host_id: tb.host_id.clone(),
+            tab_id: tab_id.to_owned(),
+            request_seq: seq,
             params: KbNoteCreateParams {
-                kb_id,
-                rel_path: copy_rel_path,
+                kb_id: tb.kb_id.clone(),
+                rel_path: format!("{stem} (冲突 {stamp}).md"),
                 title: None,
                 note_type: None,
-                body: local_body,
-                properties: None,
+                body: tb.editor.current_raw_markdown(),
+                properties: (!tb.pending_properties.is_empty())
+                    .then(|| tb.pending_properties.clone()),
                 tags: Vec::new(),
                 aliases: Vec::new(),
                 source: None,
             },
-            target_pane,
-        });
-        self.show_toast("已另存本地修改为冲突副本，原笔记已同步远端版本");
+        };
+        self.send_bridge(cmd);
     }
 
-    // ------------------------------------------------------------------------
-    // Frontmatter Property Bar Patch & Soft Diagnostic Quick-Fix
-    // ------------------------------------------------------------------------
-
-    /// Sends a typed `properties` patch via `kb.note.update` (with optimistic `base_revision`).
+    /// Accumulate edits while a save is in progress. Later values win per key.
     pub fn kb_patch_note_property(&mut self, tab_id: &str, key: String, val: Value) {
-        self.kb_editor_flush_table_cell(tab_id);
-        let _ = self.kb_editor_sync_active_to_doc(tab_id);
+        if !self.kb_prepare_note_save(tab_id) {
+            return;
+        }
         let Some(tb) = self.kb.tab_by_id_mut(tab_id) else {
             return;
         };
-        let host_id = tb.host_id.clone();
-        let kb_id = tb.kb_id.clone();
-        let rel_path = tb.rel_path.clone();
-        let base_revision = tb.revision;
-        let local_raw = tb.editor.current_raw_markdown();
-        let local_body = tb.editor.current_body_markdown();
-        let is_dirty = tb.dirty;
-        let seq = tb.next_save_seq;
-        tb.next_save_seq = tb.next_save_seq.saturating_add(1);
-        tb.save_in_flight_seq = Some(seq);
-
-        let mut props = BTreeMap::new();
-        props.insert(key, val);
-
-        self.send_bridge(BridgeCommand::KbNoteUpdate {
-            host_id,
-            tab_id: tab_id.to_owned(),
-            params: KbNoteUpdateParams {
-                kb_id,
-                rel_path,
-                base_revision,
-                raw_content: None,
-                body: if is_dirty {
-                    Some(local_body.clone())
-                } else {
-                    None
-                },
-                properties: Some(props),
-                note_type: None,
-                expected_sha256: None,
-                snapshot_reason: Some(KbSnapshotReason::Manual),
-            },
-            local_raw,
-            local_body,
-            request_seq: seq,
-        });
+        if tb.conflict.is_some() {
+            self.show_toast("请先解决版本冲突，再修改笔记属性");
+            return;
+        }
+        tb.pending_properties.insert(key, val);
+        tb.dirty = true;
+        tb.close_after_ack = None;
+        self.kb_dispatch_save_tab(tab_id, KbSnapshotReason::Manual);
     }
 
     /// Sets or clears the `type` schema of `tab_id` via `kb.note.update`.
@@ -3772,6 +3778,7 @@ impl DesktopState {
                                 && (tb.rel_path == detail.summary.rel_path
                                     || tb.note_key == detail.summary.note_key)
                                 && !tb.dirty
+                                && tb.revision <= detail.summary.revision
                                 && tb.save_in_flight_seq.is_none()
                         })
                         .map(|tb| tb.id.clone())
@@ -3837,75 +3844,118 @@ impl DesktopState {
                 }
                 None
             }
+            BridgeEvent::KbNoteCopySaved {
+                tab_id,
+                request_seq,
+                sent_raw,
+                note,
+            } => {
+                let Some(tab) = self
+                    .kb
+                    .tab_by_id_mut(&tab_id)
+                    .filter(|tab| tab.save_in_flight_seq == Some(request_seq))
+                else {
+                    return None;
+                };
+                tab.save_in_flight_seq = None;
+                let host = tab.host_id.clone();
+                let kb_id = tab.kb_id.clone();
+                let untouched = tab.editor.current_raw_markdown() == sent_raw
+                    && tab.editor.active_edit.preedit().is_none();
+                if untouched && let Some(conflict) = tab.conflict.take() {
+                    tab.pending_properties.clear();
+                    tab.apply_saved_detail(conflict.detail.remote_note, true);
+                    self.kb_mount_note_in_pane(
+                        host,
+                        kb_id.clone(),
+                        *note,
+                        self.kb.active_pane,
+                        true,
+                    );
+                    self.show_toast("已另存冲突副本，原笔记保留远端内容");
+                } else {
+                    self.show_toast(format!(
+                        "已另存为「{}」，后续输入仍在原标签页",
+                        note.summary.title
+                    ));
+                }
+                self.kb_refresh_kb_contents(&kb_id);
+                None
+            }
             BridgeEvent::KbNoteUpdated {
                 kb_id,
                 tab_id,
                 note,
+                sent_body,
+                sent_properties,
                 request_seq,
             } => {
-                let detail = *note;
-                let mut need_resave = false;
-                if let Some(tb) = self.kb.tab_by_id_mut(&tab_id) {
-                    let is_latest = tb.save_in_flight_seq == Some(request_seq);
-                    if is_latest {
-                        tb.save_in_flight_seq = None;
-                    }
-                    // Check if user kept typing after this save was dispatched.
-                    let local_body_now = tb.editor.current_body_markdown();
-                    let body_matches_saved = local_body_now.trim_end() == detail.body.trim_end();
-                    // Reload editor only if properties/frontmatter changed while body wasn't edited further.
-                    let fm_changed = tb.properties != detail.properties
-                        || tb.note_type != detail.summary.note_type;
-                    if body_matches_saved {
-                        tb.apply_saved_detail(detail.clone(), fm_changed);
-                        tb.dirty = false;
-                        tb.dirty_since = None;
-                    } else {
-                        // Keep newer local edits, advance revision so next debounced save succeeds!
-                        tb.revision = detail.summary.revision;
-                        tb.content_sha256 = detail.content_sha256;
-                        tb.properties = detail.properties;
-                        tb.diagnostics = detail.diagnostics;
-                        tb.dirty = true;
-                        tb.dirty_since = Some(Instant::now());
-                        need_resave = false;
-                    }
+                let Some(tb) = self
+                    .kb
+                    .tab_by_id_mut(&tab_id)
+                    .filter(|t| t.kb_id == kb_id && t.save_in_flight_seq == Some(request_seq))
+                else {
+                    return None;
+                };
+                tb.save_in_flight_seq = None;
+                if let Some(sent) = sent_properties {
+                    tb.pending_properties
+                        .retain(|key, value| sent.get(key) != Some(value));
                 }
-                let _ = need_resave;
+                // Compare against what was sent, byte-for-byte. A trailing
+                // Markdown hard break or a blank line is a real edit.
+                let newer_body = tb.editor.current_body_markdown() != sent_body
+                    || tb.editor.active_edit.preedit().is_some();
+                let fm_changed =
+                    tb.properties != note.properties || tb.note_type != note.summary.note_type;
+                let resave = std::mem::take(&mut tb.save_after_ack);
+                let closing = tb.close_after_ack.take();
+                tb.apply_saved_detail(*note, fm_changed && !newer_body);
+                tb.dirty = newer_body || !tb.pending_properties.is_empty();
+                tb.dirty_since = tb.dirty.then(Instant::now);
+                if tb.dirty {
+                    tb.close_after_ack = closing;
+                    tb.anchors = extract_anchors_from_doc(&tb.editor.doc);
+                    if resave {
+                        self.kb_save_tab_now(&tab_id);
+                    }
+                } else if let Some(pane) = closing {
+                    self.kb_close_tab(pane, &tab_id);
+                }
                 self.kb_refresh_inspector_for_focused();
-                let _ = kb_id;
                 None
             }
             BridgeEvent::KbNoteConflict {
                 tab_id,
                 conflict,
-                local_raw,
-                local_body,
                 request_seq,
             } => {
+                let Some(tb) = self
+                    .kb
+                    .tab_by_id_mut(&tab_id)
+                    .filter(|t| t.save_in_flight_seq == Some(request_seq))
+                else {
+                    return None;
+                };
+                tb.save_in_flight_seq = None;
+                tb.save_after_ack = false;
+                tb.close_after_ack = None;
                 let detail = *conflict;
-                let (diff, _, _) = pigcode_kb::unified_diff(
+                let (unified_diff, _, _) = pigcode_kb::unified_diff(
                     &format!("远端 rev.{}", detail.current_revision),
                     &detail.remote_note.raw_content,
                     &format!("本地修改 (基于 rev.{})", detail.expected_revision),
-                    &local_raw,
+                    &tb.editor.current_raw_markdown(),
                     3,
                 );
-                if let Some(tb) = self.kb.tab_by_id_mut(&tab_id) {
-                    if tb.save_in_flight_seq == Some(request_seq) {
-                        tb.save_in_flight_seq = None;
-                    }
-                    tb.conflict = Some(KbConflictState {
-                        detail,
-                        local_raw,
-                        local_body,
-                        unified_diff: diff,
-                    });
-                    tb.save_error = Some("检测到并发写入冲突，请选择合并方案".into());
-                }
-                self.show_toast(
-                    "检测到版本冲突：已暂停覆盖，请在顶部选择保留本地 / 采用远端 / 另存副本",
-                );
+                tb.conflict = Some(KbConflictState {
+                    detail,
+                    unified_diff,
+                });
+                tb.save_error = None;
+                tb.dirty = true;
+                tb.dirty_since = None;
+                self.show_toast("笔记有新版本，已保留本地修改");
                 None
             }
             BridgeEvent::KbNoteSaveFailed {
@@ -3913,13 +3963,20 @@ impl DesktopState {
                 request_seq,
                 error,
             } => {
-                if let Some(tb) = self.kb.tab_by_id_mut(&tab_id) {
-                    if tb.save_in_flight_seq == Some(request_seq) {
-                        tb.save_in_flight_seq = None;
-                    }
-                    tb.save_error = Some(error.clone());
-                }
-                self.show_toast(format!("保存笔记失败: {error}"));
+                let Some(tb) = self
+                    .kb
+                    .tab_by_id_mut(&tab_id)
+                    .filter(|t| t.save_in_flight_seq == Some(request_seq))
+                else {
+                    return None;
+                };
+                tb.save_in_flight_seq = None;
+                tb.close_after_ack = None;
+                tb.save_after_ack = false;
+                tb.dirty = true;
+                tb.dirty_since = None;
+                tb.save_error = Some(error.clone());
+                self.show_toast(format!("笔记未保存：{error}"));
                 None
             }
             BridgeEvent::KbNoteRenamed {

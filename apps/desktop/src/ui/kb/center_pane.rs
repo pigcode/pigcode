@@ -100,6 +100,46 @@ fn build_editor_pane(
                         .child(banner)
                         .child(hairline(t.hairline).w_full().a11y_hidden());
                 }
+                if let Some(error) = &tab.save_error
+                    && tab.conflict.is_none()
+                    && tab.dirty
+                    && tab.dirty_since.is_none()
+                    && tab.save_in_flight_seq.is_none()
+                {
+                    let id = tab.id.clone();
+                    pane_col = pane_col.child(
+                        row()
+                            .w_full()
+                            .px(14.0)
+                            .py(6.0)
+                            .gap(8.0)
+                            .center_y()
+                            .role("alert")
+                            .label("笔记未保存")
+                            .child(
+                                icon(&icons::ALERT_CIRCLE, 14.0)
+                                    .color(t.danger)
+                                    .a11y_hidden(),
+                            )
+                            .child(
+                                text(format!("未保存 · {error}"))
+                                    .font(t.ty_caption)
+                                    .color(t.text_primary)
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .truncate(),
+                            )
+                            .child(pill_secondary_btn(
+                                format!("kb-retry-save-{id}"),
+                                "重试保存",
+                                None,
+                                false,
+                                t,
+                                move |s| s.kb_save_tab_now(&id),
+                            )),
+                    );
+                }
                 pane_col.child(editor)
             }
         }
@@ -528,7 +568,7 @@ fn build_pane_tab_bar(
 }
 
 fn tab_status_dot(tab: &KbTabState, t: &PigcodeTheme) -> Option<Color> {
-    if tab.conflict.is_some() {
+    if tab.conflict.is_some() || (tab.save_error.is_some() && tab.dirty_since.is_none()) {
         Some(t.danger)
     } else if tab.save_in_flight_seq.is_some() {
         Some(t.text_muted)
@@ -1109,7 +1149,7 @@ fn build_conflict_resolution_banner(
     col()
         .key(format!("kb-conflict-banner-{tab_id}"))
         .role("alert")
-        .label("乐观并发写入冲突解决面板")
+        .label("笔记版本冲突")
         .w_full()
         .px(16.0)
         .py(12.0)
@@ -1127,7 +1167,7 @@ fn build_conflict_resolution_banner(
                 )
                 .child(
                     text(format!(
-                        "检测到并发写入冲突：远端已更新至 rev.{}（本地基于 rev.{}），已阻止静默覆盖",
+                        "远端已更新到版本 {}，本地修改基于版本 {}。请选择要保留的内容。",
                         conflict.detail.current_revision, conflict.detail.expected_revision
                     ))
                     .font(t.ty_ui_medium)
@@ -1142,17 +1182,18 @@ fn build_conflict_resolution_banner(
         .child(
             row()
                 .w_full()
+                .flex_wrap()
                 .gap(8.0)
                 .center_y()
                 .child(pill_primary_btn(
                     format!("kb-conflict-keep-local-{tab_id}"),
-                    "保留本地（强制保存）",
+                    "保留本地",
                     t,
                     move |s| s.kb_resolve_conflict_keep_local(&tid_keep),
                 ))
                 .child(pill_secondary_btn(
                     format!("kb-conflict-use-remote-{tab_id}"),
-                    "采用远端版本",
+                    "采用远端",
                     None,
                     false,
                     t,
@@ -1160,7 +1201,7 @@ fn build_conflict_resolution_banner(
                 ))
                 .child(pill_secondary_btn(
                     format!("kb-conflict-save-copy-{tab_id}"),
-                    "另存为冲突副本",
+                    "另存副本",
                     None,
                     false,
                     t,
@@ -1205,7 +1246,7 @@ fn build_inline_title_header(
         .key(title_key)
         .label("笔记标题")
         .placeholder("未命名", t.text_muted)
-        .single_line()
+        .wrap_anywhere()
         .w_full()
         .color(t.text_primary)
         .caret(t.text_primary, t.selection_bg)
@@ -1219,6 +1260,10 @@ fn build_inline_title_header(
         .on_input_change(move |s: &mut DesktopState, _tx: &mut Tx| {
             if let Some(tb) = s.kb.tab_by_id_mut(&tid_change) {
                 tb.pending_rename_stem = None;
+                if tb.inline_title_edit.text.contains(['\r', '\n']) {
+                    let flat = tb.inline_title_edit.text.replace(['\r', '\n'], " ");
+                    tb.inline_title_edit.replace_text(flat);
+                }
             }
         })
         .on_focus_change(move |s: &mut DesktopState, focused: bool, tx: &mut Tx| {
@@ -1235,6 +1280,13 @@ fn build_inline_title_header(
             }
         })
         .on_input_key(move |s: &mut DesktopState, ev, tx: &mut Tx| match ev.key {
+            _ if s
+                .kb
+                .tab_by_id(&tid_key)
+                .is_some_and(|tab| tab.inline_title_edit.preedit().is_some()) =>
+            {
+                false
+            }
             Key::Enter | Key::Down => {
                 s.kb_commit_inline_title(pane_idx, &tid_key, true, tx);
                 true
