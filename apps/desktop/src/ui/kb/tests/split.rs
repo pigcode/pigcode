@@ -468,3 +468,95 @@ fn choosing_a_library_never_leaves_a_different_library_active() {
             .is_none_or(|tab| Some(&tab.kb_id) == rt.state.kb.active_kb_id.as_ref())
     );
 }
+
+#[test]
+fn navigation_editor_and_inspector_use_one_rule_with_the_same_invisible_grip() {
+    for dark in [false, true] {
+        let mut state = DesktopState::default();
+        state.load_kb_dataview_scene_fixture(KbViewLayout::Table);
+        state.kb.inspector.open = true;
+        state.kb_set_split_mode(KbSplitMode::Horizontal);
+        state.theme_mode = if dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        let mut rt = Runtime::new(state, view, (1620., 800.), Env::new(dark, 2.));
+        settle(&mut rt);
+        let before = [pane(&rt, 0), pane(&rt, 1)];
+        let left = element_rect(&rt, "kb-left-pane").unwrap();
+        let right = element_rect(&rt, "kb-right-inspector").unwrap();
+        let mut colors = Vec::new();
+        for (key, a, b) in [
+            ("left", left, before[0]),
+            ("center", before[0], before[1]),
+            ("right", before[1], right),
+        ] {
+            let gap = b[0] - (a[0] + a[2]);
+            assert!(
+                (gap - 1.).abs() < 0.05,
+                "{key} reserves {gap} layout points"
+            );
+            let grip = format!("kb-splitter-{key}");
+            let line = format!("kb-divider-{key}");
+            let bounds = element_rect(&rt, &grip).unwrap();
+            assert!((bounds[2] - 9.).abs() < 0.1);
+            let (x, y) = rt.find(&grip).unwrap();
+            assert!((x - (b[0] - 0.5)).abs() < 0.6);
+            let rgba = |rt: &mut Desk| rt.capture_subtree_pixels(&line).unwrap().rgba();
+            let idle = rgba(&mut rt);
+            rt.pointer_move(x + 3., y);
+            settle(&mut rt);
+            assert_eq!(rt.cursor(), rune::Cursor::ResizeEw);
+            let over = rgba(&mut rt);
+            assert_ne!(idle, over);
+            rt.pointer_down(x + 3., y);
+            settle(&mut rt);
+            let down = rgba(&mut rt);
+            assert_ne!(over, down);
+            rt.pointer_up(x + 3., y);
+            rt.pointer_move(10., 100.);
+            settle(&mut rt);
+            assert_eq!(idle, rgba(&mut rt));
+            assert_eq!(before, [pane(&rt, 0), pane(&rt, 1)]);
+            colors.push((idle, over, down));
+        }
+        assert!(colors.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+}
+
+#[test]
+fn side_dividers_drag_step_and_reset_in_the_same_direction_as_the_pointer() {
+    let mut rt = split(KbSplitMode::Horizontal);
+    rt.click("kb-btn-toggle-inspector");
+    settle(&mut rt);
+    for (id, key, sign) in [
+        ("kb-splitter-left", "kb-left-pane", 1.),
+        ("kb-splitter-right", "kb-right-inspector", -1.),
+    ] {
+        let start = element_rect(&rt, key).unwrap()[2];
+        let (x, y) = rt.find(id).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 30., y);
+        rt.frame(0.);
+        rt.cancel_pointer();
+        settle(&mut rt);
+        assert!((element_rect(&rt, key).unwrap()[2] - start).abs() < 0.6);
+        rt.update(|_, tx| tx.focus(id, false));
+        settle(&mut rt);
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods::default(),
+        });
+        settle(&mut rt);
+        assert!((element_rect(&rt, key).unwrap()[2] - start - sign * 16.).abs() < 1.);
+        let (x, y) = rt.find(id).unwrap();
+        for _ in 0..2 {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.02);
+        }
+        settle(&mut rt);
+        assert!((element_rect(&rt, key).unwrap()[2] - start).abs() < 1.);
+    }
+}

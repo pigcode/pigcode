@@ -791,7 +791,7 @@ fn build_mcp_server_row(
         .pr(16.0)
         .pb(12.0)
         .gap(12.0)
-        .child(el().w(1.0).h_full().fill(t.hairline).a11y_hidden())
+        .child(super::divider::static_column(t))
         .child(detail);
 
     col().w_full().child(head).child(detail_wrap)

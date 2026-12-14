@@ -9,6 +9,7 @@ pub mod command_palette;
 pub mod cua_ghost_cursor_overlay;
 pub mod cua_pip_overlay;
 pub mod cua_pip_window_overlay;
+mod divider;
 pub mod file_viewer;
 pub mod icons;
 pub mod kb;
@@ -720,23 +721,9 @@ fn build_vertical_divider(
         SplitterId::FileExplorer => "wb-files-explorer-splitter-wrap",
     };
 
-    let line_color = if !visible {
-        Color::TRANSPARENT
-    } else if active {
-        t.focus_border.alpha(0.55)
-    } else if hovered {
-        t.focus_border.alpha(0.32)
-    } else {
-        t.hairline
-    };
-
-    el().key(wrap_key)
-        .w(if visible { 1.0 } else { 0.0 })
-        .min_w(if visible { 1.0 } else { 0.0 })
-        .h_full()
-        .fill(line_color)
-        .a11y_hidden()
-        .transition(Transition::none())
+    divider::Axis::Columns
+        .rule(t, visible, hovered, active)
+        .key(wrap_key)
 }
 
 /// Builds the unoccluded overlay drag handle anchored on top of a vertical divider.
@@ -773,44 +760,44 @@ fn build_vertical_splitter_anchor(
         ),
     };
 
-    let anchor_w = if visible && !maximized_edge { 1.0 } else { 0.0 };
+    let anchor_w = if visible && !maximized_edge {
+        divider::LINE
+    } else {
+        0.0
+    };
     let mut anchor = el().key(anchor_key).w(anchor_w).min_w(anchor_w).h_full();
 
     if visible {
-        let mut hit = el().key(handle_key).role("separator").label(label);
+        let mut hit = divider::Axis::Columns.handle(handle_key, label);
         hit = if maximized_edge {
             let offset_x = if state.sidebar_open { 5.0 } else { 0.0 };
             let active = state.active_splitter == Some(id);
             let hovered = state.hovered_splitter == Some(id);
-            let edge_hint = if active {
-                t.focus_border.alpha(0.55)
-            } else if hovered {
-                t.focus_border.alpha(0.32)
+            let edge_hint = if active || hovered {
+                divider::ink(t, hovered, active)
             } else {
                 Color::TRANSPARENT
             };
-            hit.absolute(offset_x, 0.0).w(8.0).h_full().child(
+            hit.absolute(offset_x, 0.0).w(divider::GRIP).h_full().child(
                 el().absolute(0.0, 0.0)
-                    .w(2.0)
+                    .w(divider::LINE)
                     .h_full()
                     .fill(edge_hint)
                     .a11y_hidden()
                     .transition(Transition::none()),
             )
         } else {
-            hit.pin(Some(-4.0), Some(0.0), Some(-4.0), Some(0.0))
+            hit.pin(
+                Some(-divider::PAD),
+                Some(0.0),
+                Some(-divider::PAD),
+                Some(0.0),
+            )
         };
         hit = hit
-            .hit()
-            .focusable(true)
-            .fill(Color::TRANSPARENT)
-            .cursor(Cursor::ResizeEw)
-            .transition(Transition::none())
             .on_key(move |s: &mut DesktopState, event: &KeyEvent, tx: &mut Tx| {
-                let delta = match event.key {
-                    Key::Left => -16.0,
-                    Key::Right => 16.0,
-                    _ => return false,
+                let Some(delta) = divider::Axis::Columns.step(event) else {
+                    return false;
                 };
                 match id {
                     SplitterId::Sidebar => s.set_sidebar_width(s.sidebar_width + delta),

@@ -59,7 +59,12 @@ pub(super) fn build_kb_center_workspace(
             .child(divider)
             .child(pane(1, size.center).w_full().grow(second))
     };
-    pair.grow(1.).shrink().min_w(0.).h_full().min_h(0.)
+    pair.grow(1.)
+        .shrink()
+        .min_w(0.)
+        .h_full()
+        .min_h(0.)
+        .child(track.grip(first))
 }
 
 fn build_editor_pane(

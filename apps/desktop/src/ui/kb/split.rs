@@ -3,10 +3,10 @@
 use super::WorkspaceLayout;
 use super::state::{KbSplitMode, KbWorkspaceState};
 use crate::state::DesktopState;
+use crate::ui::divider::{Axis, LINE};
 use crate::ui::theme::PigcodeTheme;
-use rune::{Color, Cursor, Drag, El, Key, KeyEvent, Phase, Transition, Tx, el};
+use rune::{Drag, El, KeyEvent, Phase, Tx};
 
-const HANDLE: f32 = 8.;
 const MIN_WIDTH: f32 = 280.;
 const MIN_HEIGHT: f32 = 164.;
 
@@ -147,7 +147,7 @@ impl Track {
         };
         Self {
             horizontal,
-            span: (full - HANDLE).max(1.),
+            span: (full - LINE).max(1.),
         }
     }
 
@@ -196,38 +196,39 @@ impl Track {
         }
     }
 
+    fn direction(self) -> Axis {
+        if self.horizontal {
+            Axis::Columns
+        } else {
+            Axis::Rows
+        }
+    }
+
     pub(super) fn divider(self, state: &DesktopState, t: &PigcodeTheme) -> El {
         let split = &state.kb.split;
-        let (thickness, color) = if split.drag.is_some() {
-            (2., t.focus_border.alpha(0.68))
-        } else if split.hovered {
-            (2., t.focus_border.alpha(0.36))
+        self.direction()
+            .rule(t, true, split.hovered, split.drag.is_some())
+            .key("kb-divider-center")
+    }
+
+    pub(super) fn grip(self, first: f32) -> El {
+        let axis = self.direction();
+        let label = if self.horizontal {
+            "调整左右分屏宽度"
         } else {
-            (0.5, t.hairline)
+            "调整上下分屏高度"
         };
-        let handle = el()
-            .key("kb-splitter-center")
-            .role("separator")
-            .label(if self.horizontal {
-                "调整左右分屏宽度"
-            } else {
-                "调整上下分屏高度"
-            })
-            .help("拖动调整分屏，双击恢复均分")
-            .hit()
-            .focusable(true)
-            .keyboard_focus_only()
-            .preserve_focus_on_press(true)
+        let handle = axis
+            .handle("kb-splitter-center", label)
+            .description("拖动调整分屏，双击恢复均分")
             .on_double_press_tx(move |s: &mut DesktopState, tx| {
                 s.kb.split.ratios[self.axis()] = 0.5;
                 s.persist_ui_prefs();
                 tx.instant();
             })
             .on_key(move |s: &mut DesktopState, ev: &KeyEvent, tx| {
-                let delta = match (self.horizontal, &ev.key) {
-                    (true, Key::Left) | (false, Key::Up) => -16.,
-                    (true, Key::Right) | (false, Key::Down) => 16.,
-                    _ => return false,
+                let Some(delta) = axis.step(ev) else {
+                    return false;
                 };
                 let next = self.limit(self.sizes(&s.kb.split).0 + delta);
                 s.kb.split.ratios[self.axis()] = next / self.span;
@@ -235,9 +236,6 @@ impl Track {
                 tx.instant();
                 true
             })
-            .center()
-            .fill(Color::TRANSPARENT)
-            .transition(Transition::none())
             .on_hover_change(|s: &mut DesktopState, inside, tx| {
                 s.kb.split.hovered = inside;
                 tx.instant();
@@ -252,24 +250,6 @@ impl Track {
                 }
                 tx.instant();
             });
-        let line = el()
-            .fill(color)
-            .transition(Transition::none())
-            .a11y_hidden();
-        if self.horizontal {
-            handle
-                .w(HANDLE)
-                .min_w(HANDLE)
-                .h_full()
-                .cursor(Cursor::ResizeEw)
-                .child(line.w(thickness).h_full())
-        } else {
-            handle
-                .h(HANDLE)
-                .min_h(HANDLE)
-                .w_full()
-                .cursor(Cursor::ResizeNs)
-                .child(line.h(thickness).w_full())
-        }
+        axis.at(handle, first)
     }
 }

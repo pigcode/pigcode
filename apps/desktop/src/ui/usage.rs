@@ -190,7 +190,7 @@ pub fn build_usage_main(
 
     if let Some((log, idx, total_in_page)) = selected_log {
         shell = shell
-            .child(el().w(0.5).h_full().fill(t.hairline))
+            .child(super::divider::static_column(t))
             .child(build_request_detail_drawer(log, idx, total_in_page, t));
     }
 
@@ -885,7 +885,7 @@ fn build_date_range_popover(state: &DesktopState, t: &PigcodeTheme) -> El {
     row()
         .key("usage-date-picker-popover")
         .child(left_col)
-        .child(el().w(0.5).h_full().fill(t.hairline))
+        .child(super::divider::static_column(t))
         .child(right_col)
 }
 

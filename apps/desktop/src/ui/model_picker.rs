@@ -1106,7 +1106,7 @@ pub(super) fn mount_model_picker(
         .min_h(0.0)
         .clip_rounded(0.0)
         .child(rail)
-        .child(el().w(1.0).h_full().fill(t.hairline).a11y_hidden())
+        .child(super::divider::static_column(t))
         .child(right_pane);
 
     // --- Bottom footer bar: Effort selector (left) + Plan toggle & Permission switch (right) ---
@@ -2493,7 +2493,7 @@ fn mount_schedule_model_picker_popover(
         .min_h(0.0)
         .clip_rounded(0.0)
         .child(rail)
-        .child(el().w(1.0).h_full().fill(t.hairline).a11y_hidden())
+        .child(super::divider::static_column(t))
         .child(right_pane);
 
     let footer = build_schedule_picker_footer(state, host_id, editing_bot, t);

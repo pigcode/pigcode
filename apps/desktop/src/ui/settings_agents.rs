@@ -143,7 +143,7 @@ pub fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
     } else {
         body = body
             .child(build_master_pane(state, t))
-            .child(el().w(0.5).h_full().fill(t.hairline).a11y_hidden())
+            .child(super::divider::static_column(t))
             .child(right_pane);
     }
 

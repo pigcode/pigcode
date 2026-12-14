@@ -22,7 +22,7 @@ use std::process::Command;
 use std::rc::Rc;
 
 use rune::{
-    Anim, Color, Cursor, Drag, El, GrowthSpec, Icon, Phase, ScrollSpec, TextHighlight, TextStyle,
+    Anim, Color, Drag, El, GrowthSpec, Icon, Phase, ScrollSpec, TextHighlight, TextStyle,
     Transition, Tx, col, el, hairline, icon, rich, row, text,
 };
 use rune_kit::diff::FileStatus;
@@ -91,14 +91,7 @@ pub(crate) fn build_files_tab_body(
         let explorer_w = files.clamped_explorer_width(effective_w);
         let active = state.active_splitter == Some(SplitterId::FileExplorer);
         let hovered = state.hovered_splitter == Some(SplitterId::FileExplorer);
-        let div_color = if active {
-            t.focus_border.alpha(0.55)
-        } else if hovered {
-            t.focus_border.alpha(0.32)
-        } else {
-            t.hairline
-        };
-
+        let axis = super::divider::Axis::Columns;
         let panes = row()
             .w_full()
             .h_full()
@@ -112,13 +105,8 @@ pub(crate) fn build_files_tab_body(
                     .child(build_file_explorer(state, t, false)),
             )
             .child(
-                el().key("wb-files-explorer-divider")
-                    .w(1.0)
-                    .min_w(1.0)
-                    .h_full()
-                    .fill(div_color)
-                    .a11y_hidden()
-                    .transition(Transition::none()),
+                axis.rule(t, true, hovered, active)
+                    .key("wb-files-explorer-divider"),
             )
             .child(build_viewer_with_find(
                 selected_path,
@@ -128,17 +116,22 @@ pub(crate) fn build_files_tab_body(
                 t,
             ));
 
-        let drag_handle = el()
-            .key("wb-files-explorer-splitter")
-            .role("separator")
-            .label("调整文件树宽度")
-            .absolute((explorer_w - 4.0).max(0.0), 0.0)
-            .w(9.0)
-            .h_full()
-            .hit()
-            .fill(Color::TRANSPARENT)
-            .cursor(Cursor::ResizeEw)
-            .transition(Transition::none())
+        let drag_handle = axis
+            .at(
+                axis.handle("wb-files-explorer-splitter", "调整文件树宽度"),
+                explorer_w,
+            )
+            .on_key(move |s: &mut DesktopState, ev, tx| {
+                let Some(delta) = axis.step(ev) else {
+                    return false;
+                };
+                let container_w = effective_workbench_width(s);
+                s.current_workbench_mut()
+                    .files
+                    .set_explorer_width(explorer_w + delta, container_w);
+                tx.instant();
+                true
+            })
             .on_hover_change(|s: &mut DesktopState, inside, _tx: &mut Tx| {
                 if inside {
                     s.hovered_splitter = Some(SplitterId::FileExplorer);

@@ -40,12 +40,14 @@ pub(crate) use writes::ExitIntent;
 #[cfg(test)]
 mod tests;
 
-use rune::{Color, Cursor, Drag, El, Icon, Phase, Transition, Tx, el, hairline, row};
+use super::divider::{self, Axis};
+use rune::{Drag, El, Icon, Phase, Tx, row};
 
 use crate::kb_poc::style::KbTheme;
 use crate::state::DesktopState;
 use crate::ui::kb::state::{
-    KB_LEFT_MAX_W, KB_LEFT_MIN_W, KB_RIGHT_MAX_W, KB_RIGHT_MIN_W, KbSplitterId,
+    KB_LEFT_DEFAULT_W, KB_LEFT_MAX_W, KB_LEFT_MIN_W, KB_RIGHT_DEFAULT_W, KB_RIGHT_MAX_W,
+    KB_RIGHT_MIN_W, KbSplitterId,
 };
 use crate::ui::theme::PigcodeTheme;
 
@@ -158,7 +160,8 @@ fn layout(state: &DesktopState, width: f32) -> WorkspaceLayout {
     let available = width.max(760.);
     let show_left = state.sidebar_open && state.kb.left_open;
     let show_right = !state.kb.settings_open && state.kb.inspector.open;
-    let handles = if show_left { 5. } else { 0. } + if show_right { 5. } else { 0. };
+    let handles =
+        if show_left { divider::LINE } else { 0. } + if show_right { divider::LINE } else { 0. };
     let space = available - handles;
     let reserve = if show_right { KB_RIGHT_MIN_W } else { 0. };
     let left = if show_left {
@@ -222,7 +225,7 @@ pub fn build_kb_workspace(
     if show_left {
         panes = panes
             .child(left_pane::build_kb_left_pane(state, t, layer).w(size.left))
-            .child(build_kb_splitter(KbSplitterId::LeftPane, t));
+            .child(side_rule(state, KbSplitterId::LeftPane, t));
     }
 
     if state.kb.settings_open {
@@ -235,10 +238,21 @@ pub fn build_kb_workspace(
 
     if show_right {
         panes = panes
-            .child(build_kb_splitter(KbSplitterId::RightInspector, t))
+            .child(side_rule(state, KbSplitterId::RightInspector, t))
             .child(inspector::build_kb_right_inspector(state, t).w(size.right));
     }
 
+    // Lay hit targets over the finished panels, never between them.
+    if show_left {
+        panes = panes.child(Axis::Columns.at(side_grip(KbSplitterId::LeftPane), size.left));
+    }
+    if show_right {
+        panes = panes.child(
+            side_grip(KbSplitterId::RightInspector)
+                .pin(None, Some(0.), Some(size.right - divider::PAD), Some(0.))
+                .w(divider::GRIP),
+        );
+    }
     if let Some(drag) = &state.kb.split.tab_drag
         && !state.kb.settings_open
     {
@@ -249,51 +263,84 @@ pub fn build_kb_workspace(
     panes
 }
 
-fn build_kb_splitter(id: KbSplitterId, t: &PigcodeTheme) -> El {
+fn side_rule(state: &DesktopState, id: KbSplitterId, t: &PigcodeTheme) -> El {
     let key = match id {
-        KbSplitterId::LeftPane => "kb-splitter-left",
-        KbSplitterId::RightInspector => "kb-splitter-right",
+        KbSplitterId::LeftPane => "kb-divider-left",
+        KbSplitterId::RightInspector => "kb-divider-right",
     };
-    el().key(key)
-        .w(5.0)
-        .h_full()
-        .hit()
-        .preserve_focus_on_press(true)
-        .cursor(Cursor::ResizeEw)
-        .fill(Color::TRANSPARENT)
-        .transition(Transition::none())
-        .on_drag(
-            move |s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| match d.phase {
+    Axis::Columns
+        .rule(
+            t,
+            true,
+            state.kb.hovered_splitter == Some(id),
+            state.kb.active_splitter == Some(id),
+        )
+        .key(key)
+}
+
+fn side_grip(id: KbSplitterId) -> El {
+    let (key, label) = match id {
+        KbSplitterId::LeftPane => ("kb-splitter-left", "调整知识库目录宽度"),
+        KbSplitterId::RightInspector => ("kb-splitter-right", "调整右侧检查器宽度"),
+    };
+    let width = move |s: &DesktopState| {
+        let current = layout(s, s.content_width);
+        match id {
+            KbSplitterId::LeftPane => current.left,
+            KbSplitterId::RightInspector => current.right,
+        }
+    };
+    let resize = move |s: &mut DesktopState, origin: f32, delta: f32| match id {
+        KbSplitterId::LeftPane => {
+            s.kb.left_width = (origin + delta).clamp(KB_LEFT_MIN_W, KB_LEFT_MAX_W)
+        }
+        KbSplitterId::RightInspector => {
+            s.kb.inspector.width = (origin - delta).clamp(KB_RIGHT_MIN_W, KB_RIGHT_MAX_W)
+        }
+    };
+    Axis::Columns
+        .handle(key, label)
+        .on_hover_change(move |s: &mut DesktopState, inside, tx| {
+            if inside {
+                s.kb.hovered_splitter = Some(id);
+            } else if s.kb.hovered_splitter == Some(id) {
+                s.kb.hovered_splitter = None;
+            }
+            tx.instant();
+        })
+        .on_key(move |s: &mut DesktopState, ev, tx| {
+            let Some(delta) = Axis::Columns.step(ev) else {
+                return false;
+            };
+            resize(s, width(s), delta);
+            tx.instant();
+            true
+        })
+        .on_double_press_tx(move |s: &mut DesktopState, tx| {
+            match id {
+                KbSplitterId::LeftPane => s.kb.left_width = KB_LEFT_DEFAULT_W,
+                KbSplitterId::RightInspector => s.kb.inspector.width = KB_RIGHT_DEFAULT_W,
+            }
+            tx.instant();
+        })
+        .on_drag(move |s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| {
+            match d.phase {
                 Phase::Down => {
                     s.kb.active_splitter = Some(id);
-                    s.kb.splitter_drag_origin = match id {
-                        KbSplitterId::LeftPane => layout(s, s.content_width).left,
-                        KbSplitterId::RightInspector => layout(s, s.content_width).right,
+                    s.kb.splitter_drag_origin = width(s);
+                    d.data = match id {
+                        KbSplitterId::LeftPane => s.kb.left_width,
+                        KbSplitterId::RightInspector => s.kb.inspector.width,
                     };
                 }
-                Phase::Move => {
-                    let origin = s.kb.splitter_drag_origin;
-                    match id {
-                        KbSplitterId::LeftPane => {
-                            s.kb.left_width = (origin + d.dx).clamp(KB_LEFT_MIN_W, KB_LEFT_MAX_W);
-                        }
-                        KbSplitterId::RightInspector => {
-                            s.kb.inspector.width =
-                                (origin - d.dx).clamp(KB_RIGHT_MIN_W, KB_RIGHT_MAX_W);
-                        }
-                    }
-                    tx.instant();
-                }
+                Phase::Move => resize(s, s.kb.splitter_drag_origin, d.dx),
                 Phase::Up => {
+                    if d.cancelled() {
+                        resize(s, d.data, 0.);
+                    }
                     s.kb.active_splitter = None;
                 }
-            },
-        )
-        .child(
-            row()
-                .w_full()
-                .h_full()
-                .justify_center()
-                .child(hairline(t.hairline).h_full().a11y_hidden()),
-        )
+            }
+            tx.instant();
+        })
 }

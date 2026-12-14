@@ -4119,23 +4119,9 @@ fn build_terminal_divider(state: &DesktopState, t: &PigcodeTheme) -> El {
     let active = state.active_splitter == Some(SplitterId::Terminal);
     let hovered = state.hovered_splitter == Some(SplitterId::Terminal);
 
-    let line_color = if !open {
-        Color::TRANSPARENT
-    } else if active {
-        t.focus_border.alpha(0.55)
-    } else if hovered {
-        t.focus_border.alpha(0.32)
-    } else {
-        t.hairline
-    };
-
-    el().key("terminal-splitter-wrap")
-        .w_full()
-        .h(if open { 1.0 } else { 0.0 })
-        .min_h(if open { 1.0 } else { 0.0 })
-        .fill(line_color)
-        .a11y_hidden()
-        .transition(Transition::none())
+    super::divider::Axis::Rows
+        .rule(t, open, hovered, active)
+        .key("terminal-splitter-wrap")
 }
 
 fn build_terminal_splitter_anchor(open: bool) -> El {
@@ -4146,15 +4132,19 @@ fn build_terminal_splitter_anchor(open: bool) -> El {
         .min_h(if open { 1.0 } else { 0.0 });
 
     if open {
-        let hit = el()
-            .key("terminal-splitter-handle")
-            .role("separator")
-            .label("调整底部终端高度")
-            .pin(Some(0.0), Some(-4.0), Some(0.0), Some(-4.0))
-            .hit()
-            .fill(Color::TRANSPARENT)
-            .cursor(Cursor::ResizeNs)
-            .transition(Transition::none())
+        let axis = super::divider::Axis::Rows;
+        let pad = super::divider::PAD;
+        let hit = axis
+            .handle("terminal-splitter-handle", "调整底部终端高度")
+            .pin(Some(0.), Some(-pad), Some(0.), Some(-pad))
+            .on_key(move |s: &mut DesktopState, ev, tx| {
+                let Some(delta) = axis.step(ev) else {
+                    return false;
+                };
+                s.set_terminal_frac(s.terminal_drawer_frac - delta / s.main_col_height.max(360.));
+                tx.instant();
+                true
+            })
             .on_hover_change(|s: &mut DesktopState, inside, _tx: &mut Tx| {
                 if inside {
                     s.hovered_splitter = Some(SplitterId::Terminal);

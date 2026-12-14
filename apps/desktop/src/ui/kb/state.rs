@@ -1203,6 +1203,7 @@ pub struct KbWorkspaceState {
 
     // Internal splitters
     pub active_splitter: Option<KbSplitterId>,
+    pub hovered_splitter: Option<KbSplitterId>,
     pub splitter_drag_origin: f32,
 
     /// Safe fallback `TextEdit` for panic-free `edit_access` if a tab/cell closes mid-event.
@@ -1267,6 +1268,7 @@ impl Default for KbWorkspaceState {
             embed_previews: HashMap::new(),
             loading_embeds: HashSet::new(),
             active_splitter: None,
+            hovered_splitter: None,
             splitter_drag_origin: 0.0,
             fallback_edit: TextEdit::default(),
         }

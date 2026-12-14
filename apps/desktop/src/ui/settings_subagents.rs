@@ -1198,7 +1198,7 @@ fn mount_subagent_model_picker_popover(
         .fill(t.elevated_bg.alpha(1.0))
         .clip_rounded(11.0)
         .child(rail)
-        .child(el().w(1.0).h_full().fill(t.hairline).a11y_hidden())
+        .child(super::divider::static_column(t))
         .child(right_pane);
 
     layer.push(
