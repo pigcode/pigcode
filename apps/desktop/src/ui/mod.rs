@@ -713,7 +713,6 @@ fn build_vertical_divider(
     t: &PigcodeTheme,
 ) -> El {
     let active = state.active_splitter == Some(id);
-    let hovered = state.hovered_splitter == Some(id);
     let wrap_key = match id {
         SplitterId::Sidebar => "sidebar-splitter-wrap",
         SplitterId::Workbench => "workbench-splitter-wrap",
@@ -722,7 +721,7 @@ fn build_vertical_divider(
     };
 
     divider::Axis::Columns
-        .rule(t, visible, hovered, active)
+        .rule(t, divider::handle_key(id), visible, active)
         .key(wrap_key)
 }
 
@@ -737,27 +736,11 @@ fn build_vertical_splitter_anchor(
     state: &DesktopState,
     t: &PigcodeTheme,
 ) -> El {
-    let (anchor_key, handle_key, label) = match id {
-        SplitterId::Sidebar => (
-            "sidebar-splitter-anchor",
-            "sidebar-splitter-handle",
-            "调整侧栏宽度",
-        ),
-        SplitterId::Workbench => (
-            "workbench-splitter-anchor",
-            "workbench-splitter-handle",
-            "调整右侧工作台宽度",
-        ),
-        SplitterId::Terminal => (
-            "terminal-splitter-anchor",
-            "terminal-splitter-handle",
-            "调整底部终端高度",
-        ),
-        SplitterId::FileExplorer => (
-            "wb-files-explorer-splitter-anchor",
-            "wb-files-explorer-splitter",
-            "调整文件树宽度",
-        ),
+    let (anchor_key, label) = match id {
+        SplitterId::Sidebar => ("sidebar-splitter-anchor", "调整侧栏宽度"),
+        SplitterId::Workbench => ("workbench-splitter-anchor", "调整右侧工作台宽度"),
+        SplitterId::Terminal => ("terminal-splitter-anchor", "调整底部终端高度"),
+        SplitterId::FileExplorer => ("wb-files-explorer-splitter-anchor", "调整文件树宽度"),
     };
 
     let anchor_w = if visible && !maximized_edge {
@@ -768,21 +751,16 @@ fn build_vertical_splitter_anchor(
     let mut anchor = el().key(anchor_key).w(anchor_w).min_w(anchor_w).h_full();
 
     if visible {
-        let mut hit = divider::Axis::Columns.handle(handle_key, label);
+        let mut hit = divider::Axis::Columns.handle(divider::handle_key(id), label);
         hit = if maximized_edge {
             let offset_x = if state.sidebar_open { 5.0 } else { 0.0 };
             let active = state.active_splitter == Some(id);
-            let hovered = state.hovered_splitter == Some(id);
-            let edge_hint = if active || hovered {
-                divider::ink(t, hovered, active)
-            } else {
-                Color::TRANSPARENT
-            };
             hit.absolute(offset_x, 0.0).w(divider::GRIP).h_full().child(
                 el().absolute(0.0, 0.0)
                     .w(divider::LINE)
                     .h_full()
-                    .fill(edge_hint)
+                    .fill(divider::ink(t, active))
+                    .group_opacity(if active { 1. } else { 0. }, 1.)
                     .a11y_hidden()
                     .transition(Transition::none()),
             )
@@ -811,13 +789,6 @@ fn build_vertical_splitter_anchor(
                 }
                 tx.instant();
                 true
-            })
-            .on_hover_change(move |s: &mut DesktopState, inside, _tx: &mut Tx| {
-                if inside {
-                    s.hovered_splitter = Some(id);
-                } else if s.hovered_splitter == Some(id) {
-                    s.hovered_splitter = None;
-                }
             })
             .on_drag(
                 move |s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| match d.phase {

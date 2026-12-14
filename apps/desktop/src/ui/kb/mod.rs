@@ -270,25 +270,25 @@ pub fn build_kb_workspace(
 }
 
 fn side_rule(state: &DesktopState, id: KbSplitterId, t: &PigcodeTheme) -> El {
-    let key = match id {
-        KbSplitterId::LeftPane => "kb-divider-left",
-        KbSplitterId::RightInspector => "kb-divider-right",
-    };
+    let (key, handle, _) = side_labels(id);
     Axis::Columns
-        .rule(
-            t,
-            true,
-            state.kb.hovered_splitter == Some(id),
-            state.kb.active_splitter == Some(id),
-        )
+        .rule(t, handle, true, state.kb.active_splitter == Some(id))
         .key(key)
 }
 
+fn side_labels(id: KbSplitterId) -> (&'static str, &'static str, &'static str) {
+    match id {
+        KbSplitterId::LeftPane => ("kb-divider-left", "kb-splitter-left", "调整知识库目录宽度"),
+        KbSplitterId::RightInspector => (
+            "kb-divider-right",
+            "kb-splitter-right",
+            "调整右侧检查器宽度",
+        ),
+    }
+}
+
 fn side_grip(id: KbSplitterId) -> El {
-    let (key, label) = match id {
-        KbSplitterId::LeftPane => ("kb-splitter-left", "调整知识库目录宽度"),
-        KbSplitterId::RightInspector => ("kb-splitter-right", "调整右侧检查器宽度"),
-    };
+    let (_, key, label) = side_labels(id);
     let width = move |s: &DesktopState| {
         let current = layout(s, s.content_width);
         match id {
@@ -306,14 +306,6 @@ fn side_grip(id: KbSplitterId) -> El {
     };
     Axis::Columns
         .handle(key, label)
-        .on_hover_change(move |s: &mut DesktopState, inside, tx| {
-            if inside {
-                s.kb.hovered_splitter = Some(id);
-            } else if s.kb.hovered_splitter == Some(id) {
-                s.kb.hovered_splitter = None;
-            }
-            tx.instant();
-        })
         .on_key(move |s: &mut DesktopState, ev, tx| {
             let Some(delta) = Axis::Columns.step(ev) else {
                 return false;

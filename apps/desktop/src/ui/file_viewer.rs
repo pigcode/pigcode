@@ -90,7 +90,6 @@ pub(crate) fn build_files_tab_body(
     } else if files.explorer_open {
         let explorer_w = files.clamped_explorer_width(effective_w);
         let active = state.active_splitter == Some(SplitterId::FileExplorer);
-        let hovered = state.hovered_splitter == Some(SplitterId::FileExplorer);
         let axis = super::divider::Axis::Columns;
         let panes = row()
             .w_full()
@@ -105,8 +104,13 @@ pub(crate) fn build_files_tab_body(
                     .child(build_file_explorer(state, t, false)),
             )
             .child(
-                axis.rule(t, true, hovered, active)
-                    .key("wb-files-explorer-divider"),
+                axis.rule(
+                    t,
+                    super::divider::handle_key(SplitterId::FileExplorer),
+                    true,
+                    active,
+                )
+                .key("wb-files-explorer-divider"),
             )
             .child(build_viewer_with_find(
                 selected_path,
@@ -118,7 +122,10 @@ pub(crate) fn build_files_tab_body(
 
         let drag_handle = axis
             .at(
-                axis.handle("wb-files-explorer-splitter", "调整文件树宽度"),
+                axis.handle(
+                    super::divider::handle_key(SplitterId::FileExplorer),
+                    "调整文件树宽度",
+                ),
                 explorer_w,
             )
             .on_key(move |s: &mut DesktopState, ev, tx| {
@@ -131,13 +138,6 @@ pub(crate) fn build_files_tab_body(
                     .set_explorer_width(explorer_w + delta, container_w);
                 tx.instant();
                 true
-            })
-            .on_hover_change(|s: &mut DesktopState, inside, _tx: &mut Tx| {
-                if inside {
-                    s.hovered_splitter = Some(SplitterId::FileExplorer);
-                } else if s.hovered_splitter == Some(SplitterId::FileExplorer) {
-                    s.hovered_splitter = None;
-                }
             })
             .on_drag(
                 move |s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| match d.phase {

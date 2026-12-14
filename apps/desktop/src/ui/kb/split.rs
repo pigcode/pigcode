@@ -13,7 +13,6 @@ const MIN_HEIGHT: f32 = 164.;
 pub(super) struct SplitState {
     ratios: [f32; 2],
     drag: Option<Resize>,
-    hovered: bool,
     pub(super) zoomed: bool,
     pub(super) tab_drag: Option<super::tab_move::TabMove>,
 }
@@ -23,7 +22,6 @@ impl Default for SplitState {
         Self {
             ratios: [0.5; 2],
             drag: None,
-            hovered: false,
             zoomed: false,
             tab_drag: None,
         }
@@ -208,7 +206,7 @@ impl Track {
     pub(super) fn divider(self, state: &DesktopState, t: &PigcodeTheme) -> El {
         let split = &state.kb.split;
         self.direction()
-            .rule(t, true, split.hovered, split.drag.is_some())
+            .rule(t, "kb-splitter-center", true, split.drag.is_some())
             .key("kb-divider-center")
     }
 
@@ -236,10 +234,6 @@ impl Track {
                 s.persist_ui_prefs();
                 tx.instant();
                 true
-            })
-            .on_hover_change(|s: &mut DesktopState, inside, tx| {
-                s.kb.split.hovered = inside;
-                tx.instant();
             })
             .on_drag(move |s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| {
                 let previous = s.kb.split.drag;

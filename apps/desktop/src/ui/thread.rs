@@ -4117,10 +4117,14 @@ fn build_approval_card(state: &DesktopState, t: &PigcodeTheme) -> El {
 fn build_terminal_divider(state: &DesktopState, t: &PigcodeTheme) -> El {
     let open = state.terminal_drawer_open;
     let active = state.active_splitter == Some(SplitterId::Terminal);
-    let hovered = state.hovered_splitter == Some(SplitterId::Terminal);
 
     super::divider::Axis::Rows
-        .rule(t, open, hovered, active)
+        .rule(
+            t,
+            super::divider::handle_key(SplitterId::Terminal),
+            open,
+            active,
+        )
         .key("terminal-splitter-wrap")
 }
 
@@ -4135,7 +4139,10 @@ fn build_terminal_splitter_anchor(open: bool) -> El {
         let axis = super::divider::Axis::Rows;
         let pad = super::divider::PAD;
         let hit = axis
-            .handle("terminal-splitter-handle", "调整底部终端高度")
+            .handle(
+                super::divider::handle_key(SplitterId::Terminal),
+                "调整底部终端高度",
+            )
             .pin(Some(0.), Some(-pad), Some(0.), Some(-pad))
             .on_key(move |s: &mut DesktopState, ev, tx| {
                 let Some(delta) = axis.step(ev) else {
@@ -4144,13 +4151,6 @@ fn build_terminal_splitter_anchor(open: bool) -> El {
                 s.set_terminal_frac(s.terminal_drawer_frac - delta / s.main_col_height.max(360.));
                 tx.instant();
                 true
-            })
-            .on_hover_change(|s: &mut DesktopState, inside, _tx: &mut Tx| {
-                if inside {
-                    s.hovered_splitter = Some(SplitterId::Terminal);
-                } else if s.hovered_splitter == Some(SplitterId::Terminal) {
-                    s.hovered_splitter = None;
-                }
             })
             .on_drag(
                 |s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| match d.phase {
