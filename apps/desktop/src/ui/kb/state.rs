@@ -143,6 +143,19 @@ pub enum KbManageModal {
     CreateView,
     ManageTypes,
     ApplyTemplate,
+    RestoreHistory(Box<HistoryRestore>),
+}
+
+/// Keep both versions in the prompt. Another device may change this tab
+/// between reading a snapshot and choosing to restore it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryRestore {
+    pub kb_id: KbId,
+    pub tab_id: String,
+    pub revision: u64,
+    pub path: String,
+    pub snapshot: KbSnapshotSummary,
+    pub batch: bool,
 }
 
 /// Content kind hosted inside a center workspace tab (Obsidian multi-tab parity: Notes,
@@ -1149,9 +1162,12 @@ pub struct KbWorkspaceState {
     pub(super) pending_exit: Option<(super::writes::ExitIntent, Instant)>,
     pub tabs: Vec<KbTabState>,
     pub panes: [KbPaneState; 2],
+    pub(super) last_tab_by_library: HashMap<KbId, String>,
     pub active_pane: usize,
     pub split_mode: KbSplitMode,
+    pub(super) split: super::split::SplitState,
     pub pane_more_menu_open: Option<usize>,
+    pub(crate) tab_picker: Option<usize>,
     pub next_tab_seq: u64,
 
     pub type_menu_for: Option<String>,
@@ -1218,9 +1234,12 @@ impl Default for KbWorkspaceState {
             pending_exit: None,
             tabs: Vec::new(),
             panes: [KbPaneState::default(), KbPaneState::default()],
+            last_tab_by_library: HashMap::new(),
             active_pane: 0,
             split_mode: KbSplitMode::Single,
+            split: Default::default(),
             pane_more_menu_open: None,
+            tab_picker: None,
             next_tab_seq: 1,
             type_menu_for: None,
             inspector: KbInspectorState {
@@ -1297,7 +1316,6 @@ impl KbWorkspaceState {
     #[must_use]
     pub fn focused_tab(&self) -> Option<&KbTabState> {
         self.pane_active_tab(self.active_pane)
-            .or_else(|| self.pane_active_tab(0))
     }
 
     /// Finds an existing tab for `(kb_id, rel_path)` in any pane (returns `(pane_idx, tab_id)`).

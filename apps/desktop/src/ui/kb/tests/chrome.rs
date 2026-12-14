@@ -408,3 +408,17 @@ fn matching_rows_in_split_tables_anchor_their_own_controls() {
     );
     assert!(rt.find(&format!("kb-dv-cell-{path}-owner")).is_some());
 }
+
+#[test]
+fn a_library_without_templates_does_not_offer_a_template_submission_dead_end() {
+    let mut rt = board(false);
+    rt.update(|s, _| {
+        let id = s.kb.active_kb_id.clone().unwrap();
+        s.kb.caches.get_mut(&id).unwrap().templates.clear();
+    });
+    rt.click("kb-left-more-btn");
+    settle(&mut rt);
+    assert!(rt.find("kb-menu-apply-template").is_none());
+    assert!(rt.find("kb-menu-new-folder").is_some());
+    assert!(rt.find("kb-menu-import").is_some());
+}

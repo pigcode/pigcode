@@ -105,6 +105,11 @@ fn deleting_a_view_is_scoped_to_the_originating_tab() {
     }
     s.kb_select_active(b.clone());
     s.kb_delete_data_view(&view.slug, Some(&id));
+    let toast = s.toast_message.as_deref().unwrap();
+    assert!(
+        toast.contains(&view.name) && !toast.contains(&view.slug) && toast.contains("笔记"),
+        "{toast}"
+    );
     assert!(s.kb.caches[&a].views.is_empty());
     assert_eq!(s.kb.caches[&b].views, vec![view]);
 }
@@ -792,4 +797,76 @@ fn saved_layout_survives_reopening_but_a_keyword_never_becomes_a_view_definition
     assert_eq!(view.result.as_ref().unwrap().rows.len(), 1);
     assert!(view.filter_text.text.is_empty());
     assert!(rt.find("kb-dv-save-view-p0").is_none());
+}
+
+#[test]
+fn a_visible_keyword_can_be_cleared_without_resetting_the_saved_type_filter() {
+    let mut state = DesktopState::default();
+    state.load_kb_dataview_scene_fixture(KbViewLayout::Board);
+    let mut rt = Runtime::new(state, view, (1200., 760.), Env::new(false, 1.));
+    rt.frame(0.);
+    rt.click("kb-dv-filter-btn-p0");
+    rt.frame(0.);
+    rt.click("kb-dv-filter-text-input");
+    rt.paste("核心架构组");
+    rt.frame(0.);
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(0.);
+    let key = "kb-dv-keyword-p0";
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some(key)
+        && e.label.as_deref().is_some_and(|l| l.contains("核心架构组"))));
+    rt.click(key);
+    rt.frame(0.);
+    let dv = rt
+        .state
+        .kb
+        .focused_tab()
+        .unwrap()
+        .data_view
+        .as_ref()
+        .unwrap();
+    assert!(dv.filter_text.text.is_empty());
+    assert_eq!(dv.view.source.note_types, ["adr"]);
+    assert!(rt.find(key).is_none());
+    assert!(rt.find("kb-dv-filter-popover").is_none());
+}
+
+#[test]
+fn sorting_uses_view_fields_and_tracks_direction_even_in_a_board() {
+    let mut state = DesktopState::default();
+    state.load_kb_dataview_scene_fixture(KbViewLayout::Board);
+    let mut rt = Runtime::new(state, view, (1140., 720.), Env::new(false, 1.));
+    rt.frame(0.);
+    for ascending in [true, false] {
+        rt.click("kb-dv-sort-btn-p0");
+        rt.frame(0.);
+        assert!(rt.elements().iter().any(|item| {
+            item.key.as_deref() == Some("kb-dv-sort-owner")
+                && item
+                    .label
+                    .as_deref()
+                    .is_some_and(|label| label.contains("负责人"))
+        }));
+        rt.click("kb-dv-sort-owner");
+        rt.frame(0.);
+        assert!(rt.find("kb-dv-sort-popover").is_none());
+        let sort = &rt
+            .state
+            .kb
+            .focused_tab()
+            .unwrap()
+            .data_view
+            .as_ref()
+            .unwrap()
+            .view
+            .sort[0];
+        assert_eq!(sort.field, "owner");
+        assert_eq!(
+            sort.dir == pigcode_protocol::kb::KbSortDirection::Asc,
+            ascending
+        );
+    }
 }

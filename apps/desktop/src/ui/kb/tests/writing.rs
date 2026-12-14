@@ -627,3 +627,187 @@ fn templates_use_the_entered_title_as_filename_and_keep_slash_commands_out_of_th
         ""
     );
 }
+
+#[test]
+fn closing_find_returns_typing_to_the_paragraph_instead_of_the_filename() {
+    for by_button in [false, true] {
+        let (mut rt, id) = writing_scene("光标在这里\n\n另外一段");
+        let original = rt.presented_focus_key().unwrap().to_owned();
+        let title = rt
+            .state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .inline_title_edit
+            .text
+            .clone();
+        cmd(&mut rt, 'f', false);
+        rt.frame(0.);
+        rt.key(KeyEvent {
+            key: Key::Text("另外".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.);
+        assert!(rt.find("kb-find-bar-0").is_some());
+        if by_button {
+            rt.click("kb-find-close-0");
+        } else {
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(0.);
+        rt.frame(0.);
+        assert!(rt.find("kb-find-bar-0").is_none());
+        assert_eq!(rt.presented_focus_key(), Some(original.as_str()));
+        rt.key(KeyEvent {
+            key: Key::Text("续写".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.);
+        let note = rt.state.kb.tab_by_id(&id).unwrap();
+        assert_eq!(note.inline_title_edit.text, title);
+        assert_eq!(
+            note.editor.current_raw_markdown(),
+            "光标在这里续写\n\n另外一段"
+        );
+    }
+}
+
+#[test]
+fn reading_mode_tasks_describe_their_status_without_offering_an_unavailable_edit() {
+    let (mut rt, _) = writing_scene("开始\n\n- [ ] 待勾选\n- [x] 已勾选");
+    rt.click("kb-btn-mode-toggle-p0");
+    rt.frame(0.);
+    rt.settle_all();
+    rt.frame(0.);
+    let labels: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.key.as_deref().is_some_and(|k| k.contains("-task-cb-")))
+        .filter_map(|e| e.label)
+        .collect();
+    assert_eq!(labels, ["任务未完成（只读）", "任务已完成（只读）"]);
+}
+
+#[test]
+fn opening_templates_while_writing_sends_all_typing_to_the_new_title() {
+    let (mut rt, id) = writing_scene("这段日记绝不能被表单改写。");
+    rt.update(|s, _| {
+        let current = s.kb.active_kb_id.clone().unwrap();
+        s.kb.caches.get_mut(&current).unwrap().templates.push(
+            pigcode_protocol::kb::KbTemplateSummary {
+                slug: "review".into(),
+                name: "复盘".into(),
+                rel_path: ".pigcode-kb/templates/review.md".into(),
+                note_type: None,
+                variables: Vec::new(),
+            },
+        );
+    });
+    rt.frame(0.);
+    rt.click("kb-left-more-btn");
+    rt.frame(0.);
+    rt.click("kb-menu-apply-template");
+    rt.frame(0.);
+    rt.frame(0.);
+    assert!(rt.find("kb-tpl-title-input").is_some());
+    rt.paste("模板焦点探针");
+    rt.frame(0.);
+    assert_eq!(
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .current_raw_markdown(),
+        "这段日记绝不能被表单改写。"
+    );
+    assert_eq!(rt.state.kb.template_apply_draft.title.text, "模板焦点探针");
+    assert_eq!(rt.presented_focus_key(), Some("kb-tpl-title-input"));
+    cmd(&mut rt, 'n', false);
+    assert!(rt.find("kb-tpl-title-input").is_some());
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(0.);
+    rt.frame(0.);
+    assert!(rt.state.kb.manage_modal.is_none());
+    assert_eq!(rt.state.kb.tabs.len(), 1);
+    assert_eq!(
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .current_raw_markdown(),
+        "这段日记绝不能被表单改写。"
+    );
+}
+
+#[test]
+fn each_setup_dialog_accepts_typing_without_leaking_to_the_open_note() {
+    use crate::ui::kb::state::KbManageModal as Dialog;
+    let mut wrong = Vec::new();
+    for dialog in [
+        Dialog::CreateKb,
+        Dialog::RegisterFolder,
+        Dialog::ImportExternal,
+        Dialog::NewFolder {
+            parent_prefix: String::new(),
+        },
+        Dialog::CreateView,
+        Dialog::ManageTypes,
+    ] {
+        let (mut rt, id) = writing_scene("原始正文");
+        rt.update(|s, _| s.kb.manage_modal = Some(dialog.clone()));
+        rt.frame(0.);
+        rt.frame(0.);
+        rt.paste("当日复盘");
+        rt.frame(0.);
+        let kb = &rt.state.kb;
+        let name = match dialog {
+            Dialog::CreateKb => &kb.draft.create_name,
+            Dialog::RegisterFolder => &kb.draft.create_path,
+            Dialog::ImportExternal => &kb.import_modal.source_path,
+            Dialog::NewFolder { .. } => &kb.draft.new_folder_name,
+            Dialog::CreateView => &kb.view_create_draft.name,
+            Dialog::ManageTypes => &kb.type_editor_draft.name,
+            _ => unreachable!(),
+        };
+        if name.text != "当日复盘" {
+            wrong.push(format!("{dialog:?} => {:?}", rt.presented_focus_key()));
+        }
+        assert_eq!(
+            kb.tab_by_id(&id).unwrap().editor.current_raw_markdown(),
+            "原始正文"
+        );
+        cmd(&mut rt, 'o', false);
+        assert!(!rt.state.kb.quick_switcher.open);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.);
+        assert!(rt.state.kb.manage_modal.is_none(), "{dialog:?}");
+    }
+    assert!(wrong.is_empty(), "wrong target: {wrong:?}");
+}
+
+#[test]
+fn adding_a_property_takes_focus_before_the_next_character() {
+    let (mut rt, id) = writing_scene("继续写作前要保存的正文");
+    rt.click("kb-btn-more-p0");
+    rt.frame(0.);
+    rt.click("kb-menu-add-prop-p0");
+    rt.frame(0.);
+    rt.frame(0.);
+    assert_eq!(rt.presented_focus_key(), Some("kb-prop-add-key-input"));
+    rt.paste("phase");
+    rt.frame(0.);
+    let note = rt.state.kb.tab_by_id(&id).unwrap();
+    assert_eq!(note.prop_draft.adding_key.text, "phase");
+    assert_eq!(note.editor.current_raw_markdown(), "继续写作前要保存的正文");
+}

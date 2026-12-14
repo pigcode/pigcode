@@ -10,9 +10,16 @@ use crate::ui::icons;
 use crate::ui::settings::instant_interactive;
 use crate::ui::theme::PigcodeTheme;
 
-pub(super) fn build(state: &DesktopState, pane: usize, width: f32, t: &PigcodeTheme) -> El {
+pub(super) fn build(
+    state: &DesktopState,
+    pane: usize,
+    width: f32,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> El {
     let tabs = &state.kb.panes[pane];
-    let multi = tabs.tab_ids.len() > 1;
+    let multi =
+        tabs.tab_ids.len() > 1 || (!tabs.tab_ids.is_empty() && tabs.active_tab_id.is_none());
     let strip = row()
         .key(format!("kb-tab-strip-{pane}"))
         .role("tablist")
@@ -28,6 +35,15 @@ pub(super) fn build(state: &DesktopState, pane: usize, width: f32, t: &PigcodeTh
                 .kb
                 .pane_active_tab(pane)
                 .map(|tab| tab_item(state, tab, pane, true, width, t)),
+        );
+    }
+    if width < 480. || state.kb.tab_picker == Some(pane) {
+        return strip.gap(2.).child(picker(state, pane, t, layer)).children(
+            state.kb.pane_active_tab(pane).map(|tab| {
+                tab_item(state, tab, pane, true, width, t)
+                    .shrink()
+                    .min_w(0.)
+            }),
         );
     }
     let mut items = row()
@@ -51,6 +67,110 @@ pub(super) fn build(state: &DesktopState, pane: usize, width: f32, t: &PigcodeTh
             }
         })
         .child(items)
+}
+
+/// Show a single title and a menu instead of leaving a few trailing
+/// characters of the previous tab pressed against a narrow pane edge.
+fn picker(state: &DesktopState, pane: usize, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
+    use rune_kit::{Placement, popover, scrim};
+    let group = &state.kb.panes[pane];
+    let key = format!("kb-tab-picker-{pane}");
+    let open = state.kb.tab_picker == Some(pane);
+    if open {
+        let mut list = rune::col()
+            .key(format!("kb-tab-choices-{pane}"))
+            .role("menu")
+            .label("当前窗格的标签页")
+            .w(256.)
+            .max_h(340.)
+            .padding(6.)
+            .gap(2.)
+            .scroll(rune::ScrollSpec {
+                stick_bottom: false,
+            });
+        for id in &group.tab_ids {
+            let Some(tab) = state.kb.tab_by_id(id) else {
+                continue;
+            };
+            let active = group.active_tab_id.as_ref() == Some(id);
+            let id = id.clone();
+            let name = if tab.kind == KbTabKind::Note {
+                tab.rel_path
+                    .strip_suffix(".md")
+                    .unwrap_or(&tab.rel_path)
+                    .to_owned()
+            } else {
+                tab.title.clone()
+            };
+            let label = if state.kb.active_kb_id.as_ref() != Some(&tab.kb_id)
+                && let Some(kb) = state.kb.kb_by_id(&tab.kb_id)
+            {
+                format!("{} / {name}", kb.name)
+            } else {
+                name
+            };
+            let entry = row()
+                .key(format!("kb-tab-choice-p{pane}-{id}"))
+                .role("menuitem")
+                .label(label.clone())
+                .checked(active)
+                .h(30.)
+                .w_full()
+                .px(8.)
+                .gap(7.)
+                .center_y()
+                .on_press_tx(move |s: &mut DesktopState, tx| {
+                    tx.instant();
+                    s.kb_select_tab(pane, &id);
+                })
+                .child(
+                    icon(
+                        if tab.pinned {
+                            &icons::PIN
+                        } else {
+                            item_icon(tab)
+                        },
+                        13.,
+                    )
+                    .color(t.text_secondary)
+                    .a11y_hidden(),
+                )
+                .child(
+                    text(label.clone())
+                        .help_when_truncated(label)
+                        .font(t.ty_ui)
+                        .color(t.text_primary)
+                        .grow(1.)
+                        .min_w(0.)
+                        .truncate(),
+                )
+                .children(
+                    status_dot(tab, t).map(|c| el().size(6., 6.).radius(3.).fill(c).a11y_hidden()),
+                )
+                .children(
+                    active.then(|| icon(&icons::CHECK, 12.).color(t.text_primary).a11y_hidden()),
+                );
+            list = list.child(control(entry, active, t));
+        }
+        layer.push(
+            scrim::<DesktopState>("kb-tab-picker-scrim", |s| s.kb.tab_picker = None)
+                .fill(Color::TRANSPARENT),
+        );
+        layer.push(popover::anchored(
+            &t.kit,
+            super::chrome::menu(list, t),
+            &key,
+            Placement::BottomStart,
+            4.,
+        ));
+    }
+    let label = format!("切换此窗格的 {} 个标签页", group.tab_ids.len());
+    super::chrome::toolbar_button(key, &label, &icons::CHEVRON_DOWN, open, t).on_press_tx(
+        move |s: &mut DesktopState, tx| {
+            tx.instant();
+            s.kb.tab_picker = (!open).then_some(pane);
+        },
+    )
 }
 
 pub(super) fn reveal(s: &DesktopState, pane: usize, tx: &mut Tx) {
@@ -94,7 +214,7 @@ fn tab_item(
     t: &PigcodeTheme,
 ) -> El {
     let id = &tab.id;
-    let single = state.kb.panes[pane].tab_ids.len() == 1;
+    let single = active && state.kb.panes[pane].tab_ids.len() == 1;
     let note = tab.kind == KbTabKind::Note;
     let title = if note {
         filename_stem_from_rel_path(&tab.rel_path)
@@ -139,6 +259,9 @@ fn tab_item(
             s.kb.pane_more_menu_open = None;
             s.kb_select_tab(pane, &select);
         });
+    if state.kb.split_mode != super::state::KbSplitMode::Single && !state.kb.split.zoomed {
+        item = super::tab_move::draggable(item, pane, id.clone());
+    }
     if single {
         item = instant_interactive(item.shrink().min_w(0.).cursor(t.interactive_cursor()));
     } else {
@@ -150,7 +273,9 @@ fn tab_item(
             t,
         );
     }
-    let emphasized = active && !single && state.kb.active_pane == pane;
+    let emphasized = active
+        && state.kb.active_pane == pane
+        && (!single || state.kb.split_mode != super::state::KbSplitMode::Single);
     let foreground = if emphasized {
         t.text_primary
     } else {

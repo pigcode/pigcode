@@ -976,6 +976,13 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
         ev.mods.ctrl
     };
 
+    if state.nav == PrimaryNav::KnowledgeBase
+        && state.kb.manage_modal.is_some()
+        && ev.key != Key::Escape
+    {
+        return false;
+    }
+
     if ev.key == Key::Escape {
         if state.image_lightbox.is_some() {
             if state.image_lightbox_zoom.owns_escape() {
@@ -1113,6 +1120,9 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             return true;
         }
         if state.nav == PrimaryNav::KnowledgeBase && !state.kb.settings_open {
+            if state.kb.tab_picker.take().is_some() {
+                return true;
+            }
             for pane in 0..state.kb.panes.len() {
                 let Some(tab) = state.kb.pane_active_tab_mut(pane) else {
                     continue;
@@ -1143,7 +1153,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
         }
         if state.nav == PrimaryNav::KnowledgeBase
             && !state.kb.settings_open
-            && state.kb_close_find(state.kb.active_pane)
+            && state.kb_close_find(state.kb.active_pane, tx)
         {
             return true;
         }

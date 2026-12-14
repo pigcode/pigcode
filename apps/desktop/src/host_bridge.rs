@@ -175,6 +175,9 @@ pub struct DesktopUiPrefs {
     pub bot_welcome_dismissed: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kb_enabled: Option<bool>,
+    /// Left and top shares of the KB workspace, in basis points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kb_split_ratios: Option<[u16; 2]>,
 }
 
 /// Purpose tag for native folder picker invoked from Knowledge Base management UI.
@@ -4946,7 +4949,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     ctx.emitter.send(BridgeEvent::KbMutated {
                         host_id,
                         kb: res.kb,
-                        toast: format!("已零侵入挂载知识库「{name}」"),
+                        toast: format!("已挂载知识库「{name}」"),
                         select_kb: true,
                     });
                 }
@@ -5669,9 +5672,9 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             {
                 Ok(_) => ctx.emitter.send(BridgeEvent::KbViewMutated {
                     kb_id,
-                    slug: slug.clone(),
+                    slug,
                     view: None,
-                    toast: format!("已删除数据视图「{slug}」"),
+                    toast: "已删除视图，笔记已保留".to_owned(),
                 }),
                 Err(err) => ctx
                     .emitter

@@ -1,0 +1,165 @@
+use super::*;
+
+#[test]
+fn a_deleted_bookmark_restores_the_note_instead_of_opening_a_dead_link() {
+    let folder = tempfile::tempdir().unwrap();
+    let (_profile, mut rt, _) = writing::live_note(folder.path(), "验收记录.md", "原文保留。");
+    let kb = rt.state.kb.active_kb_id.clone().unwrap();
+    rt.update(|s, _| {
+        s.kb.sidebar_bookmarks_open = true;
+        s.kb_toggle_bookmark(kb.clone(), "验收记录.md".into(), "验收记录".into());
+    });
+    let wait = Duration::from_secs(8);
+    assert!(poll_until(&mut rt, wait, |s| !s.kb.caches[&kb]
+        .bookmarks
+        .is_empty()));
+    rt.frame(0.);
+    assert!(rt.find("kb-bookmark-0").is_some());
+    rt.update(|s, _| s.kb_delete_note(kb.clone(), "验收记录.md".into()));
+    assert!(poll_until(&mut rt, wait, |s| !s.kb.caches[&kb]
+        .trash
+        .is_empty()
+        && s.kb.caches[&kb].note_summaries.is_empty()));
+    rt.frame(0.);
+    assert!(
+        rt.find("kb-bookmark-0").is_none(),
+        "dead link still actionable"
+    );
+    assert!(rt.find("kb-bookmark-restore-0").is_some());
+    rt.click("kb-bookmark-restore-0");
+    assert!(poll_until(&mut rt, wait, |s| s.kb.caches[&kb]
+        .trash
+        .is_empty()
+        && s.kb
+            .focused_tab()
+            .is_some_and(|tab| tab.rel_path == "验收记录.md")));
+    rt.frame(0.);
+    assert!(rt.find("kb-bookmark-0").is_some());
+    assert!(rt.find("kb-bookmark-restore-0").is_none());
+    assert_eq!(
+        rt.state
+            .kb
+            .focused_tab()
+            .unwrap()
+            .editor
+            .current_raw_markdown(),
+        "原文保留。"
+    );
+}
+
+#[test]
+fn rename_history_explains_the_destination_and_requires_an_explicit_choice() {
+    let mut state = DesktopState::default();
+    state.load_kb_workspace_scene_fixture(false);
+    state.kb.inspector.open = true;
+    state.kb.inspector.tab = KbInspectorTab::History;
+    let snap = &mut state.kb.inspector.history[0];
+    let target = "归档/改名前的名称.md";
+    snap.rel_path = target.into();
+    let key = snap.id.0.clone();
+    state.kb.inspector.selected_snapshot_diff = Some(pigcode_protocol::kb::KbHistoryDiffResult {
+        snapshot: snap.clone(),
+        against_snapshot_id: None,
+        unified_diff: String::new(),
+        snapshot_content: String::new(),
+    });
+    let mut rt = Runtime::new(state, view, (1360., 860.), Env::new(false, 1.));
+    rt.frame(0.);
+    let visible = |rt: &Runtime<DesktopState>| {
+        rt.elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(
+        visible(&rt).contains(target),
+        "an empty text diff can still rename a file"
+    );
+    for (button, expected) in [("restore", "恢复此版本"), ("batch", "恢复整组")] {
+        rt.click(&format!("kb-hist-{button}-btn-{key}"));
+        rt.frame(0.);
+        rt.frame(0.);
+        assert!(rt.find("kb-history-confirm").is_some());
+        assert_eq!(rt.presented_focus_key(), Some("kb-history-cancel"));
+        let ui = visible(&rt);
+        assert!(
+            ui.contains(target)
+                && ui.contains("adr/ADR-0001 知识库架构总览.md")
+                && ui.contains(expected)
+        );
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.);
+        assert!(rt.find("kb-history-confirm").is_none());
+        assert_eq!(
+            rt.state.kb.focused_tab().unwrap().rel_path,
+            "adr/ADR-0001 知识库架构总览.md"
+        );
+    }
+}
+
+#[test]
+fn a_trash_entry_does_not_hide_a_live_note_with_the_same_path() {
+    let mut state = DesktopState::default();
+    state.load_kb_workspace_scene_fixture(false);
+    let cache = state
+        .kb
+        .caches
+        .get_mut(state.kb.active_kb_id.as_ref().unwrap())
+        .unwrap();
+    cache.trash[0].original_path = cache.bookmarks[0].target.clone();
+    state.kb.sidebar_bookmarks_open = true;
+    let mut rt = Runtime::new(state, view, (1200., 760.), Env::new(true, 1.));
+    rt.frame(0.);
+    assert!(rt.find("kb-bookmark-0").is_some());
+    assert!(rt.find("kb-bookmark-restore-0").is_none());
+}
+
+#[test]
+fn a_previous_library_read_cannot_displace_the_new_library_home() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let (_profile, mut rt, old) = writing::live_note(first.path(), "旧库.md", "原库正文");
+    let kb = rt.state.kb.focused_tab().unwrap().kb_id.clone();
+    let host = rt.state.local_host_id.clone().unwrap();
+    rt.update(|s, _| {
+        s.send_bridge(BridgeCommand::KbRegister {
+            host_id: host.clone(),
+            params: KbRegisterParams {
+                root_path: second.path().to_string_lossy().into_owned(),
+                name: Some("新库".into()),
+                description: None,
+                global_enabled: Some(false),
+                default_agent_policy: Some(KbAgentPolicy::ReadOnly),
+                trash_retention_days: None,
+            },
+        });
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(8), |s| s
+        .kb
+        .active_kb_id
+        .as_ref()
+        .is_some_and(|id| id != &kb)));
+    assert!(rt.state.kb.focused_tab().is_none());
+    let fresh = rt.state.kb.active_kb_id.clone().unwrap();
+    rt.update(|s, _| {
+        s.kb_switch_library(kb.clone());
+        s.kb_open_note(host.clone(), kb.clone(), "旧库.md".into(), 0, true, None);
+        s.kb_switch_library(fresh.clone());
+        s.kb_open_data_view(None, 0);
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(8), |s| s
+        .kb
+        .tabs
+        .iter()
+        .any(|tab| tab.kb_id == fresh
+            && tab
+                .data_view
+                .as_ref()
+                .is_some_and(|dv| dv.result.is_some()))));
+    assert_eq!(rt.state.kb.focused_tab().unwrap().kb_id, fresh);
+    assert!(rt.state.kb.tab_by_id(&old).is_some());
+}

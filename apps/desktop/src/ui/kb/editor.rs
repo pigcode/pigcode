@@ -812,11 +812,13 @@ fn wrap_with_task_checkbox(
     let mut box_el = el()
         .key(format!("kb-p{pane_idx}-{tab_id}-task-cb-{}", bid.0))
         .role("checkbox")
-        .label(if checked {
-            "取消勾选任务"
-        } else {
-            "勾选任务完成"
+        .label(match (view_mode == ViewMode::Reading, checked) {
+            (true, true) => "任务已完成（只读）",
+            (true, false) => "任务未完成（只读）",
+            (false, true) => "取消勾选任务",
+            (false, false) => "勾选任务完成",
         })
+        .aria_disabled(view_mode == ViewMode::Reading)
         .checked(checked)
         .size(16.0, 16.0)
         .mt(4.0)
@@ -850,7 +852,9 @@ fn wrap_with_task_checkbox(
         );
     }
 
-    if view_mode != ViewMode::Reading {
+    if view_mode == ViewMode::Reading {
+        box_el = box_el.help("切回编辑模式后可勾选任务");
+    } else {
         box_el = box_el.on_press_tx(move |s: &mut DesktopState, tx| {
             s.kb_editor_toggle_task(pane_idx, &tid, bid, tx);
         });
@@ -3188,12 +3192,7 @@ impl DesktopState {
             return false;
         }
         let pane_idx = self.kb.active_pane;
-        let Some(tab_id) = self
-            .kb
-            .pane_active_tab(pane_idx)
-            .or_else(|| self.kb.pane_active_tab(0))
-            .map(|tb| tb.id.clone())
-        else {
+        let Some(tab_id) = self.kb.pane_active_tab(pane_idx).map(|tb| tb.id.clone()) else {
             return false;
         };
 

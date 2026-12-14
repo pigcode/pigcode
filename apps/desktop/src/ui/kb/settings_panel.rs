@@ -261,7 +261,7 @@ fn build_kb_list_group(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .center_y()
                 .cursor(cursor)
                 .on_press(move |s: &mut DesktopState| {
-                    s.kb_select_active(kid_sel.clone());
+                    s.kb_switch_library(kid_sel.clone());
                 })
                 .child(
                     el().size(8.0, 8.0)
@@ -742,12 +742,24 @@ pub fn mount_kb_manage_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut
         KbManageModal::CreateView => build_create_view_modal_body(state, t),
         KbManageModal::ManageTypes => build_manage_types_modal_body(state, t),
         KbManageModal::ApplyTemplate => build_apply_template_modal_body(state, t),
+        KbManageModal::RestoreHistory(request) => super::inspector::restore_prompt(*request, t),
     };
 
     let card = col()
         .key("kb-manage-modal-card")
         .role("dialog")
         .label("知识库操作对话框")
+        // Block input to the underlying note even when a non-text control
+        // (for example a template chip) is selected in the dialog.
+        .modal_tx(true, |s: &mut DesktopState, tx| {
+            if matches!(s.kb.manage_modal, Some(KbManageModal::ImportExternal))
+                && s.kb.import_modal.importing
+            {
+                return;
+            }
+            s.kb.manage_modal = None;
+            tx.instant();
+        })
         .w(card_w)
         .max_w(card_w)
         .shrink()
@@ -934,7 +946,7 @@ fn build_register_kb_modal_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                         .a11y_hidden(),
                 )
                 .child(
-                    text("零侵入保障：扫描、索引、阅读与编辑纯正文均不会生成 .pigcode-kb/ 或给旧 Markdown 自动写入 Frontmatter，绝不污染原仓库 Git 状态。")
+                    text("直接使用原文件夹。浏览和检索不会改写笔记，编辑后会保存到原文件。想保留单独副本可选择「导入外部知识库」。")
                         .font(t.ty_caption)
                         .color(t.text_secondary)
                         .grow(1.0)
@@ -995,7 +1007,7 @@ fn build_register_kb_modal_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                     t,
                     |s| s.kb.manage_modal = None,
                 ))
-                .child(pill_primary_btn("kb-register-submit", "零侵入挂载", t, |s| {
+                .child(pill_primary_btn("kb-register-submit", "挂载目录", t, |s| {
                     s.kb_submit_register();
                 })),
         )
@@ -1119,9 +1131,9 @@ fn build_unregister_modal_body(state: &DesktopState, kb_name: &str, t: &PigcodeT
 
 fn build_new_folder_modal_body(state: &DesktopState, parent_prefix: &str, t: &PigcodeTheme) -> El {
     let subtitle = if parent_prefix.is_empty() {
-        "将在目标目录下创建空白笔记并在目录树中展开。".to_owned()
+        "创建目录时会同时新建一篇空白笔记，你可以立即为它命名。".to_owned()
     } else {
-        format!("将在「{parent_prefix}/」下创建子目录并展开。")
+        format!("将在「{parent_prefix}/」下创建子目录，并在新目录中写第一篇笔记。")
     };
     let input = rune::text_input(&state.kb.draft.new_folder_name, t.ty_ui)
         .key("kb-new-folder-name-input")
@@ -1133,7 +1145,7 @@ fn build_new_folder_modal_body(state: &DesktopState, parent_prefix: &str, t: &Pi
         .caret(t.text_primary, t.selection_bg)
         .on_edit(|s: &mut DesktopState| &mut s.kb.draft.new_folder_name)
         .on_input_key(|s: &mut DesktopState, ev, _tx: &mut Tx| match ev.key {
-            Key::Enter => {
+            Key::Enter if s.kb.draft.new_folder_name.preedit().is_none() => {
                 s.kb_submit_new_folder_modal();
                 true
             }
@@ -1148,7 +1160,7 @@ fn build_new_folder_modal_body(state: &DesktopState, parent_prefix: &str, t: &Pi
         .w_full()
         .gap(12.0)
         .child(
-            text("新建文件夹")
+            text("新建目录和笔记")
                 .font(t.ty_page_title)
                 .color(t.text_primary),
         )
@@ -1178,7 +1190,7 @@ fn build_new_folder_modal_body(state: &DesktopState, parent_prefix: &str, t: &Pi
                 ))
                 .child(pill_primary_btn(
                     "kb-new-folder-submit",
-                    "创建文件夹",
+                    "创建并写笔记",
                     t,
                     |s| s.kb_submit_new_folder_modal(),
                 )),

@@ -1,0 +1,470 @@
+use super::*;
+use pigcode_protocol::kb::KbViewLayout;
+
+type Desk = Runtime<DesktopState>;
+
+fn settle(rt: &mut Desk) {
+    for _ in 0..3 {
+        rt.frame(0.05);
+    }
+    rt.settle_all();
+    rt.frame(0.);
+}
+
+fn split(mode: KbSplitMode) -> Desk {
+    let mut state = DesktopState::default();
+    state.load_kb_dataview_scene_fixture(KbViewLayout::Table);
+    state.kb_set_split_mode(mode);
+    let mut rt = Runtime::new(state, view, (1360., 860.), Env::new(false, 1.));
+    settle(&mut rt);
+    rt
+}
+
+fn pane(rt: &Desk, i: usize) -> [f32; 4] {
+    element_rect(rt, &format!("kb-center-pane-{i}")).unwrap()
+}
+
+fn move_divider(rt: &mut Desk, dx: f32, dy: f32) {
+    let (x, y) = rt.find("kb-splitter-center").expect("中心分隔条");
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + dx / 3., y + dy / 3.);
+    rt.frame(0.016);
+    rt.pointer_move(x + dx, y + dy);
+    rt.frame(0.016);
+    rt.pointer_up(x + dx, y + dy);
+    settle(rt);
+}
+
+#[test]
+fn divider_changes_only_the_split_axis_in_both_directions() {
+    for (mode, axis) in [(KbSplitMode::Horizontal, 2), (KbSplitMode::Vertical, 3)] {
+        let mut rt = split(mode);
+        let before = pane(&rt, 0);
+        let other = pane(&rt, 1);
+        assert!(
+            (before[axis] - other[axis]).abs() < 2.,
+            "should open evenly: {before:?}, {other:?}"
+        );
+        move_divider(&mut rt, 117., -83.);
+        let target = if axis == 2 { 117. } else { -83. };
+        let a = pane(&rt, 0);
+        let b = pane(&rt, 1);
+        assert!(
+            (a[axis] - before[axis] - target).abs() < 2.,
+            "{mode:?}: {before:?} -> {a:?}"
+        );
+        assert!((b[axis] - other[axis] + target).abs() < 2.);
+        assert_eq!(before[5 - axis], a[5 - axis]);
+        assert!(element_rect(&rt, "kb-splitter-center").unwrap()[axis] >= 8.);
+        assert!(rt.find("kb-dv-table-p0").is_some());
+        assert!(rt.find("kb-crumb-p1-kbtab-1").is_some());
+    }
+}
+
+#[test]
+fn keyboard_and_double_click_resize_or_reset_the_current_axis_only() {
+    for (mode, axis, key) in [
+        (KbSplitMode::Horizontal, 2, Key::Right),
+        (KbSplitMode::Vertical, 3, Key::Down),
+    ] {
+        let mut rt = split(mode);
+        let initial = pane(&rt, 0)[axis];
+        rt.update(|_, tx| tx.focus("kb-splitter-center", false));
+        settle(&mut rt);
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        settle(&mut rt);
+        assert!((pane(&rt, 0)[axis] - initial - 16.).abs() < 1.);
+        let (x, y) = rt.find("kb-splitter-center").unwrap();
+        for _ in 0..2 {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.04);
+        }
+        settle(&mut rt);
+        assert!(
+            (pane(&rt, 0)[axis] - initial).abs() < 1.,
+            "did not reset: {mode:?}"
+        );
+    }
+}
+
+#[test]
+fn separate_split_preferences_survive_resize_and_the_narrow_window_fallback() {
+    let mut rt = split(KbSplitMode::Horizontal);
+    let saved: crate::host_bridge::DesktopUiPrefs =
+        serde_json::from_value(serde_json::json!({"kbSplitRatios":[6500,3500]})).unwrap();
+    rt.update(|s, _| s.apply_ui_prefs(saved.clone()));
+    settle(&mut rt);
+    let share = |rt: &Desk, dim: usize| {
+        let a: f32 = pane(rt, 0)[dim];
+        let b: f32 = pane(rt, 1)[dim];
+        a / (a + b)
+    };
+    assert!((share(&rt, 2) - 0.65).abs() < 0.002);
+    rt.set_viewport((1510., 900.), 1.);
+    settle(&mut rt);
+    assert!((share(&rt, 2) - 0.65).abs() < 0.002);
+    rt.set_viewport((960., 620.), 1.);
+    rt.update(|s, _| s.kb.inspector.open = true);
+    settle(&mut rt);
+    assert!(rt.find("kb-split-vertical").is_some());
+    assert!((share(&rt, 3) - 0.35).abs() < 0.002);
+    move_divider(&mut rt, 0., 440.);
+    assert!((pane(&rt, 1)[3] - 164.).abs() < 1.);
+    rt.set_viewport((1510., 900.), 1.);
+    settle(&mut rt);
+    assert!(rt.find("kb-split-horizontal").is_some());
+    assert!((share(&rt, 2) - 0.65).abs() < 0.002);
+    move_divider(&mut rt, -800., 0.);
+    assert!((pane(&rt, 0)[2] - 280.).abs() < 1.);
+    rt.update(|s, _| s.kb_set_split_mode(KbSplitMode::Single));
+    rt.update(|s, _| s.kb_set_split_mode(KbSplitMode::Horizontal));
+    settle(&mut rt);
+    assert!((pane(&rt, 0)[2] - 280.).abs() < 1.);
+}
+
+#[test]
+fn dragging_and_cancelling_a_split_do_not_commit_the_cell_under_edit() {
+    let mut rt = split(KbSplitMode::Horizontal);
+    let rel = "adr/ADR-0001 知识库架构总览.md";
+    let input = format!("kb-dv-cell-input-{rel}-owner");
+    rt.click(&format!("kb-dv-cell-{rel}-owner"));
+    settle(&mut rt);
+    assert!(rt.find(&input).is_some());
+    rt.key(KeyEvent {
+        key: Key::Text("校".into()),
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    let before = pane(&rt, 0);
+    let (x, y) = rt.find("kb-splitter-center").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + 80., y);
+    rt.frame(0.03);
+    rt.cancel_pointer();
+    settle(&mut rt);
+    assert_eq!(before, pane(&rt, 0));
+    assert_eq!(rt.presented_focus_key(), Some(input.as_str()));
+    move_divider(&mut rt, 115., 0.);
+    assert_eq!(rt.presented_focus_key(), Some(input.as_str()));
+    rt.key(KeyEvent {
+        key: Key::Text("对".into()),
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    let editor = &rt
+        .state
+        .kb
+        .focused_tab()
+        .unwrap()
+        .data_view
+        .as_ref()
+        .unwrap()
+        .editing_cell
+        .as_ref()
+        .unwrap()
+        .edit;
+    assert!(editor.text.ends_with("校对"), "lost text: {}", editor.text);
+}
+
+#[test]
+fn clicking_inside_a_pane_routes_navigation_and_merge_to_that_pane() {
+    let mut rt = split(KbSplitMode::Horizontal);
+    rt.click("kb-crumb-p1-kbtab-1");
+    settle(&mut rt);
+    assert_eq!(rt.state.kb.active_pane, 1);
+    rt.click("kb-dv-layout-1");
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.kb.active_pane, 0,
+        "the view I just used owns the next sidebar action"
+    );
+    assert!(rt.find("kb-pane-indicator-0").is_some());
+    rt.click("kb-crumb-p1-kbtab-1");
+    settle(&mut rt);
+    assert!(rt.find("kb-pane-indicator-1").is_some());
+    rt.click("kb-btn-split-toggle");
+    settle(&mut rt);
+    assert_eq!(rt.state.kb.focused_tab().unwrap().id, "kbtab-1");
+    assert!(rt.find("kb-tab-p0-kbtab-dataview").is_some());
+    assert!(rt.find("kb-pane-indicator-1").is_none());
+}
+
+#[test]
+fn swapping_panes_keeps_the_focused_document_and_divider_position() {
+    for mode in [KbSplitMode::Horizontal, KbSplitMode::Vertical] {
+        let mut rt = split(mode);
+        move_divider(&mut rt, -80., 50.);
+        let rect = pane(&rt, 0);
+        rt.click("kb-crumb-p1-kbtab-1");
+        settle(&mut rt);
+        rt.click("kb-btn-more-p1");
+        settle(&mut rt);
+        assert!(rt.find("kb-menu-swap-p1").is_some());
+        rt.click("kb-menu-swap-p1");
+        settle(&mut rt);
+        assert_eq!(pane(&rt, 0), rect);
+        assert_eq!(rt.state.kb.active_pane, 0);
+        assert_eq!(rt.state.kb.focused_tab().unwrap().id, "kbtab-1");
+        assert!(rt.find("kb-dv-table-p1").is_some());
+        assert!(rt.find("kb-crumb-p0-kbtab-1").is_some());
+        assert!(rt.state.kb.pane_more_menu_open.is_none());
+    }
+}
+
+#[test]
+fn temporary_zoom_restores_the_same_document_split_and_proportion() {
+    let mut rt = split(KbSplitMode::Horizontal);
+    move_divider(&mut rt, -138., 0.);
+    let left = pane(&rt, 0);
+    let right = pane(&rt, 1);
+    for index in [1, 0] {
+        rt.click(&format!("kb-btn-more-p{index}"));
+        settle(&mut rt);
+        let key = format!("kb-menu-zoom-p{index}");
+        assert!(rt.find(&key).is_some());
+        rt.click(&key);
+        settle(&mut rt);
+        assert_eq!(rt.state.kb.active_pane, index);
+        assert!(rt.find("kb-splitter-center").is_none());
+        assert!(rt.find(&format!("kb-center-pane-{}", 1 - index)).is_none());
+        assert!(pane(&rt, index)[2] >= left[2] + right[2]);
+        assert!(rt.find("kb-btn-restore-split").is_some());
+        rt.click("kb-btn-restore-split");
+        settle(&mut rt);
+        assert_eq!(pane(&rt, 0), left);
+        assert_eq!(pane(&rt, 1), right);
+    }
+}
+
+fn drag_tab(rt: &mut Desk, key: &str, to: usize, cancel: bool) {
+    let (x, y) = rt.find(key).unwrap();
+    let [a, b, w, h] = pane(rt, to);
+    let (dx, dy) = (a + w * 0.52, b + h * 0.32);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + 10., y + 9.);
+    rt.frame(0.02);
+    rt.pointer_move(dx, dy);
+    rt.frame(0.02);
+    assert!(
+        rt.find(&format!("kb-tab-drop-{to}")).is_some(),
+        "missing destination preview"
+    );
+    if cancel {
+        rt.cancel_pointer();
+    } else {
+        rt.pointer_up(dx, dy);
+    }
+    settle(rt);
+    assert!(rt.find(&format!("kb-tab-drop-{to}")).is_none());
+}
+
+#[test]
+fn dragging_a_pinned_dirty_note_moves_the_original_buffer_and_can_be_cancelled() {
+    let mut rt = split(KbSplitMode::Horizontal);
+    rt.update(|s, _| {
+        s.kb_open_global_graph(1);
+        s.kb_toggle_pin_tab(1, "kbtab-1");
+        let note = s.kb.tab_by_id_mut("kbtab-1").unwrap();
+        note.editor
+            .reload_markdown("跨窗格的草稿\n\n这段话必须保留。");
+        note.dirty = true;
+    });
+    settle(&mut rt);
+    let key = "kb-tab-p1-kbtab-1";
+    drag_tab(&mut rt, key, 0, true);
+    assert!(rt.find(key).is_some());
+    assert!(rt.find("kb-tab-p0-kbtab-1").is_none());
+    drag_tab(&mut rt, key, 0, false);
+    assert_eq!(rt.state.kb.active_pane, 0);
+    assert!(rt.find("kb-tab-pin-p0-kbtab-1").is_some());
+    assert!(rt.find(key).is_none());
+    let tab = rt.state.kb.focused_tab().unwrap();
+    assert!(tab.dirty && tab.pinned);
+    assert!(tab.editor.doc.to_markdown().contains("这段话必须保留"));
+    assert_eq!(rt.state.kb.tabs.len(), 3);
+}
+
+#[test]
+fn switching_orientation_keeps_both_panes_and_their_chosen_sizes() {
+    let mut rt = split(KbSplitMode::Horizontal);
+    move_divider(&mut rt, 90., 0.);
+    let wide = pane(&rt, 0);
+    for turn in 0..3 {
+        for item in ["kb-btn-more-p0", "kb-menu-vsplit-p0"] {
+            rt.click(item);
+            settle(&mut rt);
+        }
+        if turn == 0 {
+            move_divider(&mut rt, 0., -60.);
+        }
+        assert!(rt.find("kb-dv-table-p0").is_some() && rt.find("kb-crumb-p1-kbtab-1").is_some());
+        if turn == 1 {
+            assert_eq!(pane(&rt, 0), wide);
+        } else {
+            assert!((pane(&rt, 1)[3] - pane(&rt, 0)[3] - 120.).abs() <= 2.);
+        }
+    }
+}
+
+#[test]
+fn bottom_pane_actions_stay_on_their_menu_surface_in_a_small_window() {
+    let mut rt = split(KbSplitMode::Vertical);
+    rt.set_viewport((960., 620.), 1.);
+    settle(&mut rt);
+    rt.click("kb-btn-more-p1");
+    settle(&mut rt);
+    let [x, y, w, h] = element_rect(&rt, "kb-pane-more-popover-p1").unwrap();
+    for key in [
+        "kb-menu-rename-p1",
+        "kb-menu-zoom-p1",
+        "kb-menu-swap-p1",
+        "kb-menu-delete-p1",
+    ] {
+        let [a, b, c, d] = element_rect(&rt, key).unwrap();
+        assert!(
+            a >= x && a + c <= x + w + 1. && b >= y && b + d <= y + h + 1. && b + d <= 620.,
+            "{key} escapes its popup: y={b}, height={d}, surface={y}..{}",
+            y + h
+        );
+    }
+}
+
+#[test]
+fn graph_toolbar_stays_in_its_pane_at_minimum_width_and_large_text() {
+    let mut state = DesktopState::default();
+    state.load_kb_graph_scene_fixture();
+    state.appearance.ui_font_size = 18;
+    state.kb_set_split_mode(KbSplitMode::Horizontal);
+    let mut rt = Runtime::new(state, view, (1240., 800.), Env::new(true, 1.));
+    settle(&mut rt);
+    move_divider(&mut rt, -300., 0.);
+    let bar = element_rect(&rt, "kb-graph-toolbar-p0").unwrap();
+    assert!((bar[2] - 280.).abs() < 1.);
+    for control in [
+        "search",
+        "ghost-toggle",
+        "filter-btn",
+        "zoom-out",
+        "zoom-in",
+        "fit",
+    ] {
+        let [x, y, w, h] = element_rect(&rt, &format!("kb-graph-{control}-p0")).unwrap();
+        assert!(
+            x >= bar[0] && x + w <= bar[0] + bar[2] + 1. && y + h <= bar[1] + bar[3] + 1.,
+            "graph {control} outside {bar:?}: {x}+{w} {y}+{h}"
+        );
+    }
+    rt.click("kb-graph-filter-btn-p0");
+    settle(&mut rt);
+    assert!(rt.find("kb-graph-filter-popover").is_some());
+}
+
+#[test]
+fn users_can_move_a_tab_from_more_and_merge_the_last_tab_without_dragging() {
+    let mut rt = split(KbSplitMode::Horizontal);
+    rt.update(|s, _| s.kb_open_global_graph(1));
+    settle(&mut rt);
+    let graph = rt.state.kb.focused_tab().unwrap().id.clone();
+    for remaining in [2, 1] {
+        rt.click("kb-btn-more-p1");
+        settle(&mut rt);
+        assert!(rt.find("kb-menu-move-p1").is_some());
+        rt.click("kb-menu-move-p1");
+        settle(&mut rt);
+        if remaining == 2 {
+            assert!(rt.find("kb-splitter-center").is_some());
+            assert_eq!(rt.state.kb.focused_tab().unwrap().id, graph);
+        }
+    }
+    assert!(rt.find("kb-splitter-center").is_none());
+    assert_eq!(rt.state.kb.focused_tab().unwrap().id, "kbtab-1");
+    assert_eq!(rt.state.kb.panes[0].tab_ids.len(), 3);
+}
+
+#[test]
+fn a_narrow_pane_exposes_full_tab_names_and_switches_without_horizontal_scrolling() {
+    let mut rt = split(KbSplitMode::Horizontal);
+    rt.update(|s, _| s.kb_open_global_graph(0));
+    settle(&mut rt);
+    move_divider(&mut rt, -186., 0.);
+    let target = "kb-tab-picker-0";
+    assert!(rt.find(target).is_some());
+    rt.click(target);
+    settle(&mut rt);
+    let choice = "kb-tab-choice-p0-kbtab-dataview";
+    assert!(rt.find(choice).is_some());
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    assert!(rt.find(choice).is_none());
+    rt.click(target);
+    settle(&mut rt);
+    rt.click(choice);
+    settle(&mut rt);
+    assert!(rt.find("kb-dv-table-p0").is_some());
+    assert!(rt.find(choice).is_none());
+    assert!(rt.find("kb-crumb-p1-kbtab-1").is_some());
+    move_divider(&mut rt, 260., 0.);
+    assert!(rt.find(target).is_none());
+    assert!(rt.find("kb-tab-list-0").is_some());
+}
+
+#[test]
+fn choosing_a_library_never_leaves_a_different_library_active() {
+    let mut state = DesktopState::default();
+    state.load_kb_workspace_scene_fixture(false);
+    let first = state.kb.active_kb_id.clone().unwrap();
+    let target = state
+        .kb
+        .kbs
+        .iter()
+        .find(|kb| kb.id != first)
+        .unwrap()
+        .id
+        .clone();
+    let original = state.kb.focused_tab().unwrap().id.clone();
+    let tab = state.kb.tab_by_id_mut(&original).unwrap();
+    tab.editor.reload_markdown("这篇草稿要保留在原来的知识库");
+    tab.dirty = true;
+    let mut rt = Runtime::new(state, view, (1360., 860.), Env::new(false, 1.));
+    settle(&mut rt);
+    let switch = |rt: &mut Desk, kb: &pigcode_protocol::kb::KbId| {
+        rt.click("kb-switcher-trigger");
+        settle(rt);
+        rt.click(&format!("kb-switch-opt-{}", kb.0));
+        settle(rt);
+        assert_eq!(rt.state.kb.active_kb_id.as_ref(), Some(kb));
+    };
+    switch(&mut rt, &target);
+    assert!(rt.state.kb.focused_tab().is_none());
+    assert!(rt.find("kb-inline-title-p0").is_none());
+    assert!(rt.find("kb-home-loaded-0").is_some());
+    assert!(
+        rt.find("kb-tab-p0-kbtab-1").is_some(),
+        "the old tab should remain accessible"
+    );
+    rt.update(|s, _| s.kb_open_data_view(None, 0));
+    settle(&mut rt);
+    let second = rt.state.kb.focused_tab().unwrap().id.clone();
+    switch(&mut rt, &first);
+    let tab = rt.state.kb.focused_tab().unwrap();
+    assert_eq!(tab.id, original);
+    assert!(tab.dirty && tab.editor.current_raw_markdown().contains("这篇草稿"));
+    switch(&mut rt, &target);
+    assert_eq!(rt.state.kb.focused_tab().unwrap().id, second);
+    rt.click(&format!("kb-tab-close-p0-{second}"));
+    settle(&mut rt);
+    assert!(
+        rt.state
+            .kb
+            .focused_tab()
+            .is_none_or(|tab| Some(&tab.kb_id) == rt.state.kb.active_kb_id.as_ref())
+    );
+}

@@ -7,7 +7,7 @@ use pigcode_kb::DocumentBuffer;
 use rune::{El, Icon, Key, TextEdit, TextHighlight, Tx, el, hairline, icon, row, text};
 use rune_kit::TextInput;
 
-use super::editor::block_row_key;
+use super::editor::{active_input_key, block_row_key};
 use super::state::{KbTabKind, KbTabState};
 use crate::state::DesktopState;
 use crate::ui::icons;
@@ -129,7 +129,7 @@ impl DesktopState {
         true
     }
 
-    pub(crate) fn kb_close_find(&mut self, pane: usize) -> bool {
+    pub(crate) fn kb_close_find(&mut self, pane: usize, tx: &mut Tx) -> bool {
         let Some(tab) = self.kb.pane_active_tab_mut(pane) else {
             return false;
         };
@@ -137,6 +137,18 @@ impl DesktopState {
             return false;
         }
         tab.editor.find.close();
+        // A removed input otherwise hands focus to the next field (the
+        // filename). Resume typing only if this pane had a live body editor.
+        let editor = &tab.editor;
+        if let Some(bid) = editor.active_block
+            && editor.view_mode != pigcode_kb::ViewMode::Reading
+            && !editor.is_cross_block_selection()
+        {
+            tx.focus(active_input_key(pane, &tab.id, bid), false);
+        } else {
+            tx.focus("kb-workspace-root", false);
+        }
+        tx.instant();
         true
     }
 
@@ -223,7 +235,7 @@ pub(super) fn bar(pane: usize, tab: &KbTabState, t: &PigcodeTheme) -> El {
         .on_change(move |s: &mut DesktopState, tx| s.kb_change_find(pane, tx))
         .on_key(move |s: &mut DesktopState, ev, tx| match ev.key {
             Key::Enter => s.kb_step_find(pane, ev.mods.shift, tx),
-            Key::Escape => s.kb_close_find(pane),
+            Key::Escape => s.kb_close_find(pane, tx),
             _ => false,
         })
         .build(&t.kit)
@@ -274,8 +286,8 @@ pub(super) fn bar(pane: usize, tab: &KbTabState, t: &PigcodeTheme) -> El {
                         &icons::CLOSE,
                         t,
                     )
-                    .on_press(move |s: &mut DesktopState| {
-                        s.kb_close_find(pane);
+                    .on_press_tx(move |s: &mut DesktopState, tx| {
+                        s.kb_close_find(pane, tx);
                     }),
                 ),
         )

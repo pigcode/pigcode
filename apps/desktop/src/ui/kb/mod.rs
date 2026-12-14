@@ -28,8 +28,10 @@ mod pages;
 mod properties;
 pub mod quick_switcher;
 pub mod settings_panel;
+mod split;
 pub mod state;
 pub mod sync;
+mod tab_move;
 mod tab_strip;
 mod view_edits;
 mod writes;
@@ -139,13 +141,15 @@ pub static ICON_IMPORT: Icon = Icon {
 // Top-Level KB Workspace Assembly
 // ---------------------------------------------------------------------------
 
+const SIDE_BY_SIDE_MIN: f32 = 610.;
+
 /// Layout constraints expressed in logical points. Keep both sidebars
 /// usable and stack the panes when two editors cannot fit side by side.
 /// The user's splitter positions are restored when the window grows.
 struct WorkspaceLayout {
     left: f32,
     right: f32,
-    pane: f32,
+    center: f32,
     split: state::KbSplitMode,
 }
 
@@ -175,20 +179,15 @@ fn layout(state: &DesktopState, width: f32) -> WorkspaceLayout {
         0.
     };
     let center = space - left - right;
-    let split = if state.kb.split_mode == KbSplitMode::Horizontal && center < 610. {
+    let split = if state.kb.split_mode == KbSplitMode::Horizontal && center < SIDE_BY_SIDE_MIN {
         KbSplitMode::Vertical
     } else {
         state.kb.split_mode
     };
-    let pane = if split == KbSplitMode::Horizontal {
-        center / 2.
-    } else {
-        center
-    };
     WorkspaceLayout {
         left,
         right,
-        pane,
+        center,
         split,
     }
 }
@@ -240,6 +239,11 @@ pub fn build_kb_workspace(
             .child(inspector::build_kb_right_inspector(state, t).w(size.right));
     }
 
+    if let Some(drag) = &state.kb.split.tab_drag
+        && !state.kb.settings_open
+    {
+        layer.push(drag.preview(state, t));
+    }
     settings_panel::mount_kb_manage_modal(state, t, layer);
 
     panes
@@ -254,6 +258,7 @@ fn build_kb_splitter(id: KbSplitterId, t: &PigcodeTheme) -> El {
         .w(5.0)
         .h_full()
         .hit()
+        .preserve_focus_on_press(true)
         .cursor(Cursor::ResizeEw)
         .fill(Color::TRANSPARENT)
         .transition(Transition::none())

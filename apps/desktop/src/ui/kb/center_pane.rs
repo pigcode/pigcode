@@ -36,29 +36,30 @@ pub(super) fn build_kb_center_workspace(
     layer: &mut Vec<El>,
     size: &super::WorkspaceLayout,
 ) -> El {
-    match size.split {
-        KbSplitMode::Single => build_editor_pane(state, 0, t, kb_t, layer, size.pane),
-        KbSplitMode::Horizontal => row()
-            .key("kb-split-horizontal")
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .h_full()
-            .min_h(0.0)
-            .child(build_editor_pane(state, 0, t, kb_t, layer, size.pane))
-            .child(hairline(t.hairline).h_full().a11y_hidden())
-            .child(build_editor_pane(state, 1, t, kb_t, layer, size.pane)),
-        KbSplitMode::Vertical => col()
-            .key("kb-split-vertical")
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .h_full()
-            .min_h(0.0)
-            .child(build_editor_pane(state, 0, t, kb_t, layer, size.pane))
-            .child(hairline(t.hairline).w_full().a11y_hidden())
-            .child(build_editor_pane(state, 1, t, kb_t, layer, size.pane)),
+    let mut pane = |index, width| build_editor_pane(state, index, t, kb_t, layer, width);
+    if size.split == KbSplitMode::Single {
+        return pane(0, size.center);
     }
+    if state.kb.split.zoomed {
+        return pane(state.kb.active_pane, size.center);
+    }
+    let track = super::split::Track::new(state, size);
+    let (first, second) = track.sizes(&state.kb.split);
+    let divider = track.divider(state, t);
+    let pair = if size.split == KbSplitMode::Horizontal {
+        row()
+            .key("kb-split-horizontal")
+            .child(pane(0, first).grow(first))
+            .child(divider)
+            .child(pane(1, second).grow(second))
+    } else {
+        col()
+            .key("kb-split-vertical")
+            .child(pane(0, size.center).w_full().grow(first))
+            .child(divider)
+            .child(pane(1, size.center).w_full().grow(second))
+    };
+    pair.grow(1.).shrink().min_w(0.).h_full().min_h(0.)
 }
 
 fn build_editor_pane(
@@ -75,7 +76,7 @@ fn build_editor_pane(
     let body = if let Some(tab) = active_tab {
         match &tab.kind {
             KbTabKind::GlobalGraph => {
-                build_global_graph_center_view(state, pane_idx, tab, t, layer)
+                build_global_graph_center_view(state, pane_idx, pane_width, tab, t, layer)
             }
             KbTabKind::DataView { .. } => {
                 build_data_view_center(state, pane_idx, pane_width, tab, t, layer)
@@ -160,7 +161,7 @@ fn build_editor_pane(
         super::home::welcome(state, pane_idx, t)
     };
 
-    col()
+    let pane = col()
         .key(format!("kb-center-pane-{pane_idx}"))
         .grow(1.0)
         .shrink()
@@ -170,7 +171,33 @@ fn build_editor_pane(
         .fill(t.content_bg)
         .child(tab_bar)
         .child(hairline(t.hairline).w_full().a11y_hidden())
-        .child(body)
+        .child(body);
+    if state.kb.split_mode == KbSplitMode::Single {
+        return pane;
+    }
+    let pane = pane.clip_rounded(0.);
+    let targeted = state
+        .kb
+        .split
+        .tab_drag
+        .as_ref()
+        .is_some_and(|drag| drag.target == Some(pane_idx));
+    pane.children(targeted.then(|| {
+        el().key(format!("kb-tab-drop-{pane_idx}"))
+            .pin(Some(2.), Some(2.), Some(2.), Some(2.))
+            .fill(t.hover)
+            .border(1.5, t.focus_border.alpha(0.7))
+            .radius(8.)
+            .a11y_hidden()
+            .inert()
+    }))
+    .on_any_press(move |s: &mut DesktopState, _, p, _| {
+        // This is a passive window-wide observer. Toolbar actions (especially
+        // "close split") must keep the previously focused side.
+        if p.x >= 0. && p.x < p.w && p.y >= BAR_HEIGHT && p.y < p.h && !s.kb.has_open_overlay() {
+            s.kb_focus_pane(pane_idx);
+        }
+    })
 }
 
 // ============================================================================
@@ -185,14 +212,15 @@ fn build_pane_tab_bar(
     pane_width: f32,
 ) -> El {
     let active_tab = state.kb.pane_active_tab(pane_idx);
-    let tabs_row = super::tab_strip::build(state, pane_idx, pane_width, t);
+    let zoomed = state.kb.split.zoomed;
+    let tabs_row = super::tab_strip::build(state, pane_idx, pane_width, t, layer);
     let mut actions = row().gap(2.0).center_y();
 
     // 1. Reading / Live-Preview 1-click toggle icon (only on Markdown note tabs)
     if let Some(tab) = active_tab
         && tab.kind == KbTabKind::Note
     {
-        if state.kb.split_mode == KbSplitMode::Single && pane_width >= 500. {
+        if (state.kb.split_mode == KbSplitMode::Single || zoomed) && pane_width >= 500. {
             let (status, color) = if tab.conflict.is_some() {
                 ("有冲突", t.danger)
             } else if tab.save_error.is_some() && tab.dirty {
@@ -259,17 +287,27 @@ fn build_pane_tab_bar(
     }
 
     // 2. Split pane toggle & 3. Right inspector toggle (on primary pane 0)
-    if pane_idx == 0 {
+    if pane_idx == 0 || zoomed {
         let is_split = state.kb.split_mode != KbSplitMode::Single;
-        actions = actions
-            .child(pane_icon_btn(
+        let stacked = super::layout(state, state.content_width).split == KbSplitMode::Vertical;
+        let split_button = if zoomed {
+            pane_icon_btn(
+                "kb-btn-restore-split",
+                "恢复分屏",
+                &icons::MINIMIZE_2,
+                true,
+                t,
+                |s| s.kb_zoom_pane(s.kb.active_pane),
+            )
+        } else {
+            pane_icon_btn(
                 "kb-btn-split-toggle",
                 if is_split {
                     "关闭分屏"
                 } else {
                     "左右分屏"
                 },
-                if state.kb.split_mode == KbSplitMode::Vertical {
+                if stacked {
                     &ICON_SPLIT_V
                 } else {
                     &ICON_SPLIT_H
@@ -284,24 +322,25 @@ fn build_pane_tab_bar(
                     };
                     s.kb_set_split_mode(next);
                 },
-            ))
-            .child(pane_icon_btn(
-                "kb-btn-toggle-inspector",
-                if state.kb.inspector.open {
-                    "收起右侧检查器"
-                } else {
-                    "展开右侧检查器"
-                },
-                &icons::PANEL_RIGHT,
-                state.kb.inspector.open,
-                t,
-                |s| {
-                    s.kb.inspector.open = !s.kb.inspector.open;
-                    if s.kb.inspector.open {
-                        s.kb_refresh_inspector_for_focused();
-                    }
-                },
-            ));
+            )
+        };
+        actions = actions.child(split_button).child(pane_icon_btn(
+            "kb-btn-toggle-inspector",
+            if state.kb.inspector.open {
+                "收起右侧检查器"
+            } else {
+                "展开右侧检查器"
+            },
+            &icons::PANEL_RIGHT,
+            state.kb.inspector.open,
+            t,
+            |s| {
+                s.kb.inspector.open = !s.kb.inspector.open;
+                if s.kb.inspector.open {
+                    s.kb_refresh_inspector_for_focused();
+                }
+            },
+        ));
     }
 
     let more_open = state.kb.pane_more_menu_open == Some(pane_idx);
@@ -331,7 +370,7 @@ fn build_pane_tab_bar(
             s.kb.pane_more_menu_open = (!more_open).then_some(pane_idx);
         }),
     );
-    if pane_idx == 1 {
+    if pane_idx == 1 && !zoomed {
         actions = actions.child(
             toolbar_button(
                 "kb-btn-close-split-pane",
@@ -361,6 +400,20 @@ fn build_pane_tab_bar(
         .center_y()
         .child(tabs_row)
         .child(actions)
+        .children(
+            (state.kb.split_mode != KbSplitMode::Single
+                && !zoomed
+                && state.kb.active_pane == pane_idx)
+                .then(|| {
+                    el().key(format!("kb-pane-indicator-{pane_idx}"))
+                        .absolute(3., 17.5)
+                        .size(5., 5.)
+                        .radius(2.5)
+                        .fill(t.focus_border)
+                        .a11y_hidden()
+                        .inert()
+                }),
+        )
 }
 
 fn pane_icon_btn(
@@ -444,6 +497,7 @@ fn mount_pane_more_popover(
                 move |s: &mut DesktopState, tx| {
                     tx.instant();
                     s.kb_start_add_property(pane_idx);
+                    tx.focus_when_shown("kb-prop-add-key-input", false);
                 },
             ))
             .child(
@@ -551,23 +605,106 @@ fn mount_pane_more_popover(
             },
         ));
     }
+    if state.kb.split_mode != KbSplitMode::Single {
+        let zoomed = state.kb.split.zoomed;
+        menu_col = menu_col.child(
+            item(
+                "zoom",
+                if zoomed {
+                    "恢复分屏"
+                } else {
+                    "放大此窗格"
+                },
+                if zoomed {
+                    &icons::MINIMIZE_2
+                } else {
+                    &icons::MAXIMIZE_2
+                },
+            )
+            .on_press_tx(move |s: &mut DesktopState, tx| {
+                tx.instant();
+                s.kb_zoom_pane(pane_idx);
+            }),
+        );
+    }
+    if state.kb.split_mode != KbSplitMode::Single && !state.kb.split.zoomed {
+        if let Some(tab) = active_tab {
+            let stacked = super::layout(state, state.content_width).split == KbSplitMode::Vertical;
+            let merge = state.kb.panes[pane_idx].tab_ids.len() == 1;
+            let (label, glyph) = match (stacked, pane_idx) {
+                (true, 0) => (
+                    if merge {
+                        "合并到下方窗格"
+                    } else {
+                        "移到下方窗格"
+                    },
+                    &icons::CHEVRON_DOWN,
+                ),
+                (true, _) => (
+                    if merge {
+                        "合并到上方窗格"
+                    } else {
+                        "移到上方窗格"
+                    },
+                    &icons::CHEVRON_UP,
+                ),
+                (false, 0) => (
+                    if merge {
+                        "合并到右侧窗格"
+                    } else {
+                        "移到右侧窗格"
+                    },
+                    &icons::CHEVRON_RIGHT,
+                ),
+                (false, _) => (
+                    if merge {
+                        "合并到左侧窗格"
+                    } else {
+                        "移到左侧窗格"
+                    },
+                    &icons::CHEVRON_LEFT,
+                ),
+            };
+            let id = tab.id.clone();
+            menu_col = menu_col.child(item("move", label, glyph).on_press_tx(
+                move |s: &mut DesktopState, tx| {
+                    tx.instant();
+                    s.kb_move_tab(pane_idx, &id);
+                },
+            ));
+        }
+        menu_col = menu_col.child(item("swap", "交换窗格", &icons::REPEAT).on_press_tx(
+            |s: &mut DesktopState, tx| {
+                tx.instant();
+                s.kb_swap_panes();
+            },
+        ));
+    }
     let vertical = state.kb.split_mode == KbSplitMode::Vertical;
+    let narrow = super::layout(state, state.content_width).center < super::SIDE_BY_SIDE_MIN;
+    let orientation_label = match (state.kb.split_mode, narrow) {
+        (KbSplitMode::Single, _) => "上下分屏",
+        (KbSplitMode::Vertical, true) => "宽屏时左右分屏",
+        (KbSplitMode::Vertical, false) => "改为左右分屏",
+        (KbSplitMode::Horizontal, true) => "固定上下分屏",
+        (KbSplitMode::Horizontal, false) => "改为上下分屏",
+    };
     menu_col = menu_col
         .child(
             item(
                 "vsplit",
+                orientation_label,
                 if vertical {
-                    "关闭上下分屏"
+                    &ICON_SPLIT_H
                 } else {
-                    "上下分屏"
+                    &ICON_SPLIT_V
                 },
-                &ICON_SPLIT_V,
             )
             .on_press_tx(move |s: &mut DesktopState, tx| {
                 tx.instant();
                 s.kb.pane_more_menu_open = None;
                 s.kb_set_split_mode(if vertical {
-                    KbSplitMode::Single
+                    KbSplitMode::Horizontal
                 } else {
                     KbSplitMode::Vertical
                 });
@@ -625,12 +762,26 @@ fn mount_pane_more_popover(
         })
         .fill(Color::TRANSPARENT),
     );
-    let surface = super::chrome::menu(menu_col, t);
+    // When the button is halfway down the window, neither above nor
+    // below it can contain all note actions. Open beside the trigger.
+    let stacked = pane_idx == 1
+        && !state.kb.split.zoomed
+        && super::layout(state, state.content_width).split == KbSplitMode::Vertical;
+    let surface = super::chrome::menu(
+        menu_col.scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        }),
+        t,
+    );
     layer.push(popover::anchored(
         &t.kit,
         surface,
         trigger_key,
-        Placement::BottomEnd,
+        if stacked {
+            Placement::Left
+        } else {
+            Placement::BottomEnd
+        },
         4.0,
     ));
 }
@@ -1209,10 +1360,13 @@ fn build_frontmatter_property_bar(
                     .radius(6.0)
                     .center()
                     .hover(t.hover)
-                    .on_press(move |s: &mut DesktopState| {
+                    .on_press_tx(move |s: &mut DesktopState, tx| {
                         s.kb.active_pane = pane_idx;
                         if let Some(tb) = s.kb.pane_active_tab_mut(pane_idx) {
                             tb.prop_draft.adding_open = !tb.prop_draft.adding_open;
+                            if tb.prop_draft.adding_open {
+                                tx.focus_when_shown("kb-prop-add-key-input", false);
+                            }
                             tb.editor.frontmatter_expanded = true;
                         }
                     })

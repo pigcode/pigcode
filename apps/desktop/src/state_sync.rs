@@ -7218,6 +7218,7 @@ impl DesktopState {
             bot_pinned_messages,
             bot_welcome_dismissed,
             kb_enabled: Some(self.settings.kb_enabled),
+            kb_split_ratios: self.kb.split_preferences(),
         })));
     }
 
@@ -7294,6 +7295,9 @@ impl DesktopState {
         }
         if let Some(kb_on) = prefs.kb_enabled {
             self.settings.kb_enabled = kb_on;
+        }
+        if let Some(ratios) = prefs.kb_split_ratios {
+            self.kb.restore_split_preferences(ratios);
         }
         self.usage_ring_instance_id = prefs.usage_ring_instance_id;
         self.pending_restore_thread_id = prefs.last_thread_id;

@@ -3,7 +3,7 @@
 //! - Outlinks (`kb.links.outlinks`) including ghost-link indicator & 1-click create/open
 //! - Interactive Outline (derived from headings, click to jump + up/down section reorder)
 //! - Version History timeline (`kb.history.{list,diff,restore}`) with unified diff preview,
-//!   1-click single rollback, and batch-group (`batchGroupId`) atomic rollback
+//!   confirmed single rollback and batch-group (`batchGroupId`) atomic rollback
 //! - Clean Local Graph card wired to `kb.graph.local` (1-hop neighbor navigation + Slice 5 stub).
 
 use pigcode_protocol::kb::KbSnapshotReason;
@@ -14,7 +14,7 @@ use crate::host_bridge::format_relative_timestamp;
 use crate::state::DesktopState;
 use crate::ui::icons;
 use crate::ui::kb::graph_view::build_local_graph_inspector_view;
-use crate::ui::kb::state::{KbInspectorTab, KbTabKind};
+use crate::ui::kb::state::{HistoryRestore, KbInspectorTab, KbManageModal, KbTabKind};
 use crate::ui::kb::{ICON_BACKLINKS, ICON_GRAPH, ICON_OUTLINE, ICON_OUTLINKS};
 use crate::ui::settings::instant_interactive;
 use crate::ui::theme::PigcodeTheme;
@@ -581,16 +581,24 @@ fn build_history_view(state: &DesktopState, t: &PigcodeTheme) -> El {
         let reason_label = match snap.reason {
             KbSnapshotReason::Periodic => "自动快照",
             KbSnapshotReason::Manual => "手动保存",
-            KbSnapshotReason::RenameRefactor => "重命名重构",
+            KbSnapshotReason::RenameRefactor => "重命名及引用更新",
             KbSnapshotReason::AgentWrite => "Agent 写入",
             KbSnapshotReason::PreDelete => "删除前备份",
         };
         let kid_diff = kb_id.clone();
         let sid_diff = snap.id.clone();
-        let kid_restore = kb_id.clone();
-        let sid_restore = snap.id.clone();
-        let kid_batch = kb_id.clone();
-        let batch_opt = snap.batch_group_id.clone();
+        let request = HistoryRestore {
+            kb_id: kb_id.clone(),
+            tab_id: tab.id.clone(),
+            revision: tab.revision,
+            path: tab.rel_path.clone(),
+            snapshot: snap.clone(),
+            batch: false,
+        };
+        let group_request = snap.batch_group_id.as_ref().map(|_| HistoryRestore {
+            batch: true,
+            ..request.clone()
+        });
 
         let mut row_block = col()
             .key(format!("kb-hist-snap-{}", snap.id.0))
@@ -610,7 +618,7 @@ fn build_history_view(state: &DesktopState, t: &PigcodeTheme) -> El {
             .gap(6.0)
             .center_y()
             .child(
-                text(format!("rev.{} · {reason_label}", snap.revision))
+                text(format!("版本 {} · {reason_label}", snap.revision))
                     .font(t.ty_caption)
                     .color(t.text_primary)
                     .truncate()
@@ -632,6 +640,8 @@ fn build_history_view(state: &DesktopState, t: &PigcodeTheme) -> El {
             .truncate();
 
         let mut actions = row()
+            .w_full()
+            .flex_wrap()
             .gap(6.0)
             .pt(4.0)
             .child(instant_interactive(
@@ -648,7 +658,7 @@ fn build_history_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                     .on_press(move |s: &mut DesktopState| {
                         s.kb_load_history_diff(kid_diff.clone(), sid_diff.clone());
                     })
-                    .child(text("对比 Diff").font(t.ty_small).color(t.text_secondary)),
+                    .child(text("看差异").font(t.ty_small).color(t.text_secondary)),
             ))
             .child(instant_interactive(
                 el().key(format!("kb-hist-restore-btn-{}", snap.id.0))
@@ -662,20 +672,17 @@ fn build_history_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                     .border(0.5, t.control_border)
                     .hover(t.hover)
                     .on_press(move |s: &mut DesktopState| {
-                        s.kb_restore_history_snapshot(
-                            kid_restore.clone(),
-                            Some(sid_restore.clone()),
-                            None,
-                        );
+                        s.kb.manage_modal =
+                            Some(KbManageModal::RestoreHistory(Box::new(request.clone())));
                     })
                     .child(text("回滚").font(t.ty_small).color(t.text_primary)),
             ));
 
-        if let Some(bg_id) = batch_opt {
+        if let Some(group) = group_request {
             actions = actions.child(instant_interactive(
                 el().key(format!("kb-hist-batch-btn-{}", snap.id.0))
                     .role("button")
-                    .label(format!("整组回滚批次 {bg_id}"))
+                    .label(format!("恢复版本 {} 所在的整组修改", snap.revision))
                     .cursor(cursor)
                     .h(22.0)
                     .px(8.0)
@@ -684,7 +691,8 @@ fn build_history_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                     .border(0.5, t.control_border)
                     .hover(t.hover)
                     .on_press(move |s: &mut DesktopState| {
-                        s.kb_restore_history_snapshot(kid_batch.clone(), None, Some(bg_id.clone()));
+                        s.kb.manage_modal =
+                            Some(KbManageModal::RestoreHistory(Box::new(group.clone())));
                     })
                     .child(text("整组回滚").font(t.ty_small).color(t.text_secondary)),
             ));
@@ -693,17 +701,147 @@ fn build_history_view(state: &DesktopState, t: &PigcodeTheme) -> El {
         row_block = row_block.child(header).child(meta).child(actions);
 
         if is_selected && let Some(diff_res) = selected_diff {
-            row_block = row_block.child(
-                el().pt(4.0)
-                    .w_full()
-                    .child(build_unified_diff_block(&diff_res.unified_diff, t)),
-            );
+            let moved = snap.rel_path != tab.rel_path;
+            if moved {
+                row_block = row_block.child(path_change(&tab.rel_path, &snap.rel_path, t));
+            }
+            let preview = if moved && diff_res.unified_diff.trim().is_empty() {
+                text("文件路径不同，内容相同。")
+                    .font(t.ty_caption)
+                    .color(t.text_secondary)
+            } else {
+                build_unified_diff_block(&diff_res.unified_diff, t)
+            };
+            row_block = row_block.child(el().pt(4.).w_full().child(preview));
         }
 
         list = list.child(row_block);
     }
 
     list
+}
+
+fn path_change(from: &str, to: &str, t: &PigcodeTheme) -> El {
+    col()
+        .w_full()
+        .gap(4.)
+        .child(
+            text(format!("当前　{from}"))
+                .font(t.ty_caption)
+                .color(t.text_secondary)
+                .wrap_anywhere(),
+        )
+        .child(
+            text(format!("恢复后　{to}"))
+                .font(t.ty_caption)
+                .color(t.text_primary)
+                .wrap_anywhere(),
+        )
+}
+
+pub(super) fn restore_prompt(request: HistoryRestore, t: &PigcodeTheme) -> El {
+    use crate::ui::settings::{pill_primary_btn, pill_secondary_btn};
+    let label = if request.batch {
+        "恢复整组"
+    } else {
+        "恢复此版本"
+    };
+    let explanation = if request.batch {
+        "将恢复同一批次涉及的全部文件，可能同时改变其他笔记的内容、路径和引用。"
+    } else {
+        "只恢复这篇笔记。其他笔记中的引用不会跟着回滚。"
+    };
+    let mut body = col()
+        .w_full()
+        .gap(12.)
+        .child(
+            text(format!("{label}？"))
+                .font(t.ty_page_title)
+                .color(t.text_primary),
+        )
+        .child(
+            text(format!(
+                "版本 {} · {}",
+                request.snapshot.revision,
+                format_relative_timestamp(&request.snapshot.created_at)
+            ))
+            .font(t.ty_ui_medium)
+            .color(t.text_primary),
+        );
+    if request.path == request.snapshot.rel_path {
+        body = body.child(
+            text(request.path.clone())
+                .font(t.ty_ui)
+                .color(t.text_primary)
+                .wrap_anywhere(),
+        );
+    } else {
+        body = body.child(path_change(&request.path, &request.snapshot.rel_path, t));
+    }
+    body.child(
+        text(explanation)
+            .font(t.ty_ui)
+            .color(t.text_secondary)
+            .wrap(),
+    )
+    .child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(8.)
+            .pt(6.)
+            .child(el().grow(1.))
+            .child(
+                pill_secondary_btn("kb-history-cancel", "取消", None, false, t, |s| {
+                    s.kb.manage_modal = None
+                })
+                .focusable(true)
+                .on_mount(|_: &mut DesktopState, tx| tx.focus("kb-history-cancel", false)),
+            )
+            .child(pill_primary_btn("kb-history-confirm", label, t, move |s| {
+                s.kb.manage_modal = None;
+                if !s.kb.focused_tab().is_some_and(|tab| {
+                    tab.id == request.tab_id
+                        && tab.kb_id == request.kb_id
+                        && tab.revision == request.revision
+                        && tab.rel_path == request.path
+                }) || !s
+                    .kb
+                    .inspector
+                    .history
+                    .iter()
+                    .any(|snap| snap.id == request.snapshot.id)
+                {
+                    s.show_toast("笔记或历史版本已变更，请重新查看差异");
+                    return;
+                }
+                if s.kb.tabs.iter().any(|tab| {
+                    tab.kb_id == request.kb_id
+                        && (request.batch
+                            || tab.rel_path == request.path
+                            || tab.rel_path == request.snapshot.rel_path)
+                        && tab.has_pending_changes()
+                }) {
+                    s.show_toast("仍有修改未保存，请保存后再恢复历史版本");
+                    return;
+                }
+                if request.batch {
+                    if let Some(group) = &request.snapshot.batch_group_id {
+                        s.kb_restore_history_snapshot(
+                            request.kb_id.clone(),
+                            None,
+                            Some(group.clone()),
+                        );
+                    }
+                } else {
+                    s.kb_restore_history_snapshot(
+                        request.kb_id.clone(),
+                        Some(request.snapshot.id.clone()),
+                        None,
+                    );
+                }
+            })),
+    )
 }
 
 /// Renders compact unified diff lines inside History Diff or Conflict Resolution banner.

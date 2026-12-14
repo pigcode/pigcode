@@ -150,42 +150,53 @@ fn build_left_header_row(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     });
 
     if more_open {
+        let daily_enabled =
+            active_kb.is_some_and(|kb| kb.manifest.as_ref().is_none_or(|m| m.daily_notes.enabled));
+        let has_templates = active_kb
+            .and_then(|kb| state.kb.caches.get(&kb.id))
+            .is_some_and(|c| !c.templates.is_empty());
         let menu_col = col()
             .key("kb-left-more-popover")
             .w(204.0)
             .padding(6.0)
             .gap(2.0)
-            .child(switcher_action_row(
-                "kb-menu-new-folder",
-                "新建目录",
-                &icons::FOLDER_PLUS,
-                t,
-                |s| {
-                    s.kb.left_more_menu_open = false;
-                    s.kb_open_new_folder_modal();
-                },
-            ))
-            .child(switcher_action_row(
-                "kb-menu-daily-note",
-                "今日日记",
-                &icons::CALENDAR,
-                t,
-                |s| {
-                    s.kb.left_more_menu_open = false;
-                    let pane = s.kb.active_pane;
-                    s.kb_open_daily_note(pane);
-                },
-            ))
-            .child(switcher_action_row(
-                "kb-menu-apply-template",
-                "套用模板…",
-                &icons::FILE_TEXT,
-                t,
-                |s| {
-                    s.kb.left_more_menu_open = false;
-                    s.kb_open_apply_template_modal();
-                },
-            ))
+            .children(active_kb.map(|_| {
+                switcher_action_row(
+                    "kb-menu-new-folder",
+                    "新建目录和笔记…",
+                    &icons::FOLDER_PLUS,
+                    t,
+                    |s| {
+                        s.kb.left_more_menu_open = false;
+                        s.kb_open_new_folder_modal();
+                    },
+                )
+            }))
+            .children(daily_enabled.then(|| {
+                switcher_action_row(
+                    "kb-menu-daily-note",
+                    "今日日记",
+                    &icons::CALENDAR,
+                    t,
+                    |s| {
+                        s.kb.left_more_menu_open = false;
+                        let pane = s.kb.active_pane;
+                        s.kb_open_daily_note(pane);
+                    },
+                )
+            }))
+            .children(has_templates.then(|| {
+                switcher_action_row(
+                    "kb-menu-apply-template",
+                    "套用模板…",
+                    &icons::FILE_TEXT,
+                    t,
+                    |s| {
+                        s.kb.left_more_menu_open = false;
+                        s.kb_open_apply_template_modal();
+                    },
+                )
+            }))
             .child(switcher_action_row(
                 "kb-menu-import",
                 "导入外部知识库…",
@@ -326,8 +337,9 @@ fn build_left_header_row(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
                         } else {
                             Color::TRANSPARENT
                         })
-                        .on_press(move |s: &mut DesktopState| {
-                            s.kb_select_active(kid.clone());
+                        .on_press_tx(move |s: &mut DesktopState, tx| {
+                            tx.instant();
+                            s.kb_switch_library(kid.clone());
                         })
                         .child(
                             col()
@@ -378,7 +390,7 @@ fn build_left_header_row(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
             ))
             .child(switcher_action_row(
                 "kb-switch-register",
-                "挂载已有本地目录（零侵入）…",
+                "挂载已有本地目录…",
                 &icons::FOLDER_PLUS,
                 t,
                 |s| s.kb_open_register_modal(),
@@ -665,7 +677,8 @@ fn append_tree_node(
                     .child(
                         text_input(&ren.edit, t.ty_caption)
                             .key("kb-inline-rename-input")
-                            .label("重命名笔记路径")
+                            .label("重命名或移动笔记")
+                            .help("输入相对路径可移动笔记，例如 归档/笔记.md。回车确认，Esc 取消。")
                             .single_line()
                             .w_full()
                             .color(t.text_primary)
@@ -857,7 +870,7 @@ fn mount_kb_tree_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                     },
                 ))
                 .item(
-                    MenuItem::new("新建目录")
+                    MenuItem::new("新建子目录和笔记…")
                         .icon(&icons::FOLDER_PLUS)
                         .on_select(move |s: &mut DesktopState| {
                             s.kb.tree_context_menu = None;
@@ -892,20 +905,22 @@ fn mount_kb_tree_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 .at(point.x, point.y)
                 .open(true)
                 .min_width(172.0)
-                .item(MenuItem::new("重命名").icon(&icons::PENCIL).on_select(
-                    move |s: &mut DesktopState| {
-                        s.kb.tree_context_menu = None;
-                        let tab_id =
-                            s.kb.find_tab_for_note(&kid_ren, &path_ren)
-                                .map(|(_, tid)| tid);
-                        s.kb_begin_rename(kid_ren.clone(), path_ren.clone(), tab_id);
-                    },
-                ))
+                .item(
+                    MenuItem::new("重命名或移动…")
+                        .icon(&icons::PENCIL)
+                        .on_select(move |s: &mut DesktopState| {
+                            s.kb.tree_context_menu = None;
+                            let tab_id =
+                                s.kb.find_tab_for_note(&kid_ren, &path_ren)
+                                    .map(|(_, tid)| tid);
+                            s.kb_begin_rename(kid_ren.clone(), path_ren.clone(), tab_id);
+                        }),
+                )
                 .item(
                     MenuItem::new(if is_bookmarked {
                         "取消书签"
                     } else {
-                        "切换书签"
+                        "添加书签"
                     })
                     .icon(if is_bookmarked {
                         &icons::BOOKMARK_FILLED
@@ -1009,12 +1024,8 @@ fn build_bookmarks_section(
     kb_id: &KbId,
     t: &PigcodeTheme,
 ) -> El {
-    let items = state
-        .kb
-        .caches
-        .get(kb_id)
-        .map(|c| c.bookmarks.as_slice())
-        .unwrap_or(&[]);
+    let cache = state.kb.caches.get(kb_id);
+    let items = cache.map_or(&[][..], |c| c.bookmarks.as_slice());
     let expanded = state.kb.sidebar_bookmarks_open;
 
     let mut section = col()
@@ -1044,69 +1055,116 @@ fn build_bookmarks_section(
         );
     }
 
-    let cursor = t.interactive_cursor();
+    // A path can have several historical deletions and a live replacement.
+    // A live target always wins. Only offer to restore the most recent deletion.
+    let mut trashed = BTreeMap::new();
+    if let Some(cache) = cache {
+        for entry in &cache.trash {
+            if entry.item_kind != pigcode_protocol::kb::KbTrashItemKind::Note {
+                continue;
+            }
+            let latest = trashed.entry(entry.original_path.as_str()).or_insert(entry);
+            if entry.deleted_at > latest.deleted_at {
+                *latest = entry;
+            }
+        }
+        if !trashed.is_empty() {
+            for note in &cache.note_summaries {
+                trashed.remove(note.rel_path.as_str());
+                if trashed.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
     for (idx, item) in items.iter().enumerate() {
         let title = filename_stem_from_rel_path(&item.target);
-        let hid = host_id.clone();
         let kid = kb_id.clone();
         let target = item.target.clone();
-        let kid_rm = kb_id.clone();
-        let target_rm = item.target.clone();
-        let title_rm = title.clone();
-
-        section = section.child(instant_interactive(
-            row()
-                .key(format!("kb-bookmark-{idx}"))
+        let deleted = trashed.get(target.as_str());
+        let mut entry = row()
+            .w_full()
+            .h(28.)
+            .pl(20.)
+            .pr(6.)
+            .gap(6.)
+            .center_y()
+            .child(
+                icon(
+                    if deleted.is_some() {
+                        &ICON_TRASH
+                    } else {
+                        &icons::BOOKMARK_FILLED
+                    },
+                    12.,
+                )
+                .color(t.text_muted)
+                .a11y_hidden(),
+            )
+            .child(
+                text(title.clone())
+                    .font(t.ty_caption)
+                    .color(t.text_secondary)
+                    .help_when_truncated(target.clone())
+                    .truncate()
+                    .grow(1.)
+                    .shrink()
+                    .min_w(0.),
+            );
+        if let Some(trash) = deleted {
+            let id = trash.id.clone();
+            let restore = crate::ui::settings::quiet_text_btn(
+                format!("kb-bookmark-restore-{idx}"),
+                "恢复",
+                t.text_primary,
+                t,
+                move |s| s.kb_restore_trash_item(kid.clone(), id.clone()),
+            )
+            .label(format!("从回收站恢复书签 {title}"))
+            .help(format!("恢复最近移入回收站的 {target}"));
+            entry = entry
+                .key(format!("kb-bookmark-trashed-{idx}"))
+                .description(format!("{target} 已移入回收站"))
+                .child(restore);
+        } else {
+            let host = host_id.clone();
+            entry = control(
+                entry
+                    .key(format!("kb-bookmark-{idx}"))
+                    .role("button")
+                    .label(format!("打开书签 {title}"))
+                    .description(target.clone())
+                    .on_press_tx(move |s: &mut DesktopState, tx| {
+                        tx.instant();
+                        s.kb_open_note(
+                            host.clone(),
+                            kid.clone(),
+                            target.clone(),
+                            s.kb.active_pane,
+                            false,
+                            None,
+                        );
+                    }),
+                false,
+                t,
+            );
+        }
+        let kid = kb_id.clone();
+        let target = item.target.clone();
+        let remove = control(
+            el().key(format!("kb-bookmark-rm-{idx}"))
                 .role("button")
-                .label(format!("打开书签 {title}"))
-                .cursor(cursor)
-                .w_full()
-                .h(26.0)
-                .pl(20.0)
-                .pr(6.0)
-                .gap(6.0)
-                .center_y()
-                .radius(6.0)
-                .hover(t.hover)
-                .press(t.selected)
-                .on_press_tx(move |s: &mut DesktopState, tx| {
-                    tx.instant();
-                    let pane = s.kb.active_pane;
-                    s.kb_open_note(hid.clone(), kid.clone(), target.clone(), pane, false, None);
+                .label(format!("取消书签 {title}"))
+                .size(18., 18.)
+                .center()
+                .on_press(move |s: &mut DesktopState| {
+                    s.kb_toggle_bookmark(kid.clone(), target.clone(), title.clone())
                 })
-                .child(
-                    icon(&icons::BOOKMARK_FILLED, 11.5)
-                        .color(t.text_muted)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(title)
-                        .font(t.ty_caption)
-                        .color(t.text_secondary)
-                        .truncate()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0),
-                )
-                .child(instant_interactive(
-                    el().key(format!("kb-bookmark-rm-{idx}"))
-                        .role("button")
-                        .label(format!("取消收藏 {title_rm}"))
-                        .size(18.0, 18.0)
-                        .radius(4.0)
-                        .center()
-                        .cursor(cursor)
-                        .hover(t.selected)
-                        .on_press(move |s: &mut DesktopState| {
-                            s.kb_toggle_bookmark(
-                                kid_rm.clone(),
-                                target_rm.clone(),
-                                title_rm.clone(),
-                            );
-                        })
-                        .child(icon(&icons::CLOSE, 10.0).color(t.text_muted).a11y_hidden()),
-                )),
-        ));
+                .child(icon(&icons::CLOSE, 10.).color(t.text_muted).a11y_hidden()),
+            false,
+            t,
+        );
+        section = section.child(entry.child(remove));
     }
     section
 }

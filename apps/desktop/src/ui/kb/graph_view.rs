@@ -484,6 +484,7 @@ pub fn build_local_graph_inspector_view(state: &DesktopState, t: &PigcodeTheme) 
 pub fn build_global_graph_center_view(
     state: &DesktopState,
     pane_idx: usize,
+    pane_width: f32,
     tab: &KbTabState,
     t: &PigcodeTheme,
     layer: &mut Vec<El>,
@@ -503,11 +504,14 @@ pub fn build_global_graph_center_view(
         (r.nodes.len(), r.edges.len(), r.truncated)
     });
 
-    // Quiet single-row inline toolbar (height 34px, flat hairline, zero heavy boxes)
+    // Keep search/filters together and put zoom on its own row in a narrow pane.
+    let compact = pane_width < 520.;
     let tid_search = tab_id.clone();
     let search_box = row()
         .h(24.0)
-        .w(188.0)
+        .grow(1.)
+        .min_w(56.)
+        .max_w(if compact { pane_width } else { 188. })
         .px(8.0)
         .gap(5.0)
         .center_y()
@@ -519,9 +523,17 @@ pub fn build_global_graph_center_view(
             text_input(&graph.search_query, t.ty_small)
                 .key(format!("kb-graph-search-p{pane_idx}"))
                 .label("搜索图谱节点")
-                .placeholder("定位节点…", t.text_muted)
+                .placeholder(
+                    if pane_width < 350. {
+                        "定位"
+                    } else {
+                        "定位节点…"
+                    },
+                    t.text_muted,
+                )
                 .single_line()
-                .w_full()
+                .grow(1.)
+                .min_w(0.)
                 .color(t.text_primary)
                 .caret(t.text_primary, t.selection_bg)
                 .on_edit(edit_access(move |s: &mut DesktopState| {
@@ -542,10 +554,11 @@ pub fn build_global_graph_center_view(
             .key(format!("kb-graph-ghost-toggle-p{pane_idx}"))
             .role("button")
             .label(if ghosts_on {
-                "隐藏幽灵节点"
+                "隐藏未创建的笔记"
             } else {
-                "显示幽灵节点"
+                "显示未创建的笔记"
             })
+            .help("显示双链指向但尚未创建的笔记")
             .cursor(cursor)
             .h(24.0)
             .px(8.0)
@@ -564,7 +577,7 @@ pub fn build_global_graph_center_view(
                 }
                 s.kb_reload_global_graph(&tid_ghost);
             })
-            .child(text("幽灵节点").font(t.ty_small).color(if ghosts_on {
+            .child(text("未建笔记").font(t.ty_small).color(if ghosts_on {
                 t.text_primary
             } else {
                 t.text_muted
@@ -603,7 +616,7 @@ pub fn build_global_graph_center_view(
                 }
             })
             .child(
-                text(if filter_active {
+                text(if filter_active && !compact {
                     "筛选 · 已启用"
                 } else {
                     "筛选"
@@ -647,18 +660,24 @@ pub fn build_global_graph_center_view(
         format!("{node_count} 节点 · {edge_count} 连线")
     };
 
-    let toolbar = row()
-        .key(format!("kb-graph-toolbar-p{pane_idx}"))
-        .w_full()
-        .h(36.0)
-        .px(12.0)
-        .gap(8.0)
+    let filters = row()
+        .gap(if compact { 4. } else { 8. })
         .center_y()
         .child(search_box)
         .child(ghost_btn)
-        .child(filter_btn)
-        .child(el().grow(1.0))
-        .child(text(stats_text).font(t.ty_small).color(t.text_muted))
+        .child(filter_btn);
+    let info = row()
+        .gap(6.)
+        .center_y()
+        .child(
+            text(stats_text.clone())
+                .help_when_truncated(stats_text)
+                .font(t.ty_small)
+                .color(t.text_secondary)
+                .shrink()
+                .min_w(0.)
+                .truncate(),
+        )
         .child(
             row()
                 .gap(2.0)
@@ -730,6 +749,24 @@ pub fn build_global_graph_center_view(
                         ),
                 )),
         );
+
+    let toolbar = if compact {
+        col()
+            .gap(4.)
+            .child(filters.w_full())
+            .child(info.w_full().justify_between())
+    } else {
+        row()
+            .center_y()
+            .gap(8.)
+            .child(filters.w(360.).shrink().min_w(248.))
+            .child(el().grow(1.))
+            .child(info.shrink().min_w(114.))
+    }
+    .key(format!("kb-graph-toolbar-p{pane_idx}"))
+    .w_full()
+    .px(if compact { 8. } else { 12. })
+    .py(6.);
 
     let canvas_area = if graph.loading && graph.result.is_none() {
         col().grow(1.0).w_full().center().child(

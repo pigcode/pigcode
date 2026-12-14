@@ -100,6 +100,7 @@ pub fn build_data_view_center(
             d.filter_popover_open = open;
         }
     });
+    let schema_fields = resolve_schema_fields_for_view(state, &kb_id, &dv.view);
     let sort_id = tab_id.clone();
     let sort_btn = view_menu_button(
         &sort_trigger_key,
@@ -110,6 +111,20 @@ pub fn build_data_view_center(
         compact,
         t,
     )
+    .help(dv.view.sort.first().map_or_else(
+        || "选择排序字段".to_owned(),
+        |rule| {
+            format!(
+                "按{}{}排列",
+                column_display_label(&rule.field, &schema_fields),
+                if rule.dir == KbSortDirection::Asc {
+                    "升序"
+                } else {
+                    "降序"
+                }
+            )
+        },
+    ))
     .on_press_tx(move |s: &mut DesktopState, tx| {
         tx.instant();
         if let Some(d) =
@@ -129,13 +144,12 @@ pub fn build_data_view_center(
         mount_dv_filter_popover(state, &kb_id, &tab_id, dv, &filter_trigger_key, t, layer);
     }
     if dv.sort_popover_open {
-        mount_dv_sort_popover(&tab_id, dv, &sort_trigger_key, t, layer);
+        mount_dv_sort_popover(&tab_id, dv, &schema_fields, &sort_trigger_key, t, layer);
     }
     if let Some(sp) = &dv.select_popover {
         mount_dv_select_cell_popover(&tab_id, &kb_id, sp, t, layer);
     }
 
-    let schema_fields = resolve_schema_fields_for_view(state, &kb_id, &dv.view);
     let (body, visible) = if let Some(error) = &dv.query_error {
         let retry = tab_id.clone();
         (
@@ -221,6 +235,7 @@ pub fn build_data_view_center(
         .child(layout_choice)
         .children(view_setting_actions(tab, dv, pane_idx, t))
         .child(el().grow(1.0))
+        .children(keyword_chip(&tab.id, dv, pane_idx, t))
         .child(
             row()
                 .gap(6.)
@@ -263,6 +278,66 @@ pub fn build_data_view_center(
         .children(view_write_notice(tab, pane_idx, &schema_fields, t))
         .child(hairline(t.hairline).w_full().a11y_hidden())
         .child(body)
+}
+
+/// A transient keyword survives layout changes, but is not part of the saved
+/// view. Show it outside the filter menu and let one click remove only it.
+fn keyword_chip(
+    tab_id: &str,
+    dv: &KbDataViewTabState,
+    pane: usize,
+    t: &PigcodeTheme,
+) -> Option<El> {
+    let word = dv.filter_text.text.trim();
+    if word.is_empty() || dv.filter_popover_open {
+        return None;
+    }
+    let id = tab_id.to_owned();
+    Some(instant_interactive(
+        row()
+            .key(format!("kb-dv-keyword-p{pane}"))
+            .role("button")
+            .label(format!("清除关键词 {word}"))
+            .help(format!("清除关键词「{word}」，保留视图条件"))
+            .cursor(t.interactive_cursor())
+            .h(24.)
+            .max_w(156.)
+            .px(8.)
+            .gap(5.)
+            .center_y()
+            .radius(12.)
+            .fill(t.field_bg)
+            .border(0.5, t.hairline)
+            .hover(t.hover)
+            .press(t.selected)
+            .on_press_tx(move |s: &mut DesktopState, tx| {
+                if let Some(dv) =
+                    s.kb.tab_by_id_mut(&id)
+                        .and_then(|tab| tab.data_view.as_mut())
+                {
+                    dv.filter_text.replace_text("");
+                    tx.instant();
+                }
+            })
+            .child(
+                icon(&icons::SEARCH, 11.)
+                    .color(t.text_secondary)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(word.to_owned())
+                    .font(t.ty_caption)
+                    .color(t.text_primary)
+                    .truncate()
+                    .min_w(0.)
+                    .shrink(),
+            )
+            .child(
+                icon(&icons::CLOSE, 10.)
+                    .color(t.text_secondary)
+                    .a11y_hidden(),
+            ),
+    ))
 }
 
 fn layout_switcher(
@@ -1988,69 +2063,94 @@ fn mount_view_deletion(
 fn mount_dv_sort_popover(
     tab_id: &str,
     dv: &KbDataViewTabState,
+    fields: &BTreeMap<String, KbFieldDef>,
     trigger_key: &str,
     t: &PigcodeTheme,
     layer: &mut Vec<El>,
 ) {
-    let cursor = t.interactive_cursor();
-    let opts = [
-        ("$updated_at", "最近更新", KbSortDirection::Desc),
-        ("$title", "标题 A → Z", KbSortDirection::Asc),
-        ("status", "状态", KbSortDirection::Asc),
-    ];
     let cur = dv.view.sort.first();
     let mut menu = col()
         .key("kb-dv-sort-popover")
-        .w(168.0)
-        .padding(6.0)
-        .gap(2.0);
-    for (field, label, dir) in opts {
-        let active = cur.is_some_and(|r| r.field == field && r.dir == dir);
-        let tid = tab_id.to_owned();
-        let mut item = instant_interactive(
-            row()
-                .key(format!("kb-dv-sort-{field}"))
-                .role("menuitem")
-                .label(format!("按{label}排序"))
-                .cursor(cursor)
-                .w_full()
-                .h(28.0)
-                .px(8.0)
-                .center_y()
-                .radius(6.0)
-                .fill(if active {
-                    t.selected
-                } else {
-                    Color::TRANSPARENT
-                })
-                .on_press(move |s: &mut DesktopState| {
-                    if let Some(tb) = s.kb.tab_by_id_mut(&tid)
-                        && let Some(d) = tb.data_view.as_mut()
-                    {
-                        d.sort_popover_open = false;
-                        d.view.sort = vec![KbSortRule {
-                            field: field.to_owned(),
-                            dir,
-                        }];
-                    }
-                    s.kb_data_view_requery(&tid);
-                })
-                .child(
-                    text(label)
-                        .font(t.ty_caption)
-                        .color(t.text_primary)
-                        .grow(1.0),
-                )
-                .children(active.then(|| {
-                    icon(&icons::CHECK, 11.5)
-                        .color(t.text_primary)
-                        .a11y_hidden()
-                })),
+        .w(190.)
+        .max_h(360.)
+        .padding(6.)
+        .gap(2.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    let mut seen = std::collections::HashSet::new();
+    let keys = ["$updated_at", "$title"]
+        .into_iter()
+        .chain(dv.view.columns.iter().map(String::as_str))
+        .chain(cur.map(|rule| rule.field.as_str()));
+    for key in keys.filter(|key| seen.insert(*key)) {
+        let active = cur.filter(|r| r.field == key);
+        let label = column_display_label(key, fields);
+        let dir = match active.map(|r| r.dir) {
+            Some(KbSortDirection::Asc) => KbSortDirection::Desc,
+            Some(KbSortDirection::Desc) => KbSortDirection::Asc,
+            None if matches!(key, "$updated_at" | "$created_at") => KbSortDirection::Desc,
+            None => KbSortDirection::Asc,
+        };
+        let action = format!(
+            "按{label}{}排序",
+            if dir == KbSortDirection::Asc {
+                "升序"
+            } else {
+                "降序"
+            }
         );
-        if !active {
-            item = item.hover(t.hover).press(t.selected);
-        }
-        menu = menu.child(item);
+        let field = key.to_owned();
+        let tid = tab_id.to_owned();
+        let entry = row()
+            .key(format!("kb-dv-sort-{key}"))
+            .role("menuitem")
+            .label(action.clone())
+            .help(action)
+            .checked(active.is_some())
+            .w_full()
+            .h(28.)
+            .px(8.)
+            .gap(6.)
+            .center_y()
+            .on_press_tx(move |s: &mut DesktopState, tx| {
+                tx.instant();
+                if !s.kb_commit_view_cell(&tid) {
+                    return;
+                }
+                if let Some(d) =
+                    s.kb.tab_by_id_mut(&tid)
+                        .and_then(|tab| tab.data_view.as_mut())
+                {
+                    d.sort_popover_open = false;
+                    d.view.sort = vec![KbSortRule {
+                        field: field.clone(),
+                        dir,
+                    }];
+                }
+                s.kb_data_view_requery(&tid);
+            })
+            .child(
+                text(label)
+                    .font(t.ty_caption)
+                    .color(t.text_primary)
+                    .grow(1.)
+                    .min_w(0.)
+                    .truncate(),
+            )
+            .children(active.map(|r| {
+                icon(
+                    if r.dir == KbSortDirection::Asc {
+                        &icons::ARROW_UP
+                    } else {
+                        &icons::ARROW_DOWN
+                    },
+                    12.,
+                )
+                .color(t.text_primary)
+                .a11y_hidden()
+            }));
+        menu = menu.child(super::chrome::control(entry, active.is_some(), t));
     }
 
     let tid_scrim = tab_id.to_owned();
@@ -2591,9 +2691,33 @@ pub fn build_apply_template_modal_body(state: &DesktopState, t: &PigcodeTheme) -
         for tpl in templates {
             let sel = draft.selected_slug.as_deref() == Some(tpl.slug.as_str());
             let slug = tpl.slug.clone();
+            let name = if tpl.name != tpl.slug {
+                tpl.name.as_str()
+            } else if state
+                .kb
+                .active_kb()
+                .and_then(|kb| kb.manifest.as_ref())
+                .and_then(|manifest| manifest.daily_notes.template.as_deref())
+                == Some(slug.as_str())
+            {
+                "日记"
+            } else {
+                state
+                    .kb
+                    .active_kb_id
+                    .as_ref()
+                    .and_then(|key| state.kb.caches.get(key))
+                    .and_then(|cache| {
+                        cache
+                            .note_types
+                            .iter()
+                            .find(|nt| nt.default_template.as_ref() == Some(&slug))
+                    })
+                    .map_or(tpl.name.as_str(), |nt| nt.name.as_str())
+            };
             tpl_row = tpl_row.child(dv_chip(
                 format!("kb-tpl-pick-{}", tpl.slug),
-                &tpl.name,
+                name,
                 sel,
                 t,
                 move |s| s.kb_select_template_for_apply(&slug),
@@ -2625,6 +2749,7 @@ pub fn build_apply_template_modal_body(state: &DesktopState, t: &PigcodeTheme) -
                         .child(
                             text_input(&draft.title, t.ty_ui)
                                 .key("kb-tpl-title-input")
+                                .autofocus()
                                 .label("新笔记标题")
                                 .placeholder("例如：2026-12-08 架构评审", t.text_muted)
                                 .single_line()
@@ -2751,6 +2876,7 @@ fn dv_chip(
         el().key(key)
             .role("button")
             .label(label.to_owned())
+            .checked(selected)
             .cursor(t.interactive_cursor())
             .h(26.0)
             .px(9.0)

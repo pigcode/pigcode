@@ -118,6 +118,49 @@ impl DesktopState {
         self.kb_refresh_kb_contents(&kb_id);
     }
 
+    /// An explicit library switch should never leave an editor from the
+    /// previous library as the typing target. Retain every tab and draft.
+    pub(super) fn kb_switch_library(&mut self, id: KbId) {
+        if self.kb.kb_by_id(&id).is_none() {
+            return;
+        }
+        if let Some(tab) = self.kb.focused_tab() {
+            self.kb
+                .last_tab_by_library
+                .insert(tab.kb_id.clone(), tab.id.clone());
+        }
+        let pane = self.kb.active_pane;
+        let matches = |key: &str| self.kb.tab_by_id(key).is_some_and(|t| t.kb_id == id);
+        let previous = self
+            .kb
+            .last_tab_by_library
+            .get(&id)
+            .filter(|key| matches(key))
+            .cloned();
+        let target = [pane, 1 - pane].into_iter().find_map(|i| {
+            let group = &self.kb.panes[i];
+            group
+                .active_tab_id
+                .as_ref()
+                .filter(|key| matches(key))
+                .or_else(|| previous.as_ref().filter(|key| group.tab_ids.contains(key)))
+                .or_else(|| group.tab_ids.iter().rev().find(|key| matches(key)))
+                .map(|key| (i, key.clone()))
+        });
+        self.kb.tab_picker = None;
+        self.kb.pane_more_menu_open = None;
+        self.kb.type_menu_for = None;
+        self.kb.inline_rename = None;
+        self.kb_select_active(id);
+        if let Some((index, key)) = target {
+            let settings = self.kb.settings_open;
+            self.kb_select_tab(index, &key);
+            self.kb.settings_open = settings;
+        } else {
+            self.kb.panes[pane].active_tab_id = None;
+        }
+    }
+
     /// Subscribes and refreshes tree, note index, bookmarks, templates, types, and trash for `kb_id`.
     pub fn kb_refresh_kb_contents(&mut self, kb_id: &KbId) {
         if !self.live_mode {
@@ -360,7 +403,7 @@ impl DesktopState {
             self.nav = PrimaryNav::KnowledgeBase;
         }
         if let Some(id) = kb_id {
-            self.kb_select_active(id);
+            self.kb_switch_library(id);
         }
     }
 
@@ -780,6 +823,9 @@ impl DesktopState {
         focus_anchor: Option<String>,
     ) {
         self.kb.settings_open = false;
+        if self.kb.active_kb_id.as_ref() != Some(&kb_id) {
+            self.kb_switch_library(kb_id.clone());
+        }
         let pane_idx = if self.kb.split_mode == KbSplitMode::Single {
             0
         } else {
@@ -1039,6 +1085,9 @@ impl DesktopState {
         self.kb.active_pane = pane_idx.min(1);
         self.kb.pane_more_menu_open = None;
         if let Some(tb) = self.kb.pane_active_tab_mut(pane_idx.min(1)) {
+            if tb.editor.view_mode == ViewMode::Reading {
+                tb.editor.view_mode = ViewMode::LivePreview;
+            }
             tb.prop_draft.adding_open = true;
             tb.prop_draft.adding_key.replace_text(String::new());
             tb.prop_draft.adding_val.replace_text(String::new());
@@ -1442,6 +1491,7 @@ impl DesktopState {
     // ------------------------------------------------------------------------
 
     pub fn kb_select_tab(&mut self, pane_idx: usize, tab_id: &str) {
+        self.kb.tab_picker = None;
         let mut p = pane_idx.min(1);
         if !self.kb.panes[p].tab_ids.iter().any(|id| id == tab_id) {
             if let Some(other) = self
@@ -1484,7 +1534,10 @@ impl DesktopState {
         if let Some(tb) = self.kb.tab_by_id_mut(tab_id) {
             tb.pinned = !tb.pinned;
         }
-        let p = pane_idx.min(1);
+        self.kb_sort_pinned(pane_idx.min(1));
+    }
+
+    pub(super) fn kb_sort_pinned(&mut self, p: usize) {
         let pinned_set: HashSet<String> = self
             .kb
             .tabs
@@ -1498,6 +1551,7 @@ impl DesktopState {
     }
 
     pub fn kb_close_tab(&mut self, pane_idx: usize, tab_id: &str) {
+        self.kb.tab_picker = None;
         let p = pane_idx.min(1);
         if self.kb.tab_by_id(tab_id).is_some_and(|t| t.pinned) {
             self.show_toast("已钉选标签页需先取消钉选才能关闭");
@@ -1539,13 +1593,7 @@ impl DesktopState {
                 return;
             }
         }
-        if let Some(pos) = self.kb.panes[p].tab_ids.iter().position(|id| id == tab_id) {
-            self.kb.panes[p].tab_ids.remove(pos);
-            if self.kb.panes[p].active_tab_id.as_deref() == Some(tab_id) {
-                let next_idx = pos.min(self.kb.panes[p].tab_ids.len().saturating_sub(1));
-                self.kb.panes[p].active_tab_id = self.kb.panes[p].tab_ids.get(next_idx).cloned();
-            }
-        }
+        self.kb.panes[p].detach(tab_id);
         // Remove tab struct if no pane references it anymore.
         let still_referenced = self
             .kb
@@ -1561,16 +1609,22 @@ impl DesktopState {
             && self.kb.split_mode != KbSplitMode::Single
         {
             self.kb.split_mode = KbSplitMode::Single;
+            self.kb.split.zoomed = false;
             self.kb.active_pane = 0;
         }
+        self.kb_sync_focused_library();
         self.kb_refresh_inspector_for_focused();
     }
 
     pub fn kb_set_split_mode(&mut self, mode: KbSplitMode) {
         self.kb.settings_open = false;
+        self.kb.tab_picker = None;
         self.kb.split_mode = mode;
+        self.kb.split.zoomed = false;
+        self.kb.split.tab_drag = None;
         if mode == KbSplitMode::Single {
             // Merge pane 1 tabs back into pane 0 without losing any open note.
+            let focused = self.kb.panes[self.kb.active_pane].active_tab_id.clone();
             let moved = std::mem::take(&mut self.kb.panes[1].tab_ids);
             self.kb.panes[1].active_tab_id = None;
             for tid in moved {
@@ -1579,6 +1633,10 @@ impl DesktopState {
                 }
             }
             self.kb.active_pane = 0;
+            self.kb_sort_pinned(0);
+            self.kb.panes[0].active_tab_id = focused;
+            self.kb.remap_pane_targets();
+            self.kb_refresh_inspector_for_focused();
             return;
         }
         // Entering split mode: if pane 1 is empty, seed it with another open tab or a second note!
@@ -1593,6 +1651,7 @@ impl DesktopState {
                     let tid = self.kb.panes[0].tab_ids.remove(other_idx);
                     self.kb.panes[1].tab_ids.push(tid.clone());
                     self.kb.panes[1].active_tab_id = Some(tid);
+                    self.kb.remap_pane_targets();
                     return;
                 }
             }
@@ -2567,14 +2626,14 @@ impl DesktopState {
             });
         } else {
             self.kb_forget_view(&kb_id, slug);
-            self.show_toast(format!("已删除数据视图「{slug}」"));
         }
     }
 
     fn kb_forget_view(&mut self, kb_id: &KbId, slug: &str) {
-        if let Some(cache) = self.kb.caches.get_mut(kb_id) {
-            cache.views.retain(|v| v.slug != slug);
-        }
+        let name = self.kb.caches.get_mut(kb_id).and_then(|cache| {
+            let index = cache.views.iter().position(|view| view.slug == slug)?;
+            Some(cache.views.remove(index).name)
+        });
         let ids: Vec<_> = self
             .kb
             .tabs
@@ -2584,6 +2643,10 @@ impl DesktopState {
             })
             .map(|t| t.id.clone())
             .collect();
+        let name = name.or_else(|| {
+            let tab = self.kb.tab_by_id(ids.first()?)?;
+            Some(tab.title.clone())
+        });
         for id in ids {
             if let Some(t) = self.kb.tab_by_id_mut(&id) {
                 t.pinned = false;
@@ -2592,6 +2655,8 @@ impl DesktopState {
                 self.kb_close_tab(pane, &id);
             }
         }
+        let name = name.map(|n| format!("「{n}」")).unwrap_or_default();
+        self.show_toast(format!("已删除视图{name}，笔记已保留"));
     }
 
     // ------------------------------------------------------------------------
@@ -3851,7 +3916,7 @@ impl DesktopState {
                     .collect();
                 self.store.set_host_kbs(&host_id, host_kbs);
                 if select_kb || self.kb.active_kb_id.is_none() {
-                    self.kb_select_active(kb.id.clone());
+                    self.kb_switch_library(kb.id.clone());
                     self.kb.settings_open = false;
                 } else if self.kb.active_kb_id.as_ref() == Some(&kb.id) {
                     self.kb_load_settings_draft(&kb);
@@ -3869,6 +3934,7 @@ impl DesktopState {
                     .quick_switcher
                     .recent
                     .retain(|(_, id, _, _)| *id != kb_id);
+                self.kb.last_tab_by_library.remove(&kb_id);
                 self.kb.caches.remove(&kb_id);
                 self.kb.evict_cached_assets_for_kb(&kb_id);
                 let host_kbs: Vec<KbSummary> = self
@@ -3903,7 +3969,7 @@ impl DesktopState {
                     self.kb.active_kb_id = None;
                     self.kb.active_host_id = None;
                     if let Some(next) = self.kb.kbs.first().cloned() {
-                        self.kb_select_active(next.id);
+                        self.kb_switch_library(next.id);
                     }
                 }
                 self.show_toast(if deleted_files {
@@ -4026,6 +4092,11 @@ impl DesktopState {
                     return None;
                 }
 
+                // Late reads from a previously selected library must not
+                // move the keyboard focus back into that library.
+                if self.kb.active_kb_id.as_ref() != Some(&kb_id) {
+                    return None;
+                }
                 self.kb_mount_note_in_pane(host_id, kb_id, detail, target_pane, open_in_new_tab);
                 if let Some(anchor) = focus_anchor {
                     self.kb_reveal_anchor(self.kb.active_pane, &anchor);
@@ -4065,9 +4136,14 @@ impl DesktopState {
                 if should_focus_title {
                     self.kb.pending_new_blank_note_rel = None;
                 }
+                if self.kb.active_kb_id.as_ref() != Some(&kb_id) {
+                    self.kb_refresh_kb_contents(&kb_id);
+                    self.show_toast(format!("已在原知识库创建「{created_rel}」"));
+                    return None;
+                }
                 self.kb_mount_note_in_pane(host_id, kb_id.clone(), detail, target_pane, true);
                 if should_focus_title {
-                    let p = target_pane.min(1);
+                    let p = self.kb.active_pane;
                     if let Some(tid) = self.kb.panes[p].active_tab_id.clone() {
                         if let Some(tb) = self.kb.tab_by_id_mut(&tid) {
                             let len = tb.inline_title_edit.text.len();
@@ -4340,6 +4416,15 @@ impl DesktopState {
                         pane.active_tab_id = pane.tab_ids.first().cloned();
                     }
                 }
+                self.kb_sync_focused_library();
+                self.kb_refresh_inspector_for_focused();
+                let cache = self.kb.caches.entry(kb_id.clone()).or_default();
+                cache
+                    .note_summaries
+                    .retain(|note| note.rel_path != rel_path);
+                if !cache.trash.iter().any(|entry| entry.id == trash_item.id) {
+                    cache.trash.insert(0, trash_item.clone());
+                }
                 self.kb_refresh_kb_contents(&kb_id);
                 self.show_toast(format!("已移入回收站「{}」", trash_item.title));
                 None
@@ -4350,7 +4435,9 @@ impl DesktopState {
                 result,
             } => {
                 let res = *result;
-                if let Some(note) = res.note {
+                if let Some(note) = res.note
+                    && self.kb.active_kb_id.as_ref() == Some(&kb_id)
+                {
                     let pane = self.kb.active_pane;
                     self.kb_mount_note_in_pane(host_id, kb_id.clone(), note, pane, true);
                 }
@@ -4608,11 +4695,11 @@ impl DesktopState {
                         self.kb.sidebar_views_open = true;
                         self.kb_open_data_view(Some(slug), self.kb.active_pane);
                     }
+                    self.show_toast(toast);
                 } else {
                     self.kb_forget_view(&kb_id, &slug);
                 }
                 self.kb_refresh_kb_contents(&kb_id);
-                self.show_toast(toast);
                 None
             }
             BridgeEvent::KbNotePropertiesPatched {
