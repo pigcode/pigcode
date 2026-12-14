@@ -166,6 +166,7 @@ pub enum KbTabKind {
     Note,
     GlobalGraph,
     LinkCheck,
+    Tasks,
     DataView {
         /// Saved `.pigcode-kb/views/<slug>.json` slug, or `None` for ad-hoc all-notes view.
         slug: Option<String>,
@@ -778,6 +779,7 @@ pub struct KbTabState {
     /// Interactive 3-layout data view state when `kind == KbTabKind::DataView { .. }`.
     pub data_view: Option<KbDataViewTabState>,
     pub(super) link_check: Option<Box<super::link_check::LinkCheck>>,
+    pub(super) tasks: Option<Box<super::tasks::TaskList>>,
 }
 
 impl KbTabState {
@@ -824,6 +826,7 @@ impl KbTabState {
             graph: None,
             data_view: None,
             link_check: None,
+            tasks: None,
         }
     }
 
@@ -871,6 +874,7 @@ impl KbTabState {
             graph: None,
             data_view: None,
             link_check: None,
+            tasks: None,
         }
     }
 
@@ -888,6 +892,20 @@ impl KbTabState {
                 KbTabKind::GlobalGraph,
                 "__kb_global_graph__".into(),
                 format!("{kb_name} · 关系图谱"),
+            )
+        }
+    }
+
+    pub(super) fn new_tasks(id: String, host_id: HostId, kb_id: KbId) -> Self {
+        Self {
+            tasks: Some(Box::default()),
+            ..Self::tool(
+                id,
+                host_id,
+                kb_id,
+                KbTabKind::Tasks,
+                "__kb_tasks__".into(),
+                "待办事项".into(),
             )
         }
     }
@@ -989,6 +1007,11 @@ pub struct KbDataCache {
     pub total_notes: u64,
     pub expanded_folders: HashSet<String>,
     pub(super) restored_folders: bool,
+    pub(super) task_overview: Option<pigcode_protocol::kb::KbTaskListResult>,
+    pub(super) overview_generation: u64,
+    pub(super) pending_refresh: Option<Instant>,
+    pub(super) refresh_files: bool,
+    pub(super) tag_counts: BTreeMap<String, usize>,
     pub note_summaries: Vec<KbNoteSummary>,
     pub index_generation: u64,
     pub index_pages: BTreeMap<String, KbNoteSummary>,
@@ -1225,6 +1248,7 @@ pub struct KbWorkspaceState {
 
     // `⌘O` Quick Switcher
     pub quick_switcher: KbQuickSwitcherState,
+    pub(crate) capture: super::capture::Capture,
 
     // Local in-memory asset & embed caches (bounded LRU/FIFO by entry count and total bytes)
     pub asset_cache: HashMap<(KbId, String), KbCachedAsset>,
@@ -1295,6 +1319,7 @@ impl Default for KbWorkspaceState {
             distill: KbDistillModalState::default(),
             approval_ui: KbApprovalUiState::default(),
             quick_switcher: KbQuickSwitcherState::default(),
+            capture: Default::default(),
             asset_cache: HashMap::new(),
             asset_cache_order: VecDeque::new(),
             asset_cache_bytes: 0,

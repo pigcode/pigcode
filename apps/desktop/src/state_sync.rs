@@ -296,6 +296,7 @@ impl DesktopState {
         }
         changed |= self.poll_kb_autosave();
         changed |= self.kb_poll_workspace();
+        self.kb_flush_library_refresh();
         if self.poll_usage_dashboard() {
             changed = true;
         }
@@ -3074,6 +3075,7 @@ impl DesktopState {
             | BridgeEvent::KbNoteCreated { .. }
             | BridgeEvent::KbNoteCreateFailed { .. }
             | BridgeEvent::KbNoteCopySaved { .. }
+            | BridgeEvent::KbCaptured { .. }
             | BridgeEvent::KbNoteUpdated { .. }
             | BridgeEvent::KbNoteConflict { .. }
             | BridgeEvent::KbNoteSaveFailed { .. }
@@ -3092,6 +3094,8 @@ impl DesktopState {
             | BridgeEvent::KbTypeMutated { .. }
             | BridgeEvent::KbGraphLocalLoaded { .. }
             | BridgeEvent::KbGraphGlobalLoaded { .. }
+            | BridgeEvent::KbTasksLoaded { .. }
+            | BridgeEvent::KbTaskSaved { .. }
             | BridgeEvent::KbViewsLoaded { .. }
             | BridgeEvent::KbViewQueried { .. }
             | BridgeEvent::KbViewMutated { .. }

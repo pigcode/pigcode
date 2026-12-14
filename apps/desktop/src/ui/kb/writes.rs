@@ -30,6 +30,10 @@ impl KbTabState {
     pub(super) fn has_pending_changes(&self) -> bool {
         self.dirty
             || self.has_property_draft()
+            || self
+                .tasks
+                .as_ref()
+                .is_some_and(|list| list.pending.is_some())
             || self.data_view.as_ref().is_some_and(|dv| {
                 !dv.patches.is_empty() || dv.editing_cell.is_some() || dv.saving_definition
             })
@@ -190,6 +194,8 @@ impl DesktopState {
     /// rendering loop for the last (debounced) write.
     pub(crate) fn kb_poll_write_deadlines(&mut self, tx: &mut Tx) -> bool {
         self.kb_schedule_workspace(tx);
+        self.kb_poll_tasks(tx);
+        self.kb_wake_library_refresh(tx);
         self.kb_poll_link_checks(tx);
         let debounce = Duration::from_millis(KB_AUTOSAVE_DEBOUNCE_MS);
         if let Some(delay) = self
@@ -264,13 +270,19 @@ impl DesktopState {
     }
 
     pub(crate) fn kb_request_exit(&mut self, intent: ExitIntent, tx: &mut Tx) -> bool {
+        self.kb.pending_exit = None;
+        if self.kb.capture.has_draft() || self.kb.capture.busy {
+            self.kb.capture.open = true;
+            self.kb.capture.error = Some("退出前请保存这份记录，或确认丢弃草稿。".into());
+            tx.focus_when_shown("kb-capture-body", false);
+            return false;
+        }
         let tabs: Vec<_> = self
             .kb
             .tabs
             .iter()
             .map(|t| (t.id.clone(), t.kind.clone()))
             .collect();
-        self.kb.pending_exit = None;
         for (id, kind) in &tabs {
             if *kind != KbTabKind::Note {
                 if !self.kb_commit_view_cell(id) {

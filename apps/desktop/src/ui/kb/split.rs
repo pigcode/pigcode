@@ -67,6 +67,7 @@ impl KbWorkspaceState {
     pub(super) fn has_open_overlay(&self) -> bool {
         self.tab_picker.is_some()
             || self.quick_switcher.open
+            || self.capture.open
             || self.manage_modal.is_some()
             || self.pane_more_menu_open.is_some()
             || self.tree_context_menu.is_some()

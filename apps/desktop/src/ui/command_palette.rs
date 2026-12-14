@@ -34,6 +34,8 @@ pub enum PaletteAction {
     OpenSkills,
     OpenHosts,
     OpenKnowledgeBase,
+    KbQuickCapture,
+    KbTasks,
     KbDailyNote,
     KbNewNote,
     KbQuickSwitcher,
@@ -255,6 +257,24 @@ pub fn filtered_entries(state: &DesktopState) -> Vec<PaletteEntry> {
                     PaletteAction::OpenKnowledgeBase,
                 ),
                 (
+                    "快速记录",
+                    "保存到知识库收件箱，继续当前工作",
+                    if cfg!(target_os = "macos") {
+                        "⇧⌘N"
+                    } else {
+                        "Ctrl Shift N"
+                    },
+                    &icons::PENCIL,
+                    PaletteAction::KbQuickCapture,
+                ),
+                (
+                    "查看待办事项",
+                    "查看和勾选知识库里的 Markdown 待办",
+                    "",
+                    &icons::LIST_CHECKS,
+                    PaletteAction::KbTasks,
+                ),
+                (
                     "今日日记（知识库）",
                     "一键打开或创建当前知识库的今日日记笔记",
                     "",
@@ -382,6 +402,11 @@ pub fn execute_action(state: &mut DesktopState, action: PaletteAction, tx: &mut 
         PaletteAction::OpenSkills => state.open_settings(SettingsSection::Skills),
         PaletteAction::OpenHosts => state.open_settings(SettingsSection::RemoteHosts),
         PaletteAction::OpenKnowledgeBase => state.open_kb_workspace(),
+        PaletteAction::KbQuickCapture => state.kb_open_capture(false, tx),
+        PaletteAction::KbTasks => {
+            state.open_kb_workspace();
+            state.kb_open_tasks(state.kb.active_pane);
+        }
         PaletteAction::KbDailyNote => {
             state.open_kb_workspace();
             let pane = state.kb.active_pane;

@@ -1,0 +1,162 @@
+use super::*;
+type Desk = Runtime<DesktopState>;
+const WAIT: Duration = Duration::from_secs(9);
+
+fn paint(rt: &mut Desk) {
+    for _ in 0..3 {
+        rt.frame(0.05);
+    }
+    rt.settle_all();
+    rt.frame(0.);
+}
+fn wait_for(rt: &mut Desk, key: &str) -> bool {
+    let start = Instant::now();
+    loop {
+        rt.update(|s, tx| {
+            s.poll_runtime();
+            s.kb_poll_write_deadlines(tx);
+        });
+        rt.frame(0.);
+        if rt.find(key).is_some() {
+            paint(rt);
+            return true;
+        }
+        if start.elapsed() > WAIT {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(18));
+    }
+}
+
+#[test]
+fn tasks_search_apply_undo_and_jump_to_exact_block_beside() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("记录.md");
+    let body = format!(
+        "---\nowner: 小林 # 保留\n---\n{}\n- [ ] 提交 [[会议纪要]]\n- [x] 已复核\n- [ ] 发布测试包 ^block1\n",
+        "背景材料。\n\n".repeat(80)
+    );
+    let (_p, mut rt, _) = writing::live_note(root.path(), "记录.md", &body);
+    paint(&mut rt);
+    assert!(rt.find("kb-nav-tasks").is_some());
+    rt.click("kb-nav-tasks");
+    assert!(wait_for(&mut rt, "kb-task-toggle-p0-1"));
+    assert!(rt.find("kb-task-toggle-p0-2").is_none());
+    rt.click("kb-task-toggle-p0-0");
+    assert!(wait_for(&mut rt, "kb-task-undo-p0"));
+    let contents = || std::fs::read_to_string(&path).unwrap();
+    assert_eq!(contents(), body.replacen("- [ ]", "- [x]", 1));
+    rt.click("kb-task-undo-p0");
+    assert!(poll_until(&mut rt, WAIT, |_| contents() == body));
+    assert!(wait_for(&mut rt, "kb-task-toggle-p0-1"));
+    rt.click("kb-task-done-p0");
+    assert!(wait_for(&mut rt, "kb-task-toggle-p0-0"));
+    rt.click("kb-task-all-p0");
+    assert!(wait_for(&mut rt, "kb-task-toggle-p0-2"));
+    rt.click("kb-task-search-p0");
+    rt.paste("测试包");
+    paint(&mut rt);
+    assert!(wait_for(&mut rt, "kb-task-match-p0-1"));
+    rt.click("kb-task-beside-p0-0");
+    assert!(poll_until(&mut rt, WAIT, |s| s
+        .kb
+        .pane_active_tab(1)
+        .is_some_and(|t| t.rel_path == "记录.md")));
+    paint(&mut rt);
+    assert!(
+        rt.state
+            .kb
+            .pane_active_tab(1)
+            .unwrap()
+            .editor
+            .scroll_y_cell
+            .get()
+            > 1000.
+    );
+    assert!(rt.find("kb-task-toggle-p0-0").is_some());
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some("kb-workspace-root"),
+        "opening the source must move keyboard focus out of task search"
+    );
+    assert_eq!(contents(), body);
+}
+#[test]
+fn edits_in_a_split_block_stale_task_changes_and_home_does_not_close_tabs() {
+    let root = tempfile::tempdir().unwrap();
+    let body = "- [ ] 请核对";
+    let (_p, mut rt, id) = writing::live_note(root.path(), "核对.md", body);
+    rt.update(|s, _| s.kb.split_mode = KbSplitMode::Horizontal);
+    rt.update(|s, _| s.kb.active_pane = 1);
+    paint(&mut rt);
+    assert!(rt.find("kb-nav-tasks").is_some());
+    rt.click("kb-nav-tasks");
+    assert!(wait_for(&mut rt, "kb-task-toggle-p1-0"));
+    rt.update(|s, _| {
+        let tab = s.kb.tab_by_id_mut(&id).unwrap();
+        tab.dirty = true;
+        tab.dirty_since = None;
+        tab.editor.reload_markdown("- [ ] 我正在输入");
+    });
+    rt.click("kb-task-toggle-p1-0");
+    paint(&mut rt);
+    assert!(rt.find("kb-task-error-p1").is_some());
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("核对.md")).unwrap(),
+        body
+    );
+    rt.click("kb-nav-overview");
+    paint(&mut rt);
+    assert!(rt.find("kb-home-loaded-1").is_some());
+    assert_eq!(rt.state.kb.pane_active_tab(0).unwrap().id, id);
+    assert_eq!(rt.state.kb.tabs.len(), 2);
+    assert!(rt.state.kb.tab_by_id(&id).unwrap().dirty);
+}
+
+#[test]
+fn a_burst_of_a_hundred_disk_changes_shares_one_round_of_library_queries() {
+    use pigcode_protocol::{HostEvent, kb::KbNoteChangeKind};
+    let mut state = DesktopState::default();
+    let (bridge, mut rx) = HostBridge::mock_channel();
+    state.attach_host_bridge(bridge);
+    state.load_kb_workspace_scene_fixture(false);
+    let kb = state.kb.active_kb().unwrap().clone();
+    while rx.try_recv().is_ok() {}
+    for i in 0..100 {
+        state.kb_handle_host_event(
+            &kb.host_id,
+            &HostEvent::KbNoteChanged {
+                kb_id: kb.id.clone(),
+                note_key: format!("test-{i}"),
+                rel_path: format!("新建-{i}.md"),
+                previous_rel_path: None,
+                revision: 1,
+                kind: if i == 0 {
+                    KbNoteChangeKind::Created
+                } else {
+                    KbNoteChangeKind::Updated
+                },
+                actor: "external".into(),
+                batch_group_id: None,
+            },
+        );
+    }
+    assert!(rx.try_recv().is_err());
+    let cache = state.kb.caches.get_mut(&kb.id).unwrap();
+    assert!(cache.pending_refresh.is_some() && cache.refresh_files);
+    cache.pending_refresh = Some(Instant::now());
+    state.kb_flush_library_refresh();
+    state.kb_flush_library_refresh();
+    let mut counts = [0; 5];
+    while let Ok(command) = rx.try_recv() {
+        counts[match command {
+            BridgeCommand::KbSearch { .. } => 0,
+            BridgeCommand::KbTree { .. } => 1,
+            BridgeCommand::KbTrashList { .. } => 2,
+            BridgeCommand::KbBookmarksList { .. } => 3,
+            BridgeCommand::KbTaskList { .. } => 4,
+            _ => panic!("unexpected library query"),
+        }] += 1;
+    }
+    assert_eq!(counts, [1; 5]);
+}

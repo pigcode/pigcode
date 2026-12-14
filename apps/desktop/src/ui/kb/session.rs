@@ -492,6 +492,7 @@ impl DesktopState {
             match kind {
                 KbTabKind::Note => self.kb_ensure_tab_embeds_loaded(&id),
                 KbTabKind::GlobalGraph | KbTabKind::LinkCheck => self.kb_reload_global_graph(&id),
+                KbTabKind::Tasks if load.boot => self.kb_load_tasks(&id),
                 KbTabKind::DataView { .. } if load.boot => self.kb_data_view_requery(&id),
                 _ => {}
             }

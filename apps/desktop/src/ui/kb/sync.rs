@@ -190,6 +190,7 @@ impl DesktopState {
             },
         });
         self.kb_refresh_index(host_id.clone(), kb_id.clone());
+        self.kb_load_task_overview(kb_id);
         self.send_bridge(BridgeCommand::KbBookmarksList {
             host_id: host_id.clone(),
             kb_id: kb_id.clone(),
@@ -892,7 +893,7 @@ impl DesktopState {
         }
     }
 
-    fn kb_next_note_path(&self, kb_id: &KbId, folder: &str, stem: &str) -> String {
+    pub(super) fn kb_next_note_path(&self, kb_id: &KbId, folder: &str, stem: &str) -> String {
         let prefix = folder.trim().trim_matches('/');
         let mut existing: HashSet<String> = HashSet::new();
         if let Some(cache) = self.kb.caches.get(kb_id) {
@@ -1368,6 +1369,20 @@ impl DesktopState {
         tab.editor.pending_anchor = match &target {
             KbReveal::Anchor(anchor) => super::links::anchor_block(&tab.editor.doc, anchor),
             KbReveal::Reference(link) => super::links::reference_block(&tab.editor.doc, link),
+            KbReveal::Task {
+                block_index,
+                content_sha256,
+            } => {
+                if tab.content_sha256 != *content_sha256 || tab.dirty {
+                    self.show_toast("笔记已更新，请在最新内容里核对待办位置");
+                    return;
+                }
+                tab.editor
+                    .doc
+                    .block_by_index(*block_index as usize)
+                    .filter(|node| matches!(node.kind, BlockKind::ListItem { task: Some(_), .. }))
+                    .map(|node| node.id)
+            }
         };
         if tab.editor.pending_anchor.is_none() {
             if let KbReveal::Anchor(anchor) = target {
@@ -1604,6 +1619,13 @@ impl DesktopState {
         {
             self.kb_data_view_requery(tab_id);
         }
+        if self
+            .kb
+            .tab_by_id(tab_id)
+            .is_some_and(|tab| tab.tasks.is_some())
+        {
+            self.kb_load_tasks(tab_id);
+        }
         self.kb_refresh_inspector_for_focused();
     }
 
@@ -1643,6 +1665,15 @@ impl DesktopState {
             .is_some_and(|tab| tab.inline_title_focused)
             && !self.kb_submit_inline_title(tab_id)
         {
+            return;
+        }
+        if let Some(tab) = self.kb.tab_by_id_mut(tab_id)
+            && tab
+                .tasks
+                .as_ref()
+                .is_some_and(|list| list.pending.is_some())
+        {
+            tab.close_after_ack = Some(p);
             return;
         }
         if !self.kb_commit_view_cell(tab_id) {
@@ -2168,6 +2199,10 @@ impl DesktopState {
         self.kb_open_analysis(target_pane, KbTabKind::LinkCheck);
     }
 
+    pub(crate) fn kb_open_tasks(&mut self, pane: usize) {
+        self.kb_open_analysis(pane, KbTabKind::Tasks);
+    }
+
     fn kb_open_analysis(&mut self, target_pane: usize, kind: KbTabKind) {
         let Some(kb) = self.kb.active_kb().cloned() else {
             self.show_toast("请先创建或选择一个知识库");
@@ -2191,22 +2226,28 @@ impl DesktopState {
             })
             .cloned()
         {
-            self.kb.activate(pane_idx, &existing_tid);
-            self.kb_reload_global_graph(&existing_tid);
+            self.kb_select_tab(pane_idx, &existing_tid);
+            if kind != KbTabKind::Tasks {
+                self.kb_reload_global_graph(&existing_tid);
+            }
             return;
         }
 
         let tab_id = format!("kbtab-{}", self.kb.next_tab_seq);
         self.kb.next_tab_seq = self.kb.next_tab_seq.saturating_add(1);
-        let tab = if kind == KbTabKind::LinkCheck {
+        let tab = if kind == KbTabKind::Tasks {
+            KbTabState::new_tasks(tab_id.clone(), kb.host_id, kb.id)
+        } else if kind == KbTabKind::LinkCheck {
             KbTabState::new_link_check(tab_id.clone(), kb.host_id, kb.id)
         } else {
             KbTabState::new_global_graph(tab_id.clone(), kb.host_id, kb.id, &kb.name)
         };
         self.kb.tabs.push(tab);
         self.kb.panes[pane_idx].tab_ids.push(tab_id.clone());
-        self.kb.activate(pane_idx, &tab_id);
-        self.kb_reload_global_graph(&tab_id);
+        self.kb_select_tab(pane_idx, &tab_id);
+        if kind != KbTabKind::Tasks {
+            self.kb_reload_global_graph(&tab_id);
+        }
     }
 
     /// Queries `kb.graph.global` with the active filter state of `tab_id`.
@@ -2435,7 +2476,7 @@ impl DesktopState {
         self.kb_data_view_requery(tab_id);
     }
 
-    fn kb_refresh_visible_views(&mut self, kb_id: &KbId) {
+    pub(super) fn kb_refresh_visible_views(&mut self, kb_id: &KbId) {
         for tab in &mut self.kb.tabs {
             if tab.kb_id == *kb_id
                 && let Some(check) = tab.link_check.as_mut()
@@ -2443,6 +2484,7 @@ impl DesktopState {
                 check.invalidate();
             }
         }
+        self.kb_refresh_visible_tasks(kb_id);
         let ids: Vec<_> = (0..self.kb.panes.len())
             .filter_map(|p| self.kb.pane_active_tab(p))
             .filter(|t| &t.kb_id == kb_id && t.data_view.is_some())
@@ -4323,6 +4365,10 @@ impl DesktopState {
                 }
                 None
             }
+            BridgeEvent::KbCaptured { kb_id, result } => {
+                self.kb_capture_finished(&kb_id, result);
+                None
+            }
             BridgeEvent::KbNoteCopySaved {
                 tab_id,
                 request_seq,
@@ -4837,6 +4883,23 @@ impl DesktopState {
                 self.kb.inspector.local_graph.loading = false;
                 None
             }
+            BridgeEvent::KbTasksLoaded {
+                tab_id,
+                kb_id,
+                generation,
+                result,
+            } => {
+                self.kb_tasks_loaded(tab_id.as_deref(), &kb_id, generation, result);
+                None
+            }
+            BridgeEvent::KbTaskSaved {
+                tab_id,
+                params,
+                result,
+            } => {
+                self.kb_task_saved(&tab_id, params, result);
+                None
+            }
             BridgeEvent::KbGraphGlobalLoaded { tab_id, result } => {
                 if let Some(tb) = self.kb.tab_by_id_mut(&tab_id)
                     && let Some(check) = tb.link_check.as_mut()
@@ -5076,10 +5139,7 @@ impl DesktopState {
                 kind,
                 ..
             } => {
-                if self.kb.active_kb_id.as_ref() == Some(kb_id) {
-                    self.kb_refresh_kb_contents(kb_id);
-                }
-                self.kb_refresh_visible_views(kb_id);
+                self.kb_note_index_changed(kb_id, *kind != KbNoteChangeKind::Updated);
                 // Both a rename and a history rollback can change the note path.
                 if let Some(previous) = previous_rel_path {
                     for (host, id, path, title) in &mut self.kb.quick_switcher.recent {
@@ -5091,6 +5151,17 @@ impl DesktopState {
                 }
                 let mut need_hot_reload = false;
                 for tb in &mut self.kb.tabs {
+                    if tb.kb_id == *kb_id
+                        && &tb.host_id == host_id
+                        && let Some(list) = tb.tasks.as_deref_mut()
+                    {
+                        list.invalidate_undo(
+                            rel_path,
+                            previous_rel_path.as_deref(),
+                            *revision,
+                            *kind == KbNoteChangeKind::Deleted,
+                        );
+                    }
                     let matches_tab = tb.kb_id == *kb_id
                         && (tb.rel_path == *rel_path
                             || tb.note_key == *note_key

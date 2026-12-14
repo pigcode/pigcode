@@ -188,6 +188,10 @@ pub struct DesktopUiPrefs {
 pub enum KbReveal {
     Anchor(String),
     Reference(String),
+    Task {
+        block_index: u32,
+        content_sha256: String,
+    },
 }
 
 /// Private reads for restoring tabs. They must not activate a pane, create
@@ -995,6 +999,10 @@ pub enum BridgeCommand {
         params: KbNoteCreateParams,
         target_pane: usize,
     },
+    KbCapture {
+        host_id: HostId,
+        params: KbNoteCreateParams,
+    },
     KbNoteSaveCopy {
         host_id: HostId,
         tab_id: String,
@@ -1068,6 +1076,17 @@ pub enum BridgeCommand {
     KbGraphLocal {
         host_id: HostId,
         params: KbGraphLocalParams,
+    },
+    KbTaskList {
+        host_id: HostId,
+        tab_id: Option<String>,
+        generation: u64,
+        params: pigcode_protocol::kb::KbTaskListParams,
+    },
+    KbTaskSet {
+        host_id: HostId,
+        tab_id: String,
+        params: pigcode_protocol::kb::KbTaskSetCheckedParams,
     },
     KbGraphGlobal {
         host_id: HostId,
@@ -1829,6 +1848,10 @@ pub enum BridgeEvent {
         target_pane: usize,
         toast: Option<String>,
     },
+    KbCaptured {
+        kb_id: KbId,
+        result: Result<Box<KbNoteDetail>, String>,
+    },
     KbNoteCopySaved {
         tab_id: String,
         request_seq: u64,
@@ -1920,6 +1943,17 @@ pub enum BridgeEvent {
         kb_id: KbId,
         note_key: Option<String>,
         result: Result<Box<KbGraphResult>, String>,
+    },
+    KbTasksLoaded {
+        tab_id: Option<String>,
+        kb_id: KbId,
+        generation: u64,
+        result: Result<Box<pigcode_protocol::kb::KbTaskListResult>, String>,
+    },
+    KbTaskSaved {
+        tab_id: String,
+        params: pigcode_protocol::kb::KbTaskSetCheckedParams,
+        result: Result<pigcode_protocol::kb::KbTaskSetCheckedResult, String>,
     },
     KbGraphGlobalLoaded {
         tab_id: String,
@@ -5269,48 +5303,33 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 }),
             }
         }
+        BridgeCommand::KbCapture {
+            host_id,
+            mut params,
+        } => {
+            let kb_id = params.kb_id.clone();
+            let result = create_unique_note(ctx, &host_id, &mut params).await;
+            ctx.emitter.send(BridgeEvent::KbCaptured { kb_id, result });
+        }
         BridgeCommand::KbNoteSaveCopy {
             host_id,
             tab_id,
             mut params,
             request_seq,
-        } => {
-            let stem = params.rel_path.trim_end_matches(".md").to_owned();
-            // Two conflicts on the same note can occur within one minute.
-            for attempt in 1..=20 {
-                if attempt > 1 {
-                    params.rel_path = format!("{stem}-{attempt}.md");
-                }
-                match dispatch_typed_detailed::<_, KbNoteCreateResult>(
-                    ctx,
-                    &host_id,
-                    shared::KB_NOTE_CREATE,
-                    Some(&params),
-                )
-                .await
-                {
-                    Ok(res) => {
-                        ctx.emitter.send(BridgeEvent::KbNoteCopySaved {
-                            tab_id,
-                            request_seq,
-                            sent_raw: params.body,
-                            sent_properties: params.properties,
-                            note: Box::new(res.note),
-                        });
-                        break;
-                    }
-                    Err(err) if err.code == Some(ErrorCode::Conflict) && attempt < 20 => continue,
-                    Err(err) => {
-                        ctx.emitter.send(BridgeEvent::KbNoteSaveFailed {
-                            tab_id,
-                            request_seq,
-                            error: err.message,
-                        });
-                        break;
-                    }
-                }
-            }
-        }
+        } => match create_unique_note(ctx, &host_id, &mut params).await {
+            Ok(note) => ctx.emitter.send(BridgeEvent::KbNoteCopySaved {
+                tab_id,
+                request_seq,
+                sent_raw: params.body,
+                sent_properties: params.properties,
+                note,
+            }),
+            Err(error) => ctx.emitter.send(BridgeEvent::KbNoteSaveFailed {
+                tab_id,
+                request_seq,
+                error,
+            }),
+        },
         BridgeCommand::KbNoteUpdate {
             host_id,
             tab_id,
@@ -5665,6 +5684,45 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             ctx.emitter.send(BridgeEvent::KbGraphLocalLoaded {
                 kb_id: params.kb_id,
                 note_key: params.note_key,
+                result,
+            });
+        }
+        BridgeCommand::KbTaskList {
+            host_id,
+            params,
+            tab_id,
+            generation,
+        } => {
+            let result = dispatch_typed::<_, pigcode_protocol::kb::KbTaskListResult>(
+                ctx,
+                &host_id,
+                shared::KB_TASK_LIST,
+                Some(&params),
+            )
+            .await
+            .map(Box::new);
+            ctx.emitter.send(BridgeEvent::KbTasksLoaded {
+                tab_id,
+                kb_id: params.kb_id,
+                generation,
+                result,
+            });
+        }
+        BridgeCommand::KbTaskSet {
+            host_id,
+            tab_id,
+            params,
+        } => {
+            let result = dispatch_typed::<_, pigcode_protocol::kb::KbTaskSetCheckedResult>(
+                ctx,
+                &host_id,
+                shared::KB_TASK_SET_CHECKED,
+                Some(&params),
+            )
+            .await;
+            ctx.emitter.send(BridgeEvent::KbTaskSaved {
+                tab_id,
+                params,
                 result,
             });
         }
@@ -6241,6 +6299,34 @@ pub(crate) fn resolve_rpc_target(
     } else {
         Err("远程主机当前离线（仅只读缓存可用）".into())
     }
+}
+
+/// Create-only, including a race with external editors after generating a
+/// name from the cached tree. Never turn a collision into an update.
+async fn create_unique_note(
+    ctx: &BridgeContext,
+    host: &HostId,
+    params: &mut KbNoteCreateParams,
+) -> Result<Box<KbNoteDetail>, String> {
+    let stem = params.rel_path.trim_end_matches(".md").to_owned();
+    for attempt in 1..=20 {
+        if attempt > 1 {
+            params.rel_path = format!("{stem} {attempt}.md");
+        }
+        match dispatch_typed_detailed::<_, KbNoteCreateResult>(
+            ctx,
+            host,
+            shared::KB_NOTE_CREATE,
+            Some(params),
+        )
+        .await
+        {
+            Ok(res) => return Ok(Box::new(res.note)),
+            Err(err) if err.code == Some(ErrorCode::Conflict) => continue,
+            Err(err) => return Err(err.message),
+        }
+    }
+    Err("同名文件较多，请换个标题重试".into())
 }
 
 async fn dispatch_typed_detailed<P: Serialize, R: serde::de::DeserializeOwned>(

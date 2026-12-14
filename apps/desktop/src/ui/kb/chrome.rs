@@ -25,6 +25,23 @@ pub(super) fn control(element: El, selected: bool, t: &PigcodeTheme) -> El {
     }
 }
 
+/// Identical marks in notes and the library task list. The caller owns
+/// the hit area and accessible checkbox semantics.
+pub(super) fn task_mark(done: bool, t: &PigcodeTheme) -> El {
+    let ink = if done { t.text_secondary } else { t.text_muted };
+    el().size(16., 16.)
+        .radius(4.)
+        .center()
+        .border(1., ink)
+        .fill(if done { ink } else { Color::TRANSPARENT })
+        .children(done.then(|| {
+            icon(&crate::ui::icons::CHECK, 12.)
+                .color(t.content_bg)
+                .a11y_hidden()
+        }))
+        .a11y_hidden()
+}
+
 pub(super) fn toolbar_button(
     key: impl Into<String>,
     label: &str,

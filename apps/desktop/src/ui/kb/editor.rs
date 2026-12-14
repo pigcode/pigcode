@@ -739,7 +739,7 @@ fn build_textual_block(
                 cb.depth,
                 inp,
                 ed.view_mode,
-                t,
+                pt,
             )
         } else {
             col().w_full().pl(list_indent_px).child(inp)
@@ -844,7 +844,7 @@ fn build_textual_block(
                 cb.depth,
                 clickable_txt,
                 view_mode,
-                t,
+                pt,
             )
         } else {
             col().w_full().pl(list_indent_px).child(clickable_txt)
@@ -870,7 +870,7 @@ fn wrap_with_task_checkbox(
     depth: u8,
     body_el: El,
     view_mode: ViewMode,
-    t: &KbTheme,
+    t: &PigcodeTheme,
 ) -> El {
     let tid = tab_id.to_owned();
     let indent = f32::from(depth) * 18.0;
@@ -885,38 +885,15 @@ fn wrap_with_task_checkbox(
         })
         .aria_disabled(view_mode == ViewMode::Reading)
         .checked(checked)
-        .size(16.0, 16.0)
-        .mt(4.0)
-        .radius(4.0)
+        .size(24., 24.)
         .center()
-        .fill(if checked {
-            t.checkbox_checked_bg
-        } else {
-            t.checkbox_unchecked_bg
-        })
-        .border(
-            1.0,
-            if checked {
-                t.checkbox_checked_bg
-            } else {
-                t.checkbox_border
-            },
-        )
+        .child(super::chrome::task_mark(checked, t))
         .cursor(if view_mode == ViewMode::Reading {
             Cursor::Default
         } else {
-            t.interactive_cursor
+            t.interactive_cursor()
         })
         .transition(Transition::none());
-
-    if checked {
-        box_el = box_el.child(
-            icon(&icons::CHECK, 11.0)
-                .color(t.checkbox_mark)
-                .a11y_hidden(),
-        );
-    }
-
     if view_mode == ViewMode::Reading {
         box_el = box_el.help("切回编辑模式后可勾选任务");
     } else {
@@ -928,7 +905,7 @@ fn wrap_with_task_checkbox(
     row()
         .w_full()
         .pl(indent)
-        .gap(8.0)
+        .gap(0.0)
         .items_start()
         .child(box_el)
         .child(el().grow(1.0).shrink().min_w(0.0).child(body_el))
@@ -2564,6 +2541,8 @@ impl DesktopState {
         block_id: BlockId,
         tx: &mut Tx,
     ) {
+        self.kb_focus_pane(pane_idx);
+        tx.focus("kb-workspace-root", false);
         self.kb_editor_flush_table_cell(tab_id);
         let synced = self.kb_editor_sync_active_to_doc(tab_id);
         let toggled = self
@@ -2588,7 +2567,6 @@ impl DesktopState {
             self.kb_mark_tab_dirty(tab_id);
             tx.instant();
         }
-        let _ = pane_idx;
     }
 
     pub fn kb_editor_toggle_table_source(

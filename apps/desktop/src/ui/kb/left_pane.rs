@@ -41,7 +41,131 @@ pub fn build_kb_left_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
         .fill(t.content_bg)
         .child(header)
         .child(hairline(t.hairline).w_full().a11y_hidden())
+        .children(state.kb.active_kb().map(|kb| shortcuts(state, &kb.id, t)))
         .child(body)
+}
+
+fn shortcuts(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) -> El {
+    let active = state.kb.focused_tab();
+    let count = state
+        .kb
+        .caches
+        .get(kb_id)
+        .and_then(|c| c.task_overview.as_ref())
+        .map(|p| p.remaining);
+    let mut links = col().key("kb-library-tools").w_full().px(6.).pt(6.).gap(1.);
+    for (task, key, label, glyph, selected) in [
+        (
+            false,
+            "kb-nav-overview",
+            "知识库首页",
+            &icons::HOME,
+            active.is_none(),
+        ),
+        (
+            true,
+            "kb-nav-tasks",
+            "待办事项",
+            &super::tasks::ICON_TASK,
+            active.is_some_and(|tab| &tab.kb_id == kb_id && tab.kind == KbTabKind::Tasks),
+        ),
+    ] {
+        let selected = selected && !state.kb.settings_open;
+        links = links.child(super::chrome::control(
+            row()
+                .key(key)
+                .role("button")
+                .label(label)
+                .checked(selected)
+                .w_full()
+                .h(31.)
+                .px(9.)
+                .gap(8.)
+                .center_y()
+                .child(icon(glyph, 14.).color(t.text_secondary).a11y_hidden())
+                .child(
+                    text(label)
+                        .font(t.ty_ui)
+                        .color(if selected {
+                            t.text_primary
+                        } else {
+                            t.text_body
+                        })
+                        .grow(1.)
+                        .min_w(0.)
+                        .truncate(),
+                )
+                .children(count.filter(|n| task && *n > 0).map(|n| {
+                    text(n.to_string())
+                        .font(t.ty_caption)
+                        .color(t.text_secondary)
+                }))
+                .on_press_tx(move |s: &mut DesktopState, tx| {
+                    let pane = s.kb_click_pane(s.kb.active_pane, tx);
+                    if task {
+                        s.kb_open_tasks(pane);
+                    } else {
+                        s.kb.settings_open = false;
+                        s.kb_focus_pane(pane);
+                        if s.kb.panes[pane].active_tab_id.is_some() {
+                            s.kb.remember_position(pane);
+                            s.kb.panes[pane].active_tab_id = None;
+                            s.kb_refresh_inspector_for_focused();
+                        }
+                        s.kb.tab_picker = None;
+                    }
+                    tx.focus("kb-workspace-root", false);
+                    tx.instant();
+                }),
+            selected,
+            t,
+        ));
+    }
+    links = links.child(super::chrome::control(
+        row()
+            .key("kb-nav-capture")
+            .role("button")
+            .label("快速记录")
+            .help("快速记录到收件箱")
+            .w_full()
+            .h(31.)
+            .px(9.)
+            .gap(8.)
+            .center_y()
+            .child(
+                icon(&icons::PENCIL, 14.)
+                    .color(t.text_secondary)
+                    .a11y_hidden(),
+            )
+            .child(
+                text("快速记录")
+                    .font(t.ty_ui)
+                    .color(t.text_body)
+                    .grow(1.)
+                    .min_w(0.)
+                    .truncate(),
+            )
+            .child(
+                text(if state.kb.capture.has_draft() {
+                    "草稿"
+                } else if cfg!(target_os = "macos") {
+                    "⇧⌘N"
+                } else {
+                    "Ctrl ⇧ N"
+                })
+                .font(t.ty_small)
+                .color(t.text_muted),
+            )
+            .on_press_tx(|s: &mut DesktopState, tx| s.kb_open_capture(false, tx)),
+        false,
+        t,
+    ));
+    links.child(
+        el().px(6.)
+            .pt(7.)
+            .pb(2.)
+            .child(hairline(t.hairline).w_full().a11y_hidden()),
+    )
 }
 
 fn build_left_header_row(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
@@ -1423,19 +1547,9 @@ fn build_analysis_row(state: &DesktopState, kb_id: &KbId, kind: KbTabKind, t: &P
     r
 }
 
-fn build_tags_section(
-    state: &DesktopState,
-    host_id: &pigcode_protocol::HostId,
-    kb_id: &KbId,
-    t: &PigcodeTheme,
-) -> El {
-    let summaries = state
-        .kb
-        .caches
-        .get(kb_id)
-        .map(|c| c.note_summaries.as_slice())
-        .unwrap_or(&[]);
-
+pub(super) fn count_tags(
+    summaries: &[pigcode_protocol::kb::KbNoteSummary],
+) -> BTreeMap<String, usize> {
     // Expand nested `#parent/child` tags so parent prefix counts include all descendant notes.
     let mut tag_counts: BTreeMap<String, usize> = BTreeMap::new();
     for note in summaries {
@@ -1460,6 +1574,24 @@ fn build_tags_section(
             }
         }
     }
+
+    tag_counts
+}
+
+fn build_tags_section(
+    state: &DesktopState,
+    host_id: &pigcode_protocol::HostId,
+    kb_id: &KbId,
+    t: &PigcodeTheme,
+) -> El {
+    let fallback;
+    let tag_counts = match state.kb.caches.get(kb_id) {
+        Some(cache) if state.live_mode || !cache.tag_counts.is_empty() => &cache.tag_counts,
+        other => {
+            fallback = count_tags(other.map_or(&[], |c| c.note_summaries.as_slice()));
+            &fallback
+        }
+    };
 
     let expanded = state.kb.sidebar_tags_open;
     let mut section = col().key("kb-section-tags-wrap").w_full().gap(1.0).child(
@@ -1488,7 +1620,7 @@ fn build_tags_section(
     }
 
     let cursor = t.interactive_cursor();
-    for (tag, count) in &tag_counts {
+    for (tag, count) in tag_counts {
         let depth = tag.matches('/').count();
         let active = state.kb.selected_tag.as_deref() == Some(tag.as_str());
         let leaf = tag.rsplit('/').next().unwrap_or(tag);
@@ -1557,8 +1689,12 @@ fn build_tags_section(
             );
 
         let prefix = format!("{sel_tag}/");
-        let local_matches = summaries
-            .iter()
+        let local_matches = state
+            .kb
+            .caches
+            .get(kb_id)
+            .into_iter()
+            .flat_map(|cache| &cache.note_summaries)
             .filter(|note| {
                 note.tags.iter().any(|tag| {
                     let clean = tag.trim().trim_start_matches('#');

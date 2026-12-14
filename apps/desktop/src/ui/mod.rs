@@ -388,6 +388,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     command_palette::mount_command_palette(state, &t, &mut layer);
     kb::quick_switcher::mount_kb_quick_switcher(state, &t, &mut layer);
     kb::distill_modal::mount_kb_distill_modal(state, &t, &mut layer);
+    kb::capture::mount(state, &t, &mut layer);
     onboarding::mount_onboarding_modal(state, &t, &mut layer);
     mount_image_lightbox(state, &t, &mut layer);
     mount_automation_pip_capsule(state, &t, &mut layer);
@@ -934,6 +935,9 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
         ev.mods.ctrl
     };
 
+    if state.kb.capture.open {
+        return state.kb_capture_key(ev, primary, tx);
+    }
     if state.nav == PrimaryNav::KnowledgeBase
         && state.kb.manage_modal.is_some()
         && ev.key != Key::Escape
@@ -1268,6 +1272,16 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
                 } else {
                     state.open_command_palette(tx);
                 }
+                return true;
+            }
+            ('n', true)
+                if state.kb_feature_enabled()
+                    && !state.kb.quick_switcher.open
+                    && !state.kb.distill.open
+                    && !state.palette.open
+                    && !ev.mods.alt =>
+            {
+                state.kb_open_capture(false, tx);
                 return true;
             }
             ('n', false) => {

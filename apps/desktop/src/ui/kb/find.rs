@@ -93,6 +93,10 @@ impl DesktopState {
         let Some(tab) = self.kb.pane_active_tab(pane) else {
             return false;
         };
+        if tab.kind == KbTabKind::Tasks {
+            tx.focus(format!("kb-task-search-p{pane}"), false);
+            return true;
+        }
         if tab.kind != KbTabKind::Note
             || tab.editor.active_edit.preedit().is_some()
             || tab

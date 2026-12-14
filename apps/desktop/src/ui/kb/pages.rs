@@ -37,6 +37,77 @@ fn merge_page(current: &mut KbViewQueryResult, page: KbViewQueryResult) {
 }
 
 impl DesktopState {
+    /// Watchers can emit hundreds of events from one rename. Preserve the
+    /// individual revision checks, but share list requests per library.
+    pub(super) fn kb_note_index_changed(&mut self, kb: &KbId, files: bool) {
+        if !self.live_mode {
+            return;
+        }
+        let Some(cache) = self.kb.caches.get_mut(kb) else {
+            return;
+        };
+        cache.refresh_files |= files;
+        cache.pending_refresh.get_or_insert_with(|| {
+            std::time::Instant::now() + std::time::Duration::from_millis(140)
+        });
+    }
+
+    pub(super) fn kb_wake_library_refresh(&self, tx: &mut rune::Tx) {
+        if let Some(time) = self
+            .kb
+            .caches
+            .values()
+            .filter_map(|c| c.pending_refresh)
+            .min()
+        {
+            tx.wake_after(time.saturating_duration_since(std::time::Instant::now()));
+        }
+    }
+
+    pub(crate) fn kb_flush_library_refresh(&mut self) {
+        let now = std::time::Instant::now();
+        let due = self
+            .kb
+            .caches
+            .iter_mut()
+            .filter_map(|(id, c)| {
+                if c.pending_refresh.is_none_or(|at| at > now) {
+                    return None;
+                }
+                c.pending_refresh = None;
+                Some((id.clone(), std::mem::take(&mut c.refresh_files)))
+            })
+            .collect::<Vec<_>>();
+        for (kb_id, files) in due {
+            let Some(host_id) = self.kb.kb_by_id(&kb_id).map(|k| k.host_id.clone()) else {
+                continue;
+            };
+            if self.kb.active_kb_id.as_ref() == Some(&kb_id) {
+                self.kb_refresh_index(host_id.clone(), kb_id.clone());
+                self.kb_load_task_overview(&kb_id);
+                if files {
+                    self.send_bridge(BridgeCommand::KbTree {
+                        host_id: host_id.clone(),
+                        params: pigcode_protocol::kb::KbTreeParams {
+                            kb_id: kb_id.clone(),
+                            folder_prefix: None,
+                            include_assets: Some(true),
+                        },
+                    });
+                    self.send_bridge(BridgeCommand::KbBookmarksList {
+                        host_id: host_id.clone(),
+                        kb_id: kb_id.clone(),
+                    });
+                    self.send_bridge(BridgeCommand::KbTrashList {
+                        host_id,
+                        kb_id: kb_id.clone(),
+                    });
+                }
+            }
+            self.kb_refresh_visible_views(&kb_id);
+        }
+    }
+
     pub(super) fn kb_refresh_index(&mut self, host_id: HostId, kb_id: KbId) {
         let cache = self.kb.caches.entry(kb_id.clone()).or_default();
         cache.index_generation = cache.index_generation.wrapping_add(1);
@@ -110,6 +181,7 @@ impl DesktopState {
             cache.note_summaries = std::mem::take(&mut cache.index_pages)
                 .into_values()
                 .collect();
+            cache.tag_counts = super::left_pane::count_tags(&cache.note_summaries);
             self.kb_rebuild_composer_kb_mentions();
         }
     }

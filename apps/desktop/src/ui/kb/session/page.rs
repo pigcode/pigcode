@@ -28,6 +28,7 @@ enum Page {
     },
     Graph,
     LinkCheck,
+    Tasks,
     View {
         slug: Option<String>,
         layout: KbViewLayout,
@@ -95,6 +96,7 @@ impl SavedTab {
             },
             KbTabKind::GlobalGraph => Page::Graph,
             KbTabKind::LinkCheck => Page::LinkCheck,
+            KbTabKind::Tasks => Page::Tasks,
             KbTabKind::DataView { slug } => Page::View {
                 slug: slug.clone(),
                 layout: tab
@@ -130,7 +132,7 @@ impl SavedTab {
                 key: key.starts_with("nt_").then(|| key.clone()),
             }),
             Page::View { slug: Some(id), .. } => Some(KbPageRead::View(id.clone())),
-            Page::Graph | Page::LinkCheck | Page::View { slug: None, .. } => None,
+            Page::Graph | Page::LinkCheck | Page::Tasks | Page::View { slug: None, .. } => None,
         }
     }
 
@@ -190,6 +192,7 @@ impl SavedTab {
                 }
                 tab
             }
+            (Page::Tasks, None) => KbTabState::new_tasks(id, self.host, self.library),
             (Page::LinkCheck, None) => KbTabState::new_link_check(id, self.host, self.library),
             (Page::Graph, None) => KbTabState::new_global_graph(id, self.host, self.library, &name),
             (Page::View { slug, layout }, content) => {
