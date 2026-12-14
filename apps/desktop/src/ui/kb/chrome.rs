@@ -123,10 +123,22 @@ pub(super) fn menu(content: El, t: &PigcodeTheme) -> El {
 /// destination paths are kept untouched for editing, navigation and tooltips.
 pub(super) fn excerpt(raw: &str) -> String {
     use pigcode_kb::{ByteRange, InlineNode, parse_inline};
+    let raw = pigcode_kb::split_trailing_block_id(raw).map_or(raw, |(body, _)| body);
     if !raw.contains('[') {
         return raw.to_owned();
     }
-    let mut result = String::with_capacity(raw.len());
+    let (prefix, raw) = if let Some(task) = raw.strip_prefix("- [ ] ") {
+        ("☐ ", task)
+    } else if let Some(task) = raw
+        .strip_prefix("- [x] ")
+        .or_else(|| raw.strip_prefix("- [X] "))
+    {
+        ("☑ ", task)
+    } else {
+        ("", raw)
+    };
+    let mut result = String::with_capacity(raw.len() + prefix.len());
+    result.push_str(prefix);
     let mut at = 0;
     for node in parse_inline(
         raw,

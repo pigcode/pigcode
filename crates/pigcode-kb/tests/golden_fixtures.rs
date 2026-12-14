@@ -207,3 +207,48 @@ fn semantic_assertions_on_key_fixtures() {
         "code block must emit zero tag links"
     );
 }
+
+#[test]
+fn paragraph_ids_are_editable_but_not_part_of_the_rendered_prose() {
+    use pigcode_kb::{ByteRange, ViewMode, project_block};
+    for raw in [
+        "离线保存后继续写。 ^both-versions",
+        "## 标题 ^h_2",
+        "- [ ] 对照 [[清单]] ^task3",
+        "**完成** ^done   ",
+    ] {
+        let doc = DocumentBuffer::from_markdown(raw);
+        let b = &doc.blocks()[0];
+        let id = raw.find(" ^").unwrap();
+        for (mode, selection, hidden) in [
+            (ViewMode::Reading, None, true),
+            (ViewMode::LivePreview, None, true),
+            (ViewMode::LivePreview, Some(ByteRange::new(id, id)), false),
+            (ViewMode::Source, None, false),
+        ] {
+            let proj = project_block(b, selection, mode);
+            proj.validate(raw).unwrap();
+            assert_eq!(
+                proj.concealed
+                    .iter()
+                    .any(|r| r.start == id && r.end == raw.len()),
+                hidden,
+                "{mode:?} {raw}"
+            );
+        }
+        assert_eq!(doc.to_markdown(), raw);
+    }
+    for raw in [
+        "普通文字 ^非法 标记",
+        "x^2",
+        "独立的 ^",
+        "~~~md\n内容 ^literal\n~~~",
+    ] {
+        let doc = DocumentBuffer::from_markdown(raw);
+        let b = &doc.blocks()[0];
+        let proj = project_block(b, None, ViewMode::Reading);
+        if let Some(idx) = raw.find('^') {
+            assert!(!proj.concealed.iter().any(|r| r.start <= idx && r.end > idx));
+        }
+    }
+}

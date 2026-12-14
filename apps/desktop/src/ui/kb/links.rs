@@ -271,8 +271,7 @@ pub(super) fn anchor_block(doc: &DocumentBuffer, anchor: &str) -> Option<BlockId
             ) && block.raw.split_whitespace().next_back() == Some(anchor)
         } else if let BlockKind::Heading { marker_range, .. } = block.kind {
             let title = block.raw[marker_range.end..].trim();
-            let title = title
-                .rsplit_once(" ^")
+            let title = pigcode_kb::split_trailing_block_id(title)
                 .map_or(title, |(heading, _)| heading)
                 .trim()
                 .to_lowercase();

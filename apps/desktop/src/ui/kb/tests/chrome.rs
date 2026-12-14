@@ -244,6 +244,8 @@ fn backlink_preview_preserves_prose_and_shows_the_authored_link_labels() {
         "看 清单 和 原因，见 说明。"
     );
     assert_eq!(excerpt("含有未闭合的 [[标签"), "含有未闭合的 [[标签");
+    assert_eq!(excerpt("- [ ] 完成 [[清单]] ^t0"), "☐ 完成 清单");
+    assert_eq!(excerpt("- [X] 已完成"), "☑ 已完成");
 }
 
 #[test]

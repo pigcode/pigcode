@@ -807,6 +807,25 @@ pub fn project_block(
         }
     }
 
+    // IDs are metadata. Uncover them when editing the block, just like
+    // other Markdown syntax. The ranges must remain disjoint from any
+    // list or quote marker at the start of an otherwise empty paragraph.
+    if (mode == ViewMode::Reading || (mode == ViewMode::LivePreview && !active))
+        && matches!(
+            block.kind,
+            BlockKind::Paragraph
+                | BlockKind::Heading { .. }
+                | BlockKind::ListItem { .. }
+                | BlockKind::Blockquote { .. }
+        )
+        && let Some((body, _)) = crate::parser::split_trailing_block_id(&block.raw)
+        && !body.is_empty()
+        && proj.concealed.iter().all(|r| r.end <= body.len())
+        && proj.replacements.iter().all(|r| r.range.end <= body.len())
+    {
+        proj.concealed.push(ByteRange::new(body.len(), raw_len));
+    }
+
     proj.normalize();
     proj
 }

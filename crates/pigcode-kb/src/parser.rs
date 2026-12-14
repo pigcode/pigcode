@@ -8,6 +8,24 @@ use crate::model::{
     ListMarker, QuoteLineMeta, TableCell, TaskMeta,
 };
 
+/// Split an explicit trailing Markdown block identifier from its body.
+/// The result borrows the source, leaving the authored Markdown unchanged.
+#[must_use]
+pub fn split_trailing_block_id(s: &str) -> Option<(&str, &str)> {
+    let trimmed = s.trim_end();
+    let idx = trimmed.rfind(" ^")?;
+    let id = &trimmed[idx + 2..];
+    if !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some((trimmed[..idx].trim_end(), id))
+    } else {
+        None
+    }
+}
+
 /// Result of extracting top-of-file YAML frontmatter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedFrontmatter {

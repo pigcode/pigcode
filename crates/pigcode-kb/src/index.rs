@@ -1494,7 +1494,8 @@ fn upsert_single_note_in_tx(
                     BlockKind::CodeFence { .. }
                         | BlockKind::MermaidBlock { .. }
                         | BlockKind::MathBlock { .. }
-                ) && let Some((snippet, bid)) = strip_trailing_block_id_option(&block.raw)
+                ) && let Some((snippet, bid)) =
+                    crate::parser::split_trailing_block_id(&block.raw)
                 {
                     anchors.push(NoteAnchor {
                         kind: "block".to_string(),
@@ -2242,24 +2243,9 @@ pub fn resolve_relative_posix(base_folder: &str, rel: &str) -> Option<String> {
 }
 
 fn strip_trailing_block_id(s: &str) -> (&str, Option<&str>) {
-    match strip_trailing_block_id_option(s) {
+    match crate::parser::split_trailing_block_id(s) {
         Some((head, id)) => (head, Some(id)),
         None => (s, None),
-    }
-}
-
-fn strip_trailing_block_id_option(s: &str) -> Option<(&str, &str)> {
-    let trimmed = s.trim_end();
-    let idx = trimmed.rfind(" ^")?;
-    let id = &trimmed[idx + 2..];
-    if !id.is_empty()
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        Some((trimmed[..idx].trim_end(), id))
-    } else {
-        None
     }
 }
 

@@ -56,7 +56,7 @@ pub use model::{
 };
 pub use parser::{
     ExtractedFrontmatter, ParsedBlock, escape_table_pipes, extract_frontmatter, parse_body_blocks,
-    parse_inline, unescape_table_pipes,
+    parse_inline, split_trailing_block_id, unescape_table_pipes,
 };
 pub use projection::{
     BlockProjection, LineFill, LineFillKind, LinkKind, LinkRange, Replacement, ReplacementKind,

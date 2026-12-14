@@ -537,10 +537,11 @@ fn build_outline_view(state: &DesktopState, t: &PigcodeTheme) -> El {
             else {
                 return None;
             };
+            let title = b.raw.get(marker_range.end..).unwrap_or(&b.raw).trim();
             Some((
                 index,
                 *level,
-                b.raw.get(marker_range.end..).unwrap_or(&b.raw).trim(),
+                pigcode_kb::split_trailing_block_id(title).map_or(title, |(name, _)| name),
             ))
         })
         .collect();
