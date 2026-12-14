@@ -10,8 +10,8 @@
 use pigcode_kb::ViewMode;
 use pigcode_protocol::kb::KbPropertyDiagnostic;
 use rune::{
-    Color, El, Family, Key, ScrollSpec, TextStyle, Tx, col, edit_access, el, hairline, icon, row,
-    text, text_input,
+    Color, El, Family, Key, TextStyle, Tx, col, edit_access, el, hairline, icon, row, text,
+    text_input,
 };
 use rune_kit::{Placement, popover, scrim};
 use serde_json::Value;
@@ -27,18 +27,19 @@ use crate::ui::kb::state::{
     KbInspectorTab, KbSplitMode, KbTabKind, KbTabState, filename_stem_from_rel_path,
     is_internal_kb_property,
 };
-use crate::ui::kb::{ICON_BOOK_OPEN, ICON_MORE_HORIZONTAL, ICON_SPLIT_H, ICON_SPLIT_V, ICON_TRASH};
+use crate::ui::kb::{ICON_MORE_HORIZONTAL, ICON_SPLIT_H, ICON_SPLIT_V, ICON_TRASH};
 use crate::ui::settings::{instant_interactive, pill_primary_btn, pill_secondary_btn};
 use crate::ui::theme::PigcodeTheme;
 
-pub fn build_kb_center_workspace(
+pub(super) fn build_kb_center_workspace(
     state: &DesktopState,
     t: &PigcodeTheme,
     kb_t: &KbTheme,
     layer: &mut Vec<El>,
+    size: &super::WorkspaceLayout,
 ) -> El {
-    match state.kb.split_mode {
-        KbSplitMode::Single => build_editor_pane(state, 0, t, kb_t, layer),
+    match size.split {
+        KbSplitMode::Single => build_editor_pane(state, 0, t, kb_t, layer, size.pane),
         KbSplitMode::Horizontal => row()
             .key("kb-split-horizontal")
             .grow(1.0)
@@ -46,9 +47,9 @@ pub fn build_kb_center_workspace(
             .min_w(0.0)
             .h_full()
             .min_h(0.0)
-            .child(build_editor_pane(state, 0, t, kb_t, layer))
+            .child(build_editor_pane(state, 0, t, kb_t, layer, size.pane))
             .child(hairline(t.hairline).h_full().a11y_hidden())
-            .child(build_editor_pane(state, 1, t, kb_t, layer)),
+            .child(build_editor_pane(state, 1, t, kb_t, layer, size.pane)),
         KbSplitMode::Vertical => col()
             .key("kb-split-vertical")
             .grow(1.0)
@@ -56,9 +57,9 @@ pub fn build_kb_center_workspace(
             .min_w(0.0)
             .h_full()
             .min_h(0.0)
-            .child(build_editor_pane(state, 0, t, kb_t, layer))
+            .child(build_editor_pane(state, 0, t, kb_t, layer, size.pane))
             .child(hairline(t.hairline).w_full().a11y_hidden())
-            .child(build_editor_pane(state, 1, t, kb_t, layer)),
+            .child(build_editor_pane(state, 1, t, kb_t, layer, size.pane)),
     }
 }
 
@@ -68,8 +69,9 @@ fn build_editor_pane(
     t: &PigcodeTheme,
     kb_t: &KbTheme,
     layer: &mut Vec<El>,
+    pane_width: f32,
 ) -> El {
-    let tab_bar = build_pane_tab_bar(state, pane_idx, t, layer);
+    let tab_bar = build_pane_tab_bar(state, pane_idx, t, layer, pane_width);
     let active_tab = state.kb.pane_active_tab(pane_idx);
 
     let body = if let Some(tab) = active_tab {
@@ -91,8 +93,15 @@ fn build_editor_pane(
                 if let Some(pb) = prop_bar {
                     doc_header = doc_header.child(pb);
                 }
-                let editor =
-                    build_live_editor_body(state, pane_idx, tab, kb_t, t, Some(doc_header), layer);
+                let editor = build_live_editor_body(
+                    state,
+                    (pane_idx, pane_width),
+                    tab,
+                    kb_t,
+                    t,
+                    Some(doc_header),
+                    layer,
+                );
 
                 let mut pane_col = col().grow(1.0).shrink().min_w(0.0).min_h(0.0).w_full();
                 if tab.editor.find.open {
@@ -147,7 +156,7 @@ fn build_editor_pane(
             }
         }
     } else {
-        build_empty_pane_welcome(state, pane_idx, t)
+        super::home::welcome(state, pane_idx, t)
     };
 
     col()
@@ -172,6 +181,7 @@ fn build_pane_tab_bar(
     pane_idx: usize,
     t: &PigcodeTheme,
     layer: &mut Vec<El>,
+    pane_width: f32,
 ) -> El {
     let cursor = t.interactive_cursor();
     let pane = &state.kb.panes[pane_idx];
@@ -187,10 +197,10 @@ fn build_pane_tab_bar(
         .shrink()
         .min_w(0.0)
         .h_full()
-        .center_y()
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        });
+        .center_y();
+    if pane.tab_ids.len() > 1 {
+        tabs_row = tabs_row.scroll_x();
+    }
 
     if pane.tab_ids.len() == 1 {
         // Single tab open: Obsidian-style flush muted breadcrumb (ZERO grey pill box!).
@@ -221,6 +231,8 @@ fn build_pane_tab_bar(
             let mut crumb = row()
                 .key(format!("kb-crumb-p{pane_idx}-{tid}"))
                 .role("tab")
+                .checked(true)
+                .help(tab.rel_path.clone())
                 .label(format!("当前笔记 {stem}"))
                 .cursor(cursor)
                 .h_full()
@@ -371,6 +383,7 @@ fn build_pane_tab_bar(
                 col()
                     .key(format!("kb-tab-p{pane_idx}-{tid}"))
                     .role("tab")
+                    .checked(active)
                     .label(format!("标签页 {stem}"))
                     .cursor(cursor)
                     .h_full()
@@ -396,6 +409,61 @@ fn build_pane_tab_bar(
     if let Some(tab) = active_tab
         && tab.kind == KbTabKind::Note
     {
+        if state.kb.split_mode == KbSplitMode::Single && pane_width >= 500. {
+            let (status, color) = if tab.conflict.is_some() {
+                ("有冲突", t.danger)
+            } else if tab.save_error.is_some() && tab.dirty {
+                ("未保存", t.danger)
+            } else if tab.renaming() {
+                ("改名中…", t.text_secondary)
+            } else if tab.save_in_flight_seq.is_some() {
+                ("保存中…", t.text_secondary)
+            } else if tab.dirty {
+                ("待保存", t.text_secondary)
+            } else {
+                ("已保存", t.text_muted)
+            };
+            actions = actions
+                .child(
+                    text(status)
+                        .key(format!("kb-save-status-{pane_idx}"))
+                        .font(t.ty_small)
+                        .color(color)
+                        .mr(7.),
+                )
+                .child(instant_interactive(
+                    el().key(format!("kb-btn-find-p{pane_idx}"))
+                        .role("button")
+                        .label("在笔记内查找")
+                        .help(if cfg!(target_os = "macos") {
+                            "在笔记内查找 (⌘F)"
+                        } else {
+                            "在笔记内查找 (Ctrl+F)"
+                        })
+                        .cursor(cursor)
+                        .size(26., 26.)
+                        .radius(6.)
+                        .center()
+                        .fill(if tab.editor.find.open {
+                            t.selected
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .hover(if tab.editor.find.open {
+                            t.selected
+                        } else {
+                            t.hover
+                        })
+                        .on_press_tx(move |s: &mut DesktopState, tx| {
+                            s.kb_open_find(pane_idx, tx);
+                        })
+                        .child(
+                            icon(&icons::SEARCH, 14.)
+                                .color(t.text_secondary)
+                                .a11y_hidden(),
+                        ),
+                ));
+        }
         let is_reading = tab.editor.view_mode == ViewMode::Reading;
         let tid_mode = tab.id.clone();
         let mode_label = if is_reading {
@@ -409,7 +477,7 @@ fn build_pane_tab_bar(
                 .label(mode_label)
                 .help(mode_label)
                 .cursor(cursor)
-                .size(22.0, 22.0)
+                .size(26.0, 26.0)
                 .radius(5.0)
                 .center()
                 .fill(if is_reading {
@@ -503,7 +571,7 @@ fn build_pane_tab_bar(
             .label("更多笔记操作")
             .help("添加属性、源码模式、书签、重命名、版本历史与更多")
             .cursor(cursor)
-            .size(22.0, 22.0)
+            .size(26.0, 26.0)
             .radius(5.0)
             .center()
             .fill(if more_open {
@@ -543,7 +611,7 @@ fn build_pane_tab_bar(
                 .label("关闭分屏窗格")
                 .help("关闭分屏")
                 .cursor(cursor)
-                .size(22.0, 22.0)
+                .size(26.0, 26.0)
                 .radius(5.0)
                 .center()
                 .hover(t.hover)
@@ -562,7 +630,7 @@ fn build_pane_tab_bar(
     row()
         .key(format!("kb-pane-tabbar-{pane_idx}"))
         .w_full()
-        .h(34.0)
+        .h(40.0)
         .px(12.0)
         .gap(6.0)
         .center_y()
@@ -596,7 +664,7 @@ fn pane_icon_btn(
             .label(label)
             .help(label)
             .cursor(t.interactive_cursor())
-            .size(22.0, 22.0)
+            .size(26.0, 26.0)
             .radius(5.0)
             .center()
             .fill(if active {
@@ -1301,11 +1369,11 @@ fn build_inline_title_header(
             }
         }))
         .on_input_change(move |s: &mut DesktopState, _tx: &mut Tx| {
-            if let Some(tb) = s.kb.tab_by_id_mut(&tid_change) {
-                if tb.inline_title_edit.text.contains(['\r', '\n']) {
-                    let flat = tb.inline_title_edit.text.replace(['\r', '\n'], " ");
-                    tb.inline_title_edit.replace_text(flat);
-                }
+            if let Some(tb) = s.kb.tab_by_id_mut(&tid_change)
+                && tb.inline_title_edit.text.contains(['\r', '\n'])
+            {
+                let flat = tb.inline_title_edit.text.replace(['\r', '\n'], " ");
+                tb.inline_title_edit.replace_text(flat);
             }
         })
         .on_focus_change(move |s: &mut DesktopState, focused: bool, tx: &mut Tx| {
@@ -1378,31 +1446,48 @@ fn build_frontmatter_property_bar(
     let tab_id = tab.id.clone();
     let diag_count = tab.diagnostics.len();
 
-    // Count ONLY real user properties (exclude internal `id`, `created_at`, `updated_at`, `source`, `title`).
-    let display_props: Vec<(&String, &Value)> = tab
-        .properties
+    let reading = tab.editor.view_mode == ViewMode::Reading;
+    let schema = tab.note_type.as_ref().and_then(|slug| {
+        state
+            .kb
+            .caches
+            .get(&tab.kb_id)?
+            .note_types
+            .iter()
+            .find(|nt| &nt.slug == slug)
+    });
+    let fields = schema.map_or(&[][..], |t| t.fields.as_slice());
+    // Keep schema order, include unfilled fields and render the type once.
+    let mut display_props = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for key in fields
         .iter()
-        .filter(|(k, _)| !is_internal_kb_property(k))
-        .collect();
-
-    // Plain notes with zero user properties, no note type, no diagnostics, and not expanded render NOTHING (0px)!
+        .map(|f| &f.key)
+        .chain(tab.properties.keys())
+        .chain(tab.pending_properties.keys())
+    {
+        if key == "type" || is_internal_kb_property(key) || !seen.insert(key) {
+            continue;
+        }
+        let field = fields.iter().find(|f| &f.key == key);
+        let value = tab
+            .pending_properties
+            .get(key)
+            .or_else(|| tab.properties.get(key))
+            .unwrap_or(&Value::Null);
+        if value.is_null() && field.is_none() {
+            continue;
+        }
+        display_props.push((key, value, field));
+    }
     if display_props.is_empty() && tab.note_type.is_none() && diag_count == 0 && !expanded {
         return None;
     }
-
-    let note_type_label = tab
-        .note_type
-        .as_deref()
-        .and_then(|slug| {
-            state
-                .kb
-                .caches
-                .get(&tab.kb_id)
-                .and_then(|c| c.note_types.iter().find(|nt| nt.slug == slug))
-                .map(|nt| nt.name.clone())
-        })
+    let note_type_label = schema
+        .map(|s| s.name.clone())
         .or_else(|| tab.note_type.clone())
         .unwrap_or_else(|| "自由笔记".into());
+    let collapsed_type = tab.note_type.as_ref().map(|_| note_type_label.clone());
 
     let tid_toggle = tab_id.clone();
     let type_trigger_key = format!("kb-prop-type-trigger-p{pane_idx}");
@@ -1548,7 +1633,9 @@ fn build_frontmatter_property_bar(
 
     if !expanded {
         // Whisper-quiet borderless inline disclosure line BELOW the Inline Title.
-        let trigger_text = if display_props.is_empty() {
+        let trigger_text = if let Some(name) = collapsed_type {
+            format!("{name} · {} 项属性", display_props.len())
+        } else if display_props.is_empty() {
             "属性".to_owned()
         } else {
             format!("属性 · {}", display_props.len())
@@ -1645,26 +1732,28 @@ fn build_frontmatter_property_bar(
                 })),
         ))
         .child(el().grow(1.0))
-        .child(type_pill)
-        .child(instant_interactive(
-            el().key(format!("kb-prop-add-btn-p{pane_idx}"))
-                .role("button")
-                .label("添加 YAML 属性")
-                .cursor(cursor)
-                .h(22.0)
-                .px(7.0)
-                .radius(6.0)
-                .center()
-                .hover(t.hover)
-                .on_press(move |s: &mut DesktopState| {
-                    s.kb.active_pane = pane_idx;
-                    if let Some(tb) = s.kb.pane_active_tab_mut(pane_idx) {
-                        tb.prop_draft.adding_open = !tb.prop_draft.adding_open;
-                        tb.editor.frontmatter_expanded = true;
-                    }
-                })
-                .child(text("+ 属性").font(t.ty_small).color(t.text_secondary)),
-        ));
+        .children((!reading).then_some(type_pill))
+        .children((!reading).then(|| {
+            instant_interactive(
+                el().key(format!("kb-prop-add-btn-p{pane_idx}"))
+                    .role("button")
+                    .label("添加 YAML 属性")
+                    .cursor(cursor)
+                    .h(22.0)
+                    .px(7.0)
+                    .radius(6.0)
+                    .center()
+                    .hover(t.hover)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.kb.active_pane = pane_idx;
+                        if let Some(tb) = s.kb.pane_active_tab_mut(pane_idx) {
+                            tb.prop_draft.adding_open = !tb.prop_draft.adding_open;
+                            tb.editor.frontmatter_expanded = true;
+                        }
+                    })
+                    .child(text("+ 属性").font(t.ty_caption).color(t.text_secondary)),
+            )
+        }));
 
     let mut container = col()
         .key(format!("kb-prop-bar-p{pane_idx}"))
@@ -1683,17 +1772,50 @@ fn build_frontmatter_property_bar(
     }
 
     // Existing property rows (click value to inline-edit and commit via `kb.note.update`)
-    for (key, val) in display_props {
+    for (key, val, field) in display_props {
+        let label = super::properties::label(key, field).to_owned();
         let is_editing = state.kb.active_pane == pane_idx
             && tab.prop_draft.editing_key.as_deref() == Some(key.as_str());
-        let val_str =
-            super::properties::display_value(tab.pending_properties.get(key).unwrap_or(val));
+        let val_str = super::properties::display_value(val);
         let key_owned = key.clone();
         let val_for_edit = val_str.clone();
         let tid_commit = tab_id.clone();
         let key_commit = key.clone();
 
-        let value_control = if is_editing {
+        let value_control = if reading {
+            let value = field
+                .filter(|f| f.kind == pigcode_protocol::kb::KbFieldKind::Select)
+                .map_or_else(
+                    || val_str.clone(),
+                    |f| super::properties::option_label(f, val).to_owned(),
+                );
+            text(value)
+                .font(t.ty_ui)
+                .color(t.text_primary)
+                .grow(1.)
+                .shrink()
+                .min_w(0.)
+                .truncate()
+        } else if let Some(f) = field.filter(|f| {
+            f.kind == pigcode_protocol::kb::KbFieldKind::Select
+                && !f.multiple
+                && !f.options.is_empty()
+        }) {
+            super::properties::option_picker(pane_idx, tab, f, val, t, layer)
+        } else if field.is_some_and(|f| f.kind == pigcode_protocol::kb::KbFieldKind::Boolean)
+            || val.is_boolean()
+        {
+            let checked = val.as_bool().unwrap_or(false);
+            let id = tab.id.clone();
+            rune_kit::Switch::new(checked)
+                .flat()
+                .label(label.clone())
+                .hide_label()
+                .on_toggle(move |s: &mut DesktopState| {
+                    s.kb_patch_note_property(&id, key_owned.clone(), Value::Bool(!checked))
+                })
+                .build(&t.kit)
+        } else if is_editing {
             let tid_enter = tab_id.clone();
             let key_enter = key.clone();
             let tid_edit = tab_id.clone();
@@ -1711,7 +1833,7 @@ fn build_frontmatter_property_bar(
                         .child(
                             text_input(&tab.prop_draft.editing_val, t.ty_caption)
                                 .key(format!("kb-prop-edit-input-{key}"))
-                                .label(format!("编辑属性 {key} 的值"))
+                                .label(format!("编辑属性 {label} 的值"))
                                 .single_line()
                                 .w_full()
                                 .color(t.text_primary)
@@ -1762,7 +1884,7 @@ fn build_frontmatter_property_bar(
                 row()
                     .key(format!("kb-prop-val-p{pane_idx}-{key}"))
                     .role("button")
-                    .label(format!("编辑属性 {key}：当前值 {val_str}"))
+                    .label(format!("编辑属性 {label}：当前值 {val_str}"))
                     .cursor(cursor)
                     .grow(1.0)
                     .min_h(24.0)
@@ -1784,7 +1906,7 @@ fn build_frontmatter_property_bar(
                     })
                     .child(
                         text(if val_str.is_empty() {
-                            "（空，点击编辑）".to_owned()
+                            "未设置".to_owned()
                         } else {
                             val_str
                         })
@@ -1805,7 +1927,7 @@ fn build_frontmatter_property_bar(
                 .gap(10.0)
                 .center_y()
                 .child(
-                    text(key.clone())
+                    text(label)
                         .w(104.0)
                         .min_w(104.0)
                         .font(t.ty_caption)
@@ -1817,7 +1939,7 @@ fn build_frontmatter_property_bar(
     }
 
     // Inline "+ 添加属性" row
-    if tab.prop_draft.adding_open && state.kb.active_pane == pane_idx {
+    if !reading && tab.prop_draft.adding_open && state.kb.active_pane == pane_idx {
         let tid_name = tab_id.clone();
         let tid_value = tab_id.clone();
         let tid_enter = tab_id.clone();
@@ -1987,90 +2109,4 @@ fn build_diagnostic_row(
                         .single_line(),
                 ),
         ))
-}
-
-// ============================================================================
-// Empty State Welcome Canvas (Zero Mock Data in Live Mode)
-// ============================================================================
-
-fn build_empty_pane_welcome(state: &DesktopState, pane_idx: usize, t: &PigcodeTheme) -> El {
-    let has_kb = state.kb.active_kb().is_some();
-    let title = if has_kb {
-        "选择或新建一篇笔记"
-    } else {
-        "欢迎使用 Pigcode 知识库"
-    };
-    let subtitle = if has_kb {
-        "从左侧目录树点击任意笔记，或按 ⌘O 快速搜索并切换笔记。"
-    } else {
-        "本地目录为唯一事实源：支持新建空白知识库，或零侵入挂载已有 Markdown 文件夹。"
-    };
-
-    let mut actions = row().gap(8.0).pt(8.0).center_y();
-    if has_kb {
-        actions = actions
-            .child(pill_primary_btn(
-                format!("kb-empty-new-note-{pane_idx}"),
-                "新建笔记",
-                t,
-                move |s| {
-                    s.kb.active_pane = pane_idx;
-                    s.kb_create_blank_note(String::new());
-                },
-            ))
-            .child(pill_secondary_btn(
-                format!("kb-empty-daily-{pane_idx}"),
-                "打开今日日记",
-                Some(&icons::CALENDAR),
-                false,
-                t,
-                move |s| s.kb_open_daily_note(pane_idx),
-            ));
-    } else {
-        actions = actions
-            .child(pill_primary_btn(
-                "kb-empty-create-kb",
-                "新建知识库",
-                t,
-                |s| s.kb_open_create_modal(),
-            ))
-            .child(pill_secondary_btn(
-                "kb-empty-register-kb",
-                "挂载已有本地目录（零侵入）",
-                Some(&icons::FOLDER_PLUS),
-                false,
-                t,
-                |s| s.kb_open_register_modal(),
-            ))
-            .child(pill_secondary_btn(
-                "kb-empty-import-kb",
-                "导入外部知识库…",
-                Some(&crate::ui::kb::ICON_IMPORT),
-                false,
-                t,
-                |s| s.kb_open_import_modal(),
-            ));
-    }
-
-    col()
-        .key(format!("kb-empty-pane-{pane_idx}"))
-        .grow(1.0)
-        .w_full()
-        .center()
-        .px(32.0)
-        .gap(8.0)
-        .child(
-            icon(&ICON_BOOK_OPEN, 28.0)
-                .color(t.text_muted)
-                .a11y_hidden(),
-        )
-        .child(text(title).font(t.ty_page_title).color(t.text_primary))
-        .child(
-            text(subtitle)
-                .font(t.ty_caption)
-                .color(t.text_secondary)
-                .max_w(420.0)
-                .wrap(),
-        )
-        .child(actions)
 }

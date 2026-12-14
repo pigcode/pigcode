@@ -1045,6 +1045,7 @@ pub struct KbQuickSwitcherState {
 /// Property bar inline editing draft state.
 #[derive(Debug, Clone, Default)]
 pub struct KbPropertyBarDraft {
+    pub open_choice: Option<String>,
     pub editing_key: Option<String>,
     pub editing_val: TextEdit,
     pub adding_open: bool,

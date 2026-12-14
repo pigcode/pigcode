@@ -122,7 +122,12 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         Some(match state.nav {
             PrimaryNav::Home => thread::build_home_main(state, &t, &mut layer),
             PrimaryNav::Bots => bots::build_bots_main(state, &t, &mut layer),
-            PrimaryNav::KnowledgeBase => kb::build_kb_workspace(state, &t, &mut layer),
+            PrimaryNav::KnowledgeBase => kb::build_kb_workspace(
+                state,
+                &t,
+                &mut layer,
+                cx.window_size().0 - state.rail_width - RING_MARGIN,
+            ),
             PrimaryNav::Usage => usage::build_usage_main(
                 state,
                 &t,
@@ -1096,6 +1101,15 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
         }
         if state.kb.inline_rename.is_some() {
             state.kb.inline_rename = None;
+            return true;
+        }
+        if state.nav == PrimaryNav::KnowledgeBase
+            && state
+                .kb
+                .tabs
+                .iter_mut()
+                .any(|tab| tab.prop_draft.open_choice.take().is_some())
+        {
             return true;
         }
         if state.kb.kb_switcher_open

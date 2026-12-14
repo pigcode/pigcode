@@ -35,7 +35,6 @@ pub fn build_kb_left_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
         .key("kb-left-pane")
         .role("navigation")
         .label("知识库导航栏")
-        .w(state.kb.left_width)
         .min_w(0.0)
         .h_full()
         .fill(t.content_bg)
@@ -51,12 +50,25 @@ fn build_left_header_row(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     let more_open = state.kb.left_more_menu_open;
     let title = active_kb.map_or_else(|| "选择知识库".to_owned(), |kb| kb.name.clone());
 
+    let host = active_kb.and_then(|kb| state.host_meta(&kb.host_id.0));
+    let host_label = active_kb.map_or_else(
+        || "切换或管理知识库".to_owned(),
+        |kb| {
+            let name = host.map_or_else(|| "本机".to_owned(), |h| h.name.clone());
+            format!(
+                "{} · {} · {}",
+                kb.name,
+                name,
+                agent_policy_label(kb.default_agent_policy)
+            )
+        },
+    );
     let mut trigger = instant_interactive(
         row()
             .key("kb-switcher-trigger")
             .role("button")
             .label(format!("切换知识库：{title}"))
-            .help("切换或管理知识库")
+            .help(host_label)
             .cursor(cursor)
             .grow(1.0)
             .shrink()
@@ -71,6 +83,12 @@ fn build_left_header_row(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
                 s.kb.left_more_menu_open = false;
                 s.kb.kb_switcher_open = !s.kb.kb_switcher_open;
             })
+            .children(host.map(|h| {
+                el().size(7., 7.)
+                    .radius(3.5)
+                    .fill(h.dot.color(t.dark))
+                    .a11y_hidden()
+            }))
             .child(
                 text(title)
                     .font(t.ty_ui_medium)
@@ -121,7 +139,11 @@ fn build_left_header_row(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         el().key("kb-action-new-note")
             .role("button")
             .label("新建笔记")
-            .help("新建空白笔记 (⌘N)")
+            .help(if cfg!(target_os = "macos") {
+                "新建空白笔记 (⌘N)"
+            } else {
+                "新建空白笔记 (Ctrl+N)"
+            })
             .cursor(cursor)
             .size(24.0, 24.0)
             .radius(6.0)
@@ -431,13 +453,13 @@ fn build_left_header_row(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     row()
         .key("kb-left-header")
         .w_full()
-        .h(34.0)
+        .h(40.0)
         .px(8.0)
         .gap(2.0)
         .center_y()
         .child(trigger)
-        .child(search_btn)
-        .child(new_note_btn)
+        .children(active_kb.map(|_| search_btn))
+        .children(active_kb.map(|_| new_note_btn))
         .child(more_btn)
 }
 
@@ -513,7 +535,7 @@ fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme) -> El {
                         .color(t.text_secondary),
                 )
                 .child(
-                    text("点击右上角 + 或按 ⌘N 立即创建一篇空白笔记。")
+                    text("点击右上角的「＋」开始写作。")
                         .font(t.ty_small)
                         .color(t.text_muted)
                         .wrap(),
@@ -587,7 +609,7 @@ fn append_tree_node(
                     ))
                     .cursor(cursor)
                     .w_full()
-                    .h(28.0)
+                    .h(31.0)
                     .pl(indent)
                     .pr(8.0)
                     .gap(5.0)
@@ -637,8 +659,8 @@ fn append_tree_node(
                     )
                     .child(
                         text(node.name.clone())
-                            .font(t.ty_caption)
-                            .color(t.text_secondary)
+                            .font(t.ty_ui_medium)
+                            .color(t.text_primary)
                             .truncate()
                             .grow(1.0)
                             .shrink()
@@ -734,9 +756,10 @@ fn append_tree_node(
                     .key(format!("kb-tree-note-{}", node.rel_path))
                     .role("button")
                     .label(format!("打开笔记 {display_title}"))
+                    .help(node.rel_path.clone())
                     .cursor(cursor)
                     .w_full()
-                    .h(28.0)
+                    .h(31.0)
                     .pl(indent + 6.0)
                     .pr(8.0)
                     .gap(6.0)
@@ -781,7 +804,7 @@ fn append_tree_node(
                     )
                     .child(
                         text(display_title)
-                            .font(t.ty_caption)
+                            .font(t.ty_ui)
                             .color(if selected {
                                 t.text_primary
                             } else {
@@ -943,9 +966,9 @@ fn build_collapsible_section_header(
             .label(format!("{}{label}", if expanded { "收起" } else { "展开" }))
             .cursor(t.interactive_cursor())
             .w_full()
-            .h(26.0)
+            .h(30.0)
             .px(8.0)
-            .gap(5.0)
+            .gap(7.0)
             .center_y()
             .radius(6.0)
             .hover(t.hover)
@@ -963,7 +986,20 @@ fn build_collapsible_section_header(
                 .color(t.text_muted)
                 .a11y_hidden(),
             )
-            .child(text(label).font(t.ty_small).color(t.text_muted).grow(1.0))
+            .child(
+                icon(
+                    match key {
+                        "kb-section-bookmarks" => &icons::BOOKMARK,
+                        "kb-section-views" => &ICON_TABLE,
+                        "kb-section-tags" => &ICON_TAG,
+                        _ => &ICON_TRASH,
+                    },
+                    13.,
+                )
+                .color(t.text_muted)
+                .a11y_hidden(),
+            )
+            .child(text(label).font(t.ty_ui).color(t.text_secondary).grow(1.0))
             .children((count > 0).then(|| {
                 text(count.to_string())
                     .font(t.ty_small)
@@ -1257,9 +1293,9 @@ fn build_global_graph_row(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) 
             .label("打开全局关系图谱")
             .cursor(t.interactive_cursor())
             .w_full()
-            .h(26.0)
+            .h(30.0)
             .px(8.0)
-            .gap(5.0)
+            .gap(7.0)
             .center_y()
             .radius(6.0)
             .fill(if active {
@@ -1271,15 +1307,20 @@ fn build_global_graph_row(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) 
                 let pane = s.kb.active_pane;
                 s.kb_open_global_graph(pane);
             })
+            .child(el().w(10.).a11y_hidden())
             .child(
-                icon(&ICON_GRAPH, 11.5)
+                icon(&ICON_GRAPH, 13.)
                     .color(if active { t.text_primary } else { t.text_muted })
                     .a11y_hidden(),
             )
             .child(
                 text("关系图谱")
-                    .font(t.ty_small)
-                    .color(if active { t.text_primary } else { t.text_muted })
+                    .font(t.ty_ui)
+                    .color(if active {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
                     .grow(1.0),
             ),
     );

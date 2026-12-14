@@ -25,7 +25,7 @@ pub fn build_kb_right_inspector(state: &DesktopState, t: &PigcodeTheme) -> El {
         .role("tablist")
         .label("知识库上下文检查器")
         .w_full()
-        .h(34.0)
+        .h(40.0)
         .px(8.0)
         .gap(2.0)
         .center_y();
@@ -119,12 +119,18 @@ pub fn build_kb_right_inspector(state: &DesktopState, t: &PigcodeTheme) -> El {
         .key("kb-right-inspector")
         .role("complementary")
         .label("笔记上下文检查器")
-        .w(state.kb.inspector.width)
         .min_w(0.0)
         .h_full()
         .fill(t.content_bg)
         .child(tab_bar)
         .child(hairline(t.hairline).w_full().a11y_hidden())
+        .child(
+            el().px(18.).pt(14.).pb(4.).child(
+                text(state.kb.inspector.tab.label())
+                    .font(t.ty_ui_medium)
+                    .color(t.text_primary),
+            ),
+        )
         .child(body)
 }
 
@@ -142,7 +148,7 @@ fn build_backlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
     if backlinks.is_empty() {
         return inspector_empty(
             "暂无反向链接",
-            "当其他笔记通过 `[[...]]` 引用当前笔记时，引用上下文会自动出现在这里。",
+            "其他笔记链接到这里时，会显示引用的原文。",
             t,
         );
     }
@@ -510,7 +516,7 @@ fn build_history_view(state: &DesktopState, t: &PigcodeTheme) -> El {
     if snaps.is_empty() {
         return inspector_empty(
             "暂无历史快照",
-            "编辑保存（⌘S）、重命名重构或删除前会自动生成 zstd 压缩快照，支持差异对比与一键回滚。",
+            "修改、重命名或删除前会保留历史版本，可查看差异并恢复。",
             t,
         );
     }

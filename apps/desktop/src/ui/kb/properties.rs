@@ -121,6 +121,7 @@ impl DesktopState {
         if key.is_empty()
             || key.starts_with(['-', '?', '$'])
             || key.contains([':', '#', '\n', '\r', '"', '\''])
+            || key == "type"
             || is_internal_kb_property(key)
         {
             self.show_toast("请使用有效的属性名称，避开系统保留字段");
@@ -169,6 +170,177 @@ impl DesktopState {
             self.kb_patch_note_property(tab_id, key, parsed);
         }
     }
+}
+
+pub(super) fn label<'a>(key: &'a str, field: Option<&'a KbFieldDef>) -> &'a str {
+    field
+        .map(|f| f.label.as_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(match key {
+            "tags" => "标签",
+            "aliases" => "别名",
+            "owner" => "负责人",
+            "status" => "状态",
+            "priority" => "优先级",
+            _ => key,
+        })
+}
+
+pub(super) fn option_label<'a>(field: &'a KbFieldDef, value: &'a Value) -> &'a str {
+    let key = value.as_str().unwrap_or("");
+    field
+        .options
+        .iter()
+        .find(|o| o.value == key)
+        .map_or(if key.is_empty() { "未设置" } else { key }, |o| {
+            o.label.as_str()
+        })
+}
+
+pub(super) fn option_picker(
+    pane: usize,
+    tab: &super::state::KbTabState,
+    field: &KbFieldDef,
+    value: &Value,
+    t: &crate::ui::theme::PigcodeTheme,
+    layer: &mut Vec<rune::El>,
+) -> rune::El {
+    use crate::ui::{icons, settings::instant_interactive};
+    use rune::{Color, ScrollSpec, col, icon, row, text};
+    use rune_kit::{Placement, popover, scrim};
+
+    let trigger = format!("kb-prop-val-p{pane}-{}", field.key);
+    let open = tab.prop_draft.open_choice.as_ref() == Some(&field.key);
+    let current = option_label(field, value);
+    let id = tab.id.clone();
+    let key = field.key.clone();
+    let mut button = instant_interactive(
+        row()
+            .key(trigger.clone())
+            .role("button")
+            .label(format!(
+                "选择{}，当前值{current}",
+                label(&field.key, Some(field))
+            ))
+            .cursor(t.interactive_cursor())
+            .h(28.)
+            .px(8.)
+            .gap(6.)
+            .radius(7.)
+            .center_y()
+            .shrink()
+            .min_w(0.)
+            .fill(if open { t.selected } else { t.field_bg })
+            .on_press(move |s: &mut DesktopState| {
+                s.kb.active_pane = pane;
+                if let Some(tab) = s.kb.tab_by_id_mut(&id) {
+                    tab.prop_draft.open_choice = (!open).then(|| key.clone());
+                }
+            })
+            .child(
+                text(current.to_owned())
+                    .font(t.ty_ui)
+                    .color(t.text_primary)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.),
+            )
+            .child(
+                icon(&icons::CHEVRON_DOWN, 12.)
+                    .color(t.text_secondary)
+                    .a11y_hidden(),
+            ),
+    );
+    if !open {
+        button = button.hover(t.hover);
+    }
+    if open {
+        let mut menu = col()
+            .key("kb-prop-choice-menu")
+            .w(220.)
+            .max_h(260.)
+            .padding(5.)
+            .gap(2.)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+        let choices = field
+            .options
+            .iter()
+            .map(|opt| (opt.value.clone(), opt.label.clone()))
+            .chain((!field.required).then(|| (String::new(), "清除属性".into())));
+        for (idx, (raw, name)) in choices.enumerate() {
+            let active = value.as_str().unwrap_or("") == raw;
+            let id = tab.id.clone();
+            let key = field.key.clone();
+            let mut item = instant_interactive(
+                row()
+                    .key(format!("kb-prop-choice-{idx}"))
+                    .role("menuitem")
+                    .label(format!("设为{name}"))
+                    .cursor(t.interactive_cursor())
+                    .w_full()
+                    .h(31.)
+                    .center_y()
+                    .gap(6.)
+                    .px(8.)
+                    .radius(6.)
+                    .fill(if active {
+                        t.selected
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .on_press(move |s: &mut DesktopState| {
+                        if let Some(tab) = s.kb.tab_by_id_mut(&id) {
+                            tab.prop_draft.open_choice = None;
+                        }
+                        if !active {
+                            let next = if raw.is_empty() {
+                                Value::Null
+                            } else {
+                                Value::String(raw.clone())
+                            };
+                            s.kb_patch_note_property(&id, key.clone(), next);
+                        }
+                    })
+                    .child(
+                        text(name)
+                            .font(t.ty_ui)
+                            .color(t.text_primary)
+                            .grow(1.)
+                            .shrink()
+                            .min_w(0.)
+                            .truncate(),
+                    )
+                    .children(
+                        active
+                            .then(|| icon(&icons::CHECK, 13.).color(t.text_primary).a11y_hidden()),
+                    ),
+            );
+            if !active {
+                item = item.hover(t.hover);
+            }
+            menu = menu.child(item);
+        }
+        let id = tab.id.clone();
+        layer.push(
+            scrim::<DesktopState>("kb-prop-choice-scrim", move |s| {
+                if let Some(tab) = s.kb.tab_by_id_mut(&id) {
+                    tab.prop_draft.open_choice = None;
+                }
+            })
+            .fill(Color::TRANSPARENT),
+        );
+        let pop = popover::raised(&t.kit, menu, 10.).on_press(|_: &mut DesktopState| {});
+        layer.push(popover::anchored(
+            &t.kit,
+            pop,
+            &trigger,
+            Placement::BottomStart,
+            4.,
+        ));
+    }
+    button
 }
 
 #[cfg(test)]

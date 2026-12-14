@@ -224,7 +224,7 @@ pub fn strip_md_ext(rel_path: &str) -> &str {
 /// Builds the full Strategy D-1 virtualized Live Preview document canvas for `pane_idx` & `tab_id`.
 pub fn build_live_editor_body(
     state: &DesktopState,
-    pane_idx: usize,
+    (pane_idx, pane_width): (usize, f32),
     tab: &KbTabState,
     t: &KbTheme,
     pt: &PigcodeTheme,
@@ -244,8 +244,8 @@ pub fn build_live_editor_body(
         } else {
             700.0
         })
-        .px(36.0)
-        .pt(36.0)
+        .px(if pane_width < 480. { 20. } else { 36. })
+        .pt(if pane_width < 480. { 24. } else { 36. })
         .pb(96.0);
 
     if let Some(extra) = header_extra {
@@ -3174,6 +3174,9 @@ impl DesktopState {
     /// Handles document-level keyboard shortcuts when cross-block selection is active or no
     /// text input has focus inside the KB workspace.
     pub fn kb_handle_document_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.kb.settings_open || self.kb.manage_modal.is_some() || self.kb.quick_switcher.open {
+            return false;
+        }
         let pane_idx = self.kb.active_pane;
         let Some(tab_id) = self
             .kb
@@ -3207,7 +3210,7 @@ impl DesktopState {
             }
             return false;
         }
-        if tx.text_focused() && !is_cross {
+        if tx.text_focused() {
             return false;
         }
 

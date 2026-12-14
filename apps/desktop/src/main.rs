@@ -3367,6 +3367,26 @@ fn scene_kb_workspace_settings_light(s: &mut DesktopState) {
     s.load_kb_workspace_scene_fixture(true);
 }
 
+fn scene_kb_library(s: &mut DesktopState) {
+    scene_kb_workspace_light(s);
+    s.kb.tabs.clear();
+    s.kb.panes = Default::default();
+    s.kb.quick_switcher.recent.clear();
+}
+
+fn scene_kb_split(s: &mut DesktopState) {
+    scene_kb_workspace_light(s);
+    s.kb_set_split_mode(crate::ui::kb::state::KbSplitMode::Horizontal);
+    s.kb.inspector.open = true;
+}
+
+fn scene_kb_properties(s: &mut DesktopState) {
+    scene_kb_workspace_light(s);
+    if let Some(tab) = s.kb.pane_active_tab_mut(0) {
+        tab.editor.frontmatter_expanded = true;
+    }
+}
+
 fn scene_kb_search(s: &mut DesktopState) {
     scene_kb_workspace_light(s);
     s.kb.quick_switcher.open = true;
@@ -4183,6 +4203,9 @@ fn main() {
         ("kb-workspace-light", scene_kb_workspace_light),
         ("kb-note-find", scene_kb_note_find),
         ("kb-search", scene_kb_search),
+        ("kb-library", scene_kb_library),
+        ("kb-properties", scene_kb_properties),
+        ("kb-split", scene_kb_split),
         ("kb-settings-wide", scene_kb_settings_wide),
         ("kb-workspace-dark", scene_kb_workspace_dark),
         (
@@ -4366,6 +4389,12 @@ fn main() {
                     Some(cua_visual_bus),
                 );
                 s.attach_host_bridge(bridge);
+                if std::env::var("PIGCODE_KB_INITIAL")
+                    .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true"))
+                    && s.kb_feature_enabled()
+                {
+                    s.nav = state::PrimaryNav::KnowledgeBase;
+                }
             }
         });
     })

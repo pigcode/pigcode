@@ -141,3 +141,51 @@ fn narrow_board_titles_cannot_push_move_controls_outside_their_cards() {
     }
     assert!(count >= 3, "tested {count} controls");
 }
+
+#[test]
+fn narrow_split_with_both_sidebars_keeps_editors_inside_window() {
+    let mut state = DesktopState::default();
+    state.load_kb_workspace_scene_fixture(false);
+    state.kb_set_split_mode(KbSplitMode::Horizontal);
+    state.kb.left_width = 380.;
+    state.kb.inspector.width = 440.;
+    state.kb.inspector.open = true;
+    let mut rt = Runtime::new(state, view, (960., 620.), Env::new(true, 1.));
+    for _ in 0..3 {
+        rt.frame(0.);
+    }
+    let side = element_rect(&rt, "kb-right-inspector").unwrap();
+    assert!(side[0] + side[2] <= 960., "{side:?}");
+    let a = element_rect(&rt, "kb-center-pane-0").unwrap();
+    let b = element_rect(&rt, "kb-center-pane-1").unwrap();
+    assert!(
+        a[2] >= 300. && b[2] >= 300. && b[1] > a[1],
+        "panes {a:?} {b:?}"
+    );
+    assert!(b[1] + b[3] <= 620.);
+    assert_eq!(
+        rt.state.kb.split_mode,
+        KbSplitMode::Horizontal,
+        "do not discard the preferred layout"
+    );
+}
+
+#[test]
+fn empty_pane_displays_the_selected_library_and_local_starting_points() {
+    let mut state = DesktopState::default();
+    state.load_kb_workspace_scene_fixture(false);
+    state.kb.panes = Default::default();
+    state.kb.tabs.clear();
+    let mut rt = Runtime::new(state, view, (960., 620.), Env::new(true, 1.));
+    rt.frame(0.);
+    assert!(rt.find("kb-home-search-0").is_some());
+    assert!(rt.find("kb-empty-new-note-0").is_some());
+    assert!(rt.find("kb-home-list-0").is_some());
+    let app = rt.state.kb.active_kb().unwrap();
+    for note in rt.state.kb.caches[&app.id].note_summaries.iter().take(3) {
+        assert!(
+            rt.find(&format!("kb-home-item-0-{}", note.rel_path))
+                .is_some()
+        );
+    }
+}

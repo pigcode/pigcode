@@ -17,6 +17,7 @@ pub mod distill_modal;
 pub mod editor;
 mod find;
 pub mod graph_view;
+mod home;
 pub mod import_modal;
 pub mod inspector;
 pub mod left_pane;
@@ -134,8 +135,68 @@ pub static ICON_IMPORT: Icon = Icon {
 // Top-Level KB Workspace Assembly
 // ---------------------------------------------------------------------------
 
+/// Layout constraints expressed in logical points. Keep both sidebars
+/// usable and stack the panes when two editors cannot fit side by side.
+/// The user's splitter positions are restored when the window grows.
+struct WorkspaceLayout {
+    left: f32,
+    right: f32,
+    pane: f32,
+    split: state::KbSplitMode,
+}
+
+fn layout(state: &DesktopState, width: f32) -> WorkspaceLayout {
+    use self::state::KbSplitMode;
+    let available = width.max(760.);
+    let show_left = state.sidebar_open && state.kb.left_open;
+    let show_right = !state.kb.settings_open && state.kb.inspector.open;
+    let handles = if show_left { 5. } else { 0. } + if show_right { 5. } else { 0. };
+    let space = available - handles;
+    let reserve = if show_right { KB_RIGHT_MIN_W } else { 0. };
+    let left = if show_left {
+        state
+            .kb
+            .left_width
+            .min((space - reserve - 336.).max(KB_LEFT_MIN_W))
+    } else {
+        0.
+    };
+    let right = if show_right {
+        state
+            .kb
+            .inspector
+            .width
+            .min((space - left - 336.).max(KB_RIGHT_MIN_W))
+    } else {
+        0.
+    };
+    let center = space - left - right;
+    let split = if state.kb.split_mode == KbSplitMode::Horizontal && center < 610. {
+        KbSplitMode::Vertical
+    } else {
+        state.kb.split_mode
+    };
+    let pane = if split == KbSplitMode::Horizontal {
+        center / 2.
+    } else {
+        center
+    };
+    WorkspaceLayout {
+        left,
+        right,
+        pane,
+        split,
+    }
+}
+
 /// Entry point rendered inside `ui/mod.rs` when `state.nav == PrimaryNav::KnowledgeBase`.
-pub fn build_kb_workspace(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
+pub fn build_kb_workspace(
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+    width: f32,
+) -> El {
+    let size = layout(state, width);
     let kb_t = KbTheme::from_pigcode(t);
 
     let show_left = state.sidebar_open && state.kb.left_open;
@@ -157,7 +218,7 @@ pub fn build_kb_workspace(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
 
     if show_left {
         panes = panes
-            .child(left_pane::build_kb_left_pane(state, t, layer))
+            .child(left_pane::build_kb_left_pane(state, t, layer).w(size.left))
             .child(build_kb_splitter(KbSplitterId::LeftPane, t));
     }
 
@@ -165,14 +226,14 @@ pub fn build_kb_workspace(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
         panes = panes.child(settings_panel::build_kb_settings_view(state, t, layer));
     } else {
         panes = panes.child(center_pane::build_kb_center_workspace(
-            state, t, &kb_t, layer,
+            state, t, &kb_t, layer, &size,
         ));
     }
 
     if show_right {
         panes = panes
             .child(build_kb_splitter(KbSplitterId::RightInspector, t))
-            .child(inspector::build_kb_right_inspector(state, t));
+            .child(inspector::build_kb_right_inspector(state, t).w(size.right));
     }
 
     settings_panel::mount_kb_manage_modal(state, t, layer);
@@ -197,8 +258,8 @@ fn build_kb_splitter(id: KbSplitterId, t: &PigcodeTheme) -> El {
                 Phase::Down => {
                     s.kb.active_splitter = Some(id);
                     s.kb.splitter_drag_origin = match id {
-                        KbSplitterId::LeftPane => s.kb.left_width,
-                        KbSplitterId::RightInspector => s.kb.inspector.width,
+                        KbSplitterId::LeftPane => layout(s, s.content_width).left,
+                        KbSplitterId::RightInspector => layout(s, s.content_width).right,
                     };
                 }
                 Phase::Move => {
