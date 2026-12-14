@@ -11,7 +11,25 @@ use crate::ui::icons;
 use crate::ui::settings::instant_interactive;
 use crate::ui::theme::{HostDotColor, PigcodeTheme};
 
+#[derive(Clone)]
+enum ResultKind {
+    Note,
+    View(String),
+    NoteType(String),
+}
+
+impl ResultKind {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Note => "打开笔记",
+            Self::View(_) => "打开数据视图",
+            Self::NoteType(_) => "管理笔记类型",
+        }
+    }
+}
+
 struct SwitcherEntry {
+    kind: ResultKind,
     host_id: HostId,
     kb_id: KbId,
     kb_name: String,
@@ -53,6 +71,7 @@ fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
                 .filter(|h| !h.is_local)
                 .map(|h| h.dot);
             out.push(SwitcherEntry {
+                kind: ResultKind::Note,
                 host_id: host_id.clone(),
                 kb_id: kb_id.clone(),
                 kb_name,
@@ -62,6 +81,62 @@ fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
                 snippet: None,
                 is_recent: true,
             });
+        }
+    }
+
+    if !q.is_empty() && !q.contains('#') {
+        for kb in &state.kb.kbs {
+            if !state.kb.quick_switcher.scope_all_kbs
+                && state.kb.active_kb_id.as_ref() != Some(&kb.id)
+            {
+                continue;
+            }
+            let Some(cache) = state.kb.caches.get(&kb.id) else {
+                continue;
+            };
+            let mut add = |kind: ResultKind, name: &str, category: &str, slug: &str| {
+                if !format!("{category} {name} {slug}")
+                    .to_lowercase()
+                    .contains(&q)
+                {
+                    return;
+                }
+                out.push(SwitcherEntry {
+                    kind,
+                    host_id: kb.host_id.clone(),
+                    kb_id: kb.id.clone(),
+                    kb_name: kb.name.clone(),
+                    host_dot: state
+                        .host_meta(&kb.host_id.0)
+                        .filter(|host| !host.is_local)
+                        .map(|h| h.dot),
+                    title: name.to_owned(),
+                    rel_path: category.into(),
+                    snippet: None,
+                    is_recent: false,
+                });
+            };
+            for view in &cache.views {
+                let category = match view.layout {
+                    pigcode_protocol::kb::KbViewLayout::Table => "数据视图 · 表格",
+                    pigcode_protocol::kb::KbViewLayout::Card => "数据视图 · 卡片",
+                    pigcode_protocol::kb::KbViewLayout::Board => "数据视图 · 看板",
+                };
+                add(
+                    ResultKind::View(view.slug.clone()),
+                    &view.name,
+                    category,
+                    &view.slug,
+                );
+            }
+            for nt in &cache.note_types {
+                add(
+                    ResultKind::NoteType(nt.slug.clone()),
+                    &nt.name,
+                    "笔记类型",
+                    &nt.slug,
+                );
+            }
         }
     }
 
@@ -83,6 +158,7 @@ fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
             .filter(|h| !h.is_local)
             .map(|h| h.dot);
         out.push(SwitcherEntry {
+            kind: ResultKind::Note,
             host_id: host_id.clone(),
             kb_id: hit.kb_id.clone(),
             kb_name,
@@ -108,20 +184,25 @@ fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
                 if out.len() >= 30 {
                     return out;
                 }
-                let matches = tags
-                    .iter()
-                    .all(|tag| note.tags.iter().any(|t| t.to_lowercase() == *tag))
-                    && (words.is_empty()
-                        || note.title.to_lowercase().contains(&words)
-                        || note.rel_path.to_lowercase().contains(&words)
-                        || note
-                            .tags
-                            .iter()
-                            .any(|tg| tg.to_lowercase().contains(&words))
-                        || note
-                            .aliases
-                            .iter()
-                            .any(|a| a.to_lowercase().contains(&words)));
+                let matches = tags.iter().all(|tag| {
+                    note.tags.iter().any(|t| {
+                        let lower = t.to_lowercase();
+                        lower == *tag
+                            || lower
+                                .strip_prefix(tag)
+                                .is_some_and(|suffix| suffix.starts_with('/'))
+                    })
+                }) && (words.is_empty()
+                    || note.title.to_lowercase().contains(&words)
+                    || note.rel_path.to_lowercase().contains(&words)
+                    || note
+                        .tags
+                        .iter()
+                        .any(|tg| tg.to_lowercase().contains(&words))
+                    || note
+                        .aliases
+                        .iter()
+                        .any(|a| a.to_lowercase().contains(&words)));
                 if matches
                     && seen.insert((kb.host_id.clone(), kb.id.clone(), note.rel_path.clone()))
                 {
@@ -130,6 +211,7 @@ fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
                         .filter(|h| !h.is_local)
                         .map(|h| h.dot);
                     out.push(SwitcherEntry {
+                        kind: ResultKind::Note,
                         host_id: kb.host_id.clone(),
                         kb_id: kb.id.clone(),
                         kb_name: kb.name.clone(),
@@ -147,14 +229,29 @@ fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
     out
 }
 
-fn open_result(state: &mut DesktopState, host: HostId, kb: KbId, path: String) {
+fn open_result(state: &mut DesktopState, host: HostId, kb: KbId, path: String, kind: ResultKind) {
     let pane = state.kb.active_pane;
     state.kb_close_quick_switcher();
     state.nav = crate::state::PrimaryNav::KnowledgeBase;
     if state.kb.active_kb_id.as_ref() != Some(&kb) {
         state.kb_select_active(kb.clone());
     }
-    state.kb_open_note(host, kb, path, pane, false, None);
+    match kind {
+        ResultKind::Note => state.kb_open_note(host, kb, path, pane, false, None),
+        ResultKind::View(slug) => state.kb_open_data_view(Some(slug), pane),
+        ResultKind::NoteType(slug) => {
+            if let Some(nt) = state
+                .kb
+                .caches
+                .get(&kb)
+                .and_then(|cache| cache.note_types.iter().find(|nt| nt.slug == slug))
+                .cloned()
+            {
+                state.kb_open_manage_types_modal();
+                state.kb_load_type_editor_draft(&nt);
+            }
+        }
+    }
 }
 
 pub fn handle_quick_switcher_key(state: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -164,8 +261,7 @@ pub fn handle_quick_switcher_key(state: &mut DesktopState, ev: &KeyEvent, tx: &m
     match ev.key {
         Key::Escape => state.kb_close_quick_switcher(),
         Key::Tab => {
-            state.kb.quick_switcher.scope_all_kbs = !state.kb.quick_switcher.scope_all_kbs;
-            state.kb_trigger_quick_switcher_search();
+            state.kb_choose_search_scope(!state.kb.quick_switcher.scope_all_kbs);
         }
         Key::Down | Key::Up => {
             let count = collect_entries(state).len();
@@ -186,7 +282,13 @@ pub fn handle_quick_switcher_key(state: &mut DesktopState, ev: &KeyEvent, tx: &m
                 .into_iter()
                 .nth(state.kb.quick_switcher.selected_idx)
             {
-                open_result(state, entry.host_id, entry.kb_id, entry.rel_path);
+                open_result(
+                    state,
+                    entry.host_id,
+                    entry.kb_id,
+                    entry.rel_path,
+                    entry.kind,
+                );
             }
         }
         _ => return false,
@@ -226,7 +328,7 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
     let search_input = TextInput::new(&state.kb.quick_switcher.query)
         .plain()
         .label("快速搜索并切换知识库笔记")
-        .placeholder("输入笔记标题、路径、正文关键词或 #标签…")
+        .placeholder("搜索笔记、路径、视图、笔记类型或 #标签…")
         .width(None)
         .on_edit(|s: &mut DesktopState| &mut s.kb.quick_switcher.query)
         .on_key(|s: &mut DesktopState, ev, tx| handle_quick_switcher_key(s, ev, tx))
@@ -275,8 +377,7 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
             !all_kbs,
             t,
             |s| {
-                s.kb.quick_switcher.scope_all_kbs = false;
-                s.kb_trigger_quick_switcher_search();
+                s.kb_choose_search_scope(false);
             },
         ))
         .child(scope_pill(
@@ -285,8 +386,7 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
             all_kbs,
             t,
             |s| {
-                s.kb.quick_switcher.scope_all_kbs = true;
-                s.kb_trigger_quick_switcher_search();
+                s.kb_choose_search_scope(true);
             },
         ));
 
@@ -308,7 +408,7 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                 } else if failed {
                     "未能完成搜索，请检查主机连接"
                 } else {
-                    "没有匹配的笔记"
+                    "没有匹配的结果"
                 })
                 .font(t.ty_caption)
                 .color(t.text_muted),
@@ -320,11 +420,17 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
             let hid = entry.host_id.clone();
             let kid = entry.kb_id.clone();
             let rel = entry.rel_path.clone();
+            let kind = entry.kind.clone();
             let mut item = instant_interactive(
                 row()
                     .key(format!("kb-qs-item-{idx}"))
                     .role("option")
-                    .label(format!("打开笔记 {} ({})", entry.title, entry.rel_path))
+                    .label(format!(
+                        "{} {} ({})",
+                        entry.kind.label(),
+                        entry.title,
+                        entry.rel_path
+                    ))
                     .cursor(cursor)
                     .w_full()
                     .min_h(38.0)
@@ -339,14 +445,15 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                         Color::TRANSPARENT
                     })
                     .on_press(move |s: &mut DesktopState| {
-                        open_result(s, hid.clone(), kid.clone(), rel.clone());
+                        open_result(s, hid.clone(), kid.clone(), rel.clone(), kind.clone());
                     })
                     .child(
                         icon(
-                            if entry.is_recent {
-                                &icons::CLOCK
-                            } else {
-                                &icons::FILE_TEXT
+                            match entry.kind {
+                                ResultKind::View(_) => &icons::TABLE,
+                                ResultKind::NoteType(_) => &icons::LAYOUT_GRID,
+                                ResultKind::Note if entry.is_recent => &icons::CLOCK,
+                                ResultKind::Note => &icons::FILE_TEXT,
                             },
                             13.5,
                         )
@@ -361,7 +468,7 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                             .gap(1.0)
                             .child(
                                 text(entry.title)
-                                    .font(t.ty_caption)
+                                    .font(t.ty_ui)
                                     .color(t.text_primary)
                                     .truncate(),
                             )
@@ -512,4 +619,61 @@ fn scope_pill(
         pill = pill.hover(t.hover).press(t.selected);
     }
     pill
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::kb::state::{KbManageModal, KbTabKind};
+    use pigcode_protocol::kb::KbViewLayout;
+    #[test]
+    fn quick_switcher_opens_views_and_note_types_in_their_own_library() {
+        let mut state = DesktopState::default();
+        state.load_kb_dataview_scene_fixture(KbViewLayout::Board);
+        let kb = state.kb.active_kb_id.clone().unwrap();
+        let view = state
+            .kb
+            .focused_tab()
+            .unwrap()
+            .data_view
+            .as_ref()
+            .unwrap()
+            .view
+            .clone();
+        let cache = state.kb.caches.get_mut(&kb).unwrap();
+        let nt = cache.note_types[0].clone();
+        cache.views = vec![view.clone()];
+        state.kb.quick_switcher.open = true;
+        state
+            .kb
+            .quick_switcher
+            .query
+            .replace_text(view.name.clone());
+        let v = collect_entries(&state)
+            .into_iter()
+            .find(|e| matches!(e.kind, ResultKind::View(_)))
+            .unwrap();
+        open_result(&mut state, v.host_id, v.kb_id, v.rel_path, v.kind);
+        assert!(
+            matches!(&state.kb.focused_tab().unwrap().kind,KbTabKind::DataView{slug:Some(s)} if s==&view.slug)
+        );
+        state.kb.quick_switcher.open = true;
+        state.kb.quick_switcher.query.replace_text(nt.name.clone());
+        let item = collect_entries(&state)
+            .into_iter()
+            .find(|e| matches!(e.kind, ResultKind::NoteType(_)))
+            .unwrap();
+        open_result(
+            &mut state,
+            item.host_id,
+            item.kb_id,
+            item.rel_path,
+            item.kind,
+        );
+        assert_eq!(state.kb.manage_modal, Some(KbManageModal::ManageTypes));
+        assert_eq!(
+            state.kb.type_editor_draft.editing_slug.as_deref(),
+            Some(nt.slug.as_str())
+        );
+    }
 }

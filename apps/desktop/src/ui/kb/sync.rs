@@ -3541,6 +3541,26 @@ impl DesktopState {
         self.kb.quick_switcher.query.focused = true;
         self.kb.quick_switcher.selected_idx = 0;
         tx.focus("kb_quick_switcher_input", false);
+        self.kb_choose_search_scope(self.kb.quick_switcher.scope_all_kbs);
+    }
+
+    pub(super) fn kb_choose_search_scope(&mut self, all: bool) {
+        self.kb.quick_switcher.scope_all_kbs = all;
+        if all && self.live_mode {
+            for kb in &self.kb.kbs {
+                if self.kb.active_kb_id.as_ref() == Some(&kb.id) {
+                    continue;
+                }
+                self.send_bridge(BridgeCommand::KbTypeList {
+                    host_id: kb.host_id.clone(),
+                    kb_id: kb.id.clone(),
+                });
+                self.send_bridge(BridgeCommand::KbViewList {
+                    host_id: kb.host_id.clone(),
+                    kb_id: kb.id.clone(),
+                });
+            }
+        }
         self.kb_trigger_quick_switcher_search();
     }
 
