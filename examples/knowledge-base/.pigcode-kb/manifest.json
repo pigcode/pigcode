@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "format": "pigcode-kb/v1",
+  "name": "小团队发布手册",
+  "description": "用一次便签应用的小版本发布，练习双链、标签、任务看板与日记。",
+  "dailyNotes": {
+    "enabled": true,
+    "dir": "日记",
+    "filenamePattern": "{{YYYY}}/{{YYYY}}-{{MM}}-{{DD}}.md",
+    "template": "daily"
+  },
+  "inbox": { "enabled": true, "dir": "收件箱" },
+  "links": { "autoUpdateOnRename": true }
+}

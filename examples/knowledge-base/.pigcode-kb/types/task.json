@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "slug": "task",
+  "name": "发布任务",
+  "defaultFolder": "任务",
+  "defaultTemplate": "task",
+  "fields": [
+    {
+      "key": "status",
+      "label": "进度",
+      "kind": "select",
+      "required": true,
+      "default": "todo",
+      "options": [
+        { "value": "todo", "label": "待处理", "color": "zinc" },
+        { "value": "doing", "label": "进行中", "color": "amber" },
+        { "value": "done", "label": "已完成", "color": "emerald" }
+      ]
+    },
+    { "key": "owner", "label": "负责人", "kind": "text" },
+    { "key": "priority", "label": "优先级", "kind": "number" }
+  ]
+}

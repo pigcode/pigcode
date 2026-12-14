@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "slug": "release-board",
+  "name": "发布看板",
+  "layout": "board",
+  "source": { "noteTypes": ["task"] },
+  "sort": [{ "field": "priority", "dir": "asc" }],
+  "groupBy": "status",
+  "columns": ["$title", "status", "owner", "priority"]
+}
