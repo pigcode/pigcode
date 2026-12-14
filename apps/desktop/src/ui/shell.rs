@@ -48,7 +48,7 @@ pub fn build_topbar(
             s.toggle_sidebar();
         })
         .child(
-            icon(&icons::SIDEBAR_LEFT, 15.0).color(if state.sidebar_open {
+            icon(&icons::SIDEBAR_LEFT, 15.0).color(if state.sidebar_visible() {
                 if t.dark { t.text_body } else { t.text_primary }
             } else {
                 t.text_muted

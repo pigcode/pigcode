@@ -45,8 +45,13 @@ fn poll_until(
 
 fn start_live_kb_runtime() -> (tempfile::TempDir, Runtime<DesktopState>) {
     let profile_dir = tempfile::tempdir().expect("temp profile dir");
+    let rt = live_kb_runtime_at(profile_dir.path());
+    (profile_dir, rt)
+}
+
+fn live_kb_runtime_at(path: &std::path::Path) -> Runtime<DesktopState> {
     let mut cfg = HostConfig::local_default();
-    cfg.profile_dir = profile_dir.path().to_path_buf();
+    cfg.profile_dir = path.to_path_buf();
     cfg.runtime = "desktop".into();
     cfg.display_name = "KB Test Host".into();
     cfg.lan_port = None;
@@ -73,7 +78,7 @@ fn start_live_kb_runtime() -> (tempfile::TempDir, Runtime<DesktopState>) {
         }),
         "local host should start and hydrate"
     );
-    (profile_dir, rt)
+    rt
 }
 
 fn collect_nameless_controls(node: &serde_json::Value, out: &mut Vec<String>) {
@@ -3375,6 +3380,7 @@ fn kb_reconnect_replaces_only_the_disconnected_hosts_subscriptions() {
 mod chrome;
 mod navigation;
 mod recovery;
+mod session;
 mod split;
 mod views;
 mod writing;

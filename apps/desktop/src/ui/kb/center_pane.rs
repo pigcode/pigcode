@@ -483,6 +483,16 @@ fn mount_pane_more_popover(
         .w(222.)
         .padding(6.)
         .gap(2.);
+    if state.kb.session.can_reopen() {
+        menu_col = menu_col.child(
+            item("reopen", "重开关闭的标签页", &icons::CLOCK)
+                .child(shortcut("⌘⇧T", "Ctrl+Shift+T"))
+                .on_press_tx(|s: &mut DesktopState, tx| {
+                    tx.instant();
+                    s.kb_reopen_closed();
+                }),
+        );
+    }
     if compact_nav {
         for (forward, key, label, glyph, mac, other) in [
             (false, "back", "后退", &icons::CHEVRON_LEFT, "⌘[", "Ctrl+["),

@@ -121,6 +121,7 @@ impl DesktopState {
     /// An explicit library switch should never leave an editor from the
     /// previous library as the typing target. Retain every tab and draft.
     pub(super) fn kb_switch_library(&mut self, id: KbId) {
+        self.kb.session.cancel_restore();
         if self.kb.kb_by_id(&id).is_none() {
             return;
         }
@@ -822,6 +823,7 @@ impl DesktopState {
         open_in_new_tab: bool,
         focus_anchor: Option<String>,
     ) {
+        self.kb.session.cancel_restore();
         self.kb.settings_open = false;
         if self.kb.active_kb_id.as_ref() != Some(&kb_id) {
             self.kb_switch_library(kb_id.clone());
@@ -1612,6 +1614,7 @@ impl DesktopState {
                 return;
             }
         }
+        self.kb.remember_closed(p, tab_id);
         self.kb.panes[p].detach(tab_id);
         // Remove tab struct if no pane references it anymore.
         let still_referenced = self
@@ -2149,7 +2152,7 @@ impl DesktopState {
     // Slice 5: 3-Layout Declarative Data Views, Note Types & Templates
     // ------------------------------------------------------------------------
 
-    fn kb_default_all_notes_view(&self, kb_id: &KbId) -> KbDataView {
+    pub(super) fn kb_default_all_notes_view(&self, kb_id: &KbId) -> KbDataView {
         let first_select = self
             .kb
             .caches
@@ -2679,6 +2682,7 @@ impl DesktopState {
                 self.kb_close_tab(pane, &id);
             }
         }
+        self.kb.session.forget_view(kb_id, slug);
         let name = name.map(|n| format!("「{n}」")).unwrap_or_default();
         self.show_toast(format!("已删除视图{name}，笔记已保留"));
     }
@@ -3801,6 +3805,18 @@ impl DesktopState {
     /// Handles KB-specific `BridgeEvent`s pushed from `HostBridge`. Returns `true` if handled.
     pub fn kb_apply_bridge_event(&mut self, event: BridgeEvent) -> Option<BridgeEvent> {
         match event {
+            BridgeEvent::KbWorkspaceLoaded(prefs) => {
+                self.kb.session.load(*prefs);
+                None
+            }
+            BridgeEvent::KbWorkspaceSaved { seq, saved } => {
+                self.kb_workspace_saved(seq, saved);
+                None
+            }
+            BridgeEvent::KbPageLoaded { ticket, content } => {
+                self.kb_page_loaded(ticket, content);
+                None
+            }
             BridgeEvent::KbListFailed { host_id, error } => {
                 if self.local_host_id.as_ref() == Some(&host_id) {
                     self.kb.registry_error = Some(error.clone());
@@ -3953,6 +3969,7 @@ impl DesktopState {
                 kb_id,
                 deleted_files,
             } => {
+                self.kb.session.forget_library(&kb_id);
                 self.kb.kbs.retain(|k| k.id != kb_id);
                 self.kb
                     .quick_switcher
@@ -4416,6 +4433,7 @@ impl DesktopState {
                 rel_path,
                 trash_item,
             } => {
+                self.kb.session.forget_note(&kb_id, &rel_path);
                 self.kb
                     .quick_switcher
                     .recent

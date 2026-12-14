@@ -12,7 +12,9 @@ use crate::{
 use rune::{El, Family, ScrollSpec, TextStyle, col, el, hairline, icon, row, text};
 
 pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El {
-    if state.live_mode && state.kb.active_kb().is_none() && !state.kb.registry_loaded {
+    let restoring = state.kb.session.restoring();
+    if restoring || (state.live_mode && state.kb.active_kb().is_none() && !state.kb.registry_loaded)
+    {
         let failed = state.local_host_error.is_some() || state.kb.registry_error.is_some();
         return col()
             .key(format!("kb-home-loading-{pane}"))
@@ -28,12 +30,24 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El
             .child(
                 text(if failed {
                     "暂时无法打开知识库"
+                } else if restoring {
+                    "正在恢复工作区…"
                 } else {
                     "正在打开知识库…"
                 })
                 .font(t.ty_ui_medium)
                 .color(t.text_secondary),
             )
+            .children(restoring.then(|| {
+                pill_secondary_btn(
+                    format!("kb-home-skip-restore-{pane}"),
+                    "从首页开始",
+                    None,
+                    false,
+                    t,
+                    |s| s.kb.session.cancel_restore(),
+                )
+            }))
             .children(
                 (state.kb.registry_error.is_some() && state.local_host_error.is_none()).then(
                     || {
@@ -195,6 +209,16 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El
                     s.kb.active_pane = pane;
                     s.kb_open_apply_template_modal();
                 },
+            ));
+        }
+        if state.kb.session.can_reopen() {
+            actions = actions.child(pill_secondary_btn(
+                format!("kb-home-reopen-{pane}"),
+                "重开上一页",
+                Some(&icons::CLOCK),
+                false,
+                t,
+                |s| s.kb_reopen_closed(),
             ));
         }
         content = content.child(actions);

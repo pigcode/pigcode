@@ -1279,6 +1279,10 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             && !ev.mods.alt
         {
             match (ch, ev.mods.shift) {
+                ('t', true) => {
+                    state.kb_reopen_closed();
+                    return true;
+                }
                 ('[' | ']', false) => {
                     state.kb_navigate_history(state.kb.active_pane, ch == ']', tx);
                     return true;

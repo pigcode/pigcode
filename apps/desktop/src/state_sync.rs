@@ -295,6 +295,7 @@ impl DesktopState {
             changed |= self.poll_registry_search(Instant::now());
         }
         changed |= self.poll_kb_autosave();
+        changed |= self.kb_poll_workspace();
         if self.poll_usage_dashboard() {
             changed = true;
         }
@@ -3067,6 +3068,9 @@ impl DesktopState {
             | BridgeEvent::KbReindexed { .. }
             | BridgeEvent::KbTreeLoaded { .. }
             | BridgeEvent::KbNoteLoaded { .. }
+            | BridgeEvent::KbWorkspaceLoaded(_)
+            | BridgeEvent::KbWorkspaceSaved { .. }
+            | BridgeEvent::KbPageLoaded { .. }
             | BridgeEvent::KbNoteCreated { .. }
             | BridgeEvent::KbNoteCreateFailed { .. }
             | BridgeEvent::KbNoteCopySaved { .. }

@@ -7668,7 +7668,19 @@ impl DesktopState {
         }
     }
 
+    pub fn sidebar_visible(&self) -> bool {
+        if self.nav == PrimaryNav::KnowledgeBase {
+            self.kb.left_open
+        } else {
+            self.sidebar_open
+        }
+    }
+
     pub fn toggle_sidebar(&mut self) {
+        if self.nav == PrimaryNav::KnowledgeBase {
+            self.kb.left_open = !self.kb.left_open;
+            return;
+        }
         self.sidebar_open = !self.sidebar_open;
         if self.sidebar_open {
             self.clamp_panes_to_content_width();

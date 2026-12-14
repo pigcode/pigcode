@@ -102,7 +102,7 @@ fn tree_context_action_can_target_either_pane_and_never_moves_other_tabs() {
     };
     open(&mut rt, "记录.md");
     assert_open(&mut rt, 1, "记录.md");
-    assert_eq!(rt.state.kb.panes[0].tab_ids, [id.clone()]);
+    assert_eq!(rt.state.kb.panes[0].tab_ids, std::slice::from_ref(&id));
     rt.update(|s, _| s.kb_set_split_mode(KbSplitMode::Vertical));
     settle(&mut rt);
     open(&mut rt, "手册/检查.md");
@@ -115,7 +115,7 @@ fn tree_context_action_can_target_either_pane_and_never_moves_other_tabs() {
 #[test]
 fn opening_a_link_beside_resolves_the_heading_from_the_source_even_with_the_tree_hidden() {
     let (_root, _profile, mut rt, id) = notes();
-    rt.update(|s, _| s.sidebar_open = false);
+    rt.update(|s, _| s.toggle_sidebar());
     settle(&mut rt);
     let (x, y) = rt.find("手册/检查#离线").unwrap();
     rt.secondary_down(x, y);

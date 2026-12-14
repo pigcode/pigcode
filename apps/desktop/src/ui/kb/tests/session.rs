@@ -1,0 +1,378 @@
+use super::*;
+use crate::ui::kb::{ExitIntent, state::KbTabKind};
+use pigcode_protocol::kb::KbViewLayout;
+
+type Desk = Runtime<DesktopState>;
+const WAIT: Duration = Duration::from_secs(10);
+
+fn paint(rt: &mut Desk) {
+    rt.frame(0.);
+    rt.frame(0.05);
+    rt.settle_all();
+    rt.frame(0.);
+}
+
+fn open(rt: &mut Desk, file: &str, pane: usize) {
+    rt.update(|s, _| {
+        let kb = s.kb.active_kb().unwrap().clone();
+        s.kb_open_note(kb.host_id, kb.id, file.into(), pane, false, None);
+    });
+    assert!(poll_until(rt, WAIT, |s| s
+        .kb
+        .pane_active_tab(pane)
+        .is_some_and(|t| t.rel_path == file)));
+    paint(rt);
+}
+
+fn reopen(rt: &mut Desk) {
+    rt.update(|s, tx| {
+        assert!(crate::ui::handle_global_shortcut(
+            s,
+            &KeyEvent {
+                key: Key::Command('t'),
+                mods: Mods {
+                    cmd: cfg!(target_os = "macos"),
+                    ctrl: !cfg!(target_os = "macos"),
+                    shift: true,
+                    ..Default::default()
+                }
+            },
+            tx
+        ));
+    });
+    paint(rt);
+}
+
+fn exit(rt: &mut Desk) {
+    rt.update(|s, tx| {
+        s.kb_request_exit(ExitIntent::Quit, tx);
+    });
+    drain_exit(rt);
+}
+
+fn drain_exit(rt: &mut Desk) {
+    let start = Instant::now();
+    while rt.state.kb.pending_exit.is_some() {
+        rt.update(|s, tx| {
+            s.poll_runtime();
+            s.kb_poll_write_deadlines(tx);
+        });
+        rt.frame(0.);
+        assert!(start.elapsed() < WAIT);
+    }
+}
+
+fn desktop(profile: &std::path::Path) -> Desk {
+    let mut rt = live_kb_runtime_at(profile);
+    rt.update(|s, _| s.open_kb_workspace());
+    assert!(poll_until(&mut rt, WAIT, |s| s.kb.active_kb().is_some()));
+    rt
+}
+
+#[test]
+fn close_and_reopen_uses_saved_host_contents_and_the_original_pane() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("参考.md");
+    std::fs::write(&target, "原先的段落").unwrap();
+    let (_profile, mut rt, source) = writing::live_note(root.path(), "左侧.md", "左栏正在写作。");
+    rt.update(|s, _| {
+        s.kb.split_mode = KbSplitMode::Vertical;
+    });
+    open(&mut rt, "参考.md", 1);
+    rt.update(|s, _| {
+        let t = s.kb.pane_active_tab_mut(1).unwrap();
+        t.editor.view_mode = ViewMode::Reading;
+        let id = t.id.clone();
+        s.kb_close_tab(1, &id);
+    });
+    paint(&mut rt);
+    assert_eq!(rt.state.kb.split_mode, KbSplitMode::Single);
+    std::fs::write(&target, "关闭后改过的段落").unwrap();
+    rt.click("kb-btn-more-p0");
+    paint(&mut rt);
+    assert!(rt.find("kb-menu-reopen-p0").is_some());
+    rt.click("kb-menu-reopen-p0");
+    assert!(poll_until(&mut rt, WAIT, |s| s
+        .kb
+        .pane_active_tab(1)
+        .is_some()));
+    assert_eq!(rt.state.kb.split_mode, KbSplitMode::Vertical);
+    assert_eq!(rt.state.kb.pane_active_tab(0).unwrap().id, source);
+    let tab = rt.state.kb.focused_tab().unwrap();
+    assert_eq!(tab.rel_path, "参考.md");
+    assert_eq!(tab.editor.view_mode, ViewMode::Reading);
+    assert!(tab.editor.doc.to_markdown().contains("关闭后改过的段落"));
+    assert!(!tab.dirty);
+    let id = tab.id.clone();
+    rt.update(|s, _| s.kb_close_tab(1, &id));
+    reopen(&mut rt);
+    assert!(poll_until(&mut rt, WAIT, |s| s
+        .kb
+        .pane_active_tab(1)
+        .is_some()));
+}
+
+#[test]
+fn real_restart_restores_order_pins_split_reading_position_and_inspector_without_saving_content() {
+    let root = tempfile::tempdir().unwrap();
+    let body = (0..80)
+        .map(|n| format!("## 第 {n} 节\n\n不会写入桌面配置的内容-{n}\n\n"))
+        .collect::<String>();
+    let (profile, mut rt, id) = writing::live_note(root.path(), "长文.md", &body);
+    rt.update(|s, tx| {
+        s.kb_toggle_pin_tab(0, &id);
+        s.kb_editor_set_view_mode(0, &id, ViewMode::Reading, tx);
+        s.kb_open_global_graph(0);
+        s.kb_select_tab(0, &id);
+        s.kb.split_mode = KbSplitMode::Vertical;
+        s.kb_open_data_view(None, 1);
+        s.kb_data_view_set_layout(&s.kb.focused_tab().unwrap().id.clone(), KbViewLayout::Card);
+        s.kb.inspector.open = true;
+        s.kb.inspector.tab = KbInspectorTab::Outline;
+        s.kb.inspector.width = 311.;
+        s.kb.left_width = 291.;
+        s.kb.restore_split_preferences([4075, 6175]);
+        s.persist_ui_prefs();
+        tx.instant();
+    });
+    paint(&mut rt);
+    let key = format!("kb-p0-{id}-viewport");
+    rt.update(|_, tx| tx.scroll_to_instant(key, 0., 1450.));
+    paint(&mut rt);
+    let y = |s: &DesktopState| s.kb.pane_active_tab(0).unwrap().editor.scroll_y_cell.get();
+    let before = y(&rt.state);
+    assert!(before > 1400.);
+    exit(&mut rt);
+    drop(rt);
+    let config = std::fs::read_to_string(profile.path().join("settings.json")).unwrap();
+    assert!(!config.contains("不会写入桌面配置的内容"));
+    assert!(config.contains("desktop.kbWorkspace"));
+    let mut rt = desktop(profile.path());
+    assert!(poll_until(&mut rt, WAIT, |s| s.kb.tabs.len() == 3));
+    paint(&mut rt);
+    let kb = &rt.state.kb;
+    assert_eq!(kb.split_mode, KbSplitMode::Vertical);
+    assert_eq!(kb.split_preferences(), Some([4075, 6175]));
+    assert_eq!(kb.panes[0].tab_ids.len(), 2);
+    let note = kb.pane_active_tab(0).unwrap();
+    assert_eq!(note.rel_path, "长文.md");
+    assert_eq!(kb.panes[0].tab_ids[0], note.id);
+    assert!(note.pinned && !note.dirty);
+    assert_eq!(note.editor.view_mode, ViewMode::Reading);
+    assert!(
+        (y(&rt.state) - before).abs() < 24.,
+        "scroll y {}, expected {before}",
+        y(&rt.state)
+    );
+    assert_eq!(
+        kb.tab_by_id(&kb.panes[0].tab_ids[1]).unwrap().kind,
+        KbTabKind::GlobalGraph
+    );
+    assert_eq!(kb.active_pane, 1);
+    assert_eq!(
+        kb.focused_tab()
+            .unwrap()
+            .data_view
+            .as_ref()
+            .unwrap()
+            .view
+            .layout,
+        KbViewLayout::Card
+    );
+    assert!(kb.inspector.open);
+    assert_eq!(kb.inspector.tab, KbInspectorTab::Outline);
+    assert_eq!(kb.inspector.width, 311.);
+    assert_eq!(kb.left_width, 291.);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("长文.md")).unwrap(),
+        body
+    );
+}
+
+#[test]
+fn missing_notes_never_reappear_on_disk_and_an_empty_secondary_pane_is_removed() {
+    let root = tempfile::tempdir().unwrap();
+    let other = root.path().join("远方.md");
+    std::fs::write(&other, "不再打开").unwrap();
+    let (profile, mut rt, _) = writing::live_note(root.path(), "日记.md", "保留");
+    rt.update(|s, _| s.kb.split_mode = KbSplitMode::Horizontal);
+    open(&mut rt, "远方.md", 1);
+    exit(&mut rt);
+    drop(rt);
+    std::fs::remove_file(&other).unwrap();
+    let mut rt = desktop(profile.path());
+    assert!(poll_until(&mut rt, WAIT, |s| s
+        .kb
+        .focused_tab()
+        .is_some_and(|t| t.rel_path == "日记.md")));
+    assert_eq!(rt.state.kb.tabs.len(), 1);
+    assert_eq!(rt.state.kb.split_mode, KbSplitMode::Single);
+    assert_eq!(rt.state.kb.active_pane, 0);
+    assert!(!other.exists());
+}
+
+#[test]
+fn disabling_resume_clears_the_saved_locations_and_keeps_the_library_attached() {
+    let root = tempfile::tempdir().unwrap();
+    let (profile, mut rt, _) = writing::live_note(root.path(), "私有标题.md", "正文");
+    exit(&mut rt);
+    paint(&mut rt);
+    rt.click("kb-left-more-btn");
+    paint(&mut rt);
+    assert!(rt.find("kb-remember-workspace").is_some());
+    rt.click("kb-remember-workspace");
+    paint(&mut rt);
+    assert!(!rt.state.kb.session.enabled());
+    exit(&mut rt);
+    drop(rt);
+    let config = std::fs::read_to_string(profile.path().join("settings.json")).unwrap();
+    let doc: Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(doc["desktop.kbWorkspace"], "disabled");
+    let mut rt = desktop(profile.path());
+    paint(&mut rt);
+    assert!(rt.state.kb.tabs.is_empty());
+    assert!(!rt.state.kb.session.enabled());
+    assert!(rt.find("kb-home-loaded-0").is_some());
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("私有标题.md")).unwrap(),
+        "正文"
+    );
+}
+
+#[test]
+fn session_remembers_named_views_but_never_saves_filter_terms_or_global_sidebar_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let (profile, mut rt, _) = writing::live_note(root.path(), "标题.md", "记录");
+    let chat_sidebar = rt.state.sidebar_open;
+    rt.update(|s, _| {
+        s.kb_open_create_view_modal();
+        s.kb.view_create_draft.name.replace_text("复查清单");
+        s.kb.view_create_draft.layout = KbViewLayout::Board;
+        s.kb.view_create_draft.group_by.replace_text("$folder");
+        s.kb_submit_create_view();
+    });
+    assert!(poll_until(&mut rt, WAIT, |s| s
+        .kb
+        .focused_tab()
+        .is_some_and(|t| t
+            .data_view
+            .as_ref()
+            .is_some_and(|v| v.result.is_some()))));
+    rt.update(|s, _| {
+        let id = s.kb.focused_tab().unwrap().id.clone();
+        s.kb.tab_by_id_mut(&id)
+            .unwrap()
+            .data_view
+            .as_mut()
+            .unwrap()
+            .filter_text
+            .replace_text("仅限当次的关键词");
+        s.toggle_sidebar();
+    });
+    assert!(!rt.state.kb.left_open);
+    assert_eq!(chat_sidebar, rt.state.sidebar_open);
+    exit(&mut rt);
+    drop(rt);
+    let config = std::fs::read_to_string(profile.path().join("settings.json")).unwrap();
+    assert!(!config.contains("仅限当次的关键词"));
+    // General preferences can be read and written before visiting Knowledge Base.
+    let mut rt = live_kb_runtime_at(profile.path());
+    rt.update(|s, _| s.persist_ui_prefs());
+    assert!(rt.state.kb.tabs.is_empty());
+    rt.update(|s, _| s.open_kb_workspace());
+    assert!(poll_until(&mut rt, WAIT, |s| s
+        .kb
+        .focused_tab()
+        .is_some_and(|t| t
+            .data_view
+            .as_ref()
+            .is_some_and(|v| v.result.is_some()))));
+    let view = rt
+        .state
+        .kb
+        .focused_tab()
+        .unwrap()
+        .data_view
+        .as_ref()
+        .unwrap();
+    assert_eq!(view.view.name, "复查清单");
+    assert_eq!(view.view.layout, KbViewLayout::Board);
+    assert!(view.filter_text.text.is_empty());
+    assert!(!rt.state.kb.left_open);
+    assert_eq!(chat_sidebar, rt.state.sidebar_open);
+    rt.click("topbar-sidebar-toggle");
+    paint(&mut rt);
+    assert!(rt.state.kb.left_open);
+}
+
+#[test]
+fn closing_a_dirty_note_only_offers_reopen_after_the_save_ack_and_reopens_the_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_profile, mut rt, id) = writing::live_note(dir.path(), "起稿.md", "第一段");
+    rt.paste("补上这句");
+    paint(&mut rt);
+    rt.update(|s, _| {
+        s.kb_close_tab(0, &id);
+        assert!(!s.kb.session.can_reopen());
+    });
+    assert!(poll_until(&mut rt, WAIT, |s| s.kb.tabs.is_empty()
+        && s.kb.session.can_reopen()));
+    paint(&mut rt);
+    rt.click("kb-home-reopen-0");
+    assert!(poll_until(&mut rt, WAIT, |s| s.kb.focused_tab().is_some()));
+    let t = rt.state.kb.focused_tab().unwrap();
+    assert!(t.editor.doc.to_markdown().contains("补上这句"));
+    assert!(!t.dirty && !rt.state.kb.session.can_reopen());
+}
+
+#[test]
+fn quitting_directly_after_a_jump_waits_for_the_new_layout_to_reach_the_profile() {
+    let root = tempfile::tempdir().unwrap();
+    let text = (1..=50)
+        .map(|i| format!("## 标题 {i}\n\n段落 {i}\n\n"))
+        .collect::<String>();
+    let (profile, mut rt, id) = writing::live_note(root.path(), "长文.md", &text);
+    rt.update(|s, tx| {
+        s.kb_editor_set_view_mode(0, &id, ViewMode::Reading, tx);
+        s.kb.inspector.open = true;
+        s.kb.inspector.tab = KbInspectorTab::Outline;
+    });
+    paint(&mut rt);
+    rt.click("kb-outline-jump-11");
+    paint(&mut rt);
+    let before = rt
+        .state
+        .kb
+        .focused_tab()
+        .unwrap()
+        .editor
+        .scroll_y_cell
+        .get();
+    assert!(before > 650., "jump to chapter 12: {before}");
+    rt.update(|s, tx| {
+        assert!(
+            !s.kb_request_exit(ExitIntent::Quit, tx),
+            "quit must wait for preferences too"
+        )
+    });
+    drain_exit(&mut rt);
+    let read = || std::fs::read_to_string(profile.path().join("settings.json")).unwrap();
+    let config: Value = serde_json::from_str(&read()).unwrap();
+    assert_eq!(
+        config["desktop.kbWorkspace"]["v1"]["tabs"][0][0]["page"]["note"]["y"],
+        before.round() as u32
+    );
+    drop(rt);
+    let mut rt = desktop(profile.path());
+    assert!(poll_until(&mut rt, WAIT, |s| s.kb.focused_tab().is_some()));
+    paint(&mut rt);
+    let after = rt
+        .state
+        .kb
+        .focused_tab()
+        .unwrap()
+        .editor
+        .scroll_y_cell
+        .get();
+    assert!((after - before).abs() < 24., "y:{before} -> {after}");
+}

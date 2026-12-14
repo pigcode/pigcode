@@ -232,6 +232,24 @@ fn build_left_header_row(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
                 el().py(3.0)
                     .child(hairline(t.hairline).w_full().a11y_hidden()),
             )
+            .child(
+                switcher_action_row(
+                    "kb-remember-workspace",
+                    "记住工作区",
+                    &icons::CLOCK,
+                    t,
+                    |s| s.kb_toggle_remember(),
+                )
+                .checked(state.kb.session.enabled())
+                .help("下次打开时恢复标签页、分屏和阅读位置")
+                .children(
+                    state
+                        .kb
+                        .session
+                        .enabled()
+                        .then(|| icon(&icons::CHECK, 13.).color(t.text_primary).a11y_hidden()),
+                ),
+            )
             .child(switcher_action_row(
                 "kb-left-open-settings",
                 "知识库设置与管理",

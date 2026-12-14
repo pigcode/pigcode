@@ -111,6 +111,9 @@ use crate::app_update::{
 };
 
 const KEY_DESKTOP_UI_PREFS: &str = "desktop.uiPrefs";
+// Separate the opt-in layout from general preferences. A bad/stale
+// workspace must never reset appearance, host or conversation settings.
+const KEY_KB_WORKSPACE: &str = "desktop.kbWorkspace";
 const KEY_DESKTOP_CLIENT_KEY: &str = "desktop.clientIdentity";
 const KEY_DESKTOP_REMOTE_HOSTS: &str = "desktop.remoteHosts";
 const OFFLINE_CACHE_FILE_NAME: &str = "desktop-cache.json";
@@ -178,6 +181,19 @@ pub struct DesktopUiPrefs {
     /// Left and top shares of the KB workspace, in basis points.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kb_split_ratios: Option<[u16; 2]>,
+}
+
+/// Private reads for restoring tabs. They must not activate a pane, create
+/// a missing note or overwrite an editor via the regular open-note reducer.
+#[derive(Debug)]
+pub enum KbPageRead {
+    Note { path: String, key: Option<String> },
+    View(String),
+}
+#[derive(Debug)]
+pub enum KbPageContent {
+    Note(Box<KbNoteDetail>),
+    View(Box<KbDataView>),
 }
 
 /// Purpose tag for native folder picker invoked from Knowledge Base management UI.
@@ -643,6 +659,16 @@ pub enum BridgeCommand {
         host_id: HostId,
     },
     SaveUiPrefs(Box<DesktopUiPrefs>),
+    SaveKbWorkspace {
+        seq: u64,
+        prefs: Box<crate::ui::kb::WorkspacePrefs>,
+    },
+    KbReadPage {
+        ticket: u64,
+        host_id: HostId,
+        kb_id: KbId,
+        target: KbPageRead,
+    },
     SaveOfflineSnapshot(OfflineSnapshot),
     RefreshWorkspaceGit {
         root: PathBuf,
@@ -1111,6 +1137,15 @@ pub enum BridgeCommand {
 #[derive(Debug)]
 pub enum BridgeEvent {
     UiPrefsLoaded(DesktopUiPrefs),
+    KbWorkspaceLoaded(Box<crate::ui::kb::WorkspacePrefs>),
+    KbWorkspaceSaved {
+        seq: u64,
+        saved: bool,
+    },
+    KbPageLoaded {
+        ticket: u64,
+        content: Option<KbPageContent>,
+    },
     OfflineSnapshotLoaded(OfflineSnapshot),
     LocalHostReady {
         host_id: HostId,
@@ -2111,12 +2146,16 @@ async fn run_bridge_actor(
     let settings_store = SettingsStore::in_profile_dir(&profile_dir);
 
     // Load desktop UI preferences immediately.
-    if let Ok(outcome) = settings_store.load()
-        && let Ok(Some(prefs)) = outcome
+    if let Ok(outcome) = settings_store.load() {
+        if let Ok(Some(prefs)) = outcome
             .document
             .get_typed::<DesktopUiPrefs>(KEY_DESKTOP_UI_PREFS)
-    {
-        emitter.send(BridgeEvent::UiPrefsLoaded(prefs));
+        {
+            emitter.send(BridgeEvent::UiPrefsLoaded(prefs));
+        }
+        if let Ok(Some(workspace)) = outcome.document.get_typed(KEY_KB_WORKSPACE) {
+            emitter.send(BridgeEvent::KbWorkspaceLoaded(workspace));
+        }
     }
 
     let mut host = match HostRuntime::start_with_options(options).await {
@@ -4721,6 +4760,56 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
         }
         BridgeCommand::ReconnectRemoteHost { host_id } => ctx.reconnect(host_id),
         BridgeCommand::RemoveRemoteHost { host_id } => ctx.remove_remote(host_id),
+        BridgeCommand::SaveKbWorkspace { seq, prefs } => {
+            let result = ctx
+                .settings_store
+                .update(|doc| doc.set_typed(KEY_KB_WORKSPACE, prefs.as_ref()));
+            if let Err(err) = &result {
+                debug!(error=%err,"failed to persist the knowledge workspace");
+            }
+            ctx.emitter.send(BridgeEvent::KbWorkspaceSaved {
+                seq,
+                saved: result.is_ok(),
+            });
+        }
+        BridgeCommand::KbReadPage {
+            ticket,
+            host_id,
+            kb_id,
+            target,
+        } => {
+            let content = match target {
+                KbPageRead::Note { key, path } => {
+                    let params = KbNoteReadParams {
+                        kb_id,
+                        rel_path: key.is_none().then_some(path),
+                        note_key: key,
+                        anchor: None,
+                    };
+                    dispatch_typed::<_, KbNoteReadResult>(
+                        ctx,
+                        &host_id,
+                        shared::KB_NOTE_READ,
+                        Some(&params),
+                    )
+                    .await
+                    .ok()
+                    .map(|res| KbPageContent::Note(Box::new(res.note)))
+                }
+                KbPageRead::View(slug) => dispatch_typed::<_, KbViewListResult>(
+                    ctx,
+                    &host_id,
+                    shared::KB_VIEW_LIST,
+                    Some(&KbViewListParams { kb_id }),
+                )
+                .await
+                .ok()
+                .and_then(|res| res.views.into_iter().find(|v| v.slug == slug))
+                .map(|view| KbPageContent::View(Box::new(view))),
+            };
+            ctx.emitter
+                .send(BridgeEvent::KbPageLoaded { ticket, content });
+        }
         BridgeCommand::SaveUiPrefs(prefs) => {
             if let Err(err) = ctx
                 .settings_store

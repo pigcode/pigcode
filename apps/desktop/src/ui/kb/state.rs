@@ -90,7 +90,7 @@ impl KbSettingsTab {
 }
 
 /// Active tab inside the right collapsible KB inspector (5 quiet monochrome icon tabs).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum KbInspectorTab {
     #[default]
     Backlinks,
@@ -122,7 +122,7 @@ impl KbInspectorTab {
 }
 
 /// Center workspace pane split layout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum KbSplitMode {
     #[default]
     Single,
@@ -1161,6 +1161,7 @@ pub struct KbWorkspaceState {
     pub pending_focus_inline_title: Option<(usize, String)>,
 
     // Center workspace: multi-tab + split panes
+    pub(super) session: super::session::Session,
     pub(super) pending_exit: Option<(super::writes::ExitIntent, Instant)>,
     pub tabs: Vec<KbTabState>,
     pub panes: [KbPaneState; 2],
@@ -1235,6 +1236,7 @@ impl Default for KbWorkspaceState {
             inline_rename: None,
             pending_new_blank_note_rel: None,
             pending_focus_inline_title: None,
+            session: Default::default(),
             pending_exit: None,
             tabs: Vec::new(),
             panes: [KbPaneState::default(), KbPaneState::default()],

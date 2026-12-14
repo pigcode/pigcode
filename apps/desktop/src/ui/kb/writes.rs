@@ -188,6 +188,7 @@ impl DesktopState {
     /// Do not depend on pointer movement or a blinking caret to wake the
     /// rendering loop for the last (debounced) write.
     pub(crate) fn kb_poll_write_deadlines(&mut self, tx: &mut Tx) -> bool {
+        self.kb_schedule_workspace(tx);
         let debounce = Duration::from_millis(KB_AUTOSAVE_DEBOUNCE_MS);
         if let Some(delay) = self
             .kb
@@ -234,6 +235,9 @@ impl DesktopState {
         }
         if self.kb.tabs.iter().any(KbTabState::has_pending_changes) {
             tx.wake_after(Duration::from_millis(150));
+            return false;
+        }
+        if self.kb_await_layout(tx) {
             return false;
         }
         self.kb.pending_exit = None;
@@ -293,7 +297,7 @@ impl DesktopState {
                 self.kb_save_tab_now(id);
             }
         }
-        if self.kb.tabs.iter().any(KbTabState::has_pending_changes) {
+        if self.kb.tabs.iter().any(KbTabState::has_pending_changes) || self.kb_await_layout(tx) {
             self.kb.pending_exit = Some((intent, Instant::now()));
             tx.wake_after(Duration::from_millis(50));
             return false;

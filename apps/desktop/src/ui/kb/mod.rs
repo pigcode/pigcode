@@ -28,7 +28,9 @@ mod navigation;
 mod pages;
 mod properties;
 pub mod quick_switcher;
+mod session;
 pub mod settings_panel;
+pub(crate) use session::WorkspacePrefs;
 mod split;
 pub mod state;
 pub mod sync;
@@ -159,7 +161,7 @@ struct WorkspaceLayout {
 fn layout(state: &DesktopState, width: f32) -> WorkspaceLayout {
     use self::state::KbSplitMode;
     let available = width.max(760.);
-    let show_left = state.sidebar_open && state.kb.left_open;
+    let show_left = state.kb.left_open;
     let show_right = !state.kb.settings_open && state.kb.inspector.open;
     let handles =
         if show_left { divider::LINE } else { 0. } + if show_right { divider::LINE } else { 0. };
@@ -206,7 +208,7 @@ pub fn build_kb_workspace(
     let size = layout(state, width);
     let kb_t = KbTheme::from_pigcode(t);
 
-    let show_left = state.sidebar_open && state.kb.left_open;
+    let show_left = state.kb.left_open;
     let show_right = !state.kb.settings_open && state.kb.inspector.open;
 
     let mut panes = row()
