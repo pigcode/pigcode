@@ -29,10 +29,9 @@ pub(crate) enum ExitIntent {
 impl KbTabState {
     pub(super) fn has_pending_changes(&self) -> bool {
         self.dirty
-            || self
-                .data_view
-                .as_ref()
-                .is_some_and(|dv| !dv.patches.is_empty() || dv.editing_cell.is_some())
+            || self.data_view.as_ref().is_some_and(|dv| {
+                !dv.patches.is_empty() || dv.editing_cell.is_some() || dv.saving_definition
+            })
             || self.save_in_flight_seq.is_some()
             || self.conflict.is_some()
             || self.pending_rename.is_some()

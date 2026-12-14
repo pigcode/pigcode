@@ -2,7 +2,9 @@
 //! two keystrokes, so neither a query nor an earlier write may drop the new edit.
 use std::collections::BTreeMap;
 
-use pigcode_protocol::kb::{KbId, KbNoteDetail, KbNoteUpdateParams};
+use pigcode_protocol::kb::{
+    KbDataView, KbId, KbNoteDetail, KbNoteUpdateParams, KbViewUpsertParams,
+};
 use serde_json::Value;
 
 use super::properties::parse_value;
@@ -274,7 +276,7 @@ impl DesktopState {
         let Some(view) = tab.data_view.as_ref() else {
             return;
         };
-        if !view.patches.is_empty() || view.editing_cell.is_some() {
+        if !view.patches.is_empty() || view.editing_cell.is_some() || view.saving_definition {
             return;
         }
         if let Some(pane) = tab.close_after_ack.take() {
@@ -283,6 +285,109 @@ impl DesktopState {
             && view.select_popover.is_none()
             && view.board_move_menu.is_none()
         {
+            self.kb_data_view_requery(id);
+        }
+    }
+    // Layout, sort and type selection are previews until explicitly saved.
+    // The keyword field is deliberately outside the persisted definition.
+    pub(super) fn kb_save_view_settings(&mut self, id: &str) {
+        if !self.kb_commit_view_cell(id) {
+            return;
+        }
+        let Some(tab) = self.kb.tab_by_id_mut(id) else {
+            return;
+        };
+        let Some(dv) = tab.data_view.as_mut() else {
+            return;
+        };
+        if !matches!(&tab.kind,KbTabKind::DataView{slug:Some(slug)} if *slug==dv.view.slug)
+            || dv.saving_definition
+            || dv.saved_definition == dv.view
+        {
+            return;
+        }
+        dv.definition_error = None;
+        dv.saving_definition = true;
+        let params = KbViewUpsertParams {
+            kb_id: tab.kb_id.clone(),
+            view: dv.view.clone(),
+            expected_view: Some(Box::new(dv.saved_definition.clone())),
+            create_only: None,
+        };
+        if self.live_mode {
+            let host_id = tab.host_id.clone();
+            self.send_bridge(BridgeCommand::KbViewUpsert {
+                editing_tab: Some(id.into()),
+                host_id,
+                params,
+            });
+        } else {
+            self.kb_view_settings_result(id, Ok(Box::new(params.view)));
+        }
+    }
+
+    pub(super) fn kb_view_settings_result(
+        &mut self,
+        id: &str,
+        result: Result<Box<KbDataView>, String>,
+    ) {
+        let Some(tab) = self.kb.tab_by_id_mut(id) else {
+            return;
+        };
+        let Some(dv) = tab.data_view.as_mut().filter(|dv| dv.saving_definition) else {
+            return;
+        };
+        let kb = tab.kb_id.clone();
+        dv.saving_definition = false;
+        let saved = match result {
+            Ok(saved) => *saved,
+            Err(error) => {
+                tab.close_after_ack = None;
+                dv.definition_error = Some(error);
+                self.kb.pending_exit = None;
+                self.kb_refresh_kb_contents(&kb);
+                self.show_toast("视图未保存，已保留当前预览");
+                return;
+            }
+        };
+        dv.saved_definition = saved.clone();
+        let views = &mut self.kb.caches.entry(kb.clone()).or_default().views;
+        if let Some(old) = views.iter_mut().find(|v| v.slug == saved.slug) {
+            *old = saved;
+        } else {
+            views.push(saved);
+        }
+        self.show_toast("已保存视图设置");
+        self.kb_finish_view_edits(id);
+    }
+
+    pub(super) fn kb_reset_view_settings(&mut self, id: &str) {
+        if !self.kb_commit_view_cell(id) {
+            return;
+        }
+        let current = self.kb.tab_by_id(id).and_then(|tab| {
+            let dv = tab.data_view.as_ref()?;
+            self.kb
+                .caches
+                .get(&tab.kb_id)?
+                .views
+                .iter()
+                .find(|v| v.slug == dv.view.slug)
+                .cloned()
+        });
+        let Some(current) = current else {
+            self.show_toast("未找到该视图，请刷新知识库");
+            return;
+        };
+        if let Some(tab) = self.kb.tab_by_id_mut(id)
+            && let Some(dv) = tab.data_view.as_mut()
+            && !dv.saving_definition
+        {
+            tab.title = current.name.clone();
+            dv.saved_definition = current.clone();
+            dv.view = current;
+            dv.definition_error = None;
+            dv.dismiss_menus();
             self.kb_data_view_requery(id);
         }
     }

@@ -705,3 +705,82 @@ fn board_new_note_follows_type_folder_template_and_focuses_a_unique_title() {
         "已有内容"
     );
 }
+
+#[test]
+fn saved_layout_survives_reopening_but_a_keyword_never_becomes_a_view_definition() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_profile, mut rt, _) = live_note(dir.path(), "一.md", "内容");
+    rt.update(|s, _| {
+        s.kb_open_create_view_modal();
+        s.kb.view_create_draft.name.replace_text("验收看板");
+        s.kb.view_create_draft.layout = KbViewLayout::Table;
+        s.kb_submit_create_view();
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(8), |s| {
+        view_result(s).is_some()
+    }));
+    let tab = rt.state.kb.focused_tab().unwrap();
+    let id = tab.id.clone();
+    let kb = tab.kb_id.clone();
+    let original = tab.data_view.as_ref().unwrap().view.clone();
+    let path = dir
+        .path()
+        .join(format!(".pigcode-kb/views/{}.json", original.slug));
+    assert!(rt.find("kb-dv-save-view-p0").is_none());
+    rt.click("kb-dv-layout-1");
+    rt.frame(0.);
+    assert!(rt.find("kb-dv-save-view-p0").is_some());
+    rt.click("kb-dv-reset-view-p0");
+    rt.frame(0.);
+    assert_eq!(
+        rt.state
+            .kb
+            .focused_tab()
+            .unwrap()
+            .data_view
+            .as_ref()
+            .unwrap()
+            .view,
+        original
+    );
+    rt.update(|s, _| {
+        s.kb_data_view_set_layout(&id, KbViewLayout::Board);
+        s.kb_data_view_toggle_sort(&id, "$title");
+        s.kb.tab_by_id_mut(&id)
+            .unwrap()
+            .data_view
+            .as_mut()
+            .unwrap()
+            .filter_text
+            .replace_text("本次临时关键词");
+    });
+    rt.frame(0.);
+    rt.click("kb-dv-save-view-p0");
+    rt.update(|s, _| s.kb_close_tab(0, &id));
+    assert!(poll_until(&mut rt, Duration::from_secs(6), |s| s
+        .kb
+        .tab_by_id(&id)
+        .is_none()
+        && s.kb.caches[&kb].views.iter().any(|v| v.slug
+            == original.slug
+            && v.layout == KbViewLayout::Board)));
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains("本次临时关键词"));
+    rt.update(|s, _| s.kb_open_data_view(Some(original.slug.clone()), 0));
+    assert!(poll_until(&mut rt, Duration::from_secs(6), |s| {
+        view_result(s).is_some()
+    }));
+    let view = rt
+        .state
+        .kb
+        .focused_tab()
+        .unwrap()
+        .data_view
+        .as_ref()
+        .unwrap();
+    assert_eq!(view.view.layout, KbViewLayout::Board);
+    assert_eq!(view.view.sort[0].field, "$title");
+    assert_eq!(view.result.as_ref().unwrap().rows.len(), 1);
+    assert!(view.filter_text.text.is_empty());
+    assert!(rt.find("kb-dv-save-view-p0").is_none());
+}

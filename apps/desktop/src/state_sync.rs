@@ -3091,6 +3091,7 @@ impl DesktopState {
             | BridgeEvent::KbViewsLoaded { .. }
             | BridgeEvent::KbViewQueried { .. }
             | BridgeEvent::KbViewMutated { .. }
+            | BridgeEvent::KbViewSettingsSaved { .. }
             | BridgeEvent::KbNotePropertiesPatched { .. }
             | BridgeEvent::KbDistillPreviewLoaded { .. }
             | BridgeEvent::KbDistillCommitted { .. }

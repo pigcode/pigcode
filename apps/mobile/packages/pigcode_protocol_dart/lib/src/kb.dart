@@ -6769,21 +6769,29 @@ final class KbViewSource {
 
 final class KbViewUpsertParams {
   const KbViewUpsertParams({
+    this.createOnly,
+    this.expectedView,
     required this.kbId,
     required this.view,
   });
 
   factory KbViewUpsertParams.fromJson(Map<String, Object?> json) {
     return KbViewUpsertParams(
+      createOnly: readOptionalJsonBool(json, 'createOnly'),
+      expectedView: readOptionalJsonModel(json, 'expectedView', KbDataView.fromJson),
       kbId: readJsonString(json, 'kbId'),
       view: KbDataView.fromJson(readJsonObject(json, 'view')),
     );
   }
 
+  final bool? createOnly;
+  final KbDataView? expectedView;
   final KbId kbId;
   final KbDataView view;
 
   Map<String, Object?> toJson() => <String, Object?>{
+        if (createOnly != null) 'createOnly': createOnly,
+        if (expectedView case final value?) 'expectedView': value.toJson(),
         'kbId': kbId,
         'view': view.toJson(),
       };
@@ -6792,17 +6800,21 @@ final class KbViewUpsertParams {
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is KbViewUpsertParams &&
+          createOnly == other.createOnly &&
+          expectedView == other.expectedView &&
           kbId == other.kbId &&
           view == other.view);
 
   @override
   int get hashCode => Object.hash(
+        createOnly.hashCode,
+        expectedView.hashCode,
         kbId.hashCode,
         view.hashCode,
       );
 
   @override
-  String toString() => 'KbViewUpsertParams(kbId: $kbId, view: $view)';
+  String toString() => 'KbViewUpsertParams(createOnly: $createOnly, expectedView: $expectedView, kbId: $kbId, view: $view)';
 }
 
 final class KbViewUpsertResult {

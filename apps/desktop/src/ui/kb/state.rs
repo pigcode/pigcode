@@ -232,6 +232,9 @@ pub struct KbDataViewSelectPopover {
 #[derive(Debug, Clone)]
 pub struct KbDataViewTabState {
     pub view: KbDataView,
+    pub saved_definition: KbDataView,
+    pub saving_definition: bool,
+    pub definition_error: Option<String>,
     pub result: Option<KbViewQueryResult>,
     pub query_generation: u64,
     pub query_error: Option<String>,
@@ -877,6 +880,9 @@ impl KbTabState {
             data_view: Some(KbDataViewTabState {
                 query_generation: 0,
                 query_error: None,
+                saved_definition: view.clone(),
+                saving_definition: false,
+                definition_error: None,
                 view,
                 result: None,
                 loading: true,

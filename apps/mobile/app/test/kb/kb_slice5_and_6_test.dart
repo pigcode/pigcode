@@ -187,6 +187,29 @@ void main() {
   });
 
   group('Slice 5: 3-Layout Declarative Data Views & Templates', () {
+    testWidgets('视图切库后仍保存到原库，并基于最后一次读取的定义更新', (tester) async {
+      final h = await _pumpKbApp(tester, home: const KbWorkspacePage());
+      Future<void> tapKey(String key) async {
+        final item = find.byKey(ValueKey<String>(key));
+        await tester.ensureVisible(item);
+        await tester.tap(item);
+        await tester.pumpAndSettle();
+      }
+      await tapKey('kb-section-views');
+      await tapKey('kb-view-item-adr-board');
+      await tapKey('kb-view-layout-card');
+      await tester.runAsync(() async {
+        await h.container.read(kbProvider.notifier).selectKb('kb_docs');
+      });
+      await tester.pumpAndSettle();
+      await tapKey('kb-view-filter-button');
+      await tapKey('kb-view-config-save');
+      expect(h.server.lastViewUpsert?.kbId, 'kb_arch');
+      expect(h.server.lastViewUpsert?.expectedView?.layout, KbViewLayout.table);
+      expect(h.server.lastViewUpsert?.view.layout, KbViewLayout.card);
+      expect(h.server.viewsByKb['kb_docs'] ?? [], isEmpty);
+    });
+
     testWidgets('Table inline cell edit, Card view, and Board column move persist live via kb.note.update', (tester) async {
       final h = await _pumpKbApp(tester, home: const KbWorkspacePage());
 

@@ -1503,6 +1503,12 @@ pub struct KbViewQueryParams {
 pub struct KbViewUpsertParams {
     pub kb_id: KbId,
     pub view: KbDataView,
+    /// The last saved definition the editor read. Reject stale updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_view: Option<Box<KbDataView>>,
+    /// Reject a create if another client already saved this slug.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_only: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

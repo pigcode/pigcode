@@ -258,6 +258,7 @@ pub fn build_data_view_center(
         .flex_wrap()
         .center_y()
         .child(layout_choice)
+        .children(view_setting_actions(tab, dv, pane_idx, t))
         .child(el().grow(1.0))
         .child(
             row()
@@ -289,9 +290,66 @@ pub fn build_data_view_center(
         .w_full()
         .min_h(0.0)
         .child(toolbar)
+        .children(dv.definition_error.as_ref().map(|error| {
+            el().w_full().px(12.).pb(6.).child(
+                text(format!("视图未保存 · {error}"))
+                    .font(t.ty_caption)
+                    .color(t.danger)
+                    .wrap_anywhere()
+                    .max_lines(2),
+            )
+        }))
         .children(view_write_notice(tab, pane_idx, &schema_fields, t))
         .child(hairline(t.hairline).w_full().a11y_hidden())
         .child(body)
+}
+
+fn view_setting_actions(
+    tab: &KbTabState,
+    dv: &KbDataViewTabState,
+    pane: usize,
+    t: &PigcodeTheme,
+) -> Option<El> {
+    if !matches!(
+        tab.kind,
+        super::state::KbTabKind::DataView { slug: Some(_) }
+    ) {
+        return None;
+    }
+    if dv.saving_definition {
+        return Some(text("保存视图中…").font(t.ty_small).color(t.text_muted));
+    }
+    if dv.view == dv.saved_definition && dv.definition_error.is_none() {
+        return None;
+    }
+    let save = tab.id.clone();
+    let reset = tab.id.clone();
+    Some(
+        row()
+            .key(format!("kb-dv-view-actions-p{pane}"))
+            .gap(2.)
+            .center_y()
+            .child(
+                quiet_text_btn(
+                    format!("kb-dv-save-view-p{pane}"),
+                    "保存视图",
+                    t.text_primary,
+                    t,
+                    move |s| s.kb_save_view_settings(&save),
+                )
+                .help("保存布局、类型和排序。关键词仅用于当前筛选。"),
+            )
+            .child(
+                quiet_text_btn(
+                    format!("kb-dv-reset-view-p{pane}"),
+                    "还原",
+                    t.text_secondary,
+                    t,
+                    move |s| s.kb_reset_view_settings(&reset),
+                )
+                .help("还原为库中保存的视图，保留当前关键词"),
+            ),
+    )
 }
 
 fn view_write_notice(

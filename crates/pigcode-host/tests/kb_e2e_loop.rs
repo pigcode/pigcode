@@ -513,12 +513,42 @@ async fn kb_desktop_full_lifecycle_crud_refactor_conflict_views_graph_and_assets
         shared::KB_VIEW_UPSERT,
         &KbViewUpsertParams {
             kb_id: kb_id.clone(),
+            expected_view: None,
+            create_only: Some(true),
             view: adr_view,
         },
     )
     .await
     .expect("kb.view.upsert");
     assert_eq!(view_up.view.slug, "adr-board");
+    // Creation and update conditions are checked under the same library lock.
+    let mut stale = view_up.view.clone();
+    stale.name = "旧定义".into();
+    for (expected, create_only) in [(None, Some(true)), (Some(Box::new(stale.clone())), None)] {
+        let err = desktop_call::<_, KbViewUpsertResult>(
+            &host,
+            shared::KB_VIEW_UPSERT,
+            &KbViewUpsertParams {
+                kb_id: kb_id.clone(),
+                view: stale.clone(),
+                expected_view: expected,
+                create_only,
+            },
+        )
+        .await
+        .expect_err("cannot overwrite from a stale editor");
+        assert_eq!(err.code, ErrorCode::Conflict);
+    }
+    let current: KbViewListResult = desktop_call(
+        &host,
+        shared::KB_VIEW_LIST,
+        &KbViewListParams {
+            kb_id: kb_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(current.views.contains(&view_up.view));
 
     // 4. Create structured notes with wikilinks, tags, anchors, and ghost link.
     let mut adr_props = BTreeMap::new();
@@ -2481,6 +2511,8 @@ async fn kb_mcp_readonly_tools_enforce_project_scope_isolation_and_auto_approval
         shared::KB_VIEW_UPSERT,
         &KbViewUpsertParams {
             kb_id: kb_alpha.kb.id.clone(),
+            expected_view: None,
+            create_only: None,
             view: KbDataView {
                 schema_version: KB_SCHEMA_VERSION,
                 slug: "alpha-specs".to_owned(),

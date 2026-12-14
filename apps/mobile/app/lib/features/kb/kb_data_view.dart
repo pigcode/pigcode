@@ -120,6 +120,7 @@ class KbDataViewPage extends ConsumerStatefulWidget {
 class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
   late KbDataView _view;
   late bool _isSavedView;
+  KbDataView? _savedDefinition;
   KbViewQueryResult? _result;
   bool _loading = true;
   bool _loadFailed = false;
@@ -133,6 +134,7 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
     _kbId = ref.read(kbProvider).activeKbId;
     _view = widget.initialView;
     _isSavedView = widget.isSavedView;
+    _savedDefinition = _isSavedView ? _view : null;
     Future<void>.microtask(_runQuery);
   }
 
@@ -676,6 +678,7 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
     var selectedType = _view.source.noteTypes.isNotEmpty
         ? _view.source.noteTypes.first
         : null;
+    final initialType = selectedType;
     var selectedFolder = _view.source.folderPrefix;
     var selectedGroupBy = _resolveBoardGroupField(kbState);
     final nameCtrl = TextEditingController(text: _view.name);
@@ -856,7 +859,9 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
       layout: _view.layout,
       source: KbViewSource(
         folderPrefix: selectedFolder,
-        noteTypes: selectedType != null
+        noteTypes: selectedType == initialType
+            ? _view.source.noteTypes
+            : selectedType != null
             ? <String>[selectedType!]
             : const <String>[],
         tags: _view.source.tags,
@@ -867,15 +872,30 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
       sort: _view.sort,
     );
     setState(() => _view = nextView);
-    if (action == 'save') {
+    if (action == 'save' && _kbId != null) {
       final saved = await ref
           .read(kbProvider.notifier)
-          .upsertDataView(nextView);
-      if (saved != null && mounted) {
+          .upsertDataView(
+            nextView,
+            kbId: _kbId,
+            expectedView: _savedDefinition,
+            createOnly: !_isSavedView,
+          );
+      if (!mounted) return;
+      if (saved != null) {
         setState(() {
           _view = saved;
+          _savedDefinition = saved;
           _isSavedView = true;
         });
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              ref.read(kbProvider).errorMessage ?? '视图尚未保存，当前保留预览设置。',
+            ),
+          ),
+        );
       }
     }
     await _runQuery();
@@ -1739,7 +1759,10 @@ Future<KbDataView?> showKbCreateViewSheet(
   if (created == null) {
     return null;
   }
-  return ref.read(kbProvider.notifier).upsertDataView(created);
+  if (!context.mounted || kbState.activeKbId == null) return null;
+  return ref
+      .read(kbProvider.notifier)
+      .upsertDataView(created, kbId: kbState.activeKbId, createOnly: true);
 }
 
 /// Modal sheet to manage `KbNoteType` schemas (`kb.type.{list,upsert,delete}`).

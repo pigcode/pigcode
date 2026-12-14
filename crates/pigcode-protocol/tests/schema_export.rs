@@ -1645,6 +1645,8 @@ fn kb_all_dtos_enums_rpc_payloads_and_noise_chunk_budget_roundtrip() {
     });
     rt(&KbViewUpsertParams {
         kb_id: kb_id.clone(),
+        expected_view: Some(Box::new(view.clone())),
+        create_only: None,
         view: view.clone(),
     });
     rt(&KbViewUpsertResult {

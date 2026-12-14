@@ -1049,6 +1049,7 @@ pub enum BridgeCommand {
         tab_id: String,
     },
     KbViewUpsert {
+        editing_tab: Option<String>,
         host_id: HostId,
         params: KbViewUpsertParams,
     },
@@ -1893,6 +1894,10 @@ pub enum BridgeEvent {
         slug: String,
         view: Option<Box<KbDataView>>,
         toast: String,
+    },
+    KbViewSettingsSaved {
+        tab_id: String,
+        result: Result<Box<KbDataView>, String>,
     },
     KbNotePropertiesPatched {
         tab_id: String,
@@ -5617,27 +5622,38 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 cursor: params.cursor,
             });
         }
-        BridgeCommand::KbViewUpsert { host_id, params } => {
+        BridgeCommand::KbViewUpsert {
+            host_id,
+            params,
+            editing_tab,
+        } => {
             let kb_id = params.kb_id.clone();
             let slug = params.view.slug.clone();
             let name = params.view.name.clone();
-            match dispatch_typed::<_, KbViewUpsertResult>(
+            let result = dispatch_typed::<_, KbViewUpsertResult>(
                 ctx,
                 &host_id,
                 shared::KB_VIEW_UPSERT,
                 Some(&params),
             )
-            .await
-            {
-                Ok(res) => ctx.emitter.send(BridgeEvent::KbViewMutated {
-                    kb_id,
-                    slug,
-                    view: Some(Box::new(res.view)),
-                    toast: format!("已保存数据视图「{name}」"),
-                }),
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("保存数据视图失败: {err}"))),
+            .await;
+            if let Some(tab_id) = editing_tab {
+                ctx.emitter.send(BridgeEvent::KbViewSettingsSaved {
+                    tab_id,
+                    result: result.map(|r| Box::new(r.view)),
+                });
+            } else {
+                match result {
+                    Ok(res) => ctx.emitter.send(BridgeEvent::KbViewMutated {
+                        kb_id,
+                        slug,
+                        view: Some(Box::new(res.view)),
+                        toast: format!("已保存数据视图「{name}」"),
+                    }),
+                    Err(err) => ctx
+                        .emitter
+                        .send(BridgeEvent::Error(format!("保存数据视图失败: {err}"))),
+                }
             }
         }
         BridgeCommand::KbViewDelete { host_id, params } => {

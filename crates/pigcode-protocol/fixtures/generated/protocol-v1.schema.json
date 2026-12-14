@@ -11426,6 +11426,24 @@
     },
     "KbViewUpsertParams": {
       "properties": {
+        "createOnly": {
+          "description": "Reject a create if another client already saved this slug.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "expectedView": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbDataView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The last saved definition the editor read. Reject stale updates."
+        },
         "kbId": {
           "$ref": "#/$defs/KbId"
         },

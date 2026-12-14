@@ -1512,7 +1512,7 @@ impl DesktopState {
         }
         if let Some(tab) = self.kb.tab_by_id_mut(tab_id)
             && let Some(view) = tab.data_view.as_ref()
-            && !view.patches.is_empty()
+            && (!view.patches.is_empty() || view.saving_definition)
         {
             tab.close_after_ack = Some(p);
             return;
@@ -2525,8 +2525,14 @@ impl DesktopState {
         self.kb.manage_modal = None;
         if self.live_mode {
             self.send_bridge(BridgeCommand::KbViewUpsert {
+                editing_tab: None,
                 host_id: kb.host_id,
-                params: KbViewUpsertParams { kb_id: kb.id, view },
+                params: KbViewUpsertParams {
+                    kb_id: kb.id,
+                    view,
+                    expected_view: None,
+                    create_only: Some(true),
+                },
             });
         } else {
             self.kb.caches.entry(kb.id).or_default().views.push(view);
@@ -4584,6 +4590,10 @@ impl DesktopState {
                 self.kb_receive_view_page(&tab_id, generation, cursor, result);
                 None
             }
+            BridgeEvent::KbViewSettingsSaved { tab_id, result } => {
+                self.kb_view_settings_result(&tab_id, result);
+                None
+            }
             BridgeEvent::KbViewMutated {
                 kb_id,
                 slug,
@@ -6025,6 +6035,9 @@ tags:
         dv_tab.data_view = Some(KbDataViewTabState {
             query_generation: 0,
             query_error: None,
+            saved_definition: view.clone(),
+            saving_definition: false,
+            definition_error: None,
             view,
             result: Some(result),
             loading: false,

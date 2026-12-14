@@ -2840,7 +2840,9 @@ impl KnowledgeBaseManager {
         let slug = def.slug.clone();
         let rel_path = format!(".pigcode-kb/views/{slug}.json");
         let view_bytes = serialize_meta_json(&def);
-        self.suppress_write_bytes(&kb_id, &rel_path, &view_bytes);
+        let expected = params.expected_view;
+        let create_only = params.create_only.unwrap_or(false);
+        let kb_for_error = kb_id.clone();
 
         let engine_arc = Arc::clone(&managed.engine);
         let manifest_path = managed.root_path.join(".pigcode-kb/manifest.json");
@@ -2850,6 +2852,30 @@ impl KnowledgeBaseManager {
             let guard = engine_arc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let convert = |err| map_engine_error(&kb_for_error, None, err);
+            // Check inside the same engine lock as the write. Both mobile and
+            // desktop clients can have the same view open for a long time.
+            if create_only || expected.is_some() {
+                let current = pigcode_kb::MetaStore::read_view(guard.kb_root(), &def.slug)
+                    .map_err(convert)?;
+                if create_only && current.is_some() {
+                    return Err(KbManagerError::Conflict {
+                        message: "同名视图已存在，请换一个名称".into(),
+                        detail: None,
+                    });
+                }
+                if let Some(original) = expected
+                    && current.as_ref().map(data_view_to_wire).as_ref() != Some(original.as_ref())
+                {
+                    return Err(KbManagerError::Conflict {
+                        message: "视图已被修改或删除，请重新打开后再保存".into(),
+                        detail: None,
+                    });
+                }
+            }
+            if let Some(ref supp) = suppressor {
+                supp.record_write_bytes(&kb_id_for_block, &rel_path, &view_bytes);
+            }
             if !manifest_path.is_file()
                 && let Some(ref supp) = suppressor
                 && let Ok(lazy_manifest) = guard.manifest()
@@ -2860,12 +2886,11 @@ impl KnowledgeBaseManager {
                     &serialize_meta_json(&lazy_manifest),
                 );
             }
-            guard.upsert_view(&def)?;
-            Ok::<_, EngineError>(data_view_to_wire(&def))
+            guard.upsert_view(&def).map_err(convert)?;
+            Ok::<_, KbManagerError>(data_view_to_wire(&def))
         })
         .await
-        .map_err(|err| KbManagerError::Internal(format!("KB upsert_view join error: {err}")))?
-        .map_err(|err| map_engine_error(&kb_id, None, err))?;
+        .map_err(|err| KbManagerError::Internal(format!("KB upsert_view join error: {err}")))??;
 
         self.emit_event(HostEvent::KbSchemaChanged {
             kb_id: kb_id.clone(),

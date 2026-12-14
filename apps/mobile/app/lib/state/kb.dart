@@ -4016,7 +4016,12 @@ final class KbNotifier extends Notifier<KbState> {
   }
 
   /// Creates or updates a saved Data View via `kb.view.upsert`.
-  Future<KbDataView?> upsertDataView(KbDataView view, {KbId? kbId}) async {
+  Future<KbDataView?> upsertDataView(
+    KbDataView view, {
+    KbId? kbId,
+    KbDataView? expectedView,
+    bool createOnly = false,
+  }) async {
     final targetKbId = kbId ?? state.activeKbId;
     final client = _activeClient;
     if (targetKbId == null || client == null) {
@@ -4024,7 +4029,12 @@ final class KbNotifier extends Notifier<KbState> {
     }
     try {
       final res = await client.upsertView(
-        KbViewUpsertParams(kbId: targetKbId, view: view),
+        KbViewUpsertParams(
+          kbId: targetKbId,
+          view: view,
+          expectedView: expectedView,
+          createOnly: createOnly ? true : null,
+        ),
       );
       await loadViews(kbId: targetKbId);
       if (!_disposed) {

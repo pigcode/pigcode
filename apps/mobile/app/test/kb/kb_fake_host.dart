@@ -96,6 +96,7 @@ final class FakeKbHostServer {
       <KbAssetUploadChunkParams>[];
   final List<KbAssetReadChunkParams> readChunks = <KbAssetReadChunkParams>[];
   Map<String, Object?>? lastNoteCreateParams;
+  KbViewUpsertParams? lastViewUpsert;
   Map<String, Object?>? lastNoteUpdateParams;
   bool emitOwnEchoOnUpdate = false;
   String? failAssetUploadMessage;
@@ -423,6 +424,7 @@ tags:
         );
       case RpcMethods.kbViewUpsert:
         final p = KbViewUpsertParams.fromJson(params);
+        lastViewUpsert = p;
         final list = viewsByKb.putIfAbsent(p.kbId, () => <KbDataView>[]);
         list.removeWhere((item) => item.slug == p.view.slug);
         list.add(p.view);
