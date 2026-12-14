@@ -448,6 +448,7 @@ pub struct KbActiveTableCell {
 /// Per-note Strategy D-1 Live Preview editor state (cleanly isolated per tab & pane).
 pub struct KbNoteEditorState {
     pub pending_anchor: Option<BlockId>,
+    pub(super) reveal_mark: Option<(BlockId, Instant)>,
     // A block and its distance from the viewport top survive line wrapping.
     pub(super) resume_row: Option<(BlockId, f32)>,
     pub(super) resume_typing: bool,
@@ -540,6 +541,7 @@ impl KbNoteEditorState {
         Self {
             find: Default::default(),
             pending_anchor: None,
+            reveal_mark: None,
             resume_row: None,
             resume_typing: false,
             doc,
@@ -595,6 +597,7 @@ impl KbNoteEditorState {
         }
         self.doc = doc;
         self.pending_anchor = None;
+        self.reveal_mark = None;
         self.resume_row = None;
         self.resume_typing = false;
         self.find.refresh(&self.doc);
@@ -1130,6 +1133,10 @@ impl Default for KbManageDraft {
 /// State for the `⌘O` Quick Switcher modal.
 #[derive(Debug, Clone, Default)]
 pub struct KbQuickSwitcherState {
+    pub(super) trigger: Option<String>,
+    pub(super) due: Option<Instant>,
+    pub(super) queued_open: Option<bool>,
+    pub(super) related: bool,
     pub open: bool,
     pub query: TextEdit,
     pub scope_all_kbs: bool,

@@ -776,6 +776,8 @@ impl KbSearchTool {
             folder_prefix: optional_non_empty_str(&arguments, "folderPrefix"),
             filter,
             near_note_key: optional_non_empty_str(&arguments, "nearNoteKey"),
+            include_snippets: None,
+            match_all: None,
             limit: arguments
                 .get("limit")
                 .and_then(Value::as_u64)

@@ -186,6 +186,7 @@ pub struct DesktopUiPrefs {
 /// Local display intent carried back unchanged after a host note read.
 #[derive(Debug)]
 pub enum KbReveal {
+    Search(String),
     Anchor(String),
     Reference(String),
     Task {

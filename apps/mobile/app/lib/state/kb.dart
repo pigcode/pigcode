@@ -1845,7 +1845,11 @@ final class KbNotifier extends Notifier<KbState> {
         final page = await client.search(
           KbSearchParams(
             kbId: kbId,
-            query: KbSearchQuery(limit: 200, cursor: cursor),
+            query: KbSearchQuery(
+              limit: 200,
+              cursor: cursor,
+              includeSnippets: false,
+            ),
           ),
         );
         if (_disposed ||
@@ -3526,7 +3530,7 @@ final class KbNotifier extends Notifier<KbState> {
           ...note.tags,
           body,
         ].join('\n').toLowerCase();
-        if (words.isNotEmpty && !words.any(fields.contains)) continue;
+        if (!words.every(fields.contains)) continue;
         offlineHits.add(
           KbSearchHit(
             kbId: cached.kbId,
@@ -3553,6 +3557,7 @@ final class KbNotifier extends Notifier<KbState> {
           kbId: kbId,
           query: KbSearchQuery(
             text: nextText.trim().isEmpty ? null : nextText.trim(),
+            matchAll: true,
             folderPrefix: nextFolder,
             tags: [?nextTag],
             noteTypes: [?nextType],

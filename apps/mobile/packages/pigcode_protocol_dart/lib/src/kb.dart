@@ -4831,7 +4831,9 @@ final class KbSearchQuery {
     this.cursor,
     this.filter,
     this.folderPrefix,
+    this.includeSnippets,
     this.limit,
+    this.matchAll,
     this.nearNoteKey,
     this.noteTypes = const <String>[],
     this.tags = const <String>[],
@@ -4843,7 +4845,9 @@ final class KbSearchQuery {
       cursor: readOptionalJsonString(json, 'cursor'),
       filter: readOptionalJsonModel(json, 'filter', KbFilterExpr.fromJson),
       folderPrefix: readOptionalJsonString(json, 'folderPrefix'),
+      includeSnippets: readOptionalJsonBool(json, 'includeSnippets'),
       limit: readOptionalJsonInt(json, 'limit'),
+      matchAll: readOptionalJsonBool(json, 'matchAll'),
       nearNoteKey: readOptionalJsonString(json, 'nearNoteKey'),
       noteTypes: readOptionalJsonList<String>(json, 'noteTypes', (item) => coerceJsonString(item, 'noteTypes')) ?? const <String>[],
       tags: readOptionalJsonList<String>(json, 'tags', (item) => coerceJsonString(item, 'tags')) ?? const <String>[],
@@ -4854,7 +4858,9 @@ final class KbSearchQuery {
   final String? cursor;
   final KbFilterExpr? filter;
   final String? folderPrefix;
+  final bool? includeSnippets;
   final int? limit;
+  final bool? matchAll;
   final String? nearNoteKey;
   final List<String> noteTypes;
   final List<String> tags;
@@ -4864,7 +4870,9 @@ final class KbSearchQuery {
         if (cursor != null) 'cursor': cursor,
         if (filter case final value?) 'filter': value.toJson(),
         if (folderPrefix != null) 'folderPrefix': folderPrefix,
+        if (includeSnippets != null) 'includeSnippets': includeSnippets,
         if (limit != null) 'limit': limit,
+        if (matchAll != null) 'matchAll': matchAll,
         if (nearNoteKey != null) 'nearNoteKey': nearNoteKey,
         if (noteTypes.isNotEmpty) 'noteTypes': noteTypes,
         if (tags.isNotEmpty) 'tags': tags,
@@ -4878,7 +4886,9 @@ final class KbSearchQuery {
           cursor == other.cursor &&
           filter == other.filter &&
           folderPrefix == other.folderPrefix &&
+          includeSnippets == other.includeSnippets &&
           limit == other.limit &&
+          matchAll == other.matchAll &&
           nearNoteKey == other.nearNoteKey &&
           jsonDeepEquals(noteTypes, other.noteTypes) &&
           jsonDeepEquals(tags, other.tags) &&
@@ -4889,7 +4899,9 @@ final class KbSearchQuery {
         cursor.hashCode,
         filter.hashCode,
         folderPrefix.hashCode,
+        includeSnippets.hashCode,
         limit.hashCode,
+        matchAll.hashCode,
         nearNoteKey.hashCode,
         jsonDeepHash(noteTypes),
         jsonDeepHash(tags),
@@ -4897,7 +4909,7 @@ final class KbSearchQuery {
       );
 
   @override
-  String toString() => 'KbSearchQuery(cursor: $cursor, filter: $filter, folderPrefix: $folderPrefix, limit: $limit, nearNoteKey: $nearNoteKey, noteTypes: $noteTypes, tags: $tags, text: $text)';
+  String toString() => 'KbSearchQuery(cursor: $cursor, filter: $filter, folderPrefix: $folderPrefix, includeSnippets: $includeSnippets, limit: $limit, matchAll: $matchAll, nearNoteKey: $nearNoteKey, noteTypes: $noteTypes, tags: $tags, text: $text)';
 }
 
 final class KbSearchResult {

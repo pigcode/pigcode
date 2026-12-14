@@ -113,3 +113,40 @@ fn quick_tasks_handle_multiple_lines_and_hidden_drafts_survive_exit_attempts() {
         "- [ ] 确认收件人\n- [x] 核对链接"
     );
 }
+#[test]
+fn cancelling_search_restores_the_original_editor_and_a_match_jumps_to_the_paragraph() {
+    let root = tempfile::tempdir().unwrap();
+    let body = format!(
+        "{}\n\n这一步要确认隔离目录里的内容没有改变。",
+        "在这里补充背景。\n\n".repeat(84)
+    );
+    let (_p, mut rt, id) = writing::live_note(root.path(), "验证记录.md", &body);
+    settle(&mut rt);
+    let focus = rt.presented_focus_key().map(str::to_owned);
+    press(&mut rt, Key::Command('o'), false);
+    assert!(rt.find("kb-quick-switcher-card").is_some());
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    assert_eq!(rt.presented_focus_key(), focus.as_deref());
+    press(&mut rt, Key::Command('o'), false);
+    rt.paste("隔离目录");
+    assert!(poll_until(&mut rt, Duration::from_secs(7), |s| {
+        s.kb.quick_switcher.query.text == "隔离目录" && !s.kb.quick_switcher.results.is_empty()
+    }));
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    let tab = rt.state.kb.focused_tab().unwrap();
+    assert_eq!(tab.id, id);
+    assert!(tab.editor.scroll_y_cell.get() > 1000.);
+    assert!(!tab.dirty);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("验证记录.md")).unwrap(),
+        body
+    );
+}

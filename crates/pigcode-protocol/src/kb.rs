@@ -765,6 +765,13 @@ pub struct KbGraphResult {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct KbSearchQuery {
+    /// Match every space-separated term across path, aliases, tags and text.
+    /// Exclude graph-only and partial identifier hits when enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_all: Option<bool>,
+    /// A sidebar only needs metadata. Omit previews and avoid reading bodies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_snippets: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

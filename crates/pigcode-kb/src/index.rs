@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS notes (
 );
 CREATE INDEX IF NOT EXISTS idx_notes_folder ON notes(folder);
 CREATE INDEX IF NOT EXISTS idx_notes_type ON notes(note_type);
+CREATE INDEX IF NOT EXISTS idx_notes_recency ON notes(updated_at DESC,rel_path);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
     note_key UNINDEXED,
@@ -234,6 +235,9 @@ pub struct SearchQuery {
     /// Optional 1–2 hop graph neighborhood expansion from top lexical hits.
     #[serde(default)]
     pub expand_graph_hops: u8,
+    /// Require every literal word, including across paths and text.
+    #[serde(default)]
+    pub match_all: bool,
 }
 
 fn default_search_limit() -> usize {
@@ -675,6 +679,29 @@ impl KbIndex {
             .map_err(EngineError::Sqlite)
     }
 
+    /// Stable metadata-only pages, ordered like unfiltered search. Scanning
+    /// the FTS body for each sidebar page makes a full hydration quadratic.
+    pub fn recent_notes_page(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<NoteSummary>, EngineError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT note_key, note_id, rel_path, folder, title, note_type, revision,
+                    content_sha256, byte_size, word_count, has_frontmatter, created_at, updated_at
+             FROM notes ORDER BY updated_at DESC, rel_path ASC LIMIT ?1 OFFSET ?2",
+        )?;
+        Ok(stmt
+            .query_map(
+                params![
+                    i64::try_from(limit).unwrap_or(i64::MAX),
+                    i64::try_from(offset).unwrap_or(i64::MAX)
+                ],
+                row_to_note_summary,
+            )?
+            .collect::<Result<_, _>>()?)
+    }
+
     pub fn list_notes(&self, folder_prefix: Option<&str>) -> Result<Vec<NoteSummary>, EngineError> {
         let mut out = Vec::new();
         if let Some(prefix) = folder_prefix {
@@ -881,7 +908,16 @@ impl KbIndex {
         let (text, mut tags) = split_search_text(&query.text);
         tags.extend(query.tags.iter().cloned());
         let trimmed_q = text.as_str();
-        let terms = split_query_terms(trimmed_q);
+        let terms = if query.match_all {
+            trimmed_q
+                .split_whitespace()
+                .map(str::to_lowercase)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        } else {
+            split_query_terms(trimmed_q)
+        };
 
         // Step 1: Collect candidate note_keys + FTS text directly from notes_fts (avoids full-scanning
         // the unindexed `notes_fts.note_key` virtual table column during Step 2!).
@@ -938,7 +974,14 @@ impl KbIndex {
             let mut stmt = self.conn.prepare_cached(
                 "SELECT note_key FROM notes WHERE instr(lower(rel_path), lower(?1)) > 0",
             )?;
-            let rows = stmt.query_map([trimmed_q], |r| r.get::<_, String>(0))?;
+            // In strict mode every hit contains at least the first term
+            // somewhere. Remaining path-only words are verified by the scorer.
+            let needle = if query.match_all {
+                terms[0].as_str()
+            } else {
+                trimmed_q
+            };
+            let rows = stmt.query_map([needle], |r| r.get::<_, String>(0))?;
             for row in rows {
                 if let std::collections::hash_map::Entry::Vacant(entry) = matched.entry(row?) {
                     let tags = self.note_tags(entry.key())?.join(" ");
@@ -1017,8 +1060,9 @@ impl KbIndex {
                 let Some((aliases, tags_str, body)) = cands.get(&note_key) else {
                     continue;
                 };
+                let path = rel_path.to_lowercase();
                 let mut score = score_candidate(
-                    &q_lower,
+                    (&q_lower, &path, query.match_all),
                     &primary_tokens,
                     &expanded_tokens,
                     &title,
@@ -1026,7 +1070,6 @@ impl KbIndex {
                     tags_str,
                     body,
                 );
-                let path = rel_path.to_lowercase();
                 if path == q_lower || path.strip_suffix(".md") == Some(&q_lower) {
                     score += 180.0;
                 } else if path.contains(&q_lower) {
@@ -1092,7 +1135,7 @@ impl KbIndex {
 
         // Step 3: Optional 1–2 hop graph neighborhood expansion from top lexical hits.
         let hops = query.expand_graph_hops.min(2);
-        if hops > 0 && !hits.is_empty() {
+        if !query.match_all && hops > 0 && !hits.is_empty() {
             hits.sort_by(|a, b| {
                 b.score
                     .total_cmp(&a.score)
@@ -2446,7 +2489,7 @@ fn split_identifier_parts(token: &str) -> Vec<String> {
 }
 
 fn score_candidate(
-    full_query_lower: &str,
+    (full_query_lower, path, match_all): (&str, &str, bool),
     primary_tokens: &[String],
     expanded_tokens: &[String],
     title: &str,
@@ -2497,8 +2540,14 @@ fn score_candidate(
             score += 8.0 + count * 2.0;
             hit = true;
         }
+        if match_all && path.contains(tok.as_str()) {
+            score += 12.;
+            hit = true;
+        }
         if hit {
             matched_primary += 1;
+        } else if match_all {
+            return 0.;
         }
     }
 

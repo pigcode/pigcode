@@ -10355,11 +10355,25 @@
             "null"
           ]
         },
+        "includeSnippets": {
+          "description": "A sidebar only needs metadata. Omit previews and avoid reading bodies.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "limit": {
           "format": "uint32",
           "minimum": 0,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "matchAll": {
+          "description": "Match every space-separated term across path, aliases, tags and text.\nExclude graph-only and partial identifier hits when enabled.",
+          "type": [
+            "boolean",
             "null"
           ]
         },

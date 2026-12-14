@@ -38,6 +38,7 @@ struct SwitcherEntry {
     title: String,
     snippet: Option<String>,
     is_recent: bool,
+    via_graph: bool,
 }
 
 fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
@@ -80,6 +81,7 @@ fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
                 title: title.clone(),
                 snippet: None,
                 is_recent: true,
+                via_graph: false,
             });
         }
     }
@@ -114,6 +116,7 @@ fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
                     rel_path: category.into(),
                     snippet: None,
                     is_recent: false,
+                    via_graph: false,
                 });
             };
             for view in &cache.views {
@@ -167,10 +170,18 @@ fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
             title: hit.note.title.clone(),
             snippet: hit.snippet.clone(),
             is_recent: false,
+            via_graph: hit.matched_fields.iter().any(|s| s == "graph"),
         });
     }
 
-    if state.live_mode && !state.kb.quick_switcher.results.is_empty() {
+    // Cached metadata may be stale or missing body text. Do not
+    // reinsert it when the host returned an authoritative empty page.
+    let qs = &state.kb.quick_switcher;
+    if state.live_mode
+        && (!qs.results.is_empty()
+            || !qs.totals.is_empty()
+            || !q.is_empty() && (qs.due.is_some() || !qs.pending_hosts.is_empty()))
+    {
         return out;
     }
     let (words, tags) = pigcode_kb::index::split_search_text(&q);
@@ -220,6 +231,7 @@ fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
                         title: note.title.clone(),
                         snippet: None,
                         is_recent: false,
+                        via_graph: false,
                     });
                 }
             }
@@ -227,6 +239,51 @@ fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
     }
 
     out
+}
+
+/// Resolve against the local buffer so edits made since the last index
+/// update cannot direct the reader to an unrelated block at an old offset.
+pub(super) fn best_block(
+    doc: &pigcode_kb::DocumentBuffer,
+    query: &str,
+) -> Option<pigcode_kb::BlockId> {
+    let phrase = query.to_lowercase();
+    let terms: Vec<_> = phrase.split_whitespace().collect();
+    if terms.is_empty() {
+        return None;
+    }
+    let mut best = None;
+    let mut count = 0;
+    for block in doc.blocks() {
+        let raw = block.raw.to_lowercase();
+        if raw.contains(&phrase) {
+            return Some(block.id);
+        }
+        let hits = terms.iter().filter(|t| raw.contains(**t)).count();
+        if hits > count {
+            best = Some(block.id);
+            count = hits;
+        }
+    }
+    best
+}
+
+fn search_reveal(
+    state: &DesktopState,
+    host: &HostId,
+    kb: &KbId,
+    path: &str,
+) -> Option<crate::host_bridge::KbReveal> {
+    let qs = &state.kb.quick_switcher;
+    let (_, hit) = qs
+        .results
+        .iter()
+        .find(|(h, hit)| h == host && &hit.kb_id == kb && hit.note.rel_path == path)?;
+    if !hit.matched_fields.iter().any(|s| s == "body") {
+        return None;
+    }
+    let (words, _) = pigcode_kb::index::split_search_text(&qs.query.text);
+    (!words.is_empty()).then_some(crate::host_bridge::KbReveal::Search(words))
 }
 
 fn open_result(
@@ -241,13 +298,14 @@ fn open_result(
         state.kb.active_pane,
         beside && !matches!(kind, ResultKind::NoteType(_)),
     );
+    let reveal = search_reveal(state, &host, &kb, &path);
     state.kb_close_quick_switcher();
     state.nav = crate::state::PrimaryNav::KnowledgeBase;
     if state.kb.active_kb_id.as_ref() != Some(&kb) {
         state.kb_select_active(kb.clone());
     }
     match kind {
-        ResultKind::Note => state.kb_open_note(host, kb, path, pane, false, None),
+        ResultKind::Note => state.kb_open_at(host, kb, path, pane, false, reveal),
         ResultKind::View(slug) => state.kb_open_data_view(Some(slug), pane),
         ResultKind::NoteType(slug) => {
             if let Some(nt) = state
@@ -261,6 +319,32 @@ fn open_result(
                 state.kb_load_type_editor_draft(&nt);
             }
         }
+    }
+}
+
+pub(super) fn finish_queued_open(state: &mut DesktopState) {
+    let qs = &mut state.kb.quick_switcher;
+    if qs.open
+        && qs.pending_hosts.is_empty()
+        && let Some(beside) = qs.queued_open.take()
+    {
+        open_selected(state, beside);
+    }
+}
+
+fn open_selected(state: &mut DesktopState, beside: bool) {
+    if let Some(entry) = collect_entries(state)
+        .into_iter()
+        .nth(state.kb.quick_switcher.selected_idx)
+    {
+        open_result(
+            state,
+            entry.host_id,
+            entry.kb_id,
+            entry.rel_path,
+            entry.kind,
+            beside,
+        );
     }
 }
 
@@ -288,18 +372,16 @@ pub fn handle_quick_switcher_key(state: &mut DesktopState, ev: &KeyEvent, tx: &m
             }
         }
         Key::Enter => {
-            if let Some(entry) = collect_entries(state)
-                .into_iter()
-                .nth(state.kb.quick_switcher.selected_idx)
+            let beside = ev.mods.cmd || ev.mods.ctrl;
+            if state.kb.quick_switcher.due.is_some() {
+                state.kb_trigger_quick_switcher_search();
+            }
+            if !state.kb.quick_switcher.pending_hosts.is_empty()
+                && state.kb.quick_switcher.results.is_empty()
             {
-                open_result(
-                    state,
-                    entry.host_id,
-                    entry.kb_id,
-                    entry.rel_path,
-                    entry.kind,
-                    ev.mods.cmd || ev.mods.ctrl,
-                );
+                state.kb.quick_switcher.queued_open = Some(beside);
+            } else {
+                open_selected(state, beside);
             }
         }
         _ => return false,
@@ -314,7 +396,7 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
 
     let entries = collect_entries(state);
     let qs = &state.kb.quick_switcher;
-    let busy = !qs.pending_hosts.is_empty();
+    let busy = !qs.pending_hosts.is_empty() || qs.due.is_some();
     let failed = !qs.failed_hosts.is_empty();
     let selected_idx = state
         .kb
@@ -322,6 +404,26 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
         .selected_idx
         .min(entries.len().saturating_sub(1));
     let cursor = t.interactive_cursor();
+    let (words, _) = pigcode_kb::index::split_search_text(&qs.query.text);
+    let lowered = words.to_lowercase();
+    let marked = |value: String, style: rune::TextStyle, color: Color| {
+        let mut line = text(value.clone()).font(style).color(color).truncate();
+        for term in lowered.split_whitespace().take(12) {
+            for (a, b) in crate::workspace_fs::find_matches_in_line(&value, term)
+                .into_iter()
+                .take(10)
+            {
+                line = line.text_highlight(
+                    rune::TextHighlight::new(
+                        a..b,
+                        t.warning.alpha(if t.dark { 0.26 } else { 0.19 }),
+                    )
+                    .radius(2.),
+                );
+            }
+        }
+        line
+    };
 
     let backdrop = el()
         .key("kb-quick-switcher-scrim")
@@ -338,14 +440,14 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
 
     let search_input = TextInput::new(&state.kb.quick_switcher.query)
         .plain()
-        .label("搜索笔记、视图、笔记类型或标签")
-        .placeholder("搜索笔记、路径、视图、笔记类型或 #标签…")
+        .label("搜索笔记、正文、路径或标签")
+        .placeholder("搜索标题、正文、路径或 #标签，空格组合关键词…")
         .width(None)
         .on_edit(|s: &mut DesktopState| &mut s.kb.quick_switcher.query)
         .on_key(|s: &mut DesktopState, ev, tx| handle_quick_switcher_key(s, ev, tx))
         .on_change(|s: &mut DesktopState, tx| {
             if s.kb.quick_switcher.query.preedit().is_none() {
-                s.kb_trigger_quick_switcher_search();
+                s.kb_schedule_search(tx);
                 tx.scroll_into_view_in("kb-qs-results", "kb-qs-item-0");
             }
         })
@@ -399,6 +501,41 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
             |s| {
                 s.kb_choose_search_scope(true);
             },
+        ))
+        .child(el().grow(1.))
+        .child(super::chrome::control(
+            row()
+                .key("kb-qs-related")
+                .role("button")
+                .label("包含相关笔记")
+                .help("额外显示双链相邻笔记及部分关键词匹配")
+                .checked(qs.related)
+                .px(8.)
+                .h(23.)
+                .gap(5.)
+                .center_y()
+                .child(
+                    icon(&super::ICON_GRAPH, 12.)
+                        .color(t.text_secondary)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text("包含相关笔记")
+                        .font(t.ty_caption)
+                        .color(if qs.related {
+                            t.text_primary
+                        } else {
+                            t.text_secondary
+                        }),
+                )
+                .on_press_tx(|s: &mut DesktopState, tx| {
+                    s.kb.quick_switcher.related = !s.kb.quick_switcher.related;
+                    s.kb_trigger_quick_switcher_search();
+                    tx.focus("kb_quick_switcher_input", false);
+                    tx.scroll_to_instant("kb-qs-results", 0., 0.);
+                }),
+            qs.related,
+            t,
         ));
 
     let mut list = col()
@@ -516,14 +653,9 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                             .shrink()
                             .min_w(0.0)
                             .gap(1.0)
-                            .child(
-                                text(entry.title)
-                                    .font(t.ty_ui)
-                                    .color(t.text_primary)
-                                    .truncate(),
-                            )
-                            .child(
-                                text(match entry.snippet {
+                            .child(marked(entry.title, t.ty_ui, t.text_primary))
+                            .child(marked(
+                                match entry.snippet {
                                     Some(snippet)
                                         if !snippet.is_empty() && snippet != entry.rel_path =>
                                     {
@@ -534,11 +666,15 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                                         )
                                     }
                                     _ => entry.rel_path,
-                                })
-                                .font(t.ty_small)
-                                .color(t.text_muted)
-                                .truncate(),
-                            ),
+                                },
+                                t.ty_small,
+                                t.text_secondary,
+                            )),
+                    )
+                    .children(
+                        entry
+                            .via_graph
+                            .then(|| text("双链相关").font(t.ty_small).color(t.text_muted)),
                     )
                     .children(entry.host_dot.map(|dot| {
                         el().size(6.0, 6.0)
@@ -612,8 +748,9 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
             )
         }));
 
-    let card = col()
+    let mut card = col()
         .key("kb-quick-switcher-card")
+        .modal(true, |s: &mut DesktopState| s.kb_close_quick_switcher())
         .role("dialog")
         .label("知识库快速切换器")
         .w(580.0)
@@ -632,6 +769,10 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
         .child(list)
         .child(hairline(t.hairline).w_full().a11y_hidden())
         .child(footer);
+
+    if let Some(trigger) = &qs.trigger {
+        card = card.focus_return(trigger.clone());
+    }
 
     let wrapper = col()
         .key("kb-quick-switcher-overlay")

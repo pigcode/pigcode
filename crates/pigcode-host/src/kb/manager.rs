@@ -3966,6 +3966,31 @@ fn run_single_kb_search(
     offset: usize,
     limit: usize,
 ) -> Result<(usize, Vec<KbSearchHit>), EngineError> {
+    if query.include_snippets == Some(false)
+        && query.text.as_deref().is_none_or(|t| t.trim().is_empty())
+        && query.note_types.is_empty()
+        && query.tags.is_empty()
+        && query.folder_prefix.is_none()
+        && query.filter.is_none()
+        && query.near_note_key.is_none()
+    {
+        let index = engine.index();
+        let total = index.note_count()? as usize;
+        let hits = index
+            .recent_notes_page(offset, limit)?
+            .into_iter()
+            .map(|summary| KbSearchHit {
+                kb_id: kb_id.clone(),
+                note: note_summary_to_wire(index, &summary),
+                score: 1.,
+                snippet: None,
+                matched_fields: vec![],
+                matched_anchor: None,
+            })
+            .collect();
+        return Ok((total, hits));
+    }
+
     // If a declarative `filter` AST or multi-`note_types` list is supplied, evaluate allowed note
     // keys using the authoritative Data View AST engine first so search & views share 100% identical
     // filter semantics.
@@ -4025,6 +4050,7 @@ fn run_single_kb_search(
         tags: query.tags.clone(),
         properties: Vec::new(),
         limit: usize::MAX,
+        match_all: query.match_all.unwrap_or(false),
         expand_graph_hops: if query.near_note_key.is_some() { 2 } else { 1 },
     };
 
@@ -4096,7 +4122,8 @@ fn run_single_kb_search(
             kb_id: kb_id.clone(),
             note: wire_summary,
             score: hit.score,
-            snippet: (!hit.snippet.is_empty()).then_some(hit.snippet),
+            snippet: (query.include_snippets != Some(false) && !hit.snippet.is_empty())
+                .then_some(hit.snippet),
             matched_fields,
             matched_anchor: None,
         });

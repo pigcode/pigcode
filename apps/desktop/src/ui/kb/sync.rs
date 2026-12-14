@@ -1367,6 +1367,7 @@ impl DesktopState {
             return;
         };
         tab.editor.pending_anchor = match &target {
+            KbReveal::Search(query) => super::quick_switcher::best_block(&tab.editor.doc, query),
             KbReveal::Anchor(anchor) => super::links::anchor_block(&tab.editor.doc, anchor),
             KbReveal::Reference(link) => super::links::reference_block(&tab.editor.doc, link),
             KbReveal::Task {
@@ -3863,6 +3864,7 @@ impl DesktopState {
         if !self.kb_feature_enabled() {
             return;
         }
+        self.kb.quick_switcher.trigger = tx.focused().map(str::to_owned);
         self.kb.quick_switcher.open = true;
         self.kb.quick_switcher.query.replace_text(String::new());
         self.kb.quick_switcher.query.focused = true;
@@ -3894,6 +3896,9 @@ impl DesktopState {
     pub fn kb_close_quick_switcher(&mut self) {
         let qs = &mut self.kb.quick_switcher;
         qs.open = false;
+        qs.trigger = None;
+        qs.due = None;
+        qs.queued_open = None;
         qs.query.focused = false;
         qs.generation = qs.generation.wrapping_add(1);
         qs.pending_hosts.clear();
@@ -3901,8 +3906,21 @@ impl DesktopState {
         qs.results.clear();
     }
 
-    pub fn kb_trigger_quick_switcher_search(&mut self) {
+    pub(super) fn kb_schedule_search(&mut self, tx: &mut Tx) {
+        if !self.live_mode || self.kb.quick_switcher.query.text.trim().is_empty() {
+            self.kb_trigger_quick_switcher_search();
+            return;
+        }
+        self.kb_reset_search_results();
+        let delay = Duration::from_millis(95);
+        self.kb.quick_switcher.due = Some(Instant::now() + delay);
+        tx.wake_after(delay);
+    }
+
+    fn kb_reset_search_results(&mut self) {
         let qs = &mut self.kb.quick_switcher;
+        qs.due = None;
+        qs.queued_open = None;
         qs.generation = qs.generation.wrapping_add(1);
         qs.selected_idx = 0;
         qs.results.clear();
@@ -3910,6 +3928,11 @@ impl DesktopState {
         qs.pending_hosts.clear();
         qs.failed_hosts.clear();
         qs.totals.clear();
+    }
+
+    pub fn kb_trigger_quick_switcher_search(&mut self) {
+        self.kb_reset_search_results();
+        let qs = &mut self.kb.quick_switcher;
         if !self.live_mode || !qs.open {
             return;
         }
@@ -3931,6 +3954,7 @@ impl DesktopState {
                     kb_ids,
                     query: KbSearchQuery {
                         text: (!text.is_empty()).then(|| text.to_owned()),
+                        match_all: Some(!qs.related),
                         limit: Some(30),
                         ..KbSearchQuery::default()
                     },
@@ -4776,6 +4800,7 @@ impl DesktopState {
                         }
                         let Ok(page) = result else {
                             qs.failed_hosts.insert(host_id);
+                            super::quick_switcher::finish_queued_open(self);
                             return None;
                         };
                         qs.totals.insert(host_id.clone(), page.total_count);
@@ -4811,6 +4836,7 @@ impl DesktopState {
                                 .then_with(|| a.0.cmp(&b.0))
                                 .then_with(|| a.1.kb_id.cmp(&b.1.kb_id))
                         });
+                        super::quick_switcher::finish_queued_open(self);
                     }
                     KbSearchPurpose::WikilinkCompletion {
                         pane_index,

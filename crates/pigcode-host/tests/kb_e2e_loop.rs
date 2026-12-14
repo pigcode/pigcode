@@ -948,6 +948,8 @@ async fn kb_desktop_full_lifecycle_crud_refactor_conflict_views_graph_and_assets
                 folder_prefix: None,
                 filter: None,
                 near_note_key: None,
+                include_snippets: None,
+                match_all: None,
                 limit: Some(20),
                 cursor: None,
             },
@@ -4956,6 +4958,8 @@ async fn kb_slice7_import_external_2200_notes_zero_mutation_and_perf_regression(
                 folder_prefix: None,
                 filter: None,
                 near_note_key: None,
+                include_snippets: None,
+                match_all: None,
                 limit: Some(20),
                 cursor: None,
             },
@@ -4986,6 +4990,8 @@ async fn kb_slice7_import_external_2200_notes_zero_mutation_and_perf_regression(
                 folder_prefix: None,
                 filter: None,
                 near_note_key: None,
+                include_snippets: None,
+                match_all: None,
                 limit: Some(20),
                 cursor: None,
             },
@@ -6288,5 +6294,78 @@ async fn kb_stale_clients_merge_independent_bookmarks_and_tasks_are_revision_gua
         (refreshed.total, refreshed.remaining, refreshed.next_offset),
         (2, 1, None)
     );
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn kb_exact_search_combines_folder_text_and_tag_while_summary_paging_omits_bodies() {
+    let profile = TempDir::new().unwrap();
+    let vault = TempDir::new().unwrap();
+    let root = vault.path();
+    fs::create_dir(root.join("版本里程碑")).unwrap();
+    fs::write(
+        root.join("版本里程碑/复查.md"),
+        "---\ntags: [会议]\naliases: [交付方案]\n---\n检查离线恢复\n\n[[引言]]",
+    )
+    .unwrap();
+    fs::write(
+        root.join("版本里程碑/上架.md"),
+        "---\ntags: [会议]\n---\n这次不用重新提交。",
+    )
+    .unwrap();
+    fs::write(
+        root.join("其它.md"),
+        "---\ntags: [会议]\n---\n检查离线恢复\n\n[[引言]]",
+    )
+    .unwrap();
+    fs::write(root.join("引言.md"), "纯粹是被其它文章提到的背景。").unwrap();
+    let mut host = boot_test_host(profile.path()).await;
+    let registered: KbRegisterResult = desktop_call(
+        &host,
+        desktop_only::KB_REGISTER,
+        &KbRegisterParams {
+            root_path: root.display().to_string(),
+            name: Some("搜索".into()),
+            description: None,
+            global_enabled: Some(false),
+            default_agent_policy: None,
+            trash_retention_days: None,
+        },
+    )
+    .await
+    .unwrap();
+    let kb_id = registered.kb.id;
+    let req = json!({"kbId":kb_id,"query":{"text":"版本里程碑 离线恢复 #会议","matchAll":true}});
+    let q: KbSearchResult = desktop_call(&host, shared::KB_SEARCH, &req).await.unwrap();
+    assert_eq!(
+        q.total_count, 1,
+        "only rows satisfying all words and tags should appear"
+    );
+    assert_eq!(q.hits[0].note.rel_path, "版本里程碑/复查.md");
+    assert!(q.hits[0].snippet.as_ref().unwrap().contains("离线恢复"));
+    let req = json!({"kbId":kb_id,"query":{"text":"离线恢复","matchAll":true}});
+    let q: KbSearchResult = desktop_call(&host, shared::KB_SEARCH, &req).await.unwrap();
+    assert_eq!(
+        q.total_count, 2,
+        "graph-only neighbors must not hide direct matches"
+    );
+    let mut cursor: Option<String> = None;
+    let mut rows = std::collections::BTreeMap::new();
+    for _ in 0..2 {
+        let req = json!({"kbId":kb_id,"query":{"limit":2,"cursor":cursor,"includeSnippets":false}});
+        let page: KbSearchResult = desktop_call(&host, shared::KB_SEARCH, &req).await.unwrap();
+        assert_eq!(page.total_count, 4);
+        assert_eq!(page.hits.len(), 2);
+        assert!(page.hits.iter().all(|h| h.snippet.is_none()));
+        for hit in page.hits {
+            rows.insert(hit.note.rel_path.clone(), hit.note);
+        }
+        cursor = page.next_cursor;
+    }
+    assert!(cursor.is_none());
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows["版本里程碑/复查.md"].aliases, ["交付方案"]);
+    assert_eq!(rows["引言.md"].backlink_count, 2);
+    assert!(!root.join(".pigcode-kb").exists());
     host.shutdown().await;
 }

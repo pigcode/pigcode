@@ -58,6 +58,7 @@ impl DesktopState {
             .caches
             .values()
             .filter_map(|c| c.pending_refresh)
+            .chain(self.kb.quick_switcher.due)
             .min()
         {
             tx.wake_after(time.saturating_duration_since(std::time::Instant::now()));
@@ -66,6 +67,9 @@ impl DesktopState {
 
     pub(crate) fn kb_flush_library_refresh(&mut self) {
         let now = std::time::Instant::now();
+        if self.kb.quick_switcher.due.is_some_and(|time| time <= now) {
+            self.kb_trigger_quick_switcher_search();
+        }
         let due = self
             .kb
             .caches
@@ -130,6 +134,7 @@ impl DesktopState {
                 kb_ids: Vec::new(),
                 query: KbSearchQuery {
                     limit: Some(500),
+                    include_snippets: Some(false),
                     cursor: cursor.clone(),
                     ..Default::default()
                 },

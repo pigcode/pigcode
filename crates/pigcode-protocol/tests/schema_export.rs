@@ -1534,6 +1534,8 @@ fn kb_all_dtos_enums_rpc_payloads_and_noise_chunk_budget_roundtrip() {
             folder_prefix: Some("adr".into()),
             filter: Some(filter),
             near_note_key: Some(note_summary.note_key.clone()),
+            include_snippets: Some(false),
+            match_all: Some(true),
             limit: Some(20),
             cursor: None,
         },

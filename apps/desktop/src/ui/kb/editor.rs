@@ -468,6 +468,12 @@ pub fn build_live_editor_body(
                         && tab.editor.pending_anchor == Some(bid)
                     {
                         tab.editor.pending_anchor = None;
+                        let duration = std::time::Duration::from_millis(1700);
+                        tab.editor.reveal_mark = Some((bid, std::time::Instant::now() + duration));
+                        tx.wake_after(duration);
+                        if s.kb.active_pane == pane_idx && !s.kb.has_open_overlay() {
+                            tx.focus("kb-workspace-root", false);
+                        }
                         tx.scroll_center_in_instant(
                             format!("kb-p{pane_idx}-{id}-viewport"),
                             block_row_key(pane_idx, &id, bid),
@@ -649,8 +655,14 @@ fn build_block_row(
     };
 
     let tid_rect = tab.id.clone();
-    col()
-        .w_full()
+    let row = if ed.reveal_mark.is_some_and(|(marked, _)| marked == bid) {
+        col()
+            .radius(4.)
+            .fill(pt.warning.alpha(if pt.dark { 0.17 } else { 0.13 }))
+    } else {
+        col()
+    };
+    row.w_full()
         .on_layout_tx(move |s: &mut DesktopState, rect, tx| {
             if let Some(tb) = s.kb.tab_by_id_mut(&tid_rect) {
                 tb.editor.block_rects.insert(bid, rect);
