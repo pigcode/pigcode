@@ -26,9 +26,10 @@ void main() {
       DateTime? fixedClock,
       int assetMaxBytes = 200 * 1024 * 1024,
       Duration debounce = const Duration(milliseconds: 40),
+      KbLocalStore? testStorage,
     }) async {
       final store = InMemorySecureStore();
-      final localStore = InMemoryKbLocalStore();
+      final localStore = testStorage ?? InMemoryKbLocalStore();
       final hostKey = await testHostKeyPair(seedByte: 91);
       final hostId = await hostKey.fingerprintHex();
       final server = FakeKbHostServer(hostId: hostId);
@@ -87,6 +88,108 @@ void main() {
         hostId: hostId,
       );
     }
+
+    test(
+      'a late save reply cannot delete a newer draft while switching offline',
+      () async {
+        final disk = _SlowNoteCache();
+        final h = await createConnectedHarness(
+          testStorage: disk,
+          debounce: const Duration(seconds: 30),
+        );
+        addTearDown(h.container.dispose);
+        final n = h.container.read(kbProvider.notifier);
+        final tab = (await n.openNote('engineering/架构决策.md'))!;
+        n.editTabContent(tab.key, '在主机提交的版本');
+        disk.hold = true;
+        final write = n.saveTabNow(tab.key);
+        await disk.started.future.timeout(const Duration(seconds: 3));
+        n.editTabContent(tab.key, '断线前补充的一句');
+        await h.container.read(connectionProvider.notifier).disconnect();
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        expect(
+          n.offlineCache.getDraft(tab.kbId, tab.relPath)?.rawContent,
+          '断线前补充的一句',
+        );
+        disk.release.complete();
+        await write;
+        expect(
+          n.offlineCache.getDraft(tab.kbId, tab.relPath)?.rawContent,
+          '断线前补充的一句',
+        );
+      },
+    );
+
+    test(
+      'a delayed note read cannot replace input typed after the request',
+      () async {
+        final h = await createConnectedHarness(
+          debounce: const Duration(seconds: 30),
+        );
+        addTearDown(h.container.dispose);
+        final n = h.container.read(kbProvider.notifier);
+        final tab = (await n.openNote('engineering/架构决策.md'))!;
+        final started = Completer<void>(), release = Completer<void>();
+        h.transport.onRequest = (req, t) async {
+          if (req.method == RpcMethods.kbNoteRead && !started.isCompleted) {
+            started.complete();
+            await release.future;
+          }
+          h.server.handleRequest(req, t);
+        };
+        final opening = n.openNote(tab.relPath);
+        await started.future.timeout(const Duration(seconds: 3));
+        n.editTabContent(tab.key, '请求发出后输入');
+        release.complete();
+        await opening;
+        expect(
+          h.container.read(kbProvider).activeTab!.workingRawContent,
+          '请求发出后输入',
+        );
+        expect(h.container.read(kbProvider).activeTab!.isDirty, isTrue);
+      },
+    );
+
+    test(
+      'a late batch rollback does not reload the newly active unsaved tab',
+      () async {
+        final h = await createConnectedHarness(
+          debounce: const Duration(seconds: 30),
+        );
+        addTearDown(h.container.dispose);
+        final n = h.container.read(kbProvider.notifier);
+        const path = 'engineering/架构决策.md';
+        final other = (await n.openNote('engineering/存储设计.md'))!;
+        await n.openNote(path);
+        final started = Completer<void>(), release = Completer<void>();
+        h.transport.onRequest = (req, t) async {
+          if (req.method == RpcMethods.kbHistoryRestore) {
+            started.complete();
+            await release.future;
+            t.respondSuccess(
+              req.id,
+              const KbHistoryRestoreResult(
+                restoredCount: 1,
+                restoredPaths: [path],
+              ).toJson(),
+            );
+            return;
+          }
+          h.server.handleRequest(req, t);
+        };
+        final restoring = n.restoreHistoryBatch('test_batch');
+        await started.future.timeout(const Duration(seconds: 3));
+        n.activateTab(other.key);
+        n.editTabContent(other.key, '另一篇正在修改的原文');
+        release.complete();
+        expect(await restoring, isTrue);
+        expect(
+          h.container.read(kbProvider).activeTab?.workingRawContent,
+          '另一篇正在修改的原文',
+        );
+        expect(h.container.read(kbProvider).activeTab?.isDirty, isTrue);
+      },
+    );
 
     test(
       'executes full shared kb.* lifecycle with ZERO desktop_only calls and strictly redacted rootPath',
@@ -1651,7 +1754,35 @@ void main() {
         );
         expect(
           notifier.offlineCache.getDraft('kb_arch', 'engineering/架构决策.md'),
+          isNull,
+        );
+        expect(
+          notifier.offlineCache
+              .forHost(hostIdA)
+              .getDraft('kb_arch', 'engineering/架构决策.md'),
           isNotNull,
+        );
+
+        final other = await notifier.openNote('engineering/架构决策.md');
+        expect(other, isNotNull);
+        expect(
+          other!.workingRawContent,
+          serverB.notesByKb['kb_arch']!['engineering/架构决策.md']!.rawContent,
+          reason: '打开主机 B 的同名笔记不能套用主机 A 的草稿',
+        );
+        expect(other.isDirty, isFalse);
+        notifier.editTabContent(other.key, '主机 B 的独立编辑');
+        await notifier.saveTabNow(other.key);
+        expect(
+          serverB.notesByKb['kb_arch']!['engineering/架构决策.md']!.rawContent,
+          '主机 B 的独立编辑',
+        );
+        expect(
+          notifier.offlineCache
+              .forHost(hostIdA)
+              .getDraft('kb_arch', 'engineering/架构决策.md')
+              ?.rawContent,
+          contains('离线编辑正文'),
         );
 
         // Advance Host A's note to r2 so reconnect triggers CONFLICT -> conflict copy!
@@ -1703,4 +1834,34 @@ void main() {
       },
     );
   });
+}
+
+final class _SlowNoteCache implements KbLocalStore {
+  final inner = InMemoryKbLocalStore();
+  final started = Completer<void>(), release = Completer<void>();
+  bool hold = false;
+  @override
+  Future<void> writeJsonString(String key, String value) async {
+    if (hold && key == 'kb_offline_cache_v1' && !started.isCompleted) {
+      started.complete();
+      await release.future;
+    }
+    await inner.writeJsonString(key, value);
+  }
+
+  @override
+  Future<String?> readJsonString(String key) => inner.readJsonString(key);
+  @override
+  Future<void> deleteKey(String key) => inner.deleteKey(key);
+  @override
+  Future<Uint8List?> readBinary(String bucket, String name) =>
+      inner.readBinary(bucket, name);
+  @override
+  Future<void> writeBinary(String bucket, String name, Uint8List bytes) =>
+      inner.writeBinary(bucket, name, bytes);
+  @override
+  Future<void> deleteBinary(String bucket, String name) =>
+      inner.deleteBinary(bucket, name);
+  @override
+  Future<void> clearBucket(String bucket) => inner.clearBucket(bucket);
 }

@@ -1,4 +1,3 @@
-import 'dart:collection';
 import 'dart:convert';
 
 import 'package:pigcode_protocol_dart/pigcode_protocol.dart';
@@ -47,6 +46,7 @@ String buildKbConflictCopyRelPath(
 /// Cached read-only snapshot of a recently opened note for offline viewing.
 final class KbCachedNote {
   const KbCachedNote({
+    this.hostId,
     required this.kbId,
     required this.relPath,
     required this.detail,
@@ -55,6 +55,7 @@ final class KbCachedNote {
 
   factory KbCachedNote.fromJson(Map<String, Object?> json) {
     return KbCachedNote(
+      hostId: json['hostId'] as String?,
       kbId: json['kbId'] as String? ?? '',
       relPath: json['relPath'] as String? ?? '',
       detail: KbNoteDetail.fromJson(
@@ -64,12 +65,14 @@ final class KbCachedNote {
     );
   }
 
+  final HostId? hostId;
   final KbId kbId;
   final String relPath;
   final KbNoteDetail detail;
   final String cachedAtIso;
 
   Map<String, Object?> toJson() => <String, Object?>{
+    if (hostId != null) 'hostId': hostId,
     'kbId': kbId,
     'relPath': relPath,
     'detail': detail.toJson(),
@@ -192,60 +195,73 @@ final class KbConflictCopyNotice {
   final String createdAtIso;
 }
 
-/// Persisted lightweight offline read cache + pending draft queue for Mobile KB.
-final class KbOfflineCache {
-  KbOfflineCache({
-    required this.store,
-    this.maxRecentNotes = kDefaultKbOfflineRecentNotesCap,
-    DateTime Function()? clock,
-  }) : _clock = clock ?? DateTime.now;
+typedef _NoteLocation = (HostId?, KbId, String);
 
-  static const String _cacheKey = 'kb_offline_cache_v1';
-  static const String _draftsKey = kbPendingDraftsStorageKey;
-
+/// All host views share a single serial queue per file. The caller binds a
+/// host before awaiting a request, so a late reply never changes ownership.
+final class _OfflineFiles {
+  _OfflineFiles(this.store, this.maxRecentNotes, this.clock);
   final KbLocalStore store;
   final int maxRecentNotes;
-  final DateTime Function() _clock;
+  final DateTime Function() clock;
+  final recent = <_NoteLocation, KbCachedNote>{};
+  final kbs = <HostId, List<KbSummary>>{};
+  final trees = <String, List<KbTreeNode>>{};
+  final drafts = <_NoteLocation, KbPendingDraft>{};
+  final unreadableRecords = <Object?>[];
+  bool hydrated = false;
+  bool draftReadFailed = false;
+  Future<void>? hydration;
+  Future<void> draftWrites = Future.value();
+  Future<void>? cacheWrites;
+}
 
-  /// Ordered LRU -> MRU by `'$kbId::$relPath'`.
-  final LinkedHashMap<String, KbCachedNote> _recentNotes =
-      LinkedHashMap<String, KbCachedNote>();
+/// A host-scoped view of the shared offline files. Pre-host snapshots
+/// remain in their unassigned namespace and are never sent to a host.
+final class KbOfflineCache {
+  KbOfflineCache({
+    required KbLocalStore store,
+    int maxRecentNotes = kDefaultKbOfflineRecentNotesCap,
+    DateTime Function()? clock,
+  }) : _files = _OfflineFiles(store, maxRecentNotes, clock ?? DateTime.now),
+       hostId = null;
 
-  /// Last-known sanitized KB list per host for offline browsing.
-  final Map<HostId, List<KbSummary>> _cachedKbsByHost =
-      <HostId, List<KbSummary>>{};
-
-  /// Last-known directory tree per KB for offline browsing.
-  final Map<KbId, List<KbTreeNode>> _cachedTreesByKb =
-      <KbId, List<KbTreeNode>>{};
-
-  /// Pending offline edits keyed by `'$kbId::$relPath'`.
-  final LinkedHashMap<String, KbPendingDraft> _pendingDrafts =
-      LinkedHashMap<String, KbPendingDraft>();
-
-  bool _hydrated = false;
-  Future<void>? _hydrateFuture;
-  Future<void> _draftWrites = Future<void>.value();
-
-  bool get isHydrated => _hydrated;
-  int get cachedNoteCount => _recentNotes.length;
-  List<KbCachedNote> get recentNotesNewestFirst =>
-      _recentNotes.values.toList(growable: false).reversed.toList();
-  Map<String, KbPendingDraft> get pendingDrafts =>
-      Map<String, KbPendingDraft>.unmodifiable(_pendingDrafts);
-
+  KbOfflineCache._(this._files, this.hostId);
+  final _OfflineFiles _files;
+  final HostId? hostId;
+  KbOfflineCache forHost(HostId? owner) =>
+      owner == hostId ? this : KbOfflineCache._(_files, owner);
+  static const String _cacheKey = 'kb_offline_cache_v1';
+  static const String _draftsKey = kbPendingDraftsStorageKey;
+  KbLocalStore get store => _files.store;
+  bool get isHydrated => _files.hydrated;
+  bool get draftReadFailed => _files.draftReadFailed;
+  bool get hasDamagedRecords => _files.unreadableRecords.isNotEmpty;
+  int get cachedNoteCount =>
+      _files.recent.values.where((n) => n.hostId == hostId).length;
+  List<KbCachedNote> get recentNotesNewestFirst => _files.recent.values
+      .where((n) => n.hostId == hostId)
+      .toList(growable: false)
+      .reversed
+      .toList();
+  Map<String, KbPendingDraft> get pendingDrafts => Map.unmodifiable({
+    for (final draft in _files.drafts.values)
+      if (draft.hostId == hostId) draft.key: draft,
+  });
   static String noteKeyFor(KbId kbId, String relPath) => '$kbId::$relPath';
+  _NoteLocation _key(KbId id, String path) => (hostId, id, path);
+  String _treeKey(KbId id) => jsonEncode([hostId, id]);
 
   Future<void> hydrate() {
-    if (_hydrated) {
+    if (_files.hydrated) {
       return Future<void>.value();
     }
-    final inFlight = _hydrateFuture;
+    final inFlight = _files.hydration;
     if (inFlight != null) {
       return inFlight;
     }
     final future = _hydrateImpl();
-    _hydrateFuture = future;
+    _files.hydration = future;
     return future;
   }
 
@@ -262,7 +278,8 @@ final class KbOfflineCache {
                 if (item is Map<String, Object?>) {
                   final entry = KbCachedNote.fromJson(item);
                   if (entry.kbId.isNotEmpty && entry.relPath.isNotEmpty) {
-                    _recentNotes[noteKeyFor(entry.kbId, entry.relPath)] = entry;
+                    _files.recent[(entry.hostId, entry.kbId, entry.relPath)] =
+                        entry;
                   }
                 }
               }
@@ -277,11 +294,11 @@ final class KbOfflineCache {
                       list.add(KbSummary.fromJson(kbItem));
                     }
                   }
-                  _cachedKbsByHost[e.key] = list;
+                  _files.kbs[e.key] = list;
                 }
               }
             }
-            final treesMap = decoded['treesByKb'];
+            final treesMap = decoded['treesByOwner'] ?? decoded['treesByKb'];
             if (treesMap is Map<String, Object?>) {
               for (final e in treesMap.entries) {
                 if (e.value is List<Object?>) {
@@ -291,69 +308,101 @@ final class KbOfflineCache {
                       list.add(KbTreeNode.fromJson(nodeItem));
                     }
                   }
-                  _cachedTreesByKb[e.key] = list;
+                  _files.trees[decoded.containsKey('treesByOwner')
+                          ? e.key
+                          : jsonEncode([null, e.key])] =
+                      list;
                 }
               }
             }
           }
         } catch (_) {
-          _recentNotes.clear();
+          _files.recent.clear();
         }
       }
 
-      final rawDrafts = await store.readJsonString(_draftsKey);
-      if (rawDrafts != null && rawDrafts.isNotEmpty) {
-        try {
-          final decoded = jsonDecode(rawDrafts);
-          if (decoded is List<Object?>) {
-            for (final item in decoded) {
-              if (item is Map<String, Object?>) {
-                final draft = KbPendingDraft.fromJson(item);
-                if (draft.kbId.isNotEmpty && draft.relPath.isNotEmpty) {
-                  _pendingDrafts[draft.key] = draft;
-                }
-              }
-            }
-          }
-        } catch (_) {
-          _pendingDrafts.clear();
-        }
+      try {
+        await _loadDrafts();
+      } catch (_) {
+        // Reads of notes must still work. No writer can replace a queue
+        // that failed to load, even if the next write is for another host.
+        _files.draftReadFailed = true;
       }
-      _hydrated = true;
+      _files.hydrated = true;
     } finally {
-      _hydrateFuture = null;
+      _files.hydration = null;
     }
+  }
+
+  Future<void> _loadDrafts() async {
+    final raw = await store.readJsonString(_draftsKey);
+    final decoded = raw == null ? const <Object?>[] : jsonDecode(raw);
+    if (decoded is! List<Object?>) throw const FormatException('无法读取离线草稿列表');
+    final drafts = <_NoteLocation, KbPendingDraft>{};
+    final damaged = <Object?>[];
+    for (final item in decoded) {
+      try {
+        if (item is! Map<String, Object?>) throw const FormatException();
+        final d = KbPendingDraft.fromJson(item);
+        if (d.kbId.isEmpty ||
+            d.relPath.isEmpty ||
+            item['baseRevision'] is! int ||
+            (d.rawContent == null &&
+                d.body == null &&
+                d.properties == null &&
+                d.noteType == null)) {
+          throw const FormatException();
+        }
+        final key = (d.hostId, d.kbId, d.relPath);
+        if (drafts.containsKey(key)) {
+          damaged.add(item);
+          continue;
+        }
+        drafts[key] = d;
+      } catch (_) {
+        damaged.add(item);
+      }
+    }
+    _files.drafts
+      ..clear()
+      ..addAll(drafts);
+    _files.unreadableRecords
+      ..clear()
+      ..addAll(damaged);
+    _files.draftReadFailed = false;
   }
 
   Future<void> cacheNote(KbId kbId, KbNoteDetail detail) async {
     await hydrate();
-    final key = noteKeyFor(kbId, detail.summary.relPath);
-    _recentNotes.remove(key);
-    _recentNotes[key] = KbCachedNote(
+    final key = _key(kbId, detail.summary.relPath);
+    _files.recent.remove(key);
+    _files.recent[key] = KbCachedNote(
+      hostId: hostId,
       kbId: kbId,
       relPath: detail.summary.relPath,
       detail: detail,
-      cachedAtIso: _clock().toUtc().toIso8601String(),
+      cachedAtIso: _files.clock().toUtc().toIso8601String(),
     );
-    while (_recentNotes.length > maxRecentNotes && _recentNotes.isNotEmpty) {
-      _recentNotes.remove(_recentNotes.keys.first);
+    while (_files.recent.length > _files.maxRecentNotes &&
+        _files.recent.isNotEmpty) {
+      _files.recent.remove(_files.recent.keys.first);
     }
     await _persistCache();
   }
 
   KbCachedNote? readCachedNote(KbId kbId, String relPath) {
-    final key = noteKeyFor(kbId, relPath);
-    final found = _recentNotes.remove(key);
+    final key = _key(kbId, relPath);
+    final found = _files.recent.remove(key);
     if (found == null) {
       return null;
     }
-    _recentNotes[key] = found;
+    _files.recent[key] = found;
     return found;
   }
 
   Future<void> removeCachedNote(KbId kbId, String relPath) async {
     await hydrate();
-    if (_recentNotes.remove(noteKeyFor(kbId, relPath)) != null) {
+    if (_files.recent.remove(_key(kbId, relPath)) != null) {
       await _persistCache();
     }
   }
@@ -380,33 +429,42 @@ final class KbOfflineCache {
           ),
         )
         .toList(growable: false);
-    _cachedKbsByHost[hostId] = sanitized;
+    _files.kbs[hostId] = sanitized;
     await _persistCache();
   }
 
   List<KbSummary> readCachedKbsForHost(HostId hostId) =>
-      List<KbSummary>.unmodifiable(
-        _cachedKbsByHost[hostId] ?? const <KbSummary>[],
-      );
+      List<KbSummary>.unmodifiable(_files.kbs[hostId] ?? const <KbSummary>[]);
 
   Future<void> cacheTreeForKb(KbId kbId, List<KbTreeNode> nodes) async {
     await hydrate();
-    _cachedTreesByKb[kbId] = List<KbTreeNode>.unmodifiable(nodes);
+    _files.trees[_treeKey(kbId)] = List<KbTreeNode>.unmodifiable(nodes);
     await _persistCache();
   }
 
   List<KbTreeNode> readCachedTreeForKb(KbId kbId) =>
       List<KbTreeNode>.unmodifiable(
-        _cachedTreesByKb[kbId] ?? const <KbTreeNode>[],
+        _files.trees[_treeKey(kbId)] ?? const <KbTreeNode>[],
       );
 
-  Future<void> enqueueDraft(KbPendingDraft draft) async {
+  Future<void> enqueueDraft(
+    KbPendingDraft draft, {
+    KbPendingDraft? expected,
+  }) async {
+    if (hostId != null && draft.hostId != hostId) {
+      throw StateError('离线草稿与当前主机不匹配');
+    }
     await hydrate();
-    await _writeDrafts((next) => next[draft.key] = draft);
+    final key = (draft.hostId, draft.kbId, draft.relPath);
+    await _writeDrafts((next) {
+      if (expected == null || identical(next[key], expected)) {
+        next[key] = draft;
+      }
+    });
   }
 
   KbPendingDraft? getDraft(KbId kbId, String relPath) =>
-      _pendingDrafts[noteKeyFor(kbId, relPath)];
+      _files.drafts[_key(kbId, relPath)];
 
   Future<void> removeDraft(
     KbId kbId,
@@ -414,62 +472,88 @@ final class KbOfflineCache {
     KbPendingDraft? expected,
   }) async {
     await hydrate();
-    final key = noteKeyFor(kbId, relPath);
+    final key = _key(kbId, relPath);
     await _writeDrafts((next) {
       if (expected == null || identical(next[key], expected)) next.remove(key);
     });
   }
 
   Future<void> clearAll() async {
-    final inFlight = _hydrateFuture;
+    final inFlight = _files.hydration;
     if (inFlight != null) {
       try {
         await inFlight;
       } catch (_) {}
     }
-    await _draftWrites;
-    _recentNotes.clear();
-    _cachedKbsByHost.clear();
-    _cachedTreesByKb.clear();
-    _pendingDrafts.clear();
-    _hydrated = true;
+    await _files.draftWrites;
+    await _files.cacheWrites;
+    _files.unreadableRecords.clear();
+    _files.draftReadFailed = false;
+    _files.recent.clear();
+    _files.kbs.clear();
+    _files.trees.clear();
+    _files.drafts.clear();
+    _files.hydrated = true;
     await store.deleteKey(_cacheKey);
     await store.deleteKey(_draftsKey);
   }
 
   Future<void> _persistCache() async {
     final payload = <String, Object?>{
-      'recentNotes': _recentNotes.values.map((n) => n.toJson()).toList(),
+      'recentNotes': _files.recent.values.map((n) => n.toJson()).toList(),
       'kbsByHost': <String, Object?>{
-        for (final entry in _cachedKbsByHost.entries)
+        for (final entry in _files.kbs.entries)
           entry.key: entry.value.map((k) => k.toJson()).toList(),
       },
-      'treesByKb': <String, Object?>{
-        for (final entry in _cachedTreesByKb.entries)
+      'treesByOwner': <String, Object?>{
+        for (final entry in _files.trees.entries)
           entry.key: entry.value.map((n) => n.toJson()).toList(),
       },
     };
-    await store.writeJsonString(_cacheKey, jsonEncode(payload));
+    final encoded = jsonEncode(payload);
+    final preceding = _files.cacheWrites;
+    Future<void> persist() async {
+      if (preceding != null) {
+        try {
+          await preceding;
+        } catch (_) {
+          /* a fresh snapshot supersedes it */
+        }
+      }
+      await store.writeJsonString(_cacheKey, encoded);
+    }
+
+    final write = persist();
+    _files.cacheWrites = write;
+    try {
+      await write;
+    } finally {
+      if (identical(_files.cacheWrites, write)) _files.cacheWrites = null;
+    }
   }
 
   // All tabs share one file. Serialize the complete read-modify-write, publish
   // only committed drafts, and let a later retry proceed after a disk error.
-  Future<void> _writeDrafts(void Function(Map<String, KbPendingDraft>) edit) {
-    final write = _draftWrites.then((_) async {
-      final next = Map.of(_pendingDrafts);
+  Future<void> _writeDrafts(
+    void Function(Map<_NoteLocation, KbPendingDraft>) edit,
+  ) {
+    final write = _files.draftWrites.then((_) async {
+      if (_files.draftReadFailed) await _loadDrafts();
+      final next = Map.of(_files.drafts);
       edit(next);
-      if (next.length == _pendingDrafts.length &&
-          next.entries.every(
-            (e) => identical(e.value, _pendingDrafts[e.key]),
-          )) {
+      if (next.length == _files.drafts.length &&
+          next.entries.every((e) => identical(e.value, _files.drafts[e.key]))) {
         return;
       }
-      await store.writeJsonString(_draftsKey, jsonEncode(next.values.toList()));
-      _pendingDrafts
+      await store.writeJsonString(
+        _draftsKey,
+        jsonEncode([...next.values, ..._files.unreadableRecords]),
+      );
+      _files.drafts
         ..clear()
         ..addAll(next);
     });
-    _draftWrites = write.catchError((Object _) {});
+    _files.draftWrites = write.catchError((Object _) {});
     return write;
   }
 }

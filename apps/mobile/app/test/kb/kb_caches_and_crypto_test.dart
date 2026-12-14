@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -181,6 +182,120 @@ void main() {
   });
 
   group('KbOfflineCache & Outline Helpers', () {
+    test(
+      'same library and path on two hosts stay separate across restart',
+      () async {
+        final store = InMemoryKbLocalStore();
+        final cache = KbOfflineCache(store: store);
+        final assets = KbAssetLruCache(store: store);
+        for (final owner in ['A', 'B']) {
+          final view = cache.forHost(owner);
+          await view.cacheTreeForKb('same', [
+            KbTreeNode(
+              kind: KbTreeNodeKind.note,
+              name: owner,
+              relPath: 'one.md',
+            ),
+          ]);
+          await view.enqueueDraft(
+            KbPendingDraft(
+              hostId: owner,
+              kbId: 'same',
+              relPath: 'one.md',
+              baseRevision: 1,
+              rawContent: owner,
+              queuedAtIso: '2026-12-15',
+            ),
+          );
+          final bytes = Uint8List.fromList(owner.codeUnits);
+          await assets.put(
+            hostId: owner,
+            kbId: 'same',
+            relPath: 'image.png',
+            sha256: kbSha256Hex(bytes),
+            mimeType: 'image/png',
+            bytes: bytes,
+          );
+        }
+        final fresh = KbOfflineCache(store: store);
+        final freshAssets = KbAssetLruCache(store: store);
+        await fresh.hydrate();
+        for (final owner in ['A', 'B']) {
+          final view = fresh.forHost(owner);
+          expect(view.pendingDrafts.length, 1);
+          expect(view.getDraft('same', 'one.md')?.rawContent, owner);
+          expect(view.readCachedTreeForKb('same').single.name, owner);
+          expect(
+            await freshAssets.getByPath('same', 'image.png', hostId: owner),
+            owner.codeUnits,
+          );
+        }
+        await fresh.forHost('B').removeDraft('same', 'one.md');
+        expect(fresh.forHost('A').pendingDrafts.length, 1);
+        expect(fresh.forHost('B').pendingDrafts, isEmpty);
+      },
+    );
+
+    test(
+      'one malformed record cannot erase the other pending drafts',
+      () async {
+        final store = InMemoryKbLocalStore();
+        const first = KbPendingDraft(
+          kbId: 'a',
+          relPath: '原稿.md',
+          baseRevision: 2,
+          rawContent: '早先的内容',
+          queuedAtIso: '2026-12-15',
+        );
+        final broken = {
+          ...first.toJson(),
+          'relPath': '另一篇.md',
+          'baseRevision': 'oops',
+        };
+        await store.writeJsonString(
+          kbPendingDraftsStorageKey,
+          jsonEncode([first.toJson(), broken]),
+        );
+        final cache = KbOfflineCache(store: store);
+        await cache.hydrate();
+        expect(cache.getDraft('a', '原稿.md')?.rawContent, '早先的内容');
+        await cache.enqueueDraft(
+          KbPendingDraft.fromJson({...first.toJson(), 'relPath': '新笔记.md'}),
+        );
+        final data =
+            jsonDecode((await store.readJsonString(kbPendingDraftsStorageKey))!)
+                as List;
+        expect(data, contains(equals(broken)));
+        expect(data, hasLength(3));
+      },
+    );
+
+    test(
+      'an unreadable queue is not overwritten, retry after repair works',
+      () async {
+        final store = InMemoryKbLocalStore();
+        const raw = '[{"kbId":"a","rawContent":"原始文字"';
+        await store.writeJsonString(kbPendingDraftsStorageKey, raw);
+        final cache = KbOfflineCache(store: store);
+        await cache.hydrate();
+        const pending = KbPendingDraft(
+          kbId: 'a',
+          relPath: '笔记.md',
+          baseRevision: 2,
+          rawContent: '新的内容',
+          queuedAtIso: '2026-12-15',
+        );
+        await expectLater(
+          cache.enqueueDraft(pending),
+          throwsA(isA<FormatException>()),
+        );
+        expect(await store.readJsonString(kbPendingDraftsStorageKey), raw);
+        await store.writeJsonString(kbPendingDraftsStorageKey, '[]');
+        await cache.enqueueDraft(pending);
+        expect(cache.getDraft('a', '笔记.md'), pending);
+      },
+    );
+
     test('draft writes are serialized across tabs and a stale ack cannot remove new text', () async {
       final root = await Directory.systemTemp.createTemp('pigcode-kb-drafts-');
       addTearDown(() => root.delete(recursive: true));
@@ -624,8 +739,8 @@ title: 架构文档
         // Pre-existing disk records AND concurrent new writes both survived intact!
         expect(coldOffline.readCachedNote('kb_1', 'disk_note.md'), isNotNull);
         expect(coldOffline.readCachedNote('kb_1', 'new_note.md'), isNotNull);
-        expect(coldOffline.getDraft('kb_1', 'disk_draft.md')?.hostId, equals('host_alpha'));
-        expect(coldOffline.getDraft('kb_1', 'new_draft.md')?.hostId, equals('host_alpha'));
+        expect(coldOffline.forHost('host_alpha').getDraft('kb_1', 'disk_draft.md')?.hostId, equals('host_alpha'));
+        expect(coldOffline.forHost('host_alpha').getDraft('kb_1', 'new_draft.md')?.hostId, equals('host_alpha'));
         expect(await f4, equals(diskAssetBytes));
         expect(await coldAssets.getBySha256(newAssetSha), equals(newAssetBytes));
       },

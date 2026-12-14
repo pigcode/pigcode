@@ -85,7 +85,7 @@ final class KbAssetLruCache {
   final LinkedHashMap<String, Uint8List> _memBytes =
       LinkedHashMap<String, Uint8List>();
 
-  /// Maps `'$kbId::$relPath'` -> lowercase `sha256`.
+  /// Host, library and relative path mapped to a content digest.
   final Map<String, String> _pathToSha = <String, String>{};
 
   int _totalBytes = 0;
@@ -100,7 +100,8 @@ final class KbAssetLruCache {
   /// Ordered list of cached SHA-256 digests from least-recently-used to most-recently-used.
   List<String> get lruOrderSha256 => List<String>.unmodifiable(_entries.keys);
 
-  static String _pathKey(KbId kbId, String relPath) => '$kbId::$relPath';
+  static String _pathKey(KbId kbId, String relPath, HostId? hostId) =>
+      jsonEncode([hostId, kbId, relPath]);
   static String _blobName(String sha256) => '${sha256.toLowerCase()}.bin';
 
   /// Hydrates the persisted LRU index from [KbLocalStore].
@@ -166,8 +167,8 @@ final class KbAssetLruCache {
 
   /// Returns the cached lowercase SHA-256 digest last seen for `(kbId, relPath)`,
   /// or `null` if unknown or evicted.
-  String? cachedShaForPath(KbId kbId, String relPath) {
-    final sha = _pathToSha[_pathKey(kbId, relPath)];
+  String? cachedShaForPath(KbId kbId, String relPath, {HostId? hostId}) {
+    final sha = _pathToSha[_pathKey(kbId, relPath, hostId)];
     if (sha == null || !_entries.containsKey(sha)) {
       return null;
     }
@@ -178,8 +179,8 @@ final class KbAssetLruCache {
   KbCachedAssetMeta? peekMeta(String sha256) => _entries[sha256.toLowerCase()];
 
   /// Synchronous hot memory hit for immediate image decoding when already warm.
-  Uint8List? peekMemoryByPath(KbId kbId, String relPath) {
-    final sha = cachedShaForPath(kbId, relPath);
+  Uint8List? peekMemoryByPath(KbId kbId, String relPath, {HostId? hostId}) {
+    final sha = cachedShaForPath(kbId, relPath, hostId: hostId);
     if (sha == null) {
       return null;
     }
@@ -214,9 +215,13 @@ final class KbAssetLruCache {
   }
 
   /// Reads an asset payload by `(kbId, relPath)` if currently cached.
-  Future<Uint8List?> getByPath(KbId kbId, String relPath) async {
+  Future<Uint8List?> getByPath(
+    KbId kbId,
+    String relPath, {
+    HostId? hostId,
+  }) async {
     await hydrate();
-    final sha = cachedShaForPath(kbId, relPath);
+    final sha = cachedShaForPath(kbId, relPath, hostId: hostId);
     if (sha == null) {
       return null;
     }
@@ -230,6 +235,7 @@ final class KbAssetLruCache {
   /// exceeds [maxBytes] and cannot fit.
   Future<bool> put({
     required KbId kbId,
+    HostId? hostId,
     required String relPath,
     required String sha256,
     required String mimeType,
@@ -256,7 +262,7 @@ final class KbAssetLruCache {
     );
     _entries[normalized] = meta;
     _totalBytes += byteSize;
-    _pathToSha[_pathKey(kbId, relPath)] = normalized;
+    _pathToSha[_pathKey(kbId, relPath, hostId)] = normalized;
 
     await store.writeBinary(_bucket, _blobName(normalized), bytes);
     _putMemory(normalized, bytes);
@@ -269,6 +275,7 @@ final class KbAssetLruCache {
   /// and refreshes LRU recency.
   Future<void> touchPath({
     required KbId kbId,
+    HostId? hostId,
     required String relPath,
     required String sha256,
   }) async {
@@ -278,7 +285,7 @@ final class KbAssetLruCache {
     if (existing == null) {
       return;
     }
-    _pathToSha[_pathKey(kbId, relPath)] = normalized;
+    _pathToSha[_pathKey(kbId, relPath, hostId)] = normalized;
     _promote(normalized, existing);
     await _persistIndex();
   }

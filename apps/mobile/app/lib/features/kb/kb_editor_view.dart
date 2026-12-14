@@ -2231,11 +2231,19 @@ class _KbChunkedAssetImageState extends ConsumerState<_KbChunkedAssetImage> {
     }
   }
 
+  int _loadGeneration = 0;
   Future<void> _load() async {
+    final generation = ++_loadGeneration;
     final notifier = ref.read(kbProvider.notifier);
+    final owner = notifier.offlineCache.hostId;
+    bool current() =>
+        mounted &&
+        generation == _loadGeneration &&
+        owner == notifier.offlineCache.hostId;
     final warm = notifier.assetCache.peekMemoryByPath(
       widget.kbId,
       widget.relPath,
+      hostId: owner,
     );
     if (warm != null) {
       if (mounted) {
@@ -2250,6 +2258,7 @@ class _KbChunkedAssetImageState extends ConsumerState<_KbChunkedAssetImage> {
     if (mounted) {
       setState(() {
         _loading = true;
+        _bytes = null;
         _error = null;
       });
     }
@@ -2258,7 +2267,7 @@ class _KbChunkedAssetImageState extends ConsumerState<_KbChunkedAssetImage> {
         kbId: widget.kbId,
         relPath: widget.relPath,
       );
-      if (!mounted) {
+      if (!current()) {
         return;
       }
       setState(() {
@@ -2267,7 +2276,7 @@ class _KbChunkedAssetImageState extends ConsumerState<_KbChunkedAssetImage> {
         _error = loaded == null ? '资源未缓存或不可用' : null;
       });
     } catch (err) {
-      if (!mounted) {
+      if (!current()) {
         return;
       }
       setState(() {

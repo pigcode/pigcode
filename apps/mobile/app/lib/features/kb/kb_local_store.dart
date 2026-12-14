@@ -144,11 +144,11 @@ final class FileSystemKbLocalStore implements KbLocalStore {
   Future<String?> readJsonString(String key) async {
     try {
       final file = await _jsonFile(key);
-      if (!await file.exists()) {
-        return null;
-      }
       return await file.readAsString();
+    } on PathNotFoundException {
+      return null;
     } catch (_) {
+      if (key == kbPendingDraftsStorageKey) rethrow;
       return null;
     }
   }

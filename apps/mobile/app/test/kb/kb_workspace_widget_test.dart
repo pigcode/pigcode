@@ -121,6 +121,35 @@ void main() {
       );
     }
 
+    testWidgets('旧版未绑定主机的草稿可以在本机取回，不能默认为当前主机提交', (tester) async {
+      final h = await createWidgetHarness();
+      addTearDown(h.container.dispose);
+      final notifier = h.container.read(kbProvider.notifier);
+      await notifier.offlineCache.forHost(null).enqueueDraft(
+        const KbPendingDraft(
+          kbId: 'kb_arch',
+          relPath: 'engineering/架构决策.md',
+          baseRevision: 1,
+          rawContent: '来自另一台设备的旧稿',
+          queuedAtIso: '2026-12-14',
+        ),
+      );
+      await notifier.flushPendingDrafts();
+      expect(h.server.invokedMethods, isNot(contains(RpcMethods.kbNoteUpdate)));
+      expect(notifier.offlineCache.pendingDrafts, isEmpty);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: h.container,
+          child: MaterialApp(theme: PigcodeTheme.light(), home: const KbWorkspacePage()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('kb-local-drafts')));
+      await tester.pumpAndSettle();
+      expect(find.text('来自另一台设备的旧稿'), findsOneWidget);
+      expect(h.server.invokedMethods, isNot(contains(RpcMethods.kbNoteUpdate)));
+    });
+
     testWidgets('切换文档后相同正文不能继承另一篇的撤销历史', (tester) async {
       final h = await createWidgetHarness();
       addTearDown(h.container.dispose);

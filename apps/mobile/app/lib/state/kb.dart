@@ -1355,7 +1355,22 @@ final class KbNotifier extends Notifier<KbState> {
   }
 
   KbAssetLruCache get assetCache => ref.read(kbAssetCacheProvider);
-  KbOfflineCache get offlineCache => ref.read(kbOfflineCacheProvider);
+  KbOfflineCache get offlineCache => ref
+      .read(kbOfflineCacheProvider)
+      .forHost(state.hostId ?? state.kbs.firstOrNull?.hostId);
+
+  bool _currentClient(KbRpcClient? client) =>
+      !_disposed && identical(client, _activeClient);
+
+  bool _sameEditor(KbOpenTab before) {
+    final now = _tabByKey(before.key);
+    return now != null &&
+        identical(before.editorSession, now.editorSession) &&
+        before.workingRawContent == now.workingRawContent &&
+        before.isDirty == now.isDirty &&
+        before.baseRevision == now.baseRevision &&
+        identical(before.pendingProperties, now.pendingProperties);
+  }
 
   @override
   KbState build() {
@@ -1377,11 +1392,14 @@ final class KbNotifier extends Notifier<KbState> {
       }
       if (switching) {
         unawaited(_detachClient());
+        final nextCache = ref
+            .read(kbOfflineCacheProvider)
+            .forHost(next.activeHostId);
         state = KbState(
           hostId: next.activeHostId,
           isOnline: next.isReady,
-          pendingDrafts: offlineCache.pendingDrafts,
-          cachedNoteCount: offlineCache.cachedNoteCount,
+          pendingDrafts: nextCache.pendingDrafts,
+          cachedNoteCount: nextCache.cachedNoteCount,
           assetCacheBytes: assetCache.totalBytes,
         );
         unawaited(_hydrateOfflineForHost(next.activeHostId));
@@ -1448,7 +1466,7 @@ final class KbNotifier extends Notifier<KbState> {
       ?previous,
       for (final tab in dirty)
         _enqueueTabAsOfflineDraft(tab).catchError((Object error) {
-          if (_disposed) return;
+          if (_disposed || !_sameEditor(tab)) return;
           final current = _tabByKey(tab.key);
           if (current != null &&
               current.workingRawContent == tab.workingRawContent) {
@@ -1628,7 +1646,7 @@ final class KbNotifier extends Notifier<KbState> {
     }
     try {
       final res = await client.listKbs();
-      if (_disposed) {
+      if (!_currentClient(client)) {
         return;
       }
       final sanitized = res.kbs
@@ -1636,6 +1654,7 @@ final class KbNotifier extends Notifier<KbState> {
           .toList(growable: false);
       if (hostId != null) {
         await offlineCache.cacheKbsForHost(hostId, sanitized);
+        if (!_currentClient(client)) return;
       }
       KbId? nextActive = state.activeKbId;
       if (nextActive == null || !sanitized.any((k) => k.id == nextActive)) {
@@ -1654,6 +1673,7 @@ final class KbNotifier extends Notifier<KbState> {
         await selectKb(nextActive, forceReload: true);
       }
     } catch (err) {
+      if (!_currentClient(client)) return;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(
@@ -1774,8 +1794,9 @@ final class KbNotifier extends Notifier<KbState> {
       final res = await client.tree(
         KbTreeParams(kbId: targetKbId, includeAssets: true),
       );
+      if (!_currentClient(client)) return;
       await offlineCache.cacheTreeForKb(targetKbId, res.root);
-      if (!_disposed && state.activeKbId == targetKbId) {
+      if (_currentClient(client) && state.activeKbId == targetKbId) {
         state = state.copyWith(
           treeNodes: List<KbTreeNode>.unmodifiable(res.root),
           totalNotes: res.totalNotes,
@@ -1784,6 +1805,7 @@ final class KbNotifier extends Notifier<KbState> {
         );
       }
     } catch (err) {
+      if (!_currentClient(client)) return;
       await _handleRpcFailure(err);
       if (!_disposed && state.activeKbId == targetKbId) {
         state = state.copyWith(
@@ -1801,6 +1823,7 @@ final class KbNotifier extends Notifier<KbState> {
     }
     try {
       final res = await client.listTypes(KbTypeListParams(kbId: kbId));
+      if (!_currentClient(client)) return;
       if (!_disposed && state.activeKbId == kbId) {
         state = state.copyWith(
           noteTypes: List<KbNoteType>.unmodifiable(res.types),
@@ -1867,7 +1890,14 @@ final class KbNotifier extends Notifier<KbState> {
     KbId? kbId,
     bool activate = true,
   }) async {
+    final generation = _attachGeneration;
+    final requestedHost = state.hostId;
     await _hydrateCaches();
+    if (_disposed ||
+        generation != _attachGeneration ||
+        state.hostId != requestedHost) {
+      return null;
+    }
     final targetKbId = kbId ?? state.activeKbId;
     if (targetKbId == null) {
       return null;
@@ -1894,10 +1924,14 @@ final class KbNotifier extends Notifier<KbState> {
         final res = await client.readNote(
           KbNoteReadParams(kbId: targetKbId, relPath: relPath),
         );
+        if (!_currentClient(client)) return null;
         detail = res.note;
         await offlineCache.cacheNote(targetKbId, detail);
+        if (!_currentClient(client)) return null;
       } catch (err) {
+        if (!_currentClient(client)) return null;
         await _handleRpcFailure(err);
+        if (_disposed || state.hostId != requestedHost) return null;
         // Fall back to offline cache on disconnect / transient network failure.
         final cached = offlineCache.readCachedNote(targetKbId, relPath);
         if (cached != null && _isOfflineTransportError(err)) {
@@ -1926,6 +1960,14 @@ final class KbNotifier extends Notifier<KbState> {
       return null;
     }
 
+    final latest = state.findTab(targetKbId, relPath);
+    if (!identical(latest, existing) &&
+        (latest == null ||
+            latest.isDirty ||
+            latest.baseRevision >= detail.summary.revision ||
+            !identical(latest.editorSession, existing?.editorSession))) {
+      return latest;
+    }
     final pending = offlineCache.getDraft(targetKbId, relPath);
     final baseProps = _extractPropertiesMap(detail.properties);
     final workingRaw = pending?.rawContent ?? detail.rawContent;
@@ -2258,6 +2300,8 @@ final class KbNotifier extends Notifier<KbState> {
     );
 
     _inFlightOwnWrites.add(tabKey);
+    final cache = offlineCache;
+    final draftBeforeSave = cache.getDraft(tab.kbId, tab.relPath);
     try {
       final res = await client.updateNote(
         KbNoteUpdateParams(
@@ -2275,10 +2319,19 @@ final class KbNotifier extends Notifier<KbState> {
       );
       if (_disposed || !identical(client, _activeClient)) return false;
       _recordOwnWrittenRevision(tabKey, res.note.summary.revision);
-      await offlineCache.cacheNote(tab.kbId, res.note);
-      await offlineCache.removeDraft(tab.kbId, tab.relPath);
-
-      if (_disposed || !identical(client, _activeClient)) return false;
+      await cache.cacheNote(tab.kbId, res.note);
+      if (!_currentClient(client)) return false;
+      if (draftBeforeSave != null) {
+        await cache.removeDraft(
+          tab.kbId,
+          tab.relPath,
+          expected: draftBeforeSave,
+        );
+      }
+      if (!_currentClient(client) ||
+          !identical(tab.editorSession, _tabByKey(tabKey)?.editorSession)) {
+        return false;
+      }
       _acknowledgeSave(
         tabKey,
         res.note,
@@ -2421,17 +2474,9 @@ final class KbNotifier extends Notifier<KbState> {
     final noteTypePatch = tab.pendingProperties['type'] as String?;
     final cache = offlineCache;
     final now = ref.read(clockProvider)();
-    final owner = state.hostId ?? ref.read(connectionProvider).activeHostId;
-    HostId? draftHostId;
-    for (final kb in state.kbs) {
-      if (kb.id == tab.kbId && kb.hostId.isNotEmpty) {
-        draftHostId = kb.hostId;
-        break;
-      }
-    }
+    final draftHostId = cache.hostId;
     await cache.hydrate();
     final existingDraft = cache.getDraft(tab.kbId, tab.relPath);
-    draftHostId ??= owner ?? existingDraft?.hostId;
 
     Map<String, Object?>? mergedProps;
     if (existingDraft?.properties != null || propertiesPatch != null) {
@@ -2510,9 +2555,14 @@ final class KbNotifier extends Notifier<KbState> {
       return;
     }
     final remote = conflict.remoteNote;
-    await offlineCache.cacheNote(tab.kbId, remote);
-    await offlineCache.removeDraft(tab.kbId, tab.relPath);
-    if (!_disposed) {
+    final cache = offlineCache;
+    final draft = cache.getDraft(tab.kbId, tab.relPath);
+    await cache.cacheNote(tab.kbId, remote);
+    if (_disposed || !_sameEditor(tab)) return;
+    if (draft != null) {
+      await cache.removeDraft(tab.kbId, tab.relPath, expected: draft);
+    }
+    if (!_disposed && _sameEditor(tab)) {
       _upsertTab(
         tab.copyWith(
           note: remote,
@@ -2604,8 +2654,7 @@ final class KbNotifier extends Notifier<KbState> {
     if (drafts.isEmpty) {
       return;
     }
-    final currentHostId =
-        state.hostId ?? ref.read(connectionProvider).activeHostId;
+    final currentHostId = offlineCache.hostId;
     var needsTreeRefresh = false;
 
     try {
@@ -2613,11 +2662,7 @@ final class KbNotifier extends Notifier<KbState> {
         if (!connected()) {
           break;
         }
-        // Only flush drafts belonging to the currently connected host
-        // (legacy drafts without hostId remain eligible for backward compatibility).
-        if (draft.hostId != null &&
-            draft.hostId!.isNotEmpty &&
-            draft.hostId != currentHostId) {
+        if (currentHostId == null || draft.hostId != currentHostId) {
           continue;
         }
         final draftKey = KbOfflineCache.noteKeyFor(draft.kbId, draft.relPath);
@@ -2693,7 +2738,9 @@ final class KbNotifier extends Notifier<KbState> {
                 final remoteRead = await client.readNote(
                   KbNoteReadParams(kbId: draft.kbId, relPath: draft.relPath),
                 );
+                if (!connected()) return;
                 await offlineCache.cacheNote(draft.kbId, remoteRead.note);
+                if (!connected()) return;
                 final openTab = state.findTab(draft.kbId, draft.relPath);
                 if (connected() &&
                     openTab != null &&
@@ -2738,6 +2785,7 @@ final class KbNotifier extends Notifier<KbState> {
           } else {
             await offlineCache.enqueueDraft(
               draft.copyWith(lastError: describeError(err)),
+              expected: draft,
             );
           }
         } catch (err) {
@@ -2746,6 +2794,7 @@ final class KbNotifier extends Notifier<KbState> {
           }
           await offlineCache.enqueueDraft(
             draft.copyWith(lastError: describeError(err)),
+            expected: draft,
           );
         } finally {
           if (connected()) _inFlightOwnWrites.remove(draftKey);
@@ -2792,8 +2841,9 @@ final class KbNotifier extends Notifier<KbState> {
             noteType: noteType,
           ),
         );
+        if (!_currentClient(client)) return null;
         await offlineCache.cacheNote(kbId, created.note);
-        return created.note;
+        return _currentClient(client) ? created.note : null;
       } on RpcRemoteException catch (err) {
         if (err.code == ErrorCode.conflict) {
           continue;
@@ -2846,12 +2896,18 @@ final class KbNotifier extends Notifier<KbState> {
       return;
     }
     try {
+      final cache = offlineCache;
+      final draft = cache.getDraft(tab.kbId, tab.relPath);
       final res = await client.readNote(
         KbNoteReadParams(kbId: tab.kbId, relPath: tab.relPath),
       );
-      await offlineCache.cacheNote(tab.kbId, res.note);
-      await offlineCache.removeDraft(tab.kbId, tab.relPath);
-      if (!_disposed) {
+      if (!_currentClient(client) || !_sameEditor(tab)) return;
+      await cache.cacheNote(tab.kbId, res.note);
+      if (!_currentClient(client) || !_sameEditor(tab)) return;
+      if (draft != null) {
+        await cache.removeDraft(tab.kbId, tab.relPath, expected: draft);
+      }
+      if (_currentClient(client) && _sameEditor(tab)) {
         _upsertTab(
           tab.copyWith(
             note: res.note,
@@ -2873,6 +2929,7 @@ final class KbNotifier extends Notifier<KbState> {
         );
       }
     } catch (err) {
+      if (!_currentClient(client)) return;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(errorMessage: describeError(err));
@@ -2921,12 +2978,16 @@ final class KbNotifier extends Notifier<KbState> {
           tags: tags,
         ),
       );
+      if (!_currentClient(client)) return null;
       final createdKey = '$kbId::${res.note.summary.relPath}';
       _lastOwnWrittenRevision[createdKey] = res.note.summary.revision;
       await offlineCache.cacheNote(kbId, res.note);
+      if (!_currentClient(client)) return null;
       await refreshTree(kbId: kbId);
+      if (!_currentClient(client)) return null;
       return openNote(res.note.summary.relPath, kbId: kbId);
     } catch (err) {
+      if (!_currentClient(client)) return null;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(errorMessage: describeError(err));
@@ -3293,6 +3354,7 @@ final class KbNotifier extends Notifier<KbState> {
     }
     try {
       final res = await client.listTrash(KbTrashListParams(kbId: targetKbId));
+      if (!_currentClient(client)) return;
       if (!_disposed && state.activeKbId == targetKbId) {
         state = state.copyWith(
           trashItems: List<KbTrashItem>.unmodifiable(res.items),
@@ -3316,6 +3378,7 @@ final class KbNotifier extends Notifier<KbState> {
       final res = await client.restoreNote(
         KbNoteRestoreParams(kbId: kbId, trashId: trashId),
       );
+      if (!_currentClient(client)) return false;
       await Future.wait<void>(<Future<void>>[
         refreshTree(kbId: kbId),
         loadTrash(kbId: kbId),
@@ -3325,6 +3388,7 @@ final class KbNotifier extends Notifier<KbState> {
       }
       return res.restored;
     } catch (err) {
+      if (!_currentClient(client)) return false;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(errorMessage: describeError(err));
@@ -3343,6 +3407,7 @@ final class KbNotifier extends Notifier<KbState> {
       final res = await client.purgeTrash(
         KbTrashPurgeParams(kbId: kbId, trashId: trashId),
       );
+      if (!_currentClient(client)) return 0;
       await loadTrash(kbId: kbId);
       if (!_disposed) {
         state = state.copyWith(
@@ -3353,6 +3418,7 @@ final class KbNotifier extends Notifier<KbState> {
       }
       return res.purgedCount;
     } catch (err) {
+      if (!_currentClient(client)) return 0;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(errorMessage: describeError(err));
@@ -3570,6 +3636,7 @@ final class KbNotifier extends Notifier<KbState> {
         );
       }
     } catch (err) {
+      if (!_currentClient(client)) return;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(errorMessage: describeError(err));
@@ -3588,9 +3655,12 @@ final class KbNotifier extends Notifier<KbState> {
       final res = await client.openDaily(
         KbDailyOpenParams(kbId: kbId, date: date, createIfMissing: true),
       );
+      if (!_currentClient(client)) return null;
       await offlineCache.cacheNote(kbId, res.note);
+      if (!_currentClient(client)) return null;
       if (res.created) {
         await refreshTree(kbId: kbId);
+        if (!_currentClient(client)) return null;
       }
       final tab = await openNote(res.note.summary.relPath, kbId: kbId);
       if (!_disposed && res.created) {
@@ -3600,6 +3670,7 @@ final class KbNotifier extends Notifier<KbState> {
       }
       return tab;
     } catch (err) {
+      if (!_currentClient(client)) return null;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(errorMessage: describeError(err));
@@ -3640,7 +3711,7 @@ final class KbNotifier extends Notifier<KbState> {
               ),
             ),
           ]);
-          if (_disposed || state.activeTabKey != tabKey) {
+          if (!_currentClient(client) || state.activeTabKey != tabKey) {
             return;
           }
           final bl = results[0] as KbLinksBacklinksResult;
@@ -3651,7 +3722,7 @@ final class KbNotifier extends Notifier<KbState> {
             isLoadingLinks: false,
           );
         } catch (_) {
-          if (!_disposed && state.activeTabKey == tabKey) {
+          if (_currentClient(client) && state.activeTabKey == tabKey) {
             state = state.copyWith(isLoadingLinks: false);
           }
         }
@@ -3666,7 +3737,7 @@ final class KbNotifier extends Notifier<KbState> {
               limit: 50,
             ),
           );
-          if (_disposed || state.activeTabKey != tabKey) {
+          if (!_currentClient(client) || state.activeTabKey != tabKey) {
             return;
           }
           state = state.copyWith(
@@ -3676,7 +3747,7 @@ final class KbNotifier extends Notifier<KbState> {
             isLoadingHistory: false,
           );
         } catch (_) {
-          if (!_disposed && state.activeTabKey == tabKey) {
+          if (_currentClient(client) && state.activeTabKey == tabKey) {
             state = state.copyWith(isLoadingHistory: false);
           }
         }
@@ -3702,6 +3773,7 @@ final class KbNotifier extends Notifier<KbState> {
           againstSnapshotId: againstSnapshotId,
         ),
       );
+      if (!_currentClient(client)) return null;
       if (!_disposed) {
         state = state.copyWith(
           activeHistoryDiff: res,
@@ -3710,6 +3782,7 @@ final class KbNotifier extends Notifier<KbState> {
       }
       return res;
     } catch (err) {
+      if (!_currentClient(client)) return null;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(
@@ -3731,9 +3804,9 @@ final class KbNotifier extends Notifier<KbState> {
       final res = await client.restoreHistory(
         KbHistoryRestoreParams(kbId: tab.kbId, snapshotId: snapshotId),
       );
-      await reloadTabFromRemote(tab.key);
-      await loadInspectorForActiveTab();
-      if (!_disposed) {
+      if (!_currentClient(client)) return false;
+      await _refreshRestoredTabs(client, tab.kbId, res.restoredPaths);
+      if (_currentClient(client)) {
         state = state.copyWith(
           clearActiveHistoryDiff: true,
           statusMessage: '已恢复历史快照（共恢复 ${res.restoredCount} 篇笔记）',
@@ -3741,6 +3814,7 @@ final class KbNotifier extends Notifier<KbState> {
       }
       return res.restoredCount > 0;
     } catch (err) {
+      if (!_currentClient(client)) return false;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(errorMessage: describeError(err));
@@ -3760,13 +3834,10 @@ final class KbNotifier extends Notifier<KbState> {
       final res = await client.restoreHistory(
         KbHistoryRestoreParams(kbId: kbId, batchGroupId: batchGroupId),
       );
+      if (!_currentClient(client)) return false;
       await refreshTree(kbId: kbId);
-      final activeTab = state.activeTab;
-      if (activeTab != null && activeTab.kbId == kbId) {
-        await reloadTabFromRemote(activeTab.key);
-        await loadInspectorForActiveTab();
-      }
-      if (!_disposed) {
+      await _refreshRestoredTabs(client, kbId, res.restoredPaths);
+      if (_currentClient(client)) {
         state = state.copyWith(
           clearActiveHistoryDiff: true,
           statusMessage: '已整组回滚批次快照（共恢复 ${res.restoredCount} 篇笔记）',
@@ -3774,11 +3845,44 @@ final class KbNotifier extends Notifier<KbState> {
       }
       return res.restoredCount > 0;
     } catch (err) {
+      if (!_currentClient(client)) return false;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(errorMessage: describeError(err));
       }
       return false;
+    }
+  }
+
+  Future<void> _refreshRestoredTabs(
+    KbRpcClient client,
+    KbId library,
+    List<String> paths,
+  ) async {
+    if (!_currentClient(client)) return;
+    final restored = paths.toSet();
+    for (final tab in state.openTabs.toList(growable: false)) {
+      if (!_currentClient(client)) return;
+      if (tab.kbId != library ||
+          !restored.contains(tab.relPath) ||
+          !_sameEditor(tab)) {
+        continue;
+      }
+      if (tab.isDirty ||
+          tab.pendingProperties.isNotEmpty ||
+          tab.activeConflict != null ||
+          _saveTails.containsKey(tab.key)) {
+        _upsertTab(tab.copyWith(hasPendingRemoteUpdate: true), activate: false);
+        continue;
+      }
+      await reloadTabFromRemote(tab.key);
+    }
+    final active = state.activeTab;
+    if (_currentClient(client) &&
+        active != null &&
+        active.kbId == library &&
+        restored.contains(active.relPath)) {
+      await loadInspectorForActiveTab();
     }
   }
 
@@ -3844,6 +3948,7 @@ final class KbNotifier extends Notifier<KbState> {
           maxNodes: maxNodes,
         ),
       );
+      if (!_currentClient(client)) return null;
       if (!_disposed && state.activeTab?.key == tab.key) {
         state = state.copyWith(
           localGraph: res,
@@ -3853,6 +3958,7 @@ final class KbNotifier extends Notifier<KbState> {
       }
       return res;
     } catch (err) {
+      if (!_currentClient(client)) return null;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(
@@ -3895,11 +4001,13 @@ final class KbNotifier extends Notifier<KbState> {
           maxNodes: maxNodes,
         ),
       );
+      if (!_currentClient(client)) return null;
       if (!_disposed && state.activeKbId == targetKbId) {
         state = state.copyWith(globalGraph: res, isLoadingGlobalGraph: false);
       }
       return res;
     } catch (err) {
+      if (!_currentClient(client)) return null;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(
@@ -3920,6 +4028,7 @@ final class KbNotifier extends Notifier<KbState> {
     }
     try {
       final res = await client.listViews(KbViewListParams(kbId: targetKbId));
+      if (!_currentClient(client)) return;
       if (!_disposed && state.activeKbId == targetKbId) {
         state = state.copyWith(
           dataViews: List<KbDataView>.unmodifiable(res.views),
@@ -4012,6 +4121,7 @@ final class KbNotifier extends Notifier<KbState> {
         ),
       );
     } catch (err) {
+      if (!_currentClient(client)) return null;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(errorMessage: describeError(err));
@@ -4041,12 +4151,14 @@ final class KbNotifier extends Notifier<KbState> {
           createOnly: createOnly ? true : null,
         ),
       );
+      if (!_currentClient(client)) return null;
       await loadViews(kbId: targetKbId);
       if (!_disposed) {
         state = state.copyWith(statusMessage: '已保存视图「${res.view.name}」');
       }
       return res.view;
     } catch (err) {
+      if (!_currentClient(client)) return null;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(errorMessage: describeError(err));
@@ -4066,9 +4178,11 @@ final class KbNotifier extends Notifier<KbState> {
       final res = await client.deleteView(
         KbViewDeleteParams(kbId: targetKbId, slug: slug),
       );
+      if (!_currentClient(client)) return false;
       await loadViews(kbId: targetKbId);
       return res.deleted;
     } catch (err) {
+      if (!_currentClient(client)) return false;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(errorMessage: describeError(err));
@@ -4088,12 +4202,14 @@ final class KbNotifier extends Notifier<KbState> {
       final res = await client.upsertType(
         KbTypeUpsertParams(kbId: targetKbId, noteType: noteType),
       );
+      if (!_currentClient(client)) return null;
       await _loadTypesBestEffort(targetKbId);
       if (!_disposed) {
         state = state.copyWith(statusMessage: '已保存笔记类型「${res.noteType.name}」');
       }
       return res.noteType;
     } catch (err) {
+      if (!_currentClient(client)) return null;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(errorMessage: describeError(err));
@@ -4113,9 +4229,11 @@ final class KbNotifier extends Notifier<KbState> {
       final res = await client.deleteType(
         KbTypeDeleteParams(kbId: targetKbId, slug: slug),
       );
+      if (!_currentClient(client)) return false;
       await _loadTypesBestEffort(targetKbId);
       return res.deleted;
     } catch (err) {
+      if (!_currentClient(client)) return false;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(errorMessage: describeError(err));
@@ -4164,17 +4282,20 @@ final class KbNotifier extends Notifier<KbState> {
           snapshotReason: KbSnapshotReason.manual,
         ),
       );
+      if (!_currentClient(client)) return null;
       _recordOwnWrittenRevision(writeKey, res.note.summary.revision);
       await offlineCache.cacheNote(targetKbId, res.note);
+      if (!_currentClient(client)) return null;
       return res.note;
     } catch (err) {
+      if (!_currentClient(client)) return null;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(errorMessage: describeError(err));
       }
       return null;
     } finally {
-      _inFlightOwnWrites.remove(writeKey);
+      if (identical(client, _activeClient)) _inFlightOwnWrites.remove(writeKey);
     }
   }
 
@@ -4186,6 +4307,7 @@ final class KbNotifier extends Notifier<KbState> {
     }
     try {
       final res = await client.listTypes(KbTypeListParams(kbId: kbId));
+      if (!_currentClient(client)) return const [];
       return List<KbNoteType>.unmodifiable(res.types);
     } catch (_) {
       return const <KbNoteType>[];
@@ -4202,6 +4324,7 @@ final class KbNotifier extends Notifier<KbState> {
     }
     try {
       final res = await client.listTemplates(KbTemplateListParams(kbId: kbId));
+      if (!_currentClient(client)) return const [];
       return List<KbTemplateSummary>.unmodifiable(res.templates);
     } catch (_) {
       return const <KbTemplateSummary>[];
@@ -4219,6 +4342,7 @@ final class KbNotifier extends Notifier<KbState> {
       final res = await client.listTemplates(
         KbTemplateListParams(kbId: targetKbId),
       );
+      if (!_currentClient(client)) return;
       if (!_disposed && state.activeKbId == targetKbId) {
         state = state.copyWith(
           templates: List<KbTemplateSummary>.unmodifiable(res.templates),
@@ -4263,18 +4387,22 @@ final class KbNotifier extends Notifier<KbState> {
           createNote: true,
         ),
       );
+      if (!_currentClient(client)) return null;
       if (res.note != null) {
         final createdKey = '$targetKbId::${res.note!.summary.relPath}';
         _lastOwnWrittenRevision[createdKey] = res.note!.summary.revision;
         await offlineCache.cacheNote(targetKbId, res.note!);
+        if (!_currentClient(client)) return null;
       }
       await refreshTree(kbId: targetKbId);
+      if (!_currentClient(client)) return null;
       final tab = await openNote(res.relPath, kbId: targetKbId);
       if (!_disposed && tab != null) {
         state = state.copyWith(statusMessage: '已按模板创建「${tab.title}」');
       }
       return tab;
     } catch (err) {
+      if (!_currentClient(client)) return null;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(errorMessage: describeError(err));
@@ -4310,8 +4438,10 @@ final class KbNotifier extends Notifier<KbState> {
           createNote: false,
         ),
       );
+      if (!_currentClient(client)) return null;
       return res.renderedContent;
     } catch (err) {
+      if (!_currentClient(client)) return null;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(errorMessage: describeError(err));
@@ -4336,8 +4466,10 @@ final class KbNotifier extends Notifier<KbState> {
     }
     try {
       final res = await client.distillPreview(params);
+      if (!_currentClient(client)) return null;
       return res.draft;
     } catch (err) {
+      if (!_currentClient(client)) return null;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(errorMessage: describeError(err));
@@ -4354,11 +4486,14 @@ final class KbNotifier extends Notifier<KbState> {
     }
     try {
       final res = await client.distillCommit(params);
+      if (!_currentClient(client)) return null;
       final createdKey = '${params.kbId}::${res.note.summary.relPath}';
       _lastOwnWrittenRevision[createdKey] = res.note.summary.revision;
       await offlineCache.cacheNote(params.kbId, res.note);
+      if (!_currentClient(client)) return null;
       if (state.activeKbId == params.kbId) {
         await refreshTree(kbId: params.kbId);
+        if (!_currentClient(client)) return null;
       }
       if (!_disposed) {
         state = state.copyWith(
@@ -4367,6 +4502,7 @@ final class KbNotifier extends Notifier<KbState> {
       }
       return res.note;
     } catch (err) {
+      if (!_currentClient(client)) return null;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(errorMessage: describeError(err));
@@ -4428,15 +4564,18 @@ final class KbNotifier extends Notifier<KbState> {
     required KbId kbId,
     required String relPath,
   }) async {
-    await assetCache.hydrate();
-    final cachedSha = assetCache.cachedShaForPath(kbId, relPath);
     final client = _activeClient;
+    final owner = offlineCache.hostId;
+    await assetCache.hydrate();
+    if (!_currentClient(client) || owner != offlineCache.hostId) return null;
+    final cachedSha = assetCache.cachedShaForPath(kbId, relPath, hostId: owner);
 
     if (client == null) {
       if (cachedSha == null) {
         return null;
       }
       final cachedBytes = await assetCache.getBySha256(cachedSha);
+      if (!_currentClient(client) || owner != offlineCache.hostId) return null;
       final meta = assetCache.peekMeta(cachedSha);
       if (cachedBytes == null || meta == null) {
         return null;
@@ -4462,15 +4601,21 @@ final class KbNotifier extends Notifier<KbState> {
         ifNoneMatchSha256: cachedSha,
       ),
     );
+    if (!_currentClient(client) || owner != offlineCache.hostId) return null;
 
     if (first.notModified && cachedSha != null) {
       final cachedBytes = await assetCache.getBySha256(cachedSha);
+      if (!_currentClient(client) || owner != offlineCache.hostId) return null;
       if (cachedBytes != null) {
         await assetCache.touchPath(
+          hostId: owner,
           kbId: kbId,
           relPath: relPath,
           sha256: cachedSha,
         );
+        if (!_currentClient(client) || owner != offlineCache.hostId) {
+          return null;
+        }
         if (!_disposed) {
           state = state.copyWith(assetCacheBytes: assetCache.totalBytes);
         }
@@ -4482,6 +4627,7 @@ final class KbNotifier extends Notifier<KbState> {
       }
       // Cache blob missing on disk; re-fetch cleanly without ifNoneMatchSha256.
       return _downloadAssetUnconditional(
+        owner: owner,
         client: client,
         kbId: kbId,
         relPath: relPath,
@@ -4505,6 +4651,7 @@ final class KbNotifier extends Notifier<KbState> {
           maxBytes: KbConstants.assetMaxChunkBytes,
         ),
       );
+      if (!_currentClient(client) || owner != offlineCache.hostId) return null;
       if (chunk.dataBase64.isNotEmpty) {
         buffer.add(base64Decode(chunk.dataBase64));
       }
@@ -4526,12 +4673,14 @@ final class KbNotifier extends Notifier<KbState> {
     }
 
     await assetCache.put(
+      hostId: owner,
       kbId: kbId,
       relPath: relPath,
       sha256: summary.sha256.isNotEmpty ? summary.sha256 : actualSha,
       mimeType: summary.mimeType,
       bytes: assembled,
     );
+    if (!_currentClient(client) || owner != offlineCache.hostId) return null;
     if (!_disposed) {
       state = state.copyWith(assetCacheBytes: assetCache.totalBytes);
     }
@@ -4540,6 +4689,7 @@ final class KbNotifier extends Notifier<KbState> {
   }
 
   Future<KbLoadedAsset?> _downloadAssetUnconditional({
+    required HostId? owner,
     required KbRpcClient client,
     required KbId kbId,
     required String relPath,
@@ -4558,6 +4708,7 @@ final class KbNotifier extends Notifier<KbState> {
           maxBytes: KbConstants.assetMaxChunkBytes,
         ),
       );
+      if (!_currentClient(client) || owner != offlineCache.hostId) return null;
       if (chunk.dataBase64.isNotEmpty) {
         buffer.add(base64Decode(chunk.dataBase64));
       }
@@ -4574,12 +4725,14 @@ final class KbNotifier extends Notifier<KbState> {
     final assembled = buffer.takeBytes();
     final actualSha = kbSha256Hex(assembled);
     await assetCache.put(
+      hostId: owner,
       kbId: kbId,
       relPath: relPath,
       sha256: summary.sha256.isNotEmpty ? summary.sha256 : actualSha,
       mimeType: summary.mimeType,
       bytes: assembled,
     );
+    if (!_currentClient(client) || owner != offlineCache.hostId) return null;
     if (!_disposed) {
       state = state.copyWith(assetCacheBytes: assetCache.totalBytes);
     }
@@ -4601,6 +4754,7 @@ final class KbNotifier extends Notifier<KbState> {
       }
       return null;
     }
+    final owner = offlineCache.hostId;
     final sha256 = kbSha256Hex(bytes);
     final uploadId =
         'up_${ref.read(uuidGeneratorProvider)().replaceAll('-', '')}';
@@ -4623,6 +4777,9 @@ final class KbNotifier extends Notifier<KbState> {
             dataBase64: '',
           ),
         );
+        if (!_currentClient(client) || owner != offlineCache.hostId) {
+          return null;
+        }
         uploaded = res.asset;
       } else {
         var offset = 0;
@@ -4645,6 +4802,9 @@ final class KbNotifier extends Notifier<KbState> {
               dataBase64: base64Encode(slice),
             ),
           );
+          if (!_currentClient(client) || owner != offlineCache.hostId) {
+            return null;
+          }
           if (isFinal) {
             uploaded = res.asset;
           }
@@ -4654,12 +4814,16 @@ final class KbNotifier extends Notifier<KbState> {
 
       if (uploaded != null) {
         await assetCache.put(
+          hostId: owner,
           kbId: kbId,
           relPath: uploaded.relPath,
           sha256: uploaded.sha256.isNotEmpty ? uploaded.sha256 : sha256,
           mimeType: uploaded.mimeType,
           bytes: bytes,
         );
+        if (!_currentClient(client) || owner != offlineCache.hostId) {
+          return null;
+        }
         if (!_disposed) {
           state = state.copyWith(
             assetCacheBytes: assetCache.totalBytes,
@@ -4671,6 +4835,7 @@ final class KbNotifier extends Notifier<KbState> {
       }
       return uploaded;
     } catch (err) {
+      if (!_currentClient(client)) return null;
       await _handleRpcFailure(err);
       if (!_disposed) {
         state = state.copyWith(errorMessage: '上传资源失败：${describeError(err)}');

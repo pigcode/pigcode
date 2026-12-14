@@ -190,7 +190,9 @@ class _KbWorkspacePageState extends ConsumerState<KbWorkspacePage> {
                       onTap: () {
                         Navigator.of(sheetCtx).pop();
                         setState(() => _searchActive = false);
-                        unawaited(ref.read(kbProvider.notifier).selectKb(kb.id));
+                        unawaited(
+                          ref.read(kbProvider.notifier).selectKb(kb.id),
+                        );
                       },
                     );
                   },
@@ -422,6 +424,7 @@ class _KbWorkspacePageState extends ConsumerState<KbWorkspacePage> {
               ),
             ),
           ),
+          _DraftRecoveryNotice(cache: notifier.offlineCache),
           // The empty state already provides a single way to pair a host.
           if (kbState.kbs.isNotEmpty || kbState.pendingDrafts.isNotEmpty)
             KbSyncStatusStrip(
@@ -476,7 +479,8 @@ class _KbWorkspacePageState extends ConsumerState<KbWorkspacePage> {
                                     setState(() => _searchActive = v),
                                 onNavigateToHosts: widget.onNavigateToHosts,
                                 onNavigateToThreads: widget.onNavigateToThreads,
-                                onNoteOpened: (_, {autofocusInlineTitle = false}) {},
+                                onNoteOpened:
+                                    (_, {autofocusInlineTitle = false}) {},
                               ),
                             ),
                             Container(width: 0.5, color: colors.hairline),
@@ -611,9 +615,78 @@ class _EmptyKbView extends StatelessWidget {
                 child: const Text('前往配对主机'),
               )
             else
-              OutlinedButton(
-                onPressed: onRefresh,
-                child: const Text('重新加载'),
+              OutlinedButton(onPressed: onRefresh, child: const Text('重新加载')),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Legacy queues didn't identify a host. Let the owner recover the text
+/// locally instead of guessing which of several machines should receive it.
+class _DraftRecoveryNotice extends StatelessWidget {
+  const _DraftRecoveryNotice({required this.cache});
+  final KbOfflineCache cache;
+
+  @override
+  Widget build(BuildContext context) {
+    final unassigned = cache.forHost(null).pendingDrafts.values.toList();
+    final damaged = cache.draftReadFailed || cache.hasDamagedRecords;
+    if (unassigned.isEmpty && !damaged) return const SizedBox.shrink();
+    final c = PigcodeColors.of(context);
+    return ColoredBox(
+      color: c.field,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+        child: Row(
+          children: [
+            Icon(Icons.info_outline, size: 15, color: c.warning),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                [
+                  if (cache.draftReadFailed) '离线草稿暂时无法读取，已暂停写入以保护原文件。',
+                  if (cache.hasDamagedRecords) '部分草稿无法解析，原始记录已保留。',
+                  if (unassigned.isNotEmpty)
+                    '有 ${unassigned.length} 份旧版草稿未标记主机，仅保留在本机。',
+                ].join(' '),
+                style: TextStyle(fontSize: 12, color: c.textSecondary),
+              ),
+            ),
+            if (unassigned.isNotEmpty)
+              TextButton(
+                key: const ValueKey('kb-local-drafts'),
+                child: const Text('查看'),
+                onPressed: () => showModalBottomSheet<void>(
+                  context: context,
+                  showDragHandle: true,
+                  useSafeArea: true,
+                  builder: (context) => ListView(
+                    padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
+                    children: [
+                      Text(
+                        '本机草稿',
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                      const SizedBox(height: 6),
+                      const Text('长按复制正文，确认目标主机和笔记后再粘贴。'),
+                      for (final d in unassigned) ...[
+                        const Divider(height: 24),
+                        Text(
+                          d.relPath,
+                          style: Theme.of(context).textTheme.titleSmall,
+                        ),
+                        const SizedBox(height: 6),
+                        SelectableText(d.rawContent ?? d.body ?? ''),
+                        for (final e
+                            in d.properties?.entries ??
+                                const <MapEntry<String, Object?>>[])
+                          SelectableText([e.key, e.value ?? ''].join(' · ')),
+                      ],
+                    ],
+                  ),
+                ),
               ),
           ],
         ),
