@@ -3045,3 +3045,77 @@ fn kb_manual_save_and_properties_wait_for_previous_ack_and_ignore_stale_errors()
     });
     assert!(state.kb.tab_by_id(&id).unwrap().save_error.is_none());
 }
+
+#[test]
+fn kb_find_in_note_keyboard_is_scoped_to_pane_and_never_changes_the_buffer() {
+    let mut state = DesktopState::default();
+    state.load_kb_workspace_scene_fixture(false);
+    state.kb_set_split_mode(KbSplitMode::Horizontal);
+    state.kb.active_pane = 0;
+    let id = state.kb.focused_tab().unwrap().id.clone();
+    let markdown = "🍃 核心概念 Rust\n\n正文出现 ruST 两次 RUST\n\n第三段";
+    state
+        .kb
+        .tab_by_id_mut(&id)
+        .unwrap()
+        .editor
+        .reload_markdown(markdown);
+    let mut rt = Runtime::new(state, view, (1200.0, 720.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        assert!(crate::ui::handle_global_shortcut(
+            s,
+            &KeyEvent {
+                key: Key::Command('f'),
+                mods: Mods {
+                    cmd: true,
+                    ctrl: true,
+                    ..Default::default()
+                },
+            },
+            tx
+        ));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("kb-find-bar-0").is_some());
+    assert!(rt.find("kb-find-bar-1").is_none());
+    rt.key(KeyEvent {
+        key: Key::Text("rust".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+    let first = serde_json::to_string(&rt.accessibility_json()).unwrap();
+    assert!(first.contains("1 / 3"), "missing first highlight");
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+    assert!(
+        serde_json::to_string(&rt.accessibility_json())
+            .unwrap()
+            .contains("2 / 3")
+    );
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods {
+            shift: true,
+            ..Default::default()
+        },
+    });
+    rt.frame(0.0);
+    assert!(
+        serde_json::to_string(&rt.accessibility_json())
+            .unwrap()
+            .contains("1 / 3")
+    );
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+    assert!(rt.find("kb-find-bar-0").is_none());
+    let tab = rt.state.kb.tab_by_id(&id).unwrap();
+    assert_eq!(tab.editor.current_raw_markdown(), markdown);
+    assert!(!tab.dirty);
+}

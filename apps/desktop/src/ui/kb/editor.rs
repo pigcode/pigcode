@@ -473,7 +473,9 @@ fn build_block_row(
         None
     };
 
-    let inner = if ed.view_mode != ViewMode::Source {
+    // A rich table or callout may hide its Markdown. Show the matching
+    // block as searchable text while find is open, without changing modes.
+    let inner = if ed.view_mode != ViewMode::Source && ed.find.ranges(idx).next().is_none() {
         match &block.kind {
             BlockKind::Table { table } if !ed.source_override_blocks.contains(&bid) => {
                 build_gfm_table_block(pane_idx, tab, block, table, cross_sel_range.is_some(), t)
@@ -588,6 +590,7 @@ fn build_textual_block(
     let ed = &tab.editor;
     let bid = block.id;
     let tab_id = tab.id.clone();
+    let index = ed.doc.block_index(bid).unwrap_or_default();
     let is_code_fence = matches!(block.kind, BlockKind::CodeFence { .. });
     let list_indent_px = match &block.kind {
         BlockKind::ListItem { depth, .. } if ed.view_mode != ViewMode::Source => {
@@ -659,6 +662,7 @@ fn build_textual_block(
         for link in dec.links {
             inp = inp.link(link);
         }
+        inp = ed.find.decorate(inp, index, pt);
 
         let content = if let Some(cb) = dec.task_checkbox {
             wrap_with_task_checkbox(
@@ -692,6 +696,9 @@ fn build_textual_block(
     ed.view_mode.hash(&mut hasher);
     t.dark.hash(&mut hasher);
     cross_sel_range.hash(&mut hasher);
+    for hit in ed.find.ranges(index) {
+        hit.hash(&mut hasher);
+    }
     let memo_rev = hasher.finish();
     let view_mode = ed.view_mode;
 
@@ -740,6 +747,8 @@ fn build_textual_block(
         for link in dec.links {
             txt = txt.link(link);
         }
+
+        txt = ed.find.decorate(txt, index, pt);
 
         if let Some(sel_r) = cross_sel_range
             && sel_r.start < sel_r.end
@@ -1860,6 +1869,7 @@ impl DesktopState {
     pub fn kb_mark_tab_dirty(&mut self, tab_id: &str) {
         if let Some(tb) = self.kb.tab_by_id_mut(tab_id) {
             tb.dirty = true;
+            tb.editor.find.refresh(&tb.editor.doc);
             tb.close_after_ack = None;
             tb.dirty_since = Some(std::time::Instant::now());
             tb.save_error = None;

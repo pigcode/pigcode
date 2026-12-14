@@ -3353,6 +3353,15 @@ fn scene_kb_workspace_inspector_light(s: &mut DesktopState) {
     s.kb.inspector.open = true;
 }
 
+fn scene_kb_note_find(s: &mut DesktopState) {
+    scene_kb_workspace_light(s);
+    if let Some(tab) = s.kb.pane_active_tab_mut(0) {
+        tab.editor.find.open = true;
+        tab.editor.find.query.replace_text("知识库");
+        tab.editor.find.refresh(&tab.editor.doc);
+    }
+}
+
 fn scene_kb_workspace_settings_light(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Light;
     s.load_kb_workspace_scene_fixture(true);
@@ -4161,6 +4170,7 @@ fn main() {
         ("assistant-create-light", scene_assistant_create_light),
         ("assistant-create-dark", scene_assistant_create_dark),
         ("kb-workspace-light", scene_kb_workspace_light),
+        ("kb-note-find", scene_kb_note_find),
         ("kb-workspace-dark", scene_kb_workspace_dark),
         (
             "kb-workspace-inspector-light",

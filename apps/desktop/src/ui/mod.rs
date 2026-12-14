@@ -1105,6 +1105,12 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.kb.prop_draft.type_menu_open = false;
             return true;
         }
+        if state.nav == PrimaryNav::KnowledgeBase
+            && !state.kb.settings_open
+            && state.kb_close_find(state.kb.active_pane)
+        {
+            return true;
+        }
         if state.settings.custom_acp.open {
             state.close_custom_acp_editor();
             return true;
@@ -1281,7 +1287,20 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
                     return true;
                 }
             }
+            ('g', backwards)
+                if state.nav == PrimaryNav::KnowledgeBase
+                    && !state.kb.settings_open
+                    && !state.kb.quick_switcher.open
+                    && state.kb_step_find(state.kb.active_pane, backwards, tx) =>
+            {
+                return true;
+            }
             ('f', false) => {
+                if state.nav == PrimaryNav::KnowledgeBase
+                    && state.kb_open_find(state.kb.active_pane, tx)
+                {
+                    return true;
+                }
                 if state.show_workbench()
                     && state.current_workbench().active_tab().is_some_and(|tab| {
                         matches!(

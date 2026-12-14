@@ -409,6 +409,7 @@ pub struct KbActiveTableCell {
 
 /// Per-note Strategy D-1 Live Preview editor state (cleanly isolated per tab & pane).
 pub struct KbNoteEditorState {
+    pub(crate) find: super::find::NoteFind,
     pub doc: DocumentBuffer,
     pub view_mode: ViewMode,
     pub frontmatter_expanded: bool,
@@ -484,6 +485,7 @@ impl KbNoteEditorState {
             })
             .collect();
         Self {
+            find: Default::default(),
             doc,
             view_mode: ViewMode::LivePreview,
             frontmatter_expanded: false,
@@ -536,6 +538,7 @@ impl KbNoteEditorState {
             }
         }
         self.doc = doc;
+        self.find.refresh(&self.doc);
         self.view_mode = prev_mode;
         self.frontmatter_expanded = prev_fm_expanded;
         self.active_block = None;

@@ -15,6 +15,7 @@ pub mod center_pane;
 pub mod data_view;
 pub mod distill_modal;
 pub mod editor;
+mod find;
 pub mod graph_view;
 pub mod import_modal;
 pub mod inspector;

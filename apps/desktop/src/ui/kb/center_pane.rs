@@ -95,6 +95,9 @@ fn build_editor_pane(
                     build_live_editor_body(state, pane_idx, tab, kb_t, t, Some(doc_header), layer);
 
                 let mut pane_col = col().grow(1.0).shrink().min_w(0.0).min_h(0.0).w_full();
+                if tab.editor.find.open {
+                    pane_col = pane_col.child(super::find::bar(pane_idx, tab, t));
+                }
                 if let Some(banner) = conflict_banner {
                     pane_col = pane_col
                         .child(banner)
@@ -1006,6 +1009,46 @@ fn mount_pane_more_popover(
                         .grow(1.0),
                 )
                 .child(text(qo_shortcut).font(t.ty_small).color(t.text_muted)),
+        ));
+
+        menu_col = menu_col.child(instant_interactive(
+            row()
+                .key(format!("kb-menu-find-p{pane_idx}"))
+                .role("menuitem")
+                .label("在当前笔记中查找")
+                .cursor(cursor)
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press_tx(move |s: &mut DesktopState, tx| {
+                    s.kb.pane_more_menu_open = None;
+                    s.kb_open_find(pane_idx, tx);
+                })
+                .child(
+                    icon(&icons::SEARCH, 13.0)
+                        .color(t.text_secondary)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text("在笔记中查找")
+                        .font(t.ty_caption)
+                        .color(t.text_primary)
+                        .grow(1.0),
+                )
+                .child(
+                    text(if cfg!(target_os = "macos") {
+                        "⌘F"
+                    } else {
+                        "Ctrl+F"
+                    })
+                    .font(t.ty_small)
+                    .color(t.text_muted),
+                ),
         ));
 
         // Immediate save (⌘S)
