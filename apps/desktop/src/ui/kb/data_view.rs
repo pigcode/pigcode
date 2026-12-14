@@ -289,8 +289,72 @@ pub fn build_data_view_center(
         .w_full()
         .min_h(0.0)
         .child(toolbar)
+        .children(view_write_notice(tab, pane_idx, &schema_fields, t))
         .child(hairline(t.hairline).w_full().a11y_hidden())
         .child(body)
+}
+
+fn view_write_notice(
+    tab: &KbTabState,
+    pane: usize,
+    fields: &BTreeMap<String, KbFieldDef>,
+    t: &PigcodeTheme,
+) -> Option<El> {
+    let error = tab.save_error.as_deref()?;
+    let patch = tab.data_view.as_ref()?.patches.front()?;
+    let retry = tab.id.clone();
+    let discard = retry.clone();
+    let value = super::properties::display_value(&patch.value);
+    let name = filename_stem_from_rel_path(&patch.path);
+    let field = column_display_label(&patch.key, fields);
+    let message = format!("「{name}」的{field}未保存 · {value}");
+    Some(
+        row()
+            .key(format!("kb-view-write-error-{pane}"))
+            .w_full()
+            .px(12.)
+            .py(6.)
+            .gap(6.)
+            .flex_wrap()
+            .center_y()
+            .child(
+                text(message)
+                    .help(error.to_owned())
+                    .font(t.ty_caption)
+                    .color(t.danger)
+                    .grow(1.)
+                    .shrink()
+                    .min_w(130.)
+                    .truncate(),
+            )
+            .child(
+                quiet_text_btn(
+                    format!("kb-view-copy-write-{pane}"),
+                    "复制修改",
+                    t.text_secondary,
+                    t,
+                    |_| {},
+                )
+                .on_press_tx(move |s: &mut DesktopState, tx| {
+                    tx.copy(value.clone());
+                    s.show_toast("已复制这项修改");
+                }),
+            )
+            .child(quiet_text_btn(
+                format!("kb-view-retry-write-{pane}"),
+                "重试",
+                t.text_primary,
+                t,
+                move |s| s.kb_resolve_view_error(&retry, false),
+            ))
+            .child(quiet_text_btn(
+                format!("kb-view-discard-write-{pane}"),
+                "放弃这项",
+                t.danger,
+                t,
+                move |s| s.kb_resolve_view_error(&discard, true),
+            )),
+    )
 }
 
 // ============================================================================
@@ -645,6 +709,7 @@ fn build_table_cell_el(
     }
 
     let field_def = schema_fields.get(col_key);
+    let column_name = column_display_label(col_key, schema_fields);
     let field_kind = field_def.map(|f| f.kind).or(match val {
         Some(Value::Bool(_)) => Some(KbFieldKind::Boolean),
         Some(Value::Number(_)) => Some(KbFieldKind::Number),
@@ -658,7 +723,8 @@ fn build_table_cell_el(
         return row().w(w).px(4.0).center_y().child(instant_interactive(
             el().key(format!("kb-dv-cell-bool-{rel_path}-{col_key}"))
                 .role("checkbox")
-                .label(format!("切换字段 {col_key}"))
+                .label(format!("切换字段 {column_name}"))
+                .checked(checked)
                 .cursor(cursor)
                 .size(18.0, 18.0)
                 .radius(4.0)
@@ -724,7 +790,7 @@ fn build_table_cell_el(
             row()
                 .key(cell_key)
                 .role("button")
-                .label(format!("编辑字段 {col_key}：{display}"))
+                .label(format!("编辑字段 {column_name}：{display}"))
                 .cursor(cursor)
                 .w(w)
                 .h(26.0)
@@ -734,10 +800,10 @@ fn build_table_cell_el(
                 .center_y()
                 .hover(t.hover)
                 .on_press(move |s: &mut DesktopState| {
-                    if let Some(tb) = s.kb.tab_by_id_mut(&tab_id)
+                    if s.kb_commit_view_cell(&tab_id)
+                        && let Some(tb) = s.kb.tab_by_id_mut(&tab_id)
                         && let Some(d) = tb.data_view.as_mut()
                     {
-                        d.editing_cell = None;
                         d.select_popover = Some(KbDataViewSelectPopover {
                             rel_path: rel_path.clone(),
                             revision: rev,
@@ -776,9 +842,12 @@ fn build_table_cell_el(
     if is_editing && let Some(ce) = &dv.editing_cell {
         let tid_edit = tab_id.clone();
         let tid_key = tab_id.clone();
-        let kid_key = kb_id.clone();
-        let field = field_def.cloned();
-        let original = val.cloned();
+        let tid_blur = tab_id.clone();
+        let blur_path = rel_path.clone();
+        let blur_column = col_key.to_owned();
+        let input_key = format!("kb-dv-cell-input-{rel_path}-{col_key}");
+        let edit_path = rel_path.clone();
+        let edit_column = col_key.to_owned();
         return el()
             .key(format!("kb-dv-cell-edit-{rel_path}-{col_key}"))
             .w(w)
@@ -790,8 +859,10 @@ fn build_table_cell_el(
             .center_y()
             .child(
                 text_input(&ce.edit, t.ty_small)
-                    .key(format!("kb-dv-cell-input-{rel_path}-{col_key}"))
-                    .label(format!("编辑 {col_key}"))
+                    .key(input_key.clone())
+                    .label(format!("编辑{column_name}"))
+                    .help("回车或单击其他位置保存，Esc 取消")
+                    .on_mount(move |_: &mut DesktopState, tx| tx.focus(input_key.clone(), false))
                     .single_line()
                     .w_full()
                     .color(t.text_primary)
@@ -800,60 +871,48 @@ fn build_table_cell_el(
                         if let Some(idx) = s.kb.tabs.iter().position(|tb| tb.id == tid_edit)
                             && let Some(d) = s.kb.tabs[idx].data_view.as_mut()
                             && let Some(ed) = d.editing_cell.as_mut()
+                            && ed.rel_path == edit_path
+                            && ed.col_key == edit_column
                         {
                             &mut ed.edit
                         } else {
                             &mut s.kb.fallback_edit
                         }
                     }))
-                    .on_input_key(move |s: &mut DesktopState, ev, _tx: &mut Tx| match ev.key {
-                        Key::Enter => {
-                            let taken =
-                                s.kb.tab_by_id_mut(&tid_key)
-                                    .and_then(|tb| tb.data_view.as_mut())
-                                    .and_then(|d| d.editing_cell.take());
-                            if let Some(edit_state) = taken {
-                                let parsed = match super::properties::parse_value(
-                                    &edit_state.col_key,
-                                    &edit_state.edit.text,
-                                    original.as_ref(),
-                                    field.as_ref(),
-                                ) {
-                                    Ok(value) => value,
-                                    Err(msg) => {
-                                        if let Some(view) =
-                                            s.kb.tab_by_id_mut(&tid_key)
-                                                .and_then(|tb| tb.data_view.as_mut())
-                                        {
-                                            view.editing_cell = Some(edit_state);
-                                        }
-                                        s.show_toast(msg);
-                                        return true;
-                                    }
-                                };
-                                if original.as_ref() == Some(&parsed) {
-                                    return true;
-                                }
-                                s.kb_data_view_patch_property(
-                                    &tid_key,
-                                    &kid_key,
-                                    edit_state.rel_path,
-                                    edit_state.revision,
-                                    edit_state.col_key,
-                                    parsed,
-                                );
-                            }
-                            true
+                    .on_focus_change(move |s: &mut DesktopState, focused: bool, _tx: &mut Tx| {
+                        if focused {
+                            return;
                         }
-                        Key::Escape => {
-                            if let Some(tb) = s.kb.tab_by_id_mut(&tid_key)
-                                && let Some(d) = tb.data_view.as_mut()
-                            {
-                                d.editing_cell = None;
-                            }
-                            true
+                        // A stale blur may arrive after the next cell already has focus.
+                        if s.kb
+                            .tab_by_id(&tid_blur)
+                            .and_then(|tab| tab.data_view.as_ref())
+                            .and_then(|dv| dv.editing_cell.as_ref())
+                            .is_some_and(|c| c.rel_path == blur_path && c.col_key == blur_column)
+                        {
+                            s.kb_commit_view_cell(&tid_blur);
                         }
-                        _ => false,
+                    })
+                    .on_input_key(move |s: &mut DesktopState, ev, _tx: &mut Tx| {
+                        if s.kb
+                            .tab_by_id(&tid_key)
+                            .and_then(|t| t.data_view.as_ref())
+                            .and_then(|dv| dv.editing_cell.as_ref())
+                            .is_some_and(|c| c.edit.preedit().is_some())
+                        {
+                            return false;
+                        }
+                        match ev.key {
+                            Key::Enter | Key::Tab => {
+                                s.kb_commit_view_cell(&tid_key);
+                                true
+                            }
+                            Key::Escape => {
+                                s.kb_cancel_view_cell(&tid_key);
+                                true
+                            }
+                            _ => false,
+                        }
                     }),
             );
     }
@@ -865,11 +924,13 @@ fn build_table_cell_el(
         raw_str.clone()
     };
     let col_owned = col_key.to_owned();
+    let field = field_def.cloned();
+    let original = val.cloned();
     instant_interactive(
         row()
             .key(format!("kb-dv-cell-{rel_path}-{col_key}"))
             .role("button")
-            .label(format!("编辑字段 {col_key}：{display}"))
+            .label(format!("编辑字段 {column_name}：{display}"))
             .cursor(cursor)
             .w(w)
             .h(26.0)
@@ -878,7 +939,8 @@ fn build_table_cell_el(
             .center_y()
             .hover(t.hover)
             .on_press(move |s: &mut DesktopState| {
-                if let Some(tb) = s.kb.tab_by_id_mut(&tab_id)
+                if s.kb_commit_view_cell(&tab_id)
+                    && let Some(tb) = s.kb.tab_by_id_mut(&tab_id)
                     && let Some(d) = tb.data_view.as_mut()
                 {
                     let mut edit = TextEdit::default();
@@ -887,6 +949,8 @@ fn build_table_cell_el(
                     edit.focused = true;
                     d.select_popover = None;
                     d.editing_cell = Some(KbDataViewCellEdit {
+                        field: field.clone(),
+                        original: original.clone(),
                         rel_path: rel_path.clone(),
                         revision: rev,
                         col_key: col_owned.clone(),

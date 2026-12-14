@@ -317,3 +317,165 @@ fn deleting_saved_views_requires_confirmation_and_escape_resets_it() {
     rt.frame(0.);
     assert!(rt.state.kb.tab_by_id(&original).is_none());
 }
+
+fn open_editable_table(
+    root: &std::path::Path,
+) -> (tempfile::TempDir, Runtime<DesktopState>, String) {
+    let (profile, mut rt, _) = live_note(
+        root,
+        "验收.md",
+        "---\nowner: 小林\nstatus: 初稿\n---\n正文必须保留",
+    );
+    rt.update(|s, _| s.kb_open_data_view(None, 0));
+    assert!(poll_until(&mut rt, Duration::from_secs(5), |s| {
+        view_result(s).is_some()
+    }));
+    let tab = rt.state.kb.focused_tab().unwrap().id.clone();
+    let id = rt.state.kb.focused_tab().unwrap().kb_id.clone();
+    rt.update(|s, _| {
+        s.kb.caches.get_mut(&id).unwrap().note_types.clear();
+        let view = &mut s
+            .kb
+            .tab_by_id_mut(&tab)
+            .unwrap()
+            .data_view
+            .as_mut()
+            .unwrap()
+            .view;
+        view.columns = vec!["$title".into(), "owner".into(), "status".into()];
+        s.kb_data_view_requery(&tab);
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(5), |s| {
+        view_result(s).is_some()
+    }));
+    (profile, rt, tab)
+}
+
+fn edit_cell(rt: &mut Runtime<DesktopState>, key: &str, text: &str) {
+    rt.click(&format!("kb-dv-cell-验收.md-{key}"));
+    rt.frame(0.);
+    assert!(
+        rt.find(&format!("kb-dv-cell-input-验收.md-{key}"))
+            .is_some()
+    );
+    rt.key(KeyEvent {
+        key: Key::Command('a'),
+        mods: Mods {
+            cmd: true,
+            ctrl: !cfg!(target_os = "macos"),
+            ..Default::default()
+        },
+    });
+    rt.paste(text);
+    rt.frame(0.);
+    assert_eq!(
+        rt.state
+            .kb
+            .focused_tab()
+            .unwrap()
+            .data_view
+            .as_ref()
+            .unwrap()
+            .editing_cell
+            .as_ref()
+            .unwrap()
+            .edit
+            .text,
+        text
+    );
+}
+
+#[test]
+fn table_blur_persists_without_clobbering_the_next_cell_and_close_waits_for_ack() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_profile, mut rt, tab) = open_editable_table(dir.path());
+    let file = dir.path().join("验收.md");
+    edit_cell(&mut rt, "owner", "小雨");
+    edit_cell(&mut rt, "status", "待审核");
+    assert!(poll_until(&mut rt, Duration::from_secs(3), |_| {
+        std::fs::read_to_string(&file).unwrap().contains("小雨")
+    }));
+    assert_eq!(
+        rt.state
+            .kb
+            .focused_tab()
+            .unwrap()
+            .data_view
+            .as_ref()
+            .unwrap()
+            .editing_cell
+            .as_ref()
+            .unwrap()
+            .edit
+            .text,
+        "待审核"
+    );
+    rt.update(|s, _| s.kb_close_tab(0, &tab));
+    assert!(poll_until(&mut rt, Duration::from_secs(5), |s| s
+        .kb
+        .tab_by_id(&tab)
+        .is_none()));
+    let data = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        data.contains("小雨") && data.contains("待审核") && data.contains("正文必须保留"),
+        "{data}"
+    );
+}
+
+#[test]
+fn fast_table_edits_preserve_the_order_of_two_updates_to_one_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_profile, mut rt, _) = open_editable_table(dir.path());
+    edit_cell(&mut rt, "owner", "小赵");
+    edit_cell(&mut rt, "status", "已校验");
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.);
+    assert!(poll_until(&mut rt, Duration::from_secs(4), |s| {
+        view_result(s).is_some_and(|r| {
+            r.rows.first().is_some_and(|row| {
+                row.values.get("owner") == Some(&Value::from("小赵"))
+                    && row.values.get("status") == Some(&Value::from("已校验"))
+            })
+        }) && std::fs::read_to_string(dir.path().join("验收.md"))
+            .unwrap()
+            .contains("已校验")
+    }));
+    let data = std::fs::read_to_string(dir.path().join("验收.md")).unwrap();
+    assert!(
+        data.contains("小赵") && data.contains("已校验") && data.contains("正文必须保留"),
+        "{data}"
+    );
+}
+
+#[test]
+fn failed_table_save_is_visible_and_blocks_close_until_explicit_discard() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_profile, mut rt, tab) = open_editable_table(dir.path());
+    let file = dir.path().join("验收.md");
+    edit_cell(&mut rt, "owner", "暂存草稿");
+    let new_text = "---\nowner: 另一位编辑者\n---\n外部内容";
+    std::fs::write(&file, new_text).unwrap();
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.);
+    assert!(poll_until(&mut rt, Duration::from_secs(4), |s| s
+        .kb
+        .tab_by_id(&tab)
+        .is_some_and(|t| t.save_error.is_some())));
+    assert!(rt.find("kb-view-retry-write-0").is_some());
+    assert!(rt.find("kb-view-copy-write-0").is_some());
+    rt.update(|s, _| s.kb_close_tab(0, &tab));
+    assert!(rt.state.kb.tab_by_id(&tab).is_some());
+    rt.click("kb-view-discard-write-0");
+    rt.frame(0.);
+    assert!(poll_until(&mut rt, Duration::from_secs(5), |s| {
+        view_result(s)
+            .is_some_and(|r| r.rows[0].values.get("owner") == Some(&Value::from("另一位编辑者")))
+    }));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), new_text);
+}

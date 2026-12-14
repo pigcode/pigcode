@@ -29,6 +29,10 @@ pub(crate) enum ExitIntent {
 impl KbTabState {
     pub(super) fn has_pending_changes(&self) -> bool {
         self.dirty
+            || self
+                .data_view
+                .as_ref()
+                .is_some_and(|dv| !dv.patches.is_empty() || dv.editing_cell.is_some())
             || self.save_in_flight_seq.is_some()
             || self.conflict.is_some()
             || self.pending_rename.is_some()
@@ -216,7 +220,9 @@ impl DesktopState {
             .iter()
             .find(|t| {
                 t.conflict.is_some()
-                    || (t.dirty && t.save_error.is_some() && t.save_in_flight_seq.is_none())
+                    || ((t.dirty || t.data_view.is_some())
+                        && t.save_error.is_some()
+                        && t.save_in_flight_seq.is_none())
             })
             .map(|t| t.id.clone());
         if failed.is_some() || started.elapsed() >= Duration::from_secs(15) {
@@ -257,11 +263,17 @@ impl DesktopState {
             .kb
             .tabs
             .iter()
-            .filter(|t| t.kind == KbTabKind::Note)
-            .map(|t| t.id.clone())
+            .map(|t| (t.id.clone(), t.kind.clone()))
             .collect();
         self.kb.pending_exit = None;
-        for id in &tabs {
+        for (id, kind) in &tabs {
+            if *kind != KbTabKind::Note {
+                if !self.kb_commit_view_cell(id) {
+                    self.kb_reveal_unsaved(id);
+                    return false;
+                }
+                continue;
+            }
             if !self.kb_prepare_note_save(id)
                 || self.kb.tab_by_id(id).is_some_and(|t| {
                     t.conflict.is_some() || t.inline_title_edit.preedit().is_some()

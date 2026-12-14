@@ -1468,6 +1468,17 @@ impl DesktopState {
         if !self.kb.panes[p].tab_ids.iter().any(|id| id == tab_id) {
             return;
         }
+        if !self.kb_commit_view_cell(tab_id) {
+            self.kb_select_tab(p, tab_id);
+            return;
+        }
+        if let Some(tab) = self.kb.tab_by_id_mut(tab_id)
+            && let Some(view) = tab.data_view.as_ref()
+            && !view.patches.is_empty()
+        {
+            tab.close_after_ack = Some(p);
+            return;
+        }
         if self
             .kb
             .tab_by_id(tab_id)
@@ -1632,6 +1643,14 @@ impl DesktopState {
     }
 
     pub fn kb_save_tab_now(&mut self, tab_id: &str) {
+        if self
+            .kb
+            .tab_by_id(tab_id)
+            .is_some_and(|t| t.data_view.is_some())
+        {
+            self.kb_commit_view_cell(tab_id);
+            return;
+        }
         if self.kb_prepare_note_save(tab_id) {
             self.kb_dispatch_save_tab(tab_id, KbSnapshotReason::Manual);
         }
@@ -2103,6 +2122,9 @@ impl DesktopState {
     }
 
     pub fn kb_data_view_set_layout(&mut self, tab_id: &str, layout: KbViewLayout) {
+        if !self.kb_commit_view_cell(tab_id) {
+            return;
+        }
         let kb_id_opt = self.kb.tab_by_id(tab_id).map(|tb| tb.kb_id.clone());
         let fallback_group = kb_id_opt
             .as_ref()
@@ -2122,14 +2144,15 @@ impl DesktopState {
             if layout == KbViewLayout::Board && dv.view.group_by.is_none() {
                 dv.view.group_by = Some(fallback_group);
             }
-            dv.editing_cell = None;
-            dv.select_popover = None;
-            dv.board_move_menu = None;
+            dv.dismiss_menus();
         }
         self.kb_data_view_requery(tab_id);
     }
 
     pub fn kb_data_view_toggle_sort(&mut self, tab_id: &str, col_key: &str) {
+        if !self.kb_commit_view_cell(tab_id) {
+            return;
+        }
         if let Some(tb) = self.kb.tab_by_id_mut(tab_id)
             && let Some(dv) = tb.data_view.as_mut()
         {
@@ -2154,6 +2177,9 @@ impl DesktopState {
     }
 
     pub fn kb_data_view_set_type_filter(&mut self, tab_id: &str, note_type: Option<String>) {
+        if !self.kb_commit_view_cell(tab_id) {
+            return;
+        }
         let inferred_cols: Option<(Vec<String>, Option<String>)> =
             note_type.as_deref().and_then(|slug| {
                 let kid = self.kb.tab_by_id(tab_id)?.kb_id.clone();
@@ -2199,9 +2225,13 @@ impl DesktopState {
         else {
             return;
         };
+        if !dv.patches.is_empty() || dv.editing_cell.is_some() {
+            dv.refresh_after_edit = true;
+            return;
+        }
+        dv.refresh_after_edit = false;
         dv.query_generation = dv.query_generation.wrapping_add(1);
         dv.query_error = None;
-        dv.editing_cell = None;
         dv.select_popover = None;
         dv.board_move_menu = None;
         if self.live_mode {
@@ -2213,7 +2243,7 @@ impl DesktopState {
     }
 
     /// Local in-memory sort/filter/group helper used ONLY in offline `--scene` showcase mode.
-    fn kb_data_view_recompute_offline_groups(&mut self, tab_id: &str) {
+    pub(super) fn kb_data_view_recompute_offline_groups(&mut self, tab_id: &str) {
         let Some(tb) = self.kb.tab_by_id_mut(tab_id) else {
             return;
         };
@@ -2352,66 +2382,6 @@ impl DesktopState {
             });
         } else {
             self.show_toast(format!("已创建匹配视图的笔记：{rel_path}"));
-        }
-    }
-
-    /// Patches a single frontmatter property directly from a Table cell or Select popover via `kb.note.update`.
-    pub fn kb_data_view_patch_property(
-        &mut self,
-        tab_id: &str,
-        kb_id: &KbId,
-        rel_path: String,
-        base_revision: u64,
-        prop_key: String,
-        val: Value,
-    ) {
-        if let Some(tb) = self.kb.tab_by_id_mut(tab_id)
-            && let Some(dv) = tb.data_view.as_mut()
-        {
-            dv.editing_cell = None;
-            dv.select_popover = None;
-        }
-        let Some(host_id) = self.kb.kb_by_id(kb_id).map(|k| k.host_id.clone()) else {
-            return;
-        };
-        if self.live_mode {
-            let mut patch = BTreeMap::new();
-            patch.insert(prop_key, val);
-            self.send_bridge(BridgeCommand::KbNotePatchProperties {
-                host_id,
-                params: KbNoteUpdateParams {
-                    kb_id: kb_id.clone(),
-                    rel_path,
-                    base_revision,
-                    raw_content: None,
-                    body: None,
-                    properties: Some(patch),
-                    note_type: None,
-                    expected_sha256: None,
-                    snapshot_reason: None,
-                },
-                refresh_view_tab_id: Some(tab_id.to_owned()),
-            });
-        } else {
-            // Offline scene preview mutation
-            if let Some(tb) = self.kb.tab_by_id_mut(tab_id)
-                && let Some(dv) = tb.data_view.as_mut()
-                && let Some(res) = dv.result.as_mut()
-            {
-                for row in &mut res.rows {
-                    if row.note.rel_path == rel_path {
-                        row.values.insert(prop_key.clone(), val.clone());
-                    }
-                }
-                for grp in &mut res.groups {
-                    for row in &mut grp.rows {
-                        if row.note.rel_path == rel_path {
-                            row.values.insert(prop_key.clone(), val.clone());
-                        }
-                    }
-                }
-            }
-            self.kb_data_view_recompute_offline_groups(tab_id);
         }
     }
 
@@ -4562,24 +4532,11 @@ impl DesktopState {
                 None
             }
             BridgeEvent::KbNotePropertiesPatched {
-                kb_id,
-                note,
-                refresh_view_tab_id,
+                tab_id,
+                seq,
+                result,
             } => {
-                let detail = *note;
-                for tb in &mut self.kb.tabs {
-                    if tb.kb_id == kb_id
-                        && tb.kind == KbTabKind::Note
-                        && tb.rel_path == detail.summary.rel_path
-                        && !tb.dirty
-                    {
-                        tb.apply_saved_detail(detail.clone(), true);
-                    }
-                }
-                if let Some(vtab) = refresh_view_tab_id {
-                    self.kb_data_view_requery(&vtab);
-                }
-                self.kb_refresh_kb_contents(&kb_id);
+                self.kb_view_patch_result(&tab_id, seq, result);
                 None
             }
             BridgeEvent::KbDistillPreviewLoaded { request_id, draft } => {
@@ -6001,6 +5958,8 @@ tags:
             sort_popover_open: false,
             filter_text: rune::TextEdit::default(),
             editing_cell: None,
+            patches: Default::default(),
+            refresh_after_edit: false,
             select_popover: None,
             board_move_menu: None,
         });

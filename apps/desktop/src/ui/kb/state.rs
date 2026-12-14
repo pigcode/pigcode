@@ -210,6 +210,8 @@ impl Default for KbGraphCanvasState {
 /// Active inline text/number/date cell edit inside Table Data View.
 #[derive(Debug, Clone)]
 pub struct KbDataViewCellEdit {
+    pub original: Option<Value>,
+    pub field: Option<pigcode_protocol::kb::KbFieldDef>,
     pub rel_path: String,
     pub revision: u64,
     pub col_key: String,
@@ -239,6 +241,8 @@ pub struct KbDataViewTabState {
     pub sort_popover_open: bool,
     pub filter_text: TextEdit,
     pub editing_cell: Option<KbDataViewCellEdit>,
+    pub(super) patches: VecDeque<super::view_edits::CellPatch>,
+    pub(super) refresh_after_edit: bool,
     pub select_popover: Option<KbDataViewSelectPopover>,
     /// Active Board column move menu: `(rel_path, revision, current_group_key, anchor_key)`.
     pub board_move_menu: Option<(String, u64, Option<String>, String)>,
@@ -880,6 +884,8 @@ impl KbTabState {
                 sort_popover_open: false,
                 filter_text: TextEdit::default(),
                 editing_cell: None,
+                patches: VecDeque::new(),
+                refresh_after_edit: false,
                 select_popover: None,
                 board_move_menu: None,
             }),

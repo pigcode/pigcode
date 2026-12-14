@@ -1059,7 +1059,8 @@ pub enum BridgeCommand {
     KbNotePatchProperties {
         host_id: HostId,
         params: KbNoteUpdateParams,
-        refresh_view_tab_id: Option<String>,
+        tab_id: String,
+        seq: u64,
     },
     KbDistillPreview {
         request_id: Uuid,
@@ -1880,9 +1881,9 @@ pub enum BridgeEvent {
         toast: String,
     },
     KbNotePropertiesPatched {
-        kb_id: KbId,
-        note: Box<KbNoteDetail>,
-        refresh_view_tab_id: Option<String>,
+        tab_id: String,
+        seq: u64,
+        result: Result<Box<KbNoteDetail>, String>,
     },
     KbDistillPreviewLoaded {
         request_id: Uuid,
@@ -5645,26 +5646,23 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
         BridgeCommand::KbNotePatchProperties {
             host_id,
             params,
-            refresh_view_tab_id,
+            tab_id,
+            seq,
         } => {
-            let kb_id = params.kb_id.clone();
-            match dispatch_typed::<_, KbNoteUpdateResult>(
+            let result = dispatch_typed::<_, KbNoteUpdateResult>(
                 ctx,
                 &host_id,
                 shared::KB_NOTE_UPDATE,
                 Some(&params),
             )
             .await
-            {
-                Ok(res) => ctx.emitter.send(BridgeEvent::KbNotePropertiesPatched {
-                    kb_id,
-                    note: Box::new(res.note),
-                    refresh_view_tab_id,
-                }),
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("更新属性失败: {err}"))),
-            }
+            .map(|res| Box::new(res.note))
+            .map_err(|err| err.to_string());
+            ctx.emitter.send(BridgeEvent::KbNotePropertiesPatched {
+                tab_id,
+                seq,
+                result,
+            });
         }
         BridgeCommand::KbDistillPreview {
             request_id,

@@ -28,6 +28,7 @@ pub mod quick_switcher;
 pub mod settings_panel;
 pub mod state;
 pub mod sync;
+mod view_edits;
 mod writes;
 pub(crate) use writes::ExitIntent;
 
