@@ -42,6 +42,7 @@ pub fn build_kb_right_inspector(state: &DesktopState, t: &PigcodeTheme) -> El {
         let mut pill = instant_interactive(
             el().key(format!("kb-insp-tab-{tab:?}"))
                 .role("tab")
+                .checked(active)
                 .label(tab.label())
                 .help(tab.label())
                 .cursor(cursor)
@@ -281,13 +282,16 @@ fn build_outlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
             raw_target.push_str(anchor.trim_start_matches('#'));
         }
         let is_ghost = ol.is_ghost;
+        let missing_file = is_ghost && ol.kind == pigcode_protocol::kb::KbLinkKind::MarkdownLink;
 
         list = list.child(instant_interactive(
             row()
                 .key(format!("kb-outlink-item-{idx}"))
                 .role("button")
-                .label(if is_ghost {
-                    format!("创建并打开幽灵笔记 {label}")
+                .label(if missing_file {
+                    format!("检查失效链接 {label}")
+                } else if is_ghost {
+                    format!("创建并打开笔记 {label}")
                 } else {
                     format!("打开出链笔记 {label}")
                 })
@@ -303,11 +307,22 @@ fn build_outlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .press(t.selected)
                 .on_press(move |s: &mut DesktopState| {
                     let pane = s.kb.active_pane;
-                    s.kb_navigate_wikilink(&kid, &raw_target, pane, true);
+                    if missing_file {
+                        s.kb_follow_note_link(
+                            &kid,
+                            &raw_target,
+                            pane,
+                            true,
+                            pigcode_kb::LinkKind::External,
+                            true,
+                        );
+                    } else {
+                        s.kb_navigate_wikilink(&kid, &raw_target, pane, true);
+                    }
                 })
                 .child(
                     icon(
-                        if is_ghost {
+                        if is_ghost && !missing_file {
                             &icons::PLUS
                         } else {
                             &icons::FILE_TEXT
@@ -345,7 +360,15 @@ fn build_outlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                             .truncate(),
                         ),
                 )
-                .children(is_ghost.then(|| text("待创建").font(t.ty_small).color(t.text_muted))),
+                .children(is_ghost.then(|| {
+                    text(if missing_file {
+                        "未找到"
+                    } else {
+                        "待创建"
+                    })
+                    .font(t.ty_small)
+                    .color(t.text_muted)
+                })),
         ));
     }
     list

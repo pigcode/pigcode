@@ -94,8 +94,9 @@ pub fn build_data_view_center(
                 if let Some(tb) = s.kb.tab_by_id_mut(&tid_fbtn)
                     && let Some(d) = tb.data_view.as_mut()
                 {
-                    d.sort_popover_open = false;
-                    d.filter_popover_open = !d.filter_popover_open;
+                    let open = !d.filter_popover_open;
+                    d.dismiss_menus();
+                    d.filter_popover_open = open;
                 }
             })
             .child(
@@ -143,8 +144,9 @@ pub fn build_data_view_center(
                 if let Some(tb) = s.kb.tab_by_id_mut(&tid_sbtn)
                     && let Some(d) = tb.data_view.as_mut()
                 {
-                    d.filter_popover_open = false;
-                    d.sort_popover_open = !d.sort_popover_open;
+                    let open = !d.sort_popover_open;
+                    d.dismiss_menus();
+                    d.sort_popover_open = open;
                 }
             })
             .child(
@@ -175,6 +177,55 @@ pub fn build_data_view_center(
     if let Some(sp) = &dv.select_popover {
         mount_dv_select_cell_popover(&tab_id, &kb_id, sp, t, layer);
     }
+
+    let schema_fields = resolve_schema_fields_for_view(state, &kb_id, &dv.view);
+    let (body, visible) = if let Some(error) = &dv.query_error {
+        let retry = tab_id.clone();
+        (
+            col()
+                .grow(1.)
+                .w_full()
+                .px(20.)
+                .gap(10.)
+                .center()
+                .child(
+                    text("未能加载数据视图")
+                        .font(t.ty_ui_medium)
+                        .color(t.text_primary),
+                )
+                .child(
+                    text(error.clone())
+                        .font(t.ty_caption)
+                        .color(t.text_secondary)
+                        .wrap_anywhere()
+                        .max_lines(3),
+                )
+                .child(pill_secondary_btn(
+                    format!("kb-view-retry-{pane_idx}"),
+                    "重新加载",
+                    None,
+                    false,
+                    t,
+                    move |s| s.kb_data_view_requery(&retry),
+                )),
+            0,
+        )
+    } else if dv.loading && dv.result.is_none() {
+        (
+            col().grow(1.0).w_full().center().child(
+                text("正在查询数据视图…")
+                    .font(t.ty_caption)
+                    .color(t.text_muted),
+            ),
+            0,
+        )
+    } else {
+        match dv.view.layout {
+            KbViewLayout::Table => build_table_layout(state, pane_idx, tab, dv, &schema_fields, t),
+            KbViewLayout::Card => build_card_layout(pane_idx, tab, dv, &schema_fields, t),
+            KbViewLayout::Board => build_board_layout(pane_idx, tab, dv, &schema_fields, t, layer),
+        }
+    };
 
     let total_count = dv.result.as_ref().map_or(0, |r| r.total_count);
     let tid_new = tab_id.clone();
@@ -218,8 +269,10 @@ pub fn build_data_view_center(
                             "已载入 {} / {total_count}",
                             dv.result.as_ref().map_or(0, |r| r.rows.len())
                         )
-                    } else {
+                    } else if dv.filter_text.text.trim().is_empty() {
                         format!("{total_count} 篇")
+                    } else {
+                        format!("{visible} / {total_count} 篇")
                     })
                     .font(t.ty_caption)
                     .color(t.text_secondary),
@@ -228,49 +281,6 @@ pub fn build_data_view_center(
                 .child(sort_btn)
                 .child(new_note_btn),
         );
-
-    let schema_fields = resolve_schema_fields_for_view(state, &kb_id, &dv.view);
-    let body = if let Some(error) = &dv.query_error {
-        let retry = tab_id.clone();
-        col()
-            .grow(1.)
-            .w_full()
-            .px(20.)
-            .gap(10.)
-            .center()
-            .child(
-                text("未能加载数据视图")
-                    .font(t.ty_ui_medium)
-                    .color(t.text_primary),
-            )
-            .child(
-                text(error.clone())
-                    .font(t.ty_caption)
-                    .color(t.text_secondary)
-                    .wrap_anywhere()
-                    .max_lines(3),
-            )
-            .child(pill_secondary_btn(
-                format!("kb-view-retry-{pane_idx}"),
-                "重新加载",
-                None,
-                false,
-                t,
-                move |s| s.kb_data_view_requery(&retry),
-            ))
-    } else if dv.loading && dv.result.is_none() {
-        col().grow(1.0).w_full().center().child(
-            text("正在查询数据视图…")
-                .font(t.ty_caption)
-                .color(t.text_muted),
-        )
-    } else {
-        match dv.view.layout {
-            KbViewLayout::Table => build_table_layout(state, pane_idx, tab, dv, &schema_fields, t),
-            KbViewLayout::Card => build_card_layout(pane_idx, tab, dv, &schema_fields, t),
-            KbViewLayout::Board => build_board_layout(pane_idx, tab, dv, &schema_fields, t, layer),
-        }
-    };
 
     col()
         .key(format!("kb-dataview-p{pane_idx}"))
@@ -294,9 +304,9 @@ fn build_table_layout(
     dv: &KbDataViewTabState,
     schema_fields: &BTreeMap<String, KbFieldDef>,
     t: &PigcodeTheme,
-) -> El {
+) -> (El, usize) {
     let Some(res) = dv.result.as_ref() else {
-        return empty_view_placeholder("暂无匹配笔记", t);
+        return (empty_view_placeholder("暂无匹配笔记", t), 0);
     };
     // Filter just once per frame. The key and row builders run for every
     // visible row, so neither of them may scan the whole result set.
@@ -310,7 +320,7 @@ fn build_table_layout(
     );
     let key_indices = filtered_rows.clone();
     if filtered_rows.is_empty() {
-        return empty_view_placeholder("没有符合筛选条件的笔记", t);
+        return (empty_view_placeholder("没有符合筛选条件的笔记", t), 0);
     }
 
     let columns: Vec<String> = if !res.columns.is_empty() {
@@ -483,7 +493,7 @@ fn build_table_layout(
                 }
             })
             .sum::<f32>();
-    row()
+    let table = row()
         .key(format!("kb-dv-table-p{pane_idx}"))
         .w_full()
         .grow(1.)
@@ -499,7 +509,8 @@ fn build_table_layout(
                 .child(header)
                 .child(hairline(t.hairline).w_full().a11y_hidden())
                 .child(rows_list),
-        )
+        );
+    (table, row_count)
 }
 
 fn build_table_row_el(
@@ -906,13 +917,13 @@ fn build_card_layout(
     dv: &KbDataViewTabState,
     schema_fields: &BTreeMap<String, KbFieldDef>,
     t: &PigcodeTheme,
-) -> El {
+) -> (El, usize) {
     let Some(res) = dv.result.as_ref() else {
-        return empty_view_placeholder("暂无匹配笔记", t);
+        return (empty_view_placeholder("暂无匹配笔记", t), 0);
     };
     let filtered = filter_rows_by_text(&res.rows, &dv.filter_text.text);
     if filtered.is_empty() {
-        return empty_view_placeholder("没有符合筛选条件的笔记", t);
+        return (empty_view_placeholder("没有符合筛选条件的笔记", t), 0);
     }
 
     let cursor = t.interactive_cursor();
@@ -1061,7 +1072,7 @@ fn build_card_layout(
         grid = grid.child(r);
     }
 
-    grid
+    (grid, filtered.len())
 }
 
 // ============================================================================
@@ -1075,18 +1086,21 @@ fn build_board_layout(
     schema_fields: &BTreeMap<String, KbFieldDef>,
     t: &PigcodeTheme,
     layer: &mut Vec<El>,
-) -> El {
+) -> (El, usize) {
     let Some(res) = dv.result.as_ref() else {
-        return empty_view_placeholder("暂无看板数据", t);
+        return (empty_view_placeholder("暂无看板数据", t), 0);
     };
     let group_field = dv.view.group_by.clone().unwrap_or_else(|| "status".into());
 
     // Build ordered columns (merge authoritative Host groups with any empty Select schema options so
     // users can move cards to empty stages too!).
-    let mut columns: Vec<KbViewGroup> = if !res.groups.is_empty() {
-        res.groups.clone()
+    let mut columns: Vec<Cow<'_, KbViewGroup>> = if !res.groups.is_empty() {
+        res.groups.iter().map(Cow::Borrowed).collect()
     } else {
         group_rows_locally(&res.rows, &group_field, schema_fields)
+            .into_iter()
+            .map(Cow::Owned)
+            .collect()
     };
     if let Some(fdef) = schema_fields.get(&group_field) {
         for opt in &fdef.options {
@@ -1094,17 +1108,20 @@ fn build_board_layout(
                 .iter()
                 .any(|g| g.key.as_deref() == Some(opt.value.as_str()))
             {
-                columns.push(KbViewGroup {
+                columns.push(Cow::Owned(KbViewGroup {
                     key: Some(opt.value.clone()),
                     label: opt.label.clone(),
                     total_count: 0,
                     rows: Vec::new(),
-                });
+                }));
             }
         }
     }
     if columns.is_empty() {
-        return empty_view_placeholder("暂无分组列，请先在笔记中设置状态或文件夹", t);
+        return (
+            empty_view_placeholder("暂无分组列，请先在笔记中设置状态或文件夹", t),
+            0,
+        );
     }
 
     let column_choices: Vec<(Option<String>, String)> = columns
@@ -1139,8 +1156,10 @@ fn build_board_layout(
         .gap(12.0)
         .scroll_x();
 
+    let mut visible = 0;
     for (col_idx, grp) in columns.iter().enumerate() {
         let matched = filter_rows_by_text(&grp.rows, &dv.filter_text.text);
+        visible += matched.len();
         let color_key = schema_fields
             .get(&group_field)
             .and_then(|field| {
@@ -1333,7 +1352,7 @@ fn build_board_layout(
         );
     }
 
-    board_row
+    (board_row, visible)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1455,6 +1474,8 @@ fn mount_dv_filter_popover(
     layer: &mut Vec<El>,
 ) {
     let tid_inp = tab_id.to_owned();
+    let tid_key = tab_id.to_owned();
+    let tid_clear = tab_id.to_owned();
     let types = state
         .kb
         .caches
@@ -1482,9 +1503,27 @@ fn mount_dv_filter_popover(
                     text_input(&dv.filter_text, t.ty_small)
                         .key("kb-dv-filter-text-input")
                         .label("按关键词筛选视图")
-                        .placeholder("过滤标题或标签…", t.text_muted)
+                        .placeholder("标题、路径、标签或属性…", t.text_muted)
                         .single_line()
-                        .w_full()
+                        .grow(1.)
+                        .shrink()
+                        .min_w(0.)
+                        .on_mount(|_: &mut DesktopState, tx| {
+                            tx.focus("kb-dv-filter-text-input", false)
+                        })
+                        .on_input_key(move |s: &mut DesktopState, ev, tx| {
+                            if matches!(ev.key, Key::Enter | Key::Escape)
+                                && let Some(dv) =
+                                    s.kb.tab_by_id_mut(&tid_key)
+                                        .and_then(|tab| tab.data_view.as_mut())
+                                && dv.filter_text.preedit().is_none()
+                            {
+                                dv.dismiss_menus();
+                                tx.blur();
+                                return true;
+                            }
+                            false
+                        })
                         .color(t.text_primary)
                         .caret(t.text_primary, t.selection_bg)
                         .on_edit(edit_access(move |s: &mut DesktopState| {
@@ -1496,7 +1535,29 @@ fn mount_dv_filter_popover(
                                 &mut s.kb.fallback_edit
                             }
                         })),
-                ),
+                )
+                .children((!dv.filter_text.text.is_empty()).then(|| {
+                    instant_interactive(
+                        el().key("kb-dv-filter-clear")
+                            .role("button")
+                            .label("清空筛选关键词")
+                            .help("清空关键词，保留类型条件")
+                            .size(20., 20.)
+                            .center()
+                            .radius(10.)
+                            .cursor(t.interactive_cursor())
+                            .hover(t.hover)
+                            .on_press(move |s: &mut DesktopState| {
+                                if let Some(dv) =
+                                    s.kb.tab_by_id_mut(&tid_clear)
+                                        .and_then(|tab| tab.data_view.as_mut())
+                                {
+                                    dv.filter_text.replace_text("");
+                                }
+                            })
+                            .child(icon(&icons::CLOSE, 10.).color(t.text_muted).a11y_hidden()),
+                    )
+                })),
         );
 
     if !types.is_empty() {
@@ -1525,30 +1586,82 @@ fn mount_dv_filter_popover(
     }
 
     if dv.view.slug != "__all__" && !dv.view.slug.is_empty() {
-        let slug_del = dv.view.slug.clone();
         let tid_del = tab_id.to_owned();
-        menu = menu
-            .child(
-                el().py(2.0)
-                    .child(hairline(t.hairline).w_full().a11y_hidden()),
-            )
-            .child(instant_interactive(
-                row()
-                    .key("kb-dv-delete-view-btn")
-                    .role("button")
-                    .label(format!("删除数据视图 {}", dv.view.name))
-                    .cursor(t.interactive_cursor())
-                    .w_full()
-                    .h(26.0)
-                    .px(6.0)
-                    .center_y()
-                    .radius(6.0)
-                    .hover(t.hover)
-                    .on_press(move |s: &mut DesktopState| {
-                        s.kb_delete_data_view(&slug_del, Some(&tid_del));
-                    })
-                    .child(text("删除此视图").font(t.ty_small).color(t.danger)),
-            ));
+        menu = menu.child(
+            el().py(2.)
+                .child(hairline(t.hairline).w_full().a11y_hidden()),
+        );
+        if dv.confirming_deletion {
+            let slug_del = dv.view.slug.clone();
+            let tid_cancel = tab_id.to_owned();
+            menu = menu
+                .child(
+                    text(format!("删除视图「{}」？笔记会保留。", dv.view.name))
+                        .font(t.ty_caption)
+                        .color(t.text_secondary)
+                        .wrap_anywhere()
+                        .max_lines(3),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .child(el().grow(1.))
+                        .child(
+                            quiet_text_btn(
+                                "kb-dv-delete-view-cancel",
+                                "取消",
+                                t.text_secondary,
+                                t,
+                                move |s| {
+                                    if let Some(d) =
+                                        s.kb.tab_by_id_mut(&tid_cancel)
+                                            .and_then(|t| t.data_view.as_mut())
+                                    {
+                                        d.dismiss_menus();
+                                    }
+                                },
+                            )
+                            .focusable(true)
+                            .on_mount(|_: &mut DesktopState, tx| {
+                                tx.focus("kb-dv-delete-view-cancel", false);
+                            }),
+                        )
+                        .child(quiet_text_btn(
+                            "kb-dv-delete-view-confirm",
+                            "确认删除",
+                            t.danger,
+                            t,
+                            move |s| {
+                                if let Some(d) =
+                                    s.kb.tab_by_id_mut(&tid_del)
+                                        .and_then(|t| t.data_view.as_mut())
+                                {
+                                    d.dismiss_menus();
+                                }
+                                s.kb_delete_data_view(&slug_del, Some(&tid_del));
+                            },
+                        )),
+                );
+        } else {
+            menu = menu.child(
+                quiet_text_btn(
+                    "kb-dv-delete-view-btn",
+                    "删除此视图…",
+                    t.danger,
+                    t,
+                    move |s| {
+                        if let Some(d) =
+                            s.kb.tab_by_id_mut(&tid_del)
+                                .and_then(|t| t.data_view.as_mut())
+                        {
+                            d.confirming_deletion = true;
+                        }
+                    },
+                )
+                .w_full(),
+            );
+        }
     }
 
     let tid_scrim = tab_id.to_owned();
@@ -1557,7 +1670,7 @@ fn mount_dv_filter_popover(
             if let Some(tb) = s.kb.tab_by_id_mut(&tid_scrim)
                 && let Some(d) = tb.data_view.as_mut()
             {
-                d.filter_popover_open = false;
+                d.dismiss_menus();
             }
         })
         .fill(Color::TRANSPARENT),

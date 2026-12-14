@@ -452,3 +452,119 @@ fn type_editor_retains_template_labels_and_hidden_field_metadata() {
         .unwrap();
     assert_eq!(*saved, original);
 }
+
+#[test]
+fn live_preview_follows_aliased_links_and_reveals_parent_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = "手册/流程/检查.md";
+    std::fs::create_dir_all(dir.path().join("手册/流程")).unwrap();
+    std::fs::write(dir.path().join(dest), "## 离线\n\n检查同步").unwrap();
+    let (_profile, mut rt, id) = live_note(
+        dir.path(),
+        "入门.md",
+        "入门\n\n先看 [[手册/流程/检查#离线|操作方法]]。",
+    );
+    let kb = rt.state.kb.active_kb_id.clone().unwrap();
+    assert!(poll_until(&mut rt, Duration::from_secs(5), |s| s.kb.caches
+        [&kb]
+        .note_summaries
+        .len()
+        == 2));
+    rt.update(|s, _| {
+        s.kb.caches.get_mut(&kb).unwrap().expanded_folders.clear();
+    });
+    rt.frame(0.);
+    assert!(rt.find(&format!("kb-tree-note-{dest}")).is_none());
+    let (x, y) = rt.find("手册/流程/检查#离线").expect("link hit area");
+    rt.pointer_down(x, y);
+    rt.frame(0.);
+    rt.pointer_up(x, y);
+    rt.frame(0.);
+    assert!(
+        poll_until(&mut rt, Duration::from_secs(2), |s| s
+            .kb
+            .focused_tab()
+            .is_some_and(|t| t.rel_path == dest)),
+        "link should follow a single mouse click"
+    );
+    assert!(rt.find(&format!("kb-tree-note-{dest}")).is_some());
+    let opened = rt.state.kb.focused_tab().unwrap().id.clone();
+    rt.update(|s, _| {
+        s.kb_select_tab(0, &id);
+        s.kb.caches.get_mut(&kb).unwrap().expanded_folders.clear();
+        s.kb_select_tab(0, &opened);
+    });
+    rt.frame(0.);
+    assert!(rt.find(&format!("kb-tree-note-{dest}")).is_some());
+    assert!(!rt.state.kb.tab_by_id(&id).unwrap().dirty);
+}
+
+#[test]
+fn preview_tag_opens_scoped_search_without_creating_a_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_profile, mut rt, _) =
+        live_note(dir.path(), "入门.md", "前言\n\n请看 #运维/发布 的记录。");
+    let (x, y) = rt.find("运维/发布").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.);
+    assert!(rt.state.kb.quick_switcher.open);
+    assert!(!rt.state.kb.quick_switcher.scope_all_kbs);
+    assert_eq!(rt.state.kb.quick_switcher.query.text, "#运维/发布");
+    assert!(!dir.path().join("运维/发布.md").exists());
+}
+
+#[test]
+fn missing_link_stays_editable_and_external_or_markdown_clicks_cannot_create_notes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_profile, mut rt, id) = live_note(
+        dir.path(),
+        "入门.md",
+        "前言\n\n见 [[未写]]。\n\n[附件](a.pdf)\n\n[联系](mailto:demo@example.com)",
+    );
+    rt.click("未写");
+    rt.frame(0.);
+    let tab = rt.state.kb.focused_tab().unwrap();
+    assert_eq!(tab.editor.active_block, Some(tab.editor.doc.blocks()[2].id));
+    rt.update(|s, tx| s.kb_editor_set_view_mode(0, &id, ViewMode::Reading, tx));
+    rt.frame(0.);
+    rt.click("a.pdf");
+    rt.frame(0.);
+    rt.click("mailto:demo@example.com");
+    rt.frame(0.);
+    assert!(!poll_until(&mut rt, Duration::from_millis(450), |s| s
+        .kb
+        .tabs
+        .len()
+        != 1
+        || dir.path().join("a.pdf.md").exists()
+        || dir.path().join("mailto:demo@example.com.md").exists()));
+}
+
+#[test]
+fn relative_markdown_uses_the_source_folder_even_with_a_matching_root_path() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("资料/FAQ")).unwrap();
+    std::fs::write(dir.path().join("入门.md"), "根目录").unwrap();
+    std::fs::write(dir.path().join("资料/入门.md"), "## 说明\n\n正文").unwrap();
+    let (_profile, mut rt, _) = live_note(
+        dir.path(),
+        "资料/FAQ/起点.md",
+        "前言\n\n[上一级](../入门.md#说明)\n\n[[入门]]",
+    );
+    let kb = rt.state.kb.active_kb_id.clone().unwrap();
+    assert!(poll_until(&mut rt, Duration::from_secs(5), |s| s.kb.caches
+        [&kb]
+        .note_summaries
+        .len()
+        == 3));
+    rt.update(|s, _| {
+        s.kb.inspector.outlinks.clear();
+    });
+    rt.frame(0.);
+    rt.click("../入门.md#说明");
+    assert!(poll_until(&mut rt, Duration::from_secs(2), |s| s
+        .kb
+        .focused_tab()
+        .is_some_and(|t| t.rel_path == "资料/入门.md")));
+}

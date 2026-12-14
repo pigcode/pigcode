@@ -339,7 +339,7 @@ pub fn build_live_editor_body(
     {
         layer.push(build_live_link_hover_card(
             state,
-            &tab.kb_id,
+            tab,
             target,
             *rect,
             ed.viewport_rect[2].max(800.0),
@@ -624,8 +624,6 @@ fn build_textual_block(
         let tid_chg = tab_id.clone();
         let tid_sel = tab_id.clone();
         let tid_copy = tab_id.clone();
-        let tid_link = tab_id.clone();
-        let tid_hover = tab_id.clone();
 
         let mut inp = text_input(&ed.active_edit, dec.base_style)
             .key(active_input_key(pane_idx, &tab_id, bid))
@@ -662,23 +660,8 @@ fn build_textual_block(
                     }
                 }
                 None
-            })
-            .on_link(move |s: &mut DesktopState, target, tx| {
-                s.kb_editor_on_link_click(pane_idx, &tid_link, bid, target, tx);
-            })
-            .on_link_hover(move |s: &mut DesktopState, target, rect, tx| {
-                if let Some(tb) = s.kb.tab_by_id_mut(&tid_hover) {
-                    if tx.pressing() {
-                        tb.editor.hovered_link = None;
-                    } else {
-                        tb.editor.hovered_link = target.zip(rect).map(|(u, r)| (u.to_owned(), r));
-                    }
-                }
             });
-
-        for link in dec.links {
-            inp = inp.link(link);
-        }
+        inp = super::links::bind_links(inp, pane_idx, tab, bid, proj.links, dec.links);
         inp = ed.find.decorate(inp, index, pt);
 
         let content = if let Some(cb) = dec.task_checkbox {
@@ -733,8 +716,6 @@ fn build_textual_block(
             dec.base_style
         };
 
-        let tid_link = tab_id.clone();
-        let tid_hover = tab_id.clone();
         let tid_down = tab_id.clone();
 
         let mut txt = text(display_source)
@@ -747,24 +728,8 @@ fn build_textual_block(
             .conceal(dec.concealed)
             .replace_ranges(dec.replacements)
             .strikes(dec.strikes)
-            .line_fills(dec.line_fills)
-            .on_link(move |s: &mut DesktopState, target, tx| {
-                s.kb_editor_on_link_click(pane_idx, &tid_link, bid, target, tx);
-            })
-            .on_link_hover(move |s: &mut DesktopState, target, rect, tx| {
-                if let Some(tb) = s.kb.tab_by_id_mut(&tid_hover) {
-                    if tx.pressing() {
-                        tb.editor.hovered_link = None;
-                    } else {
-                        tb.editor.hovered_link = target.zip(rect).map(|(u, r)| (u.to_owned(), r));
-                    }
-                }
-            });
-
-        for link in dec.links {
-            txt = txt.link(link);
-        }
-
+            .line_fills(dec.line_fills);
+        txt = super::links::bind_links(txt, pane_idx, tab, bid, proj.links, dec.links);
         txt = ed.find.decorate(txt, index, pt);
 
         if let Some(sel_r) = cross_sel_range
@@ -1642,7 +1607,6 @@ struct ResolvedPreview {
     rel_path: String,
     tags: Vec<String>,
     excerpt: String,
-    exists: bool,
 }
 
 fn resolve_kb_note_preview(
@@ -1681,7 +1645,6 @@ fn resolve_kb_note_preview(
             rel_path: ep.rel_path.clone(),
             tags: ep.tags.clone(),
             excerpt: ep.excerpt.clone(),
-            exists: true,
         });
     }
 
@@ -1713,7 +1676,6 @@ fn resolve_kb_note_preview(
             } else {
                 excerpt
             },
-            exists: true,
         });
     }
 
@@ -1738,7 +1700,6 @@ fn resolve_kb_note_preview(
                 "{} 字 · {} 反链 · {} 出链 · 更新于 {}",
                 note.word_count, note.backlink_count, note.outlink_count, note.updated_at
             ),
-            exists: true,
         });
     }
     None
@@ -1747,8 +1708,8 @@ fn resolve_kb_note_preview(
 #[allow(clippy::too_many_arguments)]
 fn build_live_link_hover_card(
     state: &DesktopState,
-    kb_id: &KbId,
-    target: &str,
+    tab: &KbTabState,
+    link: &pigcode_kb::LinkRange,
     anchor_rect: [f32; 4],
     viewport_w: f32,
     viewport_h: f32,
@@ -1764,36 +1725,91 @@ fn build_live_link_hover_card(
         below_y
     };
 
-    let (title, path_line, tags, excerpt, hint) = if target.starts_with("http://")
-        || target.starts_with("https://")
-    {
+    use pigcode_kb::LinkKind;
+    let kb_id = &tab.kb_id;
+    let target = link.target.trim();
+    let path_part = target.split(['|', '#']).next().unwrap_or("").trim();
+    let modifier = if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl"
+    };
+    let target_path = state
+        .kb
+        .caches
+        .get(kb_id)
+        .filter(|_| {
+            link.kind != LinkKind::Tag && !path_part.is_empty() && url::Url::parse(target).is_err()
+        })
+        .map(|cache| {
+            if link.kind == LinkKind::External {
+                super::links::resolve_markdown(cache, &tab.rel_path, path_part)
+            } else {
+                super::links::resolve(cache, path_part)
+            }
+        });
+    let (title, path_line, tags, excerpt, hint) = if link.kind == LinkKind::Tag {
+        (
+            format!("#{target}"),
+            String::new(),
+            Vec::new(),
+            "查找带有这个标签及其子标签的笔记".to_owned(),
+            "搜索标签".to_owned(),
+        )
+    } else if target.starts_with('#') {
+        (
+            "当前笔记".to_owned(),
+            tab.rel_path.clone(),
+            Vec::new(),
+            target.to_owned(),
+            "跳到标题或段落".to_owned(),
+        )
+    } else if url::Url::parse(target).is_ok() {
         (
             "外部链接".to_owned(),
             target.to_owned(),
             Vec::new(),
-            "按住 ⌘ 点击（或在阅读模式下直接点击）打开链接".to_owned(),
-            "外部 URL",
+            if target.starts_with("https://") {
+                format!("按住 {modifier} 点击打开网页")
+            } else {
+                "仅支持直接打开 HTTPS 网页".to_owned()
+            },
+            "外部链接".to_owned(),
         )
-    } else if let Some(resolved) = resolve_kb_note_preview(state, kb_id, target) {
+    } else if target_path == Some(super::links::Target::Ambiguous) {
+        (
+            path_part.to_owned(),
+            String::new(),
+            Vec::new(),
+            "有多篇同名笔记，点击后可按路径选择。".to_owned(),
+            "选择笔记".to_owned(),
+        )
+    } else if let Some(super::links::Target::Unique(path)) = target_path
+        && let Some(resolved) = resolve_kb_note_preview(state, kb_id, &path)
+    {
         (
             resolved.title,
             resolved.rel_path,
             resolved.tags,
             resolved.excerpt,
-            if resolved.exists {
-                "⌘+点击打开笔记"
-            } else {
-                "⌘+点击创建笔记"
-            },
+            format!("点击打开 · 编辑段落内用 {modifier} 点击"),
+        )
+    } else if link.kind == LinkKind::External {
+        (
+            target.to_owned(),
+            String::new(),
+            Vec::new(),
+            "没有找到对应的 Markdown 笔记。".to_owned(),
+            "本地链接".to_owned(),
         )
     } else {
         (
-                target.to_owned(),
-                format!("{}.md", strip_md_ext(target)),
-                Vec::new(),
-                "该双链指向尚未创建的幽灵笔记；按住 ⌘ 点击（或在阅读模式下直接点击）即可自动创建并打开。".to_owned(),
-                "幽灵笔记 · ⌘+点击创建",
-            )
+            path_part.to_owned(),
+            format!("{}.md", strip_md_ext(path_part)),
+            Vec::new(),
+            format!("笔记尚未创建。按住 {modifier} 点击可新建。"),
+            "未创建的笔记".to_owned(),
+        )
     };
 
     let mut tag_row = row().gap(4.0).center_y();
@@ -2076,7 +2092,7 @@ impl DesktopState {
                         .iter()
                         .find(|l| l.range.contains_closed(authored_off))
                 {
-                    s.kb_navigate_wikilink(&kb_id, &link.target, pane_idx, false);
+                    s.kb_follow_note_link(&kb_id, &link.target, pane_idx, false, link.kind, true);
                     return;
                 }
 
@@ -2692,7 +2708,7 @@ impl DesktopState {
         pane_idx: usize,
         tab_id: &str,
         block_id: BlockId,
-        target: &str,
+        link: &pigcode_kb::LinkRange,
         tx: &mut Tx,
     ) {
         let Some((kb_id, view_mode, is_active)) = self.kb.tab_by_id(tab_id).map(|tb| {
@@ -2704,8 +2720,12 @@ impl DesktopState {
         }) else {
             return;
         };
-        if view_mode == ViewMode::Reading || tx.mods().cmd || tx.mods().ctrl {
-            self.kb_navigate_wikilink(&kb_id, target, pane_idx, false);
+        let explicit = tx.mods().cmd || tx.mods().ctrl || view_mode == ViewMode::Reading;
+        let preview =
+            !is_active && view_mode == ViewMode::LivePreview && !tx.mods().shift && !tx.mods().alt;
+        if (explicit || preview)
+            && self.kb_follow_note_link(&kb_id, &link.target, pane_idx, false, link.kind, explicit)
+        {
             return;
         }
         if let Some(p) = tx.press_point()
@@ -2725,8 +2745,6 @@ impl DesktopState {
         }
         let resolved_off = self.kb.tab_by_id(tab_id).and_then(|tb| {
             let block = tb.editor.doc.block(block_id)?;
-            let proj = pigcode_kb::project_block(block, None, view_mode);
-            let link = proj.links.iter().find(|l| l.target == target)?;
             let raw_slice = block
                 .raw
                 .get(link.range.start..link.range.end)

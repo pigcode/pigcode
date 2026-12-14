@@ -235,12 +235,28 @@ pub struct KbDataViewTabState {
     pub query_error: Option<String>,
     pub loading: bool,
     pub filter_popover_open: bool,
+    pub confirming_deletion: bool,
     pub sort_popover_open: bool,
     pub filter_text: TextEdit,
     pub editing_cell: Option<KbDataViewCellEdit>,
     pub select_popover: Option<KbDataViewSelectPopover>,
     /// Active Board column move menu: `(rel_path, revision, current_group_key, anchor_key)`.
     pub board_move_menu: Option<(String, u64, Option<String>, String)>,
+}
+
+impl KbDataViewTabState {
+    pub(crate) fn dismiss_menus(&mut self) -> bool {
+        let was_open = self.filter_popover_open
+            || self.sort_popover_open
+            || self.select_popover.is_some()
+            || self.board_move_menu.is_some();
+        self.filter_popover_open = false;
+        self.confirming_deletion = false;
+        self.sort_popover_open = false;
+        self.select_popover = None;
+        self.board_move_menu = None;
+        was_open
+    }
 }
 
 /// Form draft for creating a saved `KbDataView`.
@@ -441,7 +457,7 @@ pub struct KbNoteEditorState {
     pub popup_active_idx: usize,
     pub popup_dismissed_at: Option<(BlockId, usize)>,
     pub completion_popup_rect: Option<[f32; 4]>,
-    pub hovered_link: Option<(String, [f32; 4])>,
+    pub hovered_link: Option<(pigcode_kb::LinkRange, [f32; 4])>,
     /// Live search hits from host `kb.search` for the current `[[` query.
     pub live_wiki_hits: Vec<KbSearchHit>,
     pub last_wiki_query: String,
@@ -860,6 +876,7 @@ impl KbTabState {
                 result: None,
                 loading: true,
                 filter_popover_open: false,
+                confirming_deletion: false,
                 sort_popover_open: false,
                 filter_text: TextEdit::default(),
                 editing_cell: None,

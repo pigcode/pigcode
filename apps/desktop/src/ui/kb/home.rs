@@ -12,9 +12,23 @@ use crate::{
 use rune::{El, Family, ScrollSpec, TextStyle, col, el, hairline, icon, row, text};
 
 pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El {
-    let mut content = col().w_full().max_w(592.).gap(14.);
+    let content_key = if state.kb.active_kb().is_some() {
+        "kb-home-loaded"
+    } else {
+        "kb-home-start"
+    };
+    let mut content = col()
+        .key(format!("{content_key}-{pane}"))
+        .w_full()
+        .max_w(592.)
+        .gap(14.);
     let title = TextStyle::new(25., 650.).family(Family::Sans).lh(34.);
-    let mut actions = row().w_full().flex_wrap().gap(8.).center_y();
+    let mut actions = row()
+        .key(format!("kb-home-actions-{pane}"))
+        .w_full()
+        .flex_wrap()
+        .gap(8.)
+        .center_y();
     if let Some(kb) = state.kb.active_kb() {
         let cache = state.kb.caches.get(&kb.id);
         let count = cache.map_or(kb.note_count, |c| c.total_notes);
@@ -28,6 +42,7 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El
             format!("{count} 篇笔记")
         };
         let mut heading = col()
+            .key(format!("kb-home-heading-{pane}"))
             .w_full()
             .gap(5.)
             .child(

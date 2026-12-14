@@ -189,3 +189,131 @@ fn empty_pane_displays_the_selected_library_and_local_starting_points() {
         );
     }
 }
+
+#[test]
+fn keyword_filter_counts_visible_rows_and_can_be_dismissed_and_cleared() {
+    for layout in [KbViewLayout::Table, KbViewLayout::Board, KbViewLayout::Card] {
+        let mut state = DesktopState::default();
+        state.load_kb_dataview_scene_fixture(layout);
+        let current = state.kb.focused_tab().unwrap();
+        let expected = current.data_view.as_ref().unwrap().result.as_ref().unwrap();
+        let keyword = expected.rows[0].note.rel_path.clone();
+        let label = format!("1 / {} 篇", expected.total_count);
+        let tab = current.id.clone();
+        let mut rt = Runtime::new(state, view, (1360., 860.), Env::new(true, 1.));
+        rt.frame(0.);
+        rt.click("kb-dv-filter-btn-p0");
+        rt.frame(0.);
+        rt.click("kb-dv-filter-text-input");
+        rt.paste(&keyword);
+        rt.frame(0.);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|it| it.text.as_deref() == Some(&label)),
+            "{layout:?} must show {label}"
+        );
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.);
+        assert!(rt.find("kb-dv-filter-text-input").is_none());
+        assert_eq!(
+            rt.state
+                .kb
+                .tab_by_id(&tab)
+                .unwrap()
+                .data_view
+                .as_ref()
+                .unwrap()
+                .filter_text
+                .text,
+            keyword
+        );
+        rt.click("kb-dv-filter-btn-p0");
+        rt.frame(0.);
+        rt.click("kb-dv-filter-clear");
+        rt.frame(0.);
+        assert!(
+            rt.state
+                .kb
+                .tab_by_id(&tab)
+                .unwrap()
+                .data_view
+                .as_ref()
+                .unwrap()
+                .filter_text
+                .text
+                .is_empty()
+        );
+        rt.click("kb-dv-filter-text-input");
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.);
+        assert!(rt.find("kb-dv-filter-text-input").is_none());
+        rt.click("kb-dv-sort-btn-p0");
+        rt.frame(0.);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.);
+        assert!(
+            !rt.state
+                .kb
+                .tab_by_id(&tab)
+                .unwrap()
+                .data_view
+                .as_ref()
+                .unwrap()
+                .sort_popover_open
+        );
+    }
+}
+
+#[test]
+fn deleting_saved_views_requires_confirmation_and_escape_resets_it() {
+    let mut state = DesktopState::default();
+    state.load_kb_dataview_scene_fixture(KbViewLayout::Table);
+    let original = state.kb.focused_tab().unwrap().id.clone();
+    let mut rt = Runtime::new(state, view, (1360., 860.), Env::new(true, 1.));
+    rt.frame(0.);
+    for attempt in 0..3 {
+        rt.click("kb-dv-filter-btn-p0");
+        rt.frame(0.);
+        assert!(rt.find("kb-dv-delete-view-confirm").is_none());
+        rt.click("kb-dv-delete-view-btn");
+        rt.frame(0.);
+        assert!(rt.state.kb.tab_by_id(&original).is_some());
+        assert!(rt.find("kb-dv-delete-view-confirm").is_some());
+        if attempt == 1 {
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            });
+            rt.frame(0.);
+            assert!(rt.state.kb.tab_by_id(&original).is_some());
+            if rt.find("kb-dv-delete-view-cancel").is_some() {
+                rt.click("kb-dv-delete-view-cancel");
+                rt.frame(0.);
+            }
+            assert!(rt.find("kb-dv-filter-popover").is_none());
+        } else if attempt == 0 {
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
+            rt.frame(0.);
+            assert!(
+                rt.find("kb-dv-filter-popover").is_none(),
+                "Esc closes confirmation"
+            );
+        }
+    }
+    rt.click("kb-dv-delete-view-confirm");
+    rt.frame(0.);
+    assert!(rt.state.kb.tab_by_id(&original).is_none());
+}

@@ -754,6 +754,14 @@ impl DesktopState {
     // Notes, Tabs, Split Panes, Daily Notes, Templates, Bookmarks, Trash
     // ------------------------------------------------------------------------
 
+    // Reveal a note only when the user navigates, never during routine index refreshes.
+    fn kb_reveal_note_in_tree(&mut self, kb_id: &KbId, path: &str) {
+        let cache = self.kb.caches.entry(kb_id.clone()).or_default();
+        cache
+            .expanded_folders
+            .extend(path.match_indices('/').map(|(i, _)| path[..i].to_owned()));
+    }
+
     /// Opens a note by `(host_id, kb_id, rel_path)` in `target_pane`.
     pub fn kb_open_note(
         &mut self,
@@ -785,6 +793,7 @@ impl DesktopState {
                 .cloned()
         {
             self.kb.panes[pane_idx].active_tab_id = Some(existing_tid.clone());
+            self.kb_reveal_note_in_tree(&kb_id, &rel_path);
             if let Some(anchor) = focus_anchor {
                 self.kb_reveal_anchor(pane_idx, &anchor);
             }
@@ -1234,15 +1243,56 @@ impl DesktopState {
         pane_idx: usize,
         open_in_new_tab: bool,
     ) {
+        self.kb_follow_note_link(
+            kb_id,
+            raw_target,
+            pane_idx,
+            open_in_new_tab,
+            pigcode_kb::LinkKind::Wikilink,
+            true,
+        );
+    }
+
+    /// Returns false if an ordinary preview click should place the caret instead.
+    pub(super) fn kb_follow_note_link(
+        &mut self,
+        kb_id: &KbId,
+        raw_target: &str,
+        pane_idx: usize,
+        open_in_new_tab: bool,
+        kind: pigcode_kb::LinkKind,
+        explicit: bool,
+    ) -> bool {
+        use pigcode_kb::LinkKind;
         let trimmed = raw_target.trim();
-        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            if let Err(err) = open_external_https_url(trimmed) {
-                self.show_toast(err);
+        if kind == LinkKind::Tag {
+            if self.kb.active_kb_id.as_ref() != Some(kb_id) {
+                self.kb_select_active(kb_id.clone());
             }
-            return;
+            self.kb.quick_switcher.open = true;
+            self.kb.quick_switcher.scope_all_kbs = false;
+            self.kb
+                .quick_switcher
+                .query
+                .replace_text(format!("#{}", trimmed.trim_start_matches('#')));
+            self.kb_trigger_quick_switcher_search();
+            return true;
+        }
+        if !trimmed.starts_with("path:")
+            && (url::Url::parse(trimmed).is_ok() || trimmed.starts_with("//"))
+        {
+            if !explicit {
+                return false;
+            }
+            if !trimmed.starts_with("https://") {
+                self.show_toast("仅支持直接打开 HTTPS 网页，可复制其他链接后自行打开");
+            } else if open_external_https_url(trimmed).is_err() {
+                self.show_toast("无法打开该链接，请检查网址及默认浏览器设置");
+            }
+            return true;
         }
         let Some(host_id) = self.kb.kb_by_id(kb_id).map(|k| k.host_id.clone()) else {
-            return;
+            return true;
         };
         let without_alias = trimmed.split('|').next().unwrap_or(trimmed).trim();
         let (path_part, anchor_opt) = match without_alias.split_once('#') {
@@ -1253,13 +1303,15 @@ impl DesktopState {
             if let Some(anchor) = anchor_opt {
                 self.kb_reveal_anchor(pane_idx, &anchor);
             }
-            return;
+            return true;
         }
 
         use super::links::{Target, resolve};
         let from_inspector = self.kb.pane_active_tab(pane_idx).and_then(|tab| {
             let inspector = &self.kb.inspector;
-            if inspector.loaded_for_kb_id.as_ref() != Some(kb_id)
+            if tab.dirty
+                || tab.kb_id != *kb_id
+                || inspector.loaded_for_kb_id.as_ref() != Some(kb_id)
                 || inspector.loaded_for_note_key.as_ref() != Some(&tab.note_key)
             {
                 return None;
@@ -1267,19 +1319,29 @@ impl DesktopState {
             inspector
                 .outlinks
                 .iter()
-                .find(|link| link.raw_target == path_part)
+                .find(|link| {
+                    link.raw_target == path_part
+                        && (link.kind == KbLinkKind::MarkdownLink) == (kind == LinkKind::External)
+                })
                 .and_then(|link| link.target_rel_path.clone())
                 .map(Target::Unique)
         });
         let target = from_inspector.or_else(|| {
-            self.kb
-                .caches
-                .get(kb_id)
-                .map(|cache| resolve(cache, path_part))
+            self.kb.caches.get(kb_id).map(|cache| {
+                if kind == LinkKind::External {
+                    let source = self
+                        .kb
+                        .pane_active_tab(pane_idx)
+                        .map_or("", |t| &t.rel_path);
+                    super::links::resolve_markdown(cache, source, path_part)
+                } else {
+                    resolve(cache, path_part)
+                }
+            })
         });
         let Some(target) = target else {
             self.show_toast("正在加载目录，请稍后再打开双链");
-            return;
+            return true;
         };
         if target == Target::Ambiguous {
             if self.kb.active_kb_id.as_ref() != Some(kb_id) {
@@ -1293,7 +1355,7 @@ impl DesktopState {
                 .replace_text(strip_md_ext(path_part));
             self.kb_trigger_quick_switcher_search();
             self.show_toast("有多篇同名笔记，请按路径选择");
-            return;
+            return true;
         }
         if let Target::Unique(rel_path) = target {
             self.kb_open_note(
@@ -1305,7 +1367,14 @@ impl DesktopState {
                 anchor_opt,
             );
         } else {
-            // Ghost note -> create blank note immediately via `kb.note.create` (filename = title) and open!
+            if !explicit {
+                return false;
+            }
+            if !matches!(kind, LinkKind::Wikilink | LinkKind::Embed) {
+                self.show_toast("未找到对应的 Markdown 笔记，请检查链接路径");
+                return true;
+            }
+            // Only an explicit wiki link action may create a missing note.
             let rel_path = if path_part.ends_with(".md") {
                 path_part.to_owned()
             } else {
@@ -1327,6 +1396,7 @@ impl DesktopState {
                 target_pane: pane_idx,
             });
         }
+        true
     }
 
     // ------------------------------------------------------------------------
@@ -1350,6 +1420,16 @@ impl DesktopState {
         self.kb.active_pane = p;
         self.kb.settings_open = false;
         self.kb.panes[p].active_tab_id = Some(tab_id.to_owned());
+        if let Some(tab) = self.kb.tab_by_id(tab_id) {
+            let kb = tab.kb_id.clone();
+            let path = (tab.kind == KbTabKind::Note).then(|| tab.rel_path.clone());
+            if self.kb.active_kb_id.as_ref() != Some(&kb) {
+                self.kb_select_active(kb.clone());
+            }
+            if let Some(path) = path {
+                self.kb_reveal_note_in_tree(&kb, &path);
+            }
+        }
         if self.live_mode
             && self
                 .kb
@@ -2144,21 +2224,16 @@ impl DesktopState {
             return;
         };
         dv.loading = false;
-        let q = dv.filter_text.text.trim().to_lowercase();
         let types_filter = &dv.view.source.note_types;
         let mut filtered: Vec<KbViewRow> = res
             .rows
             .iter()
             .filter(|r| {
-                let type_ok = types_filter.is_empty()
+                types_filter.is_empty()
                     || r.note
                         .note_type
                         .as_deref()
-                        .is_some_and(|nt| types_filter.iter().any(|f| f == nt));
-                let q_ok = q.is_empty()
-                    || r.note.title.to_lowercase().contains(&q)
-                    || r.note.rel_path.to_lowercase().contains(&q);
-                type_ok && q_ok
+                        .is_some_and(|nt| types_filter.iter().any(|f| f == nt))
             })
             .cloned()
             .collect();
@@ -4147,6 +4222,13 @@ impl DesktopState {
                         self.kb_save_tab_now(&id);
                     }
                 }
+                if self
+                    .kb
+                    .focused_tab()
+                    .is_some_and(|t| t.kb_id == kb_id && t.rel_path == res.note.summary.rel_path)
+                {
+                    self.kb_reveal_note_in_tree(&kb_id, &res.note.summary.rel_path);
+                }
                 // Hot-reload any clean open tabs whose backlinks were auto-refactored!
                 for affected_path in &res.affected_paths {
                     let has_clean_tab =
@@ -4752,6 +4834,7 @@ impl DesktopState {
         };
         let rel_path = detail.summary.rel_path.clone();
         let title = detail.summary.title.clone();
+        self.kb_reveal_note_in_tree(&kb_id, &rel_path);
 
         // Record in recent notes for `⌘O` Quick Switcher.
         self.kb
@@ -5914,6 +5997,7 @@ tags:
             result: Some(result),
             loading: false,
             filter_popover_open: false,
+            confirming_deletion: false,
             sort_popover_open: false,
             filter_text: rune::TextEdit::default(),
             editing_cell: None,

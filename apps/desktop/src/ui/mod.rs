@@ -1112,6 +1112,24 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
         {
             return true;
         }
+        if state.nav == PrimaryNav::KnowledgeBase && !state.kb.settings_open {
+            for pane in 0..state.kb.panes.len() {
+                let Some(tab) = state.kb.pane_active_tab_mut(pane) else {
+                    continue;
+                };
+                if let Some(dv) = tab.data_view.as_mut()
+                    && dv.filter_text.preedit().is_none()
+                    && dv.dismiss_menus()
+                {
+                    return true;
+                }
+                if let Some(graph) = tab.graph.as_mut()
+                    && std::mem::take(&mut graph.filter_popover_open)
+                {
+                    return true;
+                }
+            }
+        }
         if state.kb.kb_switcher_open
             || state.kb.left_more_menu_open
             || state.kb.pane_more_menu_open.is_some()

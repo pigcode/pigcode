@@ -56,7 +56,7 @@ fn build_left_header_row(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         |kb| {
             let name = host.map_or_else(|| "本机".to_owned(), |h| h.name.clone());
             format!(
-                "{} · {} · {}",
+                "{} · {} · Agent {}",
                 kb.name,
                 name,
                 agent_policy_label(kb.default_agent_policy)
@@ -378,10 +378,13 @@ fn build_left_header_row(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
                                         .truncate(),
                                 )
                                 .child(
-                                    text(format!("{} 篇笔记 · {}", kb.note_count, policy_lbl))
-                                        .font(t.ty_small)
-                                        .color(policy_color)
-                                        .truncate(),
+                                    text(format!(
+                                        "{} 篇笔记 · Agent {}",
+                                        kb.note_count, policy_lbl
+                                    ))
+                                    .font(t.ty_small)
+                                    .color(policy_color)
+                                    .truncate(),
                                 ),
                         )
                         .children(selected.then(|| {
@@ -756,6 +759,7 @@ fn append_tree_node(
                     .key(format!("kb-tree-note-{}", node.rel_path))
                     .role("button")
                     .label(format!("打开笔记 {display_title}"))
+                    .checked(selected)
                     .help(node.rel_path.clone())
                     .cursor(cursor)
                     .w_full()
@@ -816,7 +820,19 @@ fn append_tree_node(
                             .min_w(0.0),
                     ),
             );
-            if !selected {
+            if selected {
+                // Mounted only after the target exists in the freshly indexed tree.
+                let key = format!("kb-tree-note-{}", node.rel_path);
+                item = item.child(
+                    el().key(format!("{key}-reveal"))
+                        .absolute(0., 0.)
+                        .size(0., 0.)
+                        .a11y_hidden()
+                        .on_mount(move |_: &mut DesktopState, tx| {
+                            tx.scroll_into_view_in("kb-tree-scroll", key.clone());
+                        }),
+                );
+            } else {
                 item = item.hover(t.hover).press(t.selected);
             }
             rows.push(item);

@@ -2208,7 +2208,10 @@ pub(crate) fn normalize_link_key(raw_target: &str, source_folder: &str, kind: &s
     strip_md_ext(trimmed.trim_start_matches("./")).to_lowercase()
 }
 
-pub(crate) fn resolve_relative_posix(base_folder: &str, rel: &str) -> Option<String> {
+/// Resolve a Markdown reference against a note's relative directory.
+/// Reject references that go above the library root. The result is a lookup key,
+/// and still needs the normal path validation before filesystem access.
+pub fn resolve_relative_posix(base_folder: &str, rel: &str) -> Option<String> {
     let mut stack: Vec<&str> = if base_folder.is_empty() {
         Vec::new()
     } else {
