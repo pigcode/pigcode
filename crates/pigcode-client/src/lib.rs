@@ -654,6 +654,20 @@ pub trait KbRpcExt: HostRpcCaller {
         self.call_kb_typed(shared::KB_BOOKMARKS_SET, params)
     }
 
+    fn kb_task_list<'a>(
+        &'a self,
+        params: &'a kb::KbTaskListParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbTaskListResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_TASK_LIST, params)
+    }
+
+    fn kb_task_set_checked<'a>(
+        &'a self,
+        params: &'a kb::KbTaskSetCheckedParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbTaskSetCheckedResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_TASK_SET_CHECKED, params)
+    }
+
     fn kb_asset_read_chunk<'a>(
         &'a self,
         params: &'a kb::KbAssetReadChunkParams,

@@ -841,12 +841,14 @@ fn kb_methods_role_authorization_and_mobile_redaction_are_strictly_enforced() {
         shared::KB_DAILY_OPEN,
         shared::KB_BOOKMARKS_LIST,
         shared::KB_BOOKMARKS_SET,
+        shared::KB_TASK_LIST,
+        shared::KB_TASK_SET_CHECKED,
         shared::KB_ASSET_UPLOAD_CHUNK,
         shared::KB_ASSET_READ_CHUNK,
         shared::KB_DISTILL_PREVIEW,
         shared::KB_DISTILL_COMMIT,
     ];
-    assert_eq!(kb_shared.len(), 36);
+    assert_eq!(kb_shared.len(), 38);
     for method in kb_shared {
         assert_eq!(
             authorize_method(DeviceRole::Desktop, method),
@@ -1709,8 +1711,43 @@ fn kb_all_dtos_enums_rpc_payloads_and_noise_chunk_budget_roundtrip() {
         kb_id: kb_id.clone(),
         items: vec![bm.clone()],
     });
+    rt(&KbTaskListParams {
+        kb_id: kb_id.clone(),
+        query: Some("验收".into()),
+        checked: Some(false),
+        offset: Some(0),
+        limit: Some(30),
+    });
+    rt(&KbTaskListResult {
+        kb_id: kb_id.clone(),
+        items: vec![KbTaskItem {
+            rel_path: "计划.md".into(),
+            label: "验收".into(),
+            checked: false,
+            block_index: 1,
+            line: 3,
+            revision: 2,
+            content_sha256: "abc".into(),
+        }],
+        total: 1,
+        remaining: 1,
+        next_offset: None,
+    });
+    rt(&KbTaskSetCheckedParams {
+        kb_id: kb_id.clone(),
+        rel_path: "计划.md".into(),
+        block_index: 1,
+        checked: true,
+        base_revision: 2,
+        expected_sha256: "abc".into(),
+    });
+    rt(&KbTaskSetCheckedResult {
+        revision: 3,
+        content_sha256: "def".into(),
+    });
     rt(&KbBookmarksSetParams {
         kb_id: kb_id.clone(),
+        changed_note: Some(bm.target.clone()),
         items: vec![bm.clone()],
     });
     rt(&KbBookmarksSetResult {

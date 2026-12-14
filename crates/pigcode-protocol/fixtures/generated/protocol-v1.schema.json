@@ -7880,6 +7880,13 @@
     },
     "KbBookmarksSetParams": {
       "properties": {
+        "changedNote": {
+          "description": "Legacy clients replace the list. New clients editing one note name it\nso the host can merge the intent into its authoritative list.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "items": {
           "items": {
             "$ref": "#/$defs/KbBookmarkItem"
@@ -10623,6 +10630,179 @@
         "noteCount",
         "trashRetentionDays",
         "updatedAt"
+      ],
+      "type": "object"
+    },
+    "KbTaskItem": {
+      "description": "A checkbox in a specific saved revision, identified by its source block.",
+      "properties": {
+        "blockIndex": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "checked": {
+          "type": "boolean"
+        },
+        "contentSha256": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "line": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "relPath": {
+          "type": "string"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "blockIndex",
+        "checked",
+        "contentSha256",
+        "label",
+        "line",
+        "relPath",
+        "revision"
+      ],
+      "type": "object"
+    },
+    "KbTaskListParams": {
+      "description": "Offset is relative to the filtered task stream in source order.",
+      "properties": {
+        "checked": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "query": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbTaskListResult": {
+      "description": "Counts cover all matches for the search terms, before filtering by state.",
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/KbTaskItem"
+          },
+          "type": "array"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "nextOffset": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "remaining": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "items",
+        "kbId",
+        "remaining",
+        "total"
+      ],
+      "type": "object"
+    },
+    "KbTaskSetCheckedParams": {
+      "properties": {
+        "baseRevision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "blockIndex": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "checked": {
+          "type": "boolean"
+        },
+        "expectedSha256": {
+          "type": "string"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "relPath": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "baseRevision",
+        "blockIndex",
+        "checked",
+        "expectedSha256",
+        "kbId",
+        "relPath"
+      ],
+      "type": "object"
+    },
+    "KbTaskSetCheckedResult": {
+      "properties": {
+        "contentSha256": {
+          "type": "string"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "contentSha256",
+        "revision"
       ],
       "type": "object"
     },
@@ -18268,6 +18448,21 @@
     "kbSummary": {
       "$ref": "#/$defs/KbSummary"
     },
+    "kbTaskItem": {
+      "$ref": "#/$defs/KbTaskItem"
+    },
+    "kbTaskListParams": {
+      "$ref": "#/$defs/KbTaskListParams"
+    },
+    "kbTaskListResult": {
+      "$ref": "#/$defs/KbTaskListResult"
+    },
+    "kbTaskSetCheckedParams": {
+      "$ref": "#/$defs/KbTaskSetCheckedParams"
+    },
+    "kbTaskSetCheckedResult": {
+      "$ref": "#/$defs/KbTaskSetCheckedResult"
+    },
     "kbTemplateApplyParams": {
       "$ref": "#/$defs/KbTemplateApplyParams"
     },
@@ -19300,6 +19495,11 @@
     "kbSubscribeParams",
     "kbSubscribeResult",
     "kbSummary",
+    "kbTaskItem",
+    "kbTaskListParams",
+    "kbTaskListResult",
+    "kbTaskSetCheckedParams",
+    "kbTaskSetCheckedResult",
     "kbTemplateApplyParams",
     "kbTemplateApplyResult",
     "kbTemplateListParams",

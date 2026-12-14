@@ -46,6 +46,32 @@ pub fn load_bookmarks(kb_data_dir: &Path) -> Result<Vec<KbBookmarkItem>, KbBookm
     }
 }
 
+/// A single-note toggle is a delta, not an authoritative snapshot. The
+/// manager holds the same per-library lock for reads, merges and renames.
+pub(super) fn update_note_bookmark(
+    dir: &Path,
+    path: &str,
+    incoming: &[KbBookmarkItem],
+) -> Result<Vec<KbBookmarkItem>, KbBookmarksError> {
+    let clean = normalize_kb_rel_path(path)?;
+    if clean != path || is_reserved_internal_rel_path(&clean) {
+        return Err(KbBookmarksError::InvalidItem("无效的笔记路径".into()));
+    }
+    let matches = |item: &KbBookmarkItem| item.kind == "note" && item.target == clean;
+    let mut current = load_bookmarks(dir)?;
+    match (
+        current.iter().position(matches),
+        incoming.iter().find(|x| matches(x)),
+    ) {
+        (Some(index), None) => {
+            current.remove(index);
+        }
+        (None, Some(item)) => current.push(item.clone()),
+        _ => return Ok(current),
+    }
+    save_bookmarks(dir, &current)
+}
+
 /// Apply successful note moves in order so chained batch renames and their
 /// inverses keep user labels, groups and unrelated entries intact.
 pub(super) fn move_bookmarks<'a>(

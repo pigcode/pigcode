@@ -1603,6 +1603,10 @@ pub struct KbBookmarksListResult {
 #[serde(rename_all = "camelCase")]
 pub struct KbBookmarksSetParams {
     pub kb_id: KbId,
+    /// Legacy clients replace the list. New clients editing one note name it
+    /// so the host can merge the intent into its authoritative list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_note: Option<String>,
     pub items: Vec<KbBookmarkItem>,
 }
 
@@ -1768,4 +1772,62 @@ pub struct KbSchemaChangedParams {
     pub slug: Option<String>,
     #[serde(default)]
     pub removed: bool,
+}
+
+/// A checkbox in a specific saved revision, identified by its source block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct KbTaskItem {
+    pub rel_path: String,
+    pub block_index: u32,
+    pub line: u32,
+    pub label: String,
+    pub checked: bool,
+    pub revision: u64,
+    pub content_sha256: String,
+}
+
+/// Offset is relative to the filtered task stream in source order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct KbTaskListParams {
+    pub kb_id: KbId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// Counts cover all matches for the search terms, before filtering by state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct KbTaskListResult {
+    pub kb_id: KbId,
+    pub items: Vec<KbTaskItem>,
+    pub total: u64,
+    pub remaining: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct KbTaskSetCheckedParams {
+    pub kb_id: KbId,
+    pub rel_path: String,
+    pub block_index: u32,
+    pub checked: bool,
+    pub base_revision: u64,
+    pub expected_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct KbTaskSetCheckedResult {
+    pub revision: u64,
+    pub content_sha256: String,
 }

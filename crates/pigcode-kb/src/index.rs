@@ -52,6 +52,23 @@ CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
     tokenize = 'trigram case_sensitive 0'
 );
 
+CREATE TABLE IF NOT EXISTS projection_versions(
+    name TEXT PRIMARY KEY,
+    version INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS note_tasks(
+    note_key TEXT NOT NULL REFERENCES notes(note_key) ON DELETE CASCADE,
+    block_index INTEGER NOT NULL,
+    line INTEGER NOT NULL,
+    checkbox_column INTEGER NOT NULL,
+    checked INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    search_text TEXT NOT NULL,
+    PRIMARY KEY(note_key,block_index)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_tasks_state ON note_tasks(checked,note_key,block_index);
+
 CREATE TABLE IF NOT EXISTS note_properties (
     note_key    TEXT NOT NULL REFERENCES notes(note_key) ON DELETE CASCADE,
     prop_key    TEXT NOT NULL,
@@ -314,6 +331,10 @@ impl KbIndex {
     ) -> Result<ReindexReport, EngineError> {
         let canon_root = fs::canonicalize(kb_root)?;
         let schemas = load_schema_map(kb_root)?;
+        // A new derived table must be populated even for unchanged files.
+        // The marker and all projected rows commit in the same transaction.
+        let force=force || !self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projection_versions WHERE name='markdown_tasks' AND version=1)",[],|r|r.get::<_,bool>(0))?;
 
         // Collect all files on disk (strictly ignoring symlinks escaping kb_root & ignoreGlobs).
         let mut disk_md: HashMap<String, PathBuf> = HashMap::new();
@@ -429,6 +450,10 @@ impl KbIndex {
         // Resolve all link targets and update schema relation diagnostics in one fast pass.
         let (total_links, ghost_links) = resolve_all_links_in_tx(&tx)?;
         refresh_schema_diagnostics_in_tx(&tx, &schemas, None)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO projection_versions(name,version) VALUES('markdown_tasks',1)",
+            [],
+        )?;
         tx.commit()?;
 
         report.total_links = total_links;
@@ -1508,6 +1533,20 @@ fn upsert_single_note_in_tx(
             }
         }
 
+        if let BlockKind::ListItem {
+            task: Some(task),
+            prefix_range,
+            ..
+        } = &block.kind
+        {
+            let label = block.raw.get(prefix_range.end..).unwrap_or_default().trim();
+            let label =
+                crate::parser::split_trailing_block_id(label).map_or(label, |(text, _)| text);
+            let search = format!("{rel_path}\n{label}").to_lowercase();
+            tx.prepare_cached("INSERT INTO note_tasks(note_key,block_index,line,checkbox_column,checked,label,search_text)
+                VALUES(?1,?2,?3,?4,?5,?6,?7)")?.execute(
+                params![note_key,b_idx as i64,cur_line as i64,task.checkbox_range.start as i64,task.checked,label,search])?;
+        }
         collect_inline_tags_and_links(&block.inline, cur_byte, &mut raw_tags, &mut extracted_links);
 
         cur_byte += block.raw.len();
@@ -1891,21 +1930,24 @@ impl LinkLookup {
             return Some(k.clone());
         }
 
-        // 2. Relative markdown link resolution against source folder
+        // A Markdown path is resolved from the source directory or the
+        // explicit root. Never fall through to wiki-style bare-name search.
         if kind == "markdown_link" {
-            let src_folder = self
+            let source = self
                 .folder_by_key
                 .get(source_note_key)
                 .map(String::as_str)
                 .unwrap_or("");
-            if let Some(joined) = resolve_relative_posix(src_folder, trimmed) {
-                if let Some(k) = self.by_rel_path.get(&joined) {
-                    return Some(k.clone());
-                }
-                if let Some(k) = self.by_rel_no_ext.get(strip_md_ext(&joined)) {
-                    return Some(k.clone());
-                }
-            }
+            let joined = resolve_markdown_path(source, trimmed)?;
+            return self
+                .by_rel_path
+                .get(&joined)
+                .or_else(|| self.by_rel_no_ext.get(strip_md_ext(&joined)))
+                .or_else(|| {
+                    self.by_rel_no_ext
+                        .get(&strip_md_ext(&joined).to_lowercase())
+                })
+                .cloned();
         }
 
         // 3. Exact relative path (with or without `.md`)
@@ -2210,14 +2252,26 @@ pub fn stem_of_rel_path(rel_path: &str) -> &str {
 pub(crate) fn normalize_link_key(raw_target: &str, source_folder: &str, kind: &str) -> String {
     let trimmed = raw_target.trim();
     if kind == "markdown_link"
-        && let Some(resolved) = resolve_relative_posix(source_folder, trimmed)
+        && let Some(resolved) = resolve_markdown_path(source_folder, trimmed)
     {
         return strip_md_ext(&resolved).to_lowercase();
     }
     strip_md_ext(trimmed.trim_start_matches("./")).to_lowercase()
 }
 
-/// Resolve a Markdown reference against a note's relative directory.
+/// Decode a Markdown path once. Only lookup keys reach callers. Normal
+/// root confinement still applies to every file operation.
+#[must_use]
+pub fn resolve_markdown_path(folder: &str, href: &str) -> Option<String> {
+    let path = href.split(['?', '#']).next()?;
+    let path = crate::parser::percent_decode(path);
+    if path.is_empty() || path.contains(['\0', '\\']) || path.starts_with("//") {
+        return None;
+    }
+    resolve_relative_posix(if path.starts_with('/') { "" } else { folder }, &path)
+}
+
+/// Resolve a relative POSIX reference against a note's relative directory.
 /// Reject references that go above the library root. The result is a lookup key,
 /// and still needs the normal path validation before filesystem access.
 pub fn resolve_relative_posix(base_folder: &str, rel: &str) -> Option<String> {

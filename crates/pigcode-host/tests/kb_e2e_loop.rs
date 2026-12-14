@@ -717,6 +717,7 @@ async fn kb_desktop_full_lifecycle_crud_refactor_conflict_views_graph_and_assets
         &host,
         shared::KB_BOOKMARKS_SET,
         &KbBookmarksSetParams {
+            changed_note: None,
             kb_id: kb_id.clone(),
             items: vec![KbBookmarkItem {
                 target: "adr/0003-kb-format.md".to_owned(),
@@ -1529,6 +1530,7 @@ async fn kb_mobile_security_matrix_redaction_traversal_and_full_shared_parity() 
         &peer,
         shared::KB_BOOKMARKS_SET,
         &KbBookmarksSetParams {
+            changed_note: None,
             kb_id: kb_id.clone(),
             items: vec![KbBookmarkItem {
                 target: ".git/config".to_owned(),
@@ -6182,5 +6184,109 @@ async fn kb_restart_reconciles_external_files_before_first_tree_and_search() {
         "本周记录，应用关闭期间在外部修改。"
     );
     assert!(!root.join(".pigcode-kb").exists());
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn kb_stale_clients_merge_independent_bookmarks_and_tasks_are_revision_guarded() {
+    use pigcode_protocol::kb::{
+        KbTaskItem, KbTaskListResult, KbTaskSetCheckedParams, KbTaskSetCheckedResult,
+    };
+    let profile = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("资料");
+    let mut host = boot_test_host(profile.path()).await;
+    let created: KbCreateResult = desktop_call(
+        &host,
+        desktop_only::KB_CREATE,
+        &KbCreateParams {
+            name: "验收".into(),
+            root_path: Some(path.display().to_string()),
+            description: None,
+            global_enabled: Some(true),
+            default_agent_policy: Some(KbAgentPolicy::ReadOnly),
+            trash_retention_days: None,
+        },
+    )
+    .await
+    .unwrap();
+    let kb_id = created.kb.id;
+    let peer = make_mobile_peer("shared-tasks");
+    let _rx = host
+        .mobile_rpc()
+        .unwrap()
+        .connect_channel(peer.clone(), 64)
+        .await;
+    for rel in ["清单.md", "讨论.md"] {
+        let _: KbNoteCreateResult = desktop_call(
+            &host,
+            shared::KB_NOTE_CREATE,
+            &json!({"kbId":kb_id,"relPath":rel,"body":"# 项目\n\n- [ ] 收尾\n- [x] 已办"}),
+        )
+        .await
+        .unwrap();
+    }
+    let star =
+        |rel: &str| json!({"kbId":kb_id,"changedNote":rel,"items":[{"kind":"note","target":rel}]});
+    let _: KbBookmarksSetResult = desktop_call(&host, shared::KB_BOOKMARKS_SET, &star("清单.md"))
+        .await
+        .unwrap();
+    let pair: KbBookmarksSetResult =
+        mobile_call(&host, &peer, shared::KB_BOOKMARKS_SET, &star("讨论.md"))
+            .await
+            .unwrap();
+    assert_eq!(
+        pair.items.len(),
+        2,
+        "stale client must not replace the whole list"
+    );
+    let single: KbBookmarksSetResult = desktop_call(
+        &host,
+        shared::KB_BOOKMARKS_SET,
+        &json!({"kbId":kb_id,"changedNote":"清单.md","items":[]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(single.items[0].target, "讨论.md");
+    let query = json!({"kbId":kb_id,"query":"收尾","checked":false,"limit":1});
+    let page: KbTaskListResult = mobile_call(&host, &peer, shared::KB_TASK_LIST, &query)
+        .await
+        .unwrap();
+    assert_eq!(
+        (page.total, page.remaining, page.next_offset),
+        (2, 2, Some(1))
+    );
+    let item: &KbTaskItem = &page.items[0];
+    assert_eq!(item.line, 3);
+    let edit = KbTaskSetCheckedParams {
+        kb_id: kb_id.clone(),
+        rel_path: item.rel_path.clone(),
+        checked: true,
+        block_index: item.block_index,
+        base_revision: item.revision,
+        expected_sha256: item.content_sha256.clone(),
+    };
+    let saved: KbTaskSetCheckedResult =
+        mobile_call(&host, &peer, shared::KB_TASK_SET_CHECKED, &edit)
+            .await
+            .unwrap();
+    assert!(saved.revision > item.revision);
+    assert!(
+        fs::read_to_string(path.join(&item.rel_path))
+            .unwrap()
+            .contains("- [x] 收尾")
+    );
+    let conflict =
+        desktop_call::<_, KbTaskSetCheckedResult>(&host, shared::KB_TASK_SET_CHECKED, &edit)
+            .await
+            .unwrap_err();
+    assert_eq!(conflict.code, ErrorCode::Conflict);
+    let refreshed: KbTaskListResult = desktop_call(&host, shared::KB_TASK_LIST, &query)
+        .await
+        .unwrap();
+    assert_eq!(
+        (refreshed.total, refreshed.remaining, refreshed.next_offset),
+        (2, 1, None)
+    );
     host.shutdown().await;
 }

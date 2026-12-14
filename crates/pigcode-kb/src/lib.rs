@@ -35,6 +35,7 @@ pub mod parser;
 pub mod projection;
 pub mod refactor;
 pub mod snapshots;
+pub mod tasks;
 pub mod ulid;
 pub mod views;
 pub mod yaml_fm;
@@ -97,6 +98,7 @@ pub use snapshots::{
     SnapshotDiff, SnapshotReason, SnapshotStore, SnapshotSummary, TrashItem, TrashStore,
     unified_diff,
 };
+pub use tasks::{TaskEdit, TaskItem, TaskPage, TaskQuery};
 pub use ulid::{
     folder_of_rel_path, generate_ulid, is_reserved_internal_path, is_valid_prefixed_id,
     is_valid_ulid, new_batch_group_id, new_kb_id, new_note_id, new_snapshot_id, new_trash_id,

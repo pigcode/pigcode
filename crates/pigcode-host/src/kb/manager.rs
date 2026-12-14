@@ -2,6 +2,8 @@
 //! (`<profileDir>/kb/<kb-id>/`), debounced FS watcher integration, real-time `HostEvent::Kb*`
 //! emission, and unified async service facade for Desktop/Mobile RPC and built-in MCP tools.
 
+mod tasks;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
@@ -2096,6 +2098,9 @@ impl KnowledgeBaseManager {
 
         let kb_id = params.kb_id.clone();
         let kb_id_bg = kb_id.clone();
+        if let Some(rel) = &override_rel {
+            require_markdown_note_rel_path(rel)?;
+        }
         let trash_id = params.trash_id.0.clone();
         let engine_arc = Arc::clone(&managed.engine);
 
@@ -2985,6 +2990,9 @@ impl KnowledgeBaseManager {
 
         let kb_id = params.kb_id.clone();
         let create_note = params.create_note.unwrap_or(true);
+        if create_note {
+            require_markdown_note_rel_path(&clean_rel)?;
+        }
         let custom_vars = params.variables.unwrap_or_default();
         let vars = TemplateVars {
             title: params
@@ -3153,15 +3161,27 @@ impl KnowledgeBaseManager {
     ) -> Result<KbBookmarksSetResult, KbManagerError> {
         let (_, managed) = self.resolve_managed(&params.kb_id).await?;
         let incoming = params.items;
+        let changed = params.changed_note;
         let saved = tokio::task::spawn_blocking(move || {
             let guard = managed
                 .engine
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            save_bookmarks(guard.data_dir(), &incoming)
+            if let Some(path) = changed {
+                super::bookmarks::update_note_bookmark(guard.data_dir(), &path, &incoming)
+            } else {
+                save_bookmarks(guard.data_dir(), &incoming)
+            }
         })
         .await
         .map_err(|err| KbManagerError::Internal(format!("bookmarks save join error: {err}")))??;
+        self.emit_event(HostEvent::KbChanged {
+            kb_id: params.kb_id.clone(),
+            kind: KbChangeKind::Updated,
+            kb: None,
+            indexed_notes: None,
+            total_notes: None,
+        });
         Ok(KbBookmarksSetResult {
             kb_id: params.kb_id,
             items: saved,

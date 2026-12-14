@@ -436,6 +436,9 @@ impl TrashStore {
             Some(p) => normalize_user_rel_path(p)?,
             None => normalize_user_rel_path(&item.original_path)?,
         };
+        if item.item_kind == "note" {
+            crate::ulid::normalize_note_path(&target_rel)?;
+        }
         let target_abs = crate::ulid::resolve_path_within_root(kb_root, &target_rel)?;
         if target_abs.exists() {
             return Err(EngineError::AlreadyExists(target_rel));

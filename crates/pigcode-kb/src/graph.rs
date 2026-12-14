@@ -141,6 +141,36 @@ pub fn query_backlinks(
     Ok(out)
 }
 
+// Attachments have their own index and are not ghost notes. Check
+// membership at read time so a later upload/delete needs no note rewrite.
+fn existing_asset(
+    index: &KbIndex,
+    source: &str,
+    raw: &str,
+    kind: &str,
+) -> Result<bool, EngineError> {
+    if !matches!(kind, "embed" | "markdown_link" | "wikilink") {
+        return Ok(false);
+    }
+    let exists = |path: &str| -> Result<bool, EngineError> {
+        Ok(index
+            .conn()
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM assets WHERE rel_path=?1)")?
+            .query_row([path], |row| row.get::<_, bool>(0))?)
+    };
+    if kind != "markdown_link" && exists(raw.trim_start_matches('/'))? {
+        return Ok(true);
+    }
+    let mut folder = index
+        .conn()
+        .prepare_cached("SELECT folder FROM notes WHERE note_key=?1")?;
+    let folder = folder.query_row([source], |r| r.get::<_, String>(0))?;
+    let Some(path) = crate::index::resolve_markdown_path(&folder, raw) else {
+        return Ok(false);
+    };
+    exists(&path)
+}
+
 /// Queries all outgoing links (resolved notes and unresolved ghost nodes) from `source_note_key`.
 pub fn query_outlinks(
     index: &KbIndex,
@@ -179,7 +209,11 @@ pub fn query_outlinks(
     })?;
     let mut out = Vec::new();
     for r in rows {
-        out.push(r?);
+        let link = r?;
+        if link.is_ghost && existing_asset(index, source_note_key, &link.raw_target, &link.kind)? {
+            continue;
+        }
+        out.push(link);
     }
     Ok(out)
 }
@@ -226,7 +260,10 @@ pub fn query_local_graph(
                         queue.push_back((target_key, d + 1));
                     }
                 }
-            } else if include_ghosts && !norm_key.is_empty() {
+            } else if include_ghosts
+                && !norm_key.is_empty()
+                && !existing_asset(index, &cur, &raw_target, &kind)?
+            {
                 let ghost_id = format!("ghost:{norm_key}");
                 ghost_labels
                     .entry(ghost_id.clone())
@@ -325,7 +362,10 @@ pub fn query_global_graph(
             if allowed.contains(&dst) && src != dst {
                 raw_edges.push((src, dst, kind, String::new()));
             }
-        } else if include_ghosts && !norm_key.is_empty() {
+        } else if include_ghosts
+            && !norm_key.is_empty()
+            && !existing_asset(index, &src, &raw_target, &kind)?
+        {
             let ghost_id = format!("ghost:{norm_key}");
             ghost_labels
                 .entry(ghost_id.clone())

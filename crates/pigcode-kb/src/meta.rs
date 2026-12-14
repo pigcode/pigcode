@@ -739,7 +739,7 @@ pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), Engine
 
 /// Stage in the same directory, then verify the original immediately before
 /// replacing it. A rejected update must not leave a draft file in the vault.
-pub(crate) fn atomic_write_checked(
+pub fn atomic_write_checked(
     path: &Path,
     bytes: &[u8],
     verify: impl FnOnce() -> Result<(), EngineError>,

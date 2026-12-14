@@ -1065,21 +1065,25 @@ final class KbBookmarksListResult {
 
 final class KbBookmarksSetParams {
   const KbBookmarksSetParams({
+    this.changedNote,
     required this.items,
     required this.kbId,
   });
 
   factory KbBookmarksSetParams.fromJson(Map<String, Object?> json) {
     return KbBookmarksSetParams(
+      changedNote: readOptionalJsonString(json, 'changedNote'),
       items: readJsonList<KbBookmarkItem>(json, 'items', (item) => KbBookmarkItem.fromJson(coerceJsonObject(item, 'items'))),
       kbId: readJsonString(json, 'kbId'),
     );
   }
 
+  final String? changedNote;
   final List<KbBookmarkItem> items;
   final KbId kbId;
 
   Map<String, Object?> toJson() => <String, Object?>{
+        if (changedNote != null) 'changedNote': changedNote,
         'items': items.map((item) => item.toJson()).toList(),
         'kbId': kbId,
       };
@@ -1088,17 +1092,19 @@ final class KbBookmarksSetParams {
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is KbBookmarksSetParams &&
+          changedNote == other.changedNote &&
           jsonDeepEquals(items, other.items) &&
           kbId == other.kbId);
 
   @override
   int get hashCode => Object.hash(
+        changedNote.hashCode,
         jsonDeepHash(items),
         kbId.hashCode,
       );
 
   @override
-  String toString() => 'KbBookmarksSetParams(items: $items, kbId: $kbId)';
+  String toString() => 'KbBookmarksSetParams(changedNote: $changedNote, items: $items, kbId: $kbId)';
 }
 
 final class KbBookmarksSetResult {
@@ -5280,6 +5286,289 @@ final class KbSummary {
 
   @override
   String toString() => 'KbSummary(createdAt: $createdAt, defaultAgentPolicy: $defaultAgentPolicy, description: $description, globalEnabled: $globalEnabled, hasMetaLayer: $hasMetaLayer, hostId: $hostId, id: $id, manifest: $manifest, mountedProjects: $mountedProjects, name: $name, noteCount: $noteCount, rootPath: $rootPath, trashRetentionDays: $trashRetentionDays, updatedAt: $updatedAt)';
+}
+
+/// A checkbox in a specific saved revision, identified by its source block.
+final class KbTaskItem {
+  const KbTaskItem({
+    required this.blockIndex,
+    required this.checked,
+    required this.contentSha256,
+    required this.label,
+    required this.line,
+    required this.relPath,
+    required this.revision,
+  });
+
+  factory KbTaskItem.fromJson(Map<String, Object?> json) {
+    return KbTaskItem(
+      blockIndex: readJsonInt(json, 'blockIndex'),
+      checked: readJsonBool(json, 'checked'),
+      contentSha256: readJsonString(json, 'contentSha256'),
+      label: readJsonString(json, 'label'),
+      line: readJsonInt(json, 'line'),
+      relPath: readJsonString(json, 'relPath'),
+      revision: readJsonInt(json, 'revision'),
+    );
+  }
+
+  final int blockIndex;
+  final bool checked;
+  final String contentSha256;
+  final String label;
+  final int line;
+  final String relPath;
+  final int revision;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'blockIndex': blockIndex,
+        'checked': checked,
+        'contentSha256': contentSha256,
+        'label': label,
+        'line': line,
+        'relPath': relPath,
+        'revision': revision,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbTaskItem &&
+          blockIndex == other.blockIndex &&
+          checked == other.checked &&
+          contentSha256 == other.contentSha256 &&
+          label == other.label &&
+          line == other.line &&
+          relPath == other.relPath &&
+          revision == other.revision);
+
+  @override
+  int get hashCode => Object.hash(
+        blockIndex.hashCode,
+        checked.hashCode,
+        contentSha256.hashCode,
+        label.hashCode,
+        line.hashCode,
+        relPath.hashCode,
+        revision.hashCode,
+      );
+
+  @override
+  String toString() => 'KbTaskItem(blockIndex: $blockIndex, checked: $checked, contentSha256: $contentSha256, label: $label, line: $line, relPath: $relPath, revision: $revision)';
+}
+
+/// Offset is relative to the filtered task stream in source order.
+final class KbTaskListParams {
+  const KbTaskListParams({
+    this.checked,
+    required this.kbId,
+    this.limit,
+    this.offset,
+    this.query,
+  });
+
+  factory KbTaskListParams.fromJson(Map<String, Object?> json) {
+    return KbTaskListParams(
+      checked: readOptionalJsonBool(json, 'checked'),
+      kbId: readJsonString(json, 'kbId'),
+      limit: readOptionalJsonInt(json, 'limit'),
+      offset: readOptionalJsonInt(json, 'offset'),
+      query: readOptionalJsonString(json, 'query'),
+    );
+  }
+
+  final bool? checked;
+  final KbId kbId;
+  final int? limit;
+  final int? offset;
+  final String? query;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (checked != null) 'checked': checked,
+        'kbId': kbId,
+        if (limit != null) 'limit': limit,
+        if (offset != null) 'offset': offset,
+        if (query != null) 'query': query,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbTaskListParams &&
+          checked == other.checked &&
+          kbId == other.kbId &&
+          limit == other.limit &&
+          offset == other.offset &&
+          query == other.query);
+
+  @override
+  int get hashCode => Object.hash(
+        checked.hashCode,
+        kbId.hashCode,
+        limit.hashCode,
+        offset.hashCode,
+        query.hashCode,
+      );
+
+  @override
+  String toString() => 'KbTaskListParams(checked: $checked, kbId: $kbId, limit: $limit, offset: $offset, query: $query)';
+}
+
+/// Counts cover all matches for the search terms, before filtering by state.
+final class KbTaskListResult {
+  const KbTaskListResult({
+    required this.items,
+    required this.kbId,
+    this.nextOffset,
+    required this.remaining,
+    required this.total,
+  });
+
+  factory KbTaskListResult.fromJson(Map<String, Object?> json) {
+    return KbTaskListResult(
+      items: readJsonList<KbTaskItem>(json, 'items', (item) => KbTaskItem.fromJson(coerceJsonObject(item, 'items'))),
+      kbId: readJsonString(json, 'kbId'),
+      nextOffset: readOptionalJsonInt(json, 'nextOffset'),
+      remaining: readJsonInt(json, 'remaining'),
+      total: readJsonInt(json, 'total'),
+    );
+  }
+
+  final List<KbTaskItem> items;
+  final KbId kbId;
+  final int? nextOffset;
+  final int remaining;
+  final int total;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'items': items.map((item) => item.toJson()).toList(),
+        'kbId': kbId,
+        if (nextOffset != null) 'nextOffset': nextOffset,
+        'remaining': remaining,
+        'total': total,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbTaskListResult &&
+          jsonDeepEquals(items, other.items) &&
+          kbId == other.kbId &&
+          nextOffset == other.nextOffset &&
+          remaining == other.remaining &&
+          total == other.total);
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(items),
+        kbId.hashCode,
+        nextOffset.hashCode,
+        remaining.hashCode,
+        total.hashCode,
+      );
+
+  @override
+  String toString() => 'KbTaskListResult(items: $items, kbId: $kbId, nextOffset: $nextOffset, remaining: $remaining, total: $total)';
+}
+
+final class KbTaskSetCheckedParams {
+  const KbTaskSetCheckedParams({
+    required this.baseRevision,
+    required this.blockIndex,
+    required this.checked,
+    required this.expectedSha256,
+    required this.kbId,
+    required this.relPath,
+  });
+
+  factory KbTaskSetCheckedParams.fromJson(Map<String, Object?> json) {
+    return KbTaskSetCheckedParams(
+      baseRevision: readJsonInt(json, 'baseRevision'),
+      blockIndex: readJsonInt(json, 'blockIndex'),
+      checked: readJsonBool(json, 'checked'),
+      expectedSha256: readJsonString(json, 'expectedSha256'),
+      kbId: readJsonString(json, 'kbId'),
+      relPath: readJsonString(json, 'relPath'),
+    );
+  }
+
+  final int baseRevision;
+  final int blockIndex;
+  final bool checked;
+  final String expectedSha256;
+  final KbId kbId;
+  final String relPath;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'baseRevision': baseRevision,
+        'blockIndex': blockIndex,
+        'checked': checked,
+        'expectedSha256': expectedSha256,
+        'kbId': kbId,
+        'relPath': relPath,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbTaskSetCheckedParams &&
+          baseRevision == other.baseRevision &&
+          blockIndex == other.blockIndex &&
+          checked == other.checked &&
+          expectedSha256 == other.expectedSha256 &&
+          kbId == other.kbId &&
+          relPath == other.relPath);
+
+  @override
+  int get hashCode => Object.hash(
+        baseRevision.hashCode,
+        blockIndex.hashCode,
+        checked.hashCode,
+        expectedSha256.hashCode,
+        kbId.hashCode,
+        relPath.hashCode,
+      );
+
+  @override
+  String toString() => 'KbTaskSetCheckedParams(baseRevision: $baseRevision, blockIndex: $blockIndex, checked: $checked, expectedSha256: $expectedSha256, kbId: $kbId, relPath: $relPath)';
+}
+
+final class KbTaskSetCheckedResult {
+  const KbTaskSetCheckedResult({
+    required this.contentSha256,
+    required this.revision,
+  });
+
+  factory KbTaskSetCheckedResult.fromJson(Map<String, Object?> json) {
+    return KbTaskSetCheckedResult(
+      contentSha256: readJsonString(json, 'contentSha256'),
+      revision: readJsonInt(json, 'revision'),
+    );
+  }
+
+  final String contentSha256;
+  final int revision;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'contentSha256': contentSha256,
+        'revision': revision,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbTaskSetCheckedResult &&
+          contentSha256 == other.contentSha256 &&
+          revision == other.revision);
+
+  @override
+  int get hashCode => Object.hash(
+        contentSha256.hashCode,
+        revision.hashCode,
+      );
+
+  @override
+  String toString() => 'KbTaskSetCheckedResult(contentSha256: $contentSha256, revision: $revision)';
 }
 
 final class KbTemplateApplyParams {

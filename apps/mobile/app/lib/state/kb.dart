@@ -3615,16 +3615,24 @@ final class KbNotifier extends Notifier<KbState> {
     if (kbId == null || client == null) {
       return;
     }
-    final exists = state.bookmarks.any((b) => b.target == relPath);
+    final exists = state.bookmarks.any(
+      (b) => b.kind == 'note' && b.target == relPath,
+    );
     final nextItems = exists
-        ? state.bookmarks.where((b) => b.target != relPath).toList()
+        ? state.bookmarks
+              .where((b) => b.kind != 'note' || b.target != relPath)
+              .toList()
         : <KbBookmarkItem>[
             ...state.bookmarks,
             KbBookmarkItem(kind: 'note', target: relPath, title: title),
           ];
     try {
       final res = await client.setBookmarks(
-        KbBookmarksSetParams(kbId: kbId, items: nextItems),
+        KbBookmarksSetParams(
+          kbId: kbId,
+          items: nextItems,
+          changedNote: relPath,
+        ),
       );
       if (!_disposed &&
           identical(client, _activeClient) &&
@@ -4854,9 +4862,9 @@ final class KbNotifier extends Notifier<KbState> {
     }
     switch (event) {
       case KbChangedEvent(:final params):
-        if (params.kind == KbChangeKind.unregistered &&
-            state.activeKbId == params.kbId) {
-          unawaited(refreshKbs());
+        if (params.kind == KbChangeKind.updated && params.kb == null) {
+          if (state.activeKbId == params.kbId)
+            unawaited(loadBookmarks(kbId: params.kbId));
         } else {
           unawaited(refreshKbs());
         }

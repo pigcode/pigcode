@@ -127,6 +127,8 @@
       "kb.daily.open",
       "kb.bookmarks.list",
       "kb.bookmarks.set",
+      "kb.task.list",
+      "kb.task.setChecked",
       "kb.asset.uploadChunk",
       "kb.asset.readChunk",
       "kb.distill.preview",

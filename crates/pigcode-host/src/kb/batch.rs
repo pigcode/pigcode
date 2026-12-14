@@ -3,7 +3,7 @@
 //! `batch_group_id` execution, and 1-click batch rollback (including newly created notes and
 //! `.pigcode-kb/{types,views}` schema changes).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -309,6 +309,10 @@ struct BatchRollbackManifest {
     pub child_batch_group_ids: Vec<String>,
     #[serde(default)]
     pub schema_backups: Vec<SchemaBackupEntry>,
+    /// Only files whose rollback would overwrite/delete the current version
+    /// without first taking a restorable note snapshot. None means absent.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub written_files: BTreeMap<String, Option<String>>,
 }
 
 /// Outcome of rolling back a `batch_group_id` (notes, created files, moves, and schemas).
@@ -1368,6 +1372,9 @@ pub fn execute_batch_ops_on_engine(
             continue;
         }
 
+        let writes_before = side_effects.suppress_write_shas.len();
+        let deletes_before = side_effects.suppress_deletes.len();
+        let schema_before = side_effects.suppress_write_bytes.len();
         let step_res = execute_single_batch_op(
             kb_id,
             engine,
@@ -1385,6 +1392,33 @@ pub fn execute_batch_ops_on_engine(
 
         match step_res {
             Ok(item_result) => {
+                let mut changed = false;
+                for (path, sha) in &side_effects.suppress_write_shas[writes_before..] {
+                    if created_rel_paths.contains(path)
+                        || manifest.written_files.contains_key(path)
+                        || matches!(op,KbBatchOp::RenameNote{from_rel_path,..} if created_rel_paths.contains(from_rel_path))
+                    {
+                        manifest
+                            .written_files
+                            .insert(path.clone(), Some(sha.clone()));
+                        changed = true;
+                    }
+                }
+                for (path, bytes) in &side_effects.suppress_write_bytes[schema_before..] {
+                    manifest
+                        .written_files
+                        .insert(path.clone(), Some(sha256_hex(bytes)));
+                    changed = true;
+                }
+                for path in &side_effects.suppress_deletes[deletes_before..] {
+                    if op.is_schema() || manifest.written_files.contains_key(path) {
+                        manifest.written_files.insert(path.clone(), None);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    save_batch_manifest(engine.data_dir(), &manifest)?;
+                }
                 applied_any = true;
                 results.push(item_result);
             }
@@ -2051,7 +2085,10 @@ pub fn rollback_batch_on_engine(
     actor: &str,
 ) -> Result<ExtendedBatchRollback, EngineError> {
     let mut out = ExtendedBatchRollback::default();
-    let manifest = load_batch_manifest(engine.data_dir(), batch_group_id);
+    let manifest = load_batch_manifest(engine.data_dir(), batch_group_id)?;
+    // Preflight the complete destructive set before rolling back even the
+    // first rename. A later manual edit must keep the whole batch intact.
+    preflight_rollback(engine, &manifest)?;
     let created_paths: HashSet<String> = manifest.created_paths.iter().cloned().collect();
     let mut restored_path_set: HashSet<String> = HashSet::new();
     let mut any_rolled_back = false;
@@ -2136,28 +2173,31 @@ pub fn rollback_batch_on_engine(
     let mut restored_any_note_type = false;
     for entry in manifest.schema_backups {
         any_rolled_back = true;
-        let target_abs = engine.kb_root().join(&entry.rel_path);
+        let target_abs = schema_file(engine.kb_root(), &entry)?;
+        let expected = manifest.written_files.get(&entry.rel_path);
+        let verify = || check_definition(&target_abs, &entry, expected);
         let wire_kind = if entry.kind == "note_type" {
             restored_any_note_type = true;
             KbSchemaChangeKind::NoteType
         } else {
             KbSchemaChangeKind::DataView
         };
-        match entry.previous_content {
+        match entry.previous_content.as_ref() {
             Some(prev_json) => {
                 if let Some(parent) = target_abs.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::write(&target_abs, prev_json.as_bytes())?;
+                pigcode_kb::meta::atomic_write_checked(&target_abs, prev_json.as_bytes(), verify)?;
                 out.restored_schemas.push(SchemaRollbackRecord {
                     kind: wire_kind,
                     slug: entry.slug,
                     rel_path: entry.rel_path,
                     removed: false,
-                    restored_bytes: Some(prev_json.into_bytes()),
+                    restored_bytes: Some(prev_json.as_bytes().to_vec()),
                 });
             }
             None => {
+                verify()?;
                 if target_abs.is_file() {
                     fs::remove_file(&target_abs)?;
                 }
@@ -2207,15 +2247,104 @@ fn batch_manifest_path(data_dir: &Path, batch_group_id: &str) -> PathBuf {
         .join(BATCH_MANIFEST_FILENAME)
 }
 
-fn load_batch_manifest(data_dir: &Path, batch_group_id: &str) -> BatchRollbackManifest {
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, EngineError> {
+    match fs::read(path) {
+        Ok(data) => Ok(Some(data)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn schema_file(root: &Path, entry: &SchemaBackupEntry) -> Result<PathBuf, EngineError> {
+    validate_slug(&entry.slug)?;
+    let dir = match entry.kind.as_str() {
+        "note_type" => "types",
+        "data_view" => "views",
+        _ => return Err(EngineError::InvalidQuery("快照类型不受支持".into())),
+    };
+    let expected = format!(".pigcode-kb/{dir}/{}.json", entry.slug);
+    if expected != entry.rel_path {
+        return Err(EngineError::PathTraversal {
+            path: entry.rel_path.clone(),
+        });
+    }
+    let path = root.join(&expected);
+    if [
+        root.join(".pigcode-kb"),
+        root.join(".pigcode-kb").join(dir),
+        path.clone(),
+    ]
+    .iter()
+    .any(|path| path.is_symlink())
+    {
+        return Err(EngineError::PathTraversal { path: expected });
+    }
+    Ok(path)
+}
+
+fn changed_since_batch(rel: &str) -> EngineError {
+    EngineError::InvalidQuery(format!(
+        "「{rel}」在批次提交后有变化或缺少版本信息。已停止回滚，请先核对当前内容。"
+    ))
+}
+
+fn check_definition(
+    path: &Path,
+    entry: &SchemaBackupEntry,
+    expected: Option<&Option<String>>,
+) -> Result<(), EngineError> {
+    let content = read_optional(path)?;
+    if content.as_deref() == entry.previous_content.as_deref().map(str::as_bytes)
+        || expected == Some(&content.as_deref().map(sha256_hex))
+    {
+        return Ok(());
+    }
+    Err(changed_since_batch(&entry.rel_path))
+}
+
+fn preflight_rollback(
+    engine: &KbEngine,
+    manifest: &BatchRollbackManifest,
+) -> Result<(), EngineError> {
+    for entry in &manifest.schema_backups {
+        let path = schema_file(engine.kb_root(), entry)?;
+        check_definition(&path, entry, manifest.written_files.get(&entry.rel_path))?;
+    }
+    for path in &manifest.created_paths {
+        if !manifest.written_files.contains_key(path)
+            && resolve_path_within_root(engine.kb_root(), path)?.try_exists()?
+        {
+            return Err(changed_since_batch(path));
+        }
+    }
+    for (path, expected) in &manifest.written_files {
+        if manifest.schema_backups.iter().any(|s| &s.rel_path == path) {
+            continue;
+        }
+        let actual = read_optional(&resolve_path_within_root(engine.kb_root(), path)?)?;
+        if &actual.as_deref().map(sha256_hex) != expected {
+            return Err(changed_since_batch(path));
+        }
+    }
+    Ok(())
+}
+
+fn load_batch_manifest(
+    data_dir: &Path,
+    batch_group_id: &str,
+) -> Result<BatchRollbackManifest, EngineError> {
     let path = batch_manifest_path(data_dir, batch_group_id);
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_else(|| BatchRollbackManifest {
-            batch_group_id: batch_group_id.to_owned(),
-            ..BatchRollbackManifest::default()
-        })
+    let Some(raw) = read_optional(&path)? else {
+        return Ok(BatchRollbackManifest {
+            batch_group_id: batch_group_id.into(),
+            ..Default::default()
+        });
+    };
+    let manifest: BatchRollbackManifest = serde_json::from_slice(&raw)?;
+    if manifest.batch_group_id != batch_group_id {
+        return Err(EngineError::InvalidQuery("回滚记录与批次不匹配".into()));
+    }
+    Ok(manifest)
 }
 
 fn save_batch_manifest(
@@ -2229,7 +2358,7 @@ fn save_batch_manifest(
         })?;
     }
     let bytes = serialize_pretty_json(manifest)?;
-    fs::write(&path, bytes.as_bytes())
+    pigcode_kb::meta::atomic_write_checked(&path, bytes.as_bytes(), || Ok(()))
         .map_err(|err| KbManagerError::Internal(format!("batch manifest write failed: {err}")))?;
     Ok(())
 }
@@ -2278,6 +2407,13 @@ fn record_schema_backup(
             .and_then(|e| e.snapshot_id.clone()));
     }
     let snapshot_id = new_snapshot_id();
+    // Preserve custom extension fields and formatting, independently of
+    // the canonical representation used by approval previews.
+    let existing_content = match fs::read_to_string(engine.kb_root().join(rel_path)) {
+        Ok(raw) => Some(raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(KbManagerError::Internal(e.to_string())),
+    };
     manifest.schema_backups.push(SchemaBackupEntry {
         kind: kind.to_owned(),
         slug: slug.to_owned(),
@@ -2355,6 +2491,81 @@ fn map_simple_engine_err(kb_id: &KbId, err: EngineError) -> KbManagerError {
 #[cfg(test)]
 mod rename_tests {
     use super::*;
+
+    #[test]
+    fn rollback_refuses_to_overwrite_a_newer_schema_before_touching_other_files() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut engine = KbEngine::init_new(
+            root.path(),
+            data.path(),
+            &pigcode_kb::KbManifest::default_with_name("验收", ""),
+        )
+        .unwrap();
+        let ty = |name: &str| {
+            serde_json::from_value::<KbNoteType>(
+                serde_json::json!({"schemaVersion":1,"name":name,"slug":"report","fields":[]}),
+            )
+            .unwrap()
+        };
+        let ops = vec![
+            KbBatchOp::CreateNote(KbWriteNoteInput {
+                rel_path: "记录.md".into(),
+                body: Some("不能提前删除".into()),
+                ..Default::default()
+            }),
+            KbBatchOp::UpsertType {
+                note_type: ty("第一版"),
+                expected_prev_sha256: None,
+            },
+            KbBatchOp::UpsertType {
+                note_type: ty("第二版"),
+                expected_prev_sha256: None,
+            },
+        ];
+        let bg = pigcode_kb::new_batch_group_id();
+        execute_batch_ops_on_engine(
+            &KbId("kb_check".into()),
+            &mut engine,
+            &bg,
+            &ops,
+            &HashSet::new(),
+            "desktop",
+            30,
+        )
+        .unwrap();
+        let original = fs::read(root.path().join(".pigcode-kb/types/report.json")).unwrap();
+        engine
+            .upsert_type(&note_type_from_wire(&ty("人工修改")))
+            .unwrap();
+        assert!(rollback_batch_on_engine(&mut engine, &bg, "desktop").is_err());
+        assert_eq!(
+            MetaStore::read_type(root.path(), "report")
+                .unwrap()
+                .unwrap()
+                .name,
+            "人工修改"
+        );
+        assert!(
+            fs::read_to_string(root.path().join("记录.md"))
+                .unwrap()
+                .contains("不能提前删除")
+        );
+        fs::write(root.path().join(".pigcode-kb/types/report.json"), original).unwrap();
+        let note = root.path().join("记录.md");
+        let committed = fs::read(&note).unwrap();
+        fs::write(&note, "批次完成后手动补写").unwrap();
+        assert!(rollback_batch_on_engine(&mut engine, &bg, "desktop").is_err());
+        assert_eq!(fs::read_to_string(&note).unwrap(), "批次完成后手动补写");
+        fs::write(&note, committed).unwrap();
+        rollback_batch_on_engine(&mut engine, &bg, "desktop").unwrap();
+        assert!(!note.exists());
+        assert!(
+            MetaStore::read_type(root.path(), "report")
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn rename_approval_counts_real_files_and_guards_late_references() {

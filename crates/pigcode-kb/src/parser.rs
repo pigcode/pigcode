@@ -1504,6 +1504,52 @@ fn find_wikilink_close(bytes: &[u8], start: usize, end: usize) -> Option<usize> 
     None
 }
 
+/// Decodes `%XX` UTF-8 percent-encoded sequences (leaving `+` untouched).
+/// Falls back to the original string if the decoded bytes are not valid UTF-8.
+#[must_use]
+pub fn percent_decode(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Borrow just the destination. The optional Markdown title, angle
+/// brackets and user whitespace are separate from the URL.
+pub(crate) fn markdown_destination(raw: &str) -> Option<&str> {
+    let raw = raw.trim_start();
+    let dest = if let Some(path) = raw.strip_prefix('<') {
+        path.split_once('>')?.0
+    } else {
+        raw.split_whitespace().next()?
+    };
+    (!dest.is_empty()).then_some(dest)
+}
+
 fn try_parse_md_link(src: &str, start: usize, end: usize) -> Option<(ByteRange, usize, String)> {
     let bytes = src.as_bytes();
     let mut i = start + 1;
@@ -1570,15 +1616,7 @@ fn try_parse_md_link(src: &str, start: usize, end: usize) -> Option<(ByteRange, 
         return None;
     }
 
-    let raw_dest = src[url_start..j].trim();
-    let url = raw_dest
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim_matches(['<', '>']);
-    if url.is_empty() {
-        return None;
-    }
+    let url = markdown_destination(&src[url_start..j])?;
 
     Some((
         ByteRange::new(start + 1, close_bracket),

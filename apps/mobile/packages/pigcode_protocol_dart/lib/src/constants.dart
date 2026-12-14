@@ -150,6 +150,8 @@ abstract final class RpcMethods {
   static const String kbDailyOpen = 'kb.daily.open';
   static const String kbBookmarksList = 'kb.bookmarks.list';
   static const String kbBookmarksSet = 'kb.bookmarks.set';
+  static const String kbTaskList = 'kb.task.list';
+  static const String kbTaskSetChecked = 'kb.task.setChecked';
   static const String kbAssetUploadChunk = 'kb.asset.uploadChunk';
   static const String kbAssetReadChunk = 'kb.asset.readChunk';
   static const String kbDistillPreview = 'kb.distill.preview';
@@ -242,6 +244,8 @@ abstract final class RpcMethods {
     'kb.daily.open',
     'kb.bookmarks.list',
     'kb.bookmarks.set',
+    'kb.task.list',
+    'kb.task.setChecked',
     'kb.asset.uploadChunk',
     'kb.asset.readChunk',
     'kb.distill.preview',

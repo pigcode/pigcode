@@ -109,6 +109,8 @@ pub mod shared {
     pub const KB_DAILY_OPEN: &str = "kb.daily.open";
     pub const KB_BOOKMARKS_LIST: &str = "kb.bookmarks.list";
     pub const KB_BOOKMARKS_SET: &str = "kb.bookmarks.set";
+    pub const KB_TASK_LIST: &str = "kb.task.list";
+    pub const KB_TASK_SET_CHECKED: &str = "kb.task.setChecked";
     pub const KB_ASSET_UPLOAD_CHUNK: &str = "kb.asset.uploadChunk";
     pub const KB_ASSET_READ_CHUNK: &str = "kb.asset.readChunk";
     pub const KB_DISTILL_PREVIEW: &str = "kb.distill.preview";
@@ -323,6 +325,8 @@ pub const MOBILE_ALLOWED_METHODS: &[&str] = &[
     shared::KB_DAILY_OPEN,
     shared::KB_BOOKMARKS_LIST,
     shared::KB_BOOKMARKS_SET,
+    shared::KB_TASK_LIST,
+    shared::KB_TASK_SET_CHECKED,
     shared::KB_ASSET_UPLOAD_CHUNK,
     shared::KB_ASSET_READ_CHUNK,
     shared::KB_DISTILL_PREVIEW,
@@ -1930,6 +1934,7 @@ pub use crate::kb::{
     KbNoteRenameResult, KbNoteRestoreParams, KbNoteRestoreResult, KbNoteUpdateParams,
     KbNoteUpdateResult, KbRegisterParams, KbRegisterResult, KbReindexParams, KbReindexResult,
     KbSchemaChangedParams, KbSearchParams, KbSearchResult, KbSubscribeParams, KbSubscribeResult,
+    KbTaskListParams, KbTaskListResult, KbTaskSetCheckedParams, KbTaskSetCheckedResult,
     KbTemplateApplyParams, KbTemplateApplyResult, KbTemplateListParams, KbTemplateListResult,
     KbTrashListParams, KbTrashListResult, KbTrashPurgeParams, KbTrashPurgeResult, KbTreeParams,
     KbTreeResult, KbTypeDeleteParams, KbTypeDeleteResult, KbTypeListParams, KbTypeListResult,

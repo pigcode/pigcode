@@ -615,7 +615,7 @@ fn collect_link_rewrites_for_target(
                     &src_rel
                 });
                 let rel_url = relative_posix_path(&src_folder, new_target_rel);
-                rewrite_markdown_link_url(orig_slice, &rel_url, subpath.as_deref())
+                rewrite_markdown_link_url(orig_slice, &rel_url, new_target_rel)
             }
             _ => continue,
         };
@@ -659,7 +659,7 @@ fn moved_note_relative_edits(
 
     let mut edits = Vec::new();
     for r in rows {
-        let (_target_key, target_rel_opt, subpath, bs_opt, be_opt) = r?;
+        let (_target_key, target_rel_opt, _subpath, bs_opt, be_opt) = r?;
         let (Some(target_rel), Some(bs), Some(be)) = (target_rel_opt, bs_opt, be_opt) else {
             continue;
         };
@@ -675,7 +675,7 @@ fn moved_note_relative_edits(
         }
         let orig = &content[bs..be];
         let new_url = relative_posix_path(new_folder, &target_rel);
-        let replacement = rewrite_markdown_link_url(orig, &new_url, subpath.as_deref());
+        let replacement = rewrite_markdown_link_url(orig, &new_url, &target_rel);
         if replacement != orig {
             edits.push(LinkEdit {
                 byte_start: bs,
@@ -688,21 +688,44 @@ fn moved_note_relative_edits(
     Ok(edits)
 }
 
-fn rewrite_markdown_link_url(orig_link: &str, new_rel_url: &str, subpath: Option<&str>) -> String {
-    let Some(split_idx) = orig_link.rfind("](") else {
-        return orig_link.to_string();
+fn rewrite_markdown_link_url(link: &str, relative: &str, absolute: &str) -> String {
+    let Some((_, tail)) = link.split_once("](") else {
+        return link.to_owned();
     };
-    let label_part = &orig_link[..split_idx + 2]; // includes `](`
-    let mut full_url = new_rel_url.to_string();
-    if let Some(sp) = subpath {
-        if sp.starts_with('#') {
-            full_url.push_str(sp);
-        } else {
-            full_url.push('#');
-            full_url.push_str(sp);
+    let Some(raw) = tail.strip_suffix(')') else {
+        return link.to_owned();
+    };
+    let Some(url) = crate::parser::markdown_destination(raw) else {
+        return link.to_owned();
+    };
+    let angled = raw.trim_start().starts_with('<');
+    let start = link.len() - tail.len() + raw.len() - raw.trim_start().len() + usize::from(angled);
+    let end = start + url.find(['#', '?']).unwrap_or(url.len());
+    let mut result = link[..start].to_owned();
+    let target = if url.starts_with('/') {
+        result.push('/');
+        absolute
+    } else {
+        relative
+    };
+    for c in target.chars() {
+        // Preserve readable international names. Escape syntax characters
+        // instead of producing a link that parses only up to the first space.
+        match c {
+            '%' => result.push_str("%25"),
+            '#' => result.push_str("%23"),
+            '?' => result.push_str("%3F"),
+            '(' => result.push_str("%28"),
+            ')' => result.push_str("%29"),
+            '<' => result.push_str("%3C"),
+            '>' => result.push_str("%3E"),
+            ' ' if !angled => result.push_str("%20"),
+            '\t' => result.push_str("%09"),
+            _ => result.push(c),
         }
     }
-    format!("{label_part}{full_url})")
+    result.push_str(&link[end..]);
+    result
 }
 
 fn rewrite_path_fallback_relations(

@@ -186,7 +186,7 @@ pub(crate) async fn dispatch_desktop_kb(
     Some(res)
 }
 
-/// Shared role-aware dispatcher for all 34 non-subscription `shared` `kb.*` RPC methods.
+/// Shared role-aware dispatcher for all non-subscription `shared` `kb.*` RPC methods.
 ///
 /// Strictly applies `role` redaction (e.g. `KbSummary::for_role(DeviceRole::Mobile)` clears
 /// `rootPath`) and role-appropriate error sanitization.
@@ -476,6 +476,26 @@ pub(crate) async fn dispatch_shared_kb_method(
                 Err(e) => return Some(Err(e)),
             };
             kb.open_daily(p, actor)
+                .await
+                .map_err(map_err)
+                .and_then(|r| encode_result(&r))
+        }
+        shared::KB_TASK_LIST => {
+            let params = match decode_required_params(params) {
+                Ok(p) => p,
+                Err(e) => return Some(Err(e)),
+            };
+            kb.list_tasks(params)
+                .await
+                .map_err(map_err)
+                .and_then(|r| encode_result(&r))
+        }
+        shared::KB_TASK_SET_CHECKED => {
+            let params = match decode_required_params(params) {
+                Ok(p) => p,
+                Err(e) => return Some(Err(e)),
+            };
+            kb.set_task_checked(params, actor)
                 .await
                 .map_err(map_err)
                 .and_then(|r| encode_result(&r))

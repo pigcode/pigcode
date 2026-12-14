@@ -102,15 +102,17 @@ use crate::kb::{
     KbRegisterParams, KbRegisterResult, KbReindexParams, KbReindexResult, KbSchemaChangeKind,
     KbSchemaChangedParams, KbSearchHit, KbSearchParams, KbSearchQuery, KbSearchResult,
     KbSelectOption, KbSnapshotId, KbSnapshotReason, KbSnapshotSummary, KbSortDirection, KbSortRule,
-    KbSubscribeParams, KbSubscribeResult, KbSummary, KbTemplateApplyParams, KbTemplateApplyResult,
-    KbTemplateListParams, KbTemplateListResult, KbTemplateSummary, KbTrashId, KbTrashItem,
-    KbTrashItemKind, KbTrashListParams, KbTrashListResult, KbTrashPurgeParams, KbTrashPurgeResult,
-    KbTreeNode, KbTreeNodeKind, KbTreeParams, KbTreeResult, KbTypeDeleteParams, KbTypeDeleteResult,
-    KbTypeListParams, KbTypeListResult, KbTypeUpsertParams, KbTypeUpsertResult,
-    KbUnmountProjectParams, KbUnmountProjectResult, KbUnregisterParams, KbUnregisterResult,
-    KbUnsubscribeParams, KbUnsubscribeResult, KbViewDeleteParams, KbViewDeleteResult, KbViewGroup,
-    KbViewLayout, KbViewListParams, KbViewListResult, KbViewQueryParams, KbViewQueryResult,
-    KbViewRow, KbViewSource, KbViewUpsertParams, KbViewUpsertResult,
+    KbSubscribeParams, KbSubscribeResult, KbSummary, KbTaskItem, KbTaskListParams,
+    KbTaskListResult, KbTaskSetCheckedParams, KbTaskSetCheckedResult, KbTemplateApplyParams,
+    KbTemplateApplyResult, KbTemplateListParams, KbTemplateListResult, KbTemplateSummary,
+    KbTrashId, KbTrashItem, KbTrashItemKind, KbTrashListParams, KbTrashListResult,
+    KbTrashPurgeParams, KbTrashPurgeResult, KbTreeNode, KbTreeNodeKind, KbTreeParams, KbTreeResult,
+    KbTypeDeleteParams, KbTypeDeleteResult, KbTypeListParams, KbTypeListResult, KbTypeUpsertParams,
+    KbTypeUpsertResult, KbUnmountProjectParams, KbUnmountProjectResult, KbUnregisterParams,
+    KbUnregisterResult, KbUnsubscribeParams, KbUnsubscribeResult, KbViewDeleteParams,
+    KbViewDeleteResult, KbViewGroup, KbViewLayout, KbViewListParams, KbViewListResult,
+    KbViewQueryParams, KbViewQueryResult, KbViewRow, KbViewSource, KbViewUpsertParams,
+    KbViewUpsertResult,
 };
 use crate::methods::AcpRegistryPrepareParams;
 use crate::methods::AcpRegistryPrepareResult;
@@ -865,6 +867,11 @@ struct ProtocolV1Schema {
     kb_bookmarks_list_result: KbBookmarksListResult,
     kb_bookmarks_set_params: KbBookmarksSetParams,
     kb_bookmarks_set_result: KbBookmarksSetResult,
+    kb_task_item: KbTaskItem,
+    kb_task_list_params: KbTaskListParams,
+    kb_task_list_result: KbTaskListResult,
+    kb_task_set_checked_params: KbTaskSetCheckedParams,
+    kb_task_set_checked_result: KbTaskSetCheckedResult,
     kb_asset_upload_chunk_params: KbAssetUploadChunkParams,
     kb_asset_upload_chunk_result: KbAssetUploadChunkResult,
     kb_asset_read_chunk_params: KbAssetReadChunkParams,
@@ -1739,6 +1746,11 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "KbBookmarksListResult"
         | "KbBookmarksSetParams"
         | "KbBookmarksSetResult"
+        | "KbTaskItem"
+        | "KbTaskListParams"
+        | "KbTaskListResult"
+        | "KbTaskSetCheckedParams"
+        | "KbTaskSetCheckedResult"
         | "KbAssetUploadChunkParams"
         | "KbAssetUploadChunkResult"
         | "KbAssetReadChunkParams"
@@ -3137,6 +3149,8 @@ fn render_dart_constants() -> String {
         ("kbDailyOpen", shared::KB_DAILY_OPEN),
         ("kbBookmarksList", shared::KB_BOOKMARKS_LIST),
         ("kbBookmarksSet", shared::KB_BOOKMARKS_SET),
+        ("kbTaskList", shared::KB_TASK_LIST),
+        ("kbTaskSetChecked", shared::KB_TASK_SET_CHECKED),
         ("kbAssetUploadChunk", shared::KB_ASSET_UPLOAD_CHUNK),
         ("kbAssetReadChunk", shared::KB_ASSET_READ_CHUNK),
         ("kbDistillPreview", shared::KB_DISTILL_PREVIEW),

@@ -209,6 +209,20 @@ pub fn normalize_user_rel_path(input: &str) -> Result<String, EngineError> {
     Ok(clean)
 }
 
+/// A writable note path must be a real Markdown filename, including
+/// creation by a template and restoring from trash.
+pub(crate) fn normalize_note_path(input: &str) -> Result<String, EngineError> {
+    let path = normalize_user_rel_path(input)?;
+    let file = path.rsplit('/').next().unwrap_or_default();
+    if file.len() <= 3 || !file.to_ascii_lowercase().ends_with(".md") {
+        return Err(EngineError::InvalidPath {
+            path,
+            reason: "笔记文件名须以 .md 结尾".into(),
+        });
+    }
+    Ok(path)
+}
+
 /// Normalizes an optional folder prefix (empty string represents KB root; trims trailing `/`).
 pub fn normalize_folder_prefix(input: &str) -> Result<String, EngineError> {
     let trimmed = input.trim_end_matches('/');

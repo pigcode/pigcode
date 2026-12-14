@@ -24,6 +24,7 @@ use crate::error::EngineError;
 use crate::index::{resolve_relative_posix, stem_of_rel_path, strip_md_ext};
 use crate::meta::{KbManifest, MetaStore};
 use crate::model::{BlockKind, ByteRange, InlineNode};
+use crate::parser::percent_decode;
 use crate::parser::{extract_frontmatter, parse_body_blocks};
 use crate::refactor::shortest_unique_target;
 use crate::ulid::folder_of_rel_path;
@@ -1357,39 +1358,6 @@ fn is_external_scheme(url: &str) -> bool {
         || lower.starts_with("ftp://")
         || lower.starts_with("obsidian://")
         || lower.starts_with("file://")
-}
-
-/// Decodes `%XX` UTF-8 percent-encoded sequences (leaving `+` untouched).
-/// Falls back to the original string if the decoded bytes are not valid UTF-8.
-fn percent_decode(input: &str) -> String {
-    if !input.contains('%') {
-        return input.to_string();
-    }
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

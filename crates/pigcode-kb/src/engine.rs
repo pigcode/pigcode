@@ -389,7 +389,7 @@ impl KbEngine {
 
     /// The filesystem is authoritative. The watcher's index may be up to one
     /// debounce interval behind the bytes that are about to be edited.
-    fn checked_note(
+    pub(crate) fn checked_note(
         &mut self,
         path: &Path,
         rel_path: &str,
@@ -545,7 +545,7 @@ impl KbEngine {
     /// If `note_type` or `properties` are provided, injects a fresh `id: nt_<ulid>` into YAML
     /// frontmatter; plain Markdown notes without structured fields are written cleanly as-is.
     pub fn create_note(&mut self, req: CreateNoteRequest) -> Result<NoteDetail, EngineError> {
-        let rel_path = normalize_user_rel_path(&req.rel_path)?;
+        let rel_path = crate::ulid::normalize_note_path(&req.rel_path)?;
         let abs = resolve_path_within_root(&self.kb_root, &rel_path)?;
         if abs.exists() {
             return Err(EngineError::AlreadyExists(rel_path));
