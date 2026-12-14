@@ -1044,6 +1044,48 @@ fn filter_chip(
 // Shared Native GPU Interactive Canvas Renderer (`rune::canvas_with` + labels)
 // ============================================================================
 
+// Positions use the same viewport for the label, hit target and GPU layer.
+// Rectangles here are [left, top, right, bottom].
+fn label_position(
+    center: [f32; 2],
+    radius: f32,
+    label: [f32; 2],
+    viewport: [f32; 2],
+    occupied: &[[f32; 4]],
+    required: bool,
+) -> Option<[f32; 4]> {
+    let [w, h] = label;
+    let [cx, cy] = center;
+    let x = (cx - w / 2.0).clamp(4.0, (viewport[0] - w - 4.0).max(4.0));
+    let below = cy + radius + 4.0;
+    let above = cy - radius - h - 4.0;
+    let mut best = None;
+    let mut fewest = usize::MAX;
+    for y in [below, above] {
+        if y < 3.0 || y + h > viewport[1] - 3.0 {
+            continue;
+        }
+        let rect = [x, y, x + w, y + h];
+        let overlaps = occupied
+            .iter()
+            .filter(|r| {
+                rect[0] < r[2] + 2.0
+                    && rect[2] + 2.0 > r[0]
+                    && rect[1] < r[3] + 1.0
+                    && rect[3] + 1.0 > r[1]
+            })
+            .count();
+        if overlaps == 0 {
+            return Some(rect);
+        }
+        if required && overlaps < fewest {
+            fewest = overlaps;
+            best = Some(rect);
+        }
+    }
+    best
+}
+
 fn build_interactive_graph_canvas(
     key: &str,
     a11y_label: &'static str,
@@ -1056,10 +1098,9 @@ fn build_interactive_graph_canvas(
         return el().grow(1.0).w_full();
     };
 
-    let nodes = res.nodes.clone();
-    let edges = res.edges.clone();
-    let positions = graph.positions.clone();
-    let center_id = res.center_node_id.clone();
+    let nodes = &res.nodes;
+    let positions = &graph.positions;
+    let center_id = res.center_node_id.as_deref();
     let zoom = graph.zoom;
     let pan = graph.pan;
     let hovered = graph.hovered_idx;
@@ -1077,58 +1118,136 @@ fn build_interactive_graph_canvas(
     };
     let edge_hi = t.text_primary.alpha(0.55);
     let halo_col = t.text_primary.alpha(if t.dark { 0.25 } else { 0.16 });
-    let t_for_canvas = t.clone();
-
-    // Precompute neighbor set for hovered node so incident edges & neighbors light up cleanly!
-    let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
-    for (i, n) in nodes.iter().enumerate() {
-        id_to_idx.insert(n.id.as_str(), i);
-    }
-    let mut hovered_neighbors: HashSet<usize> = HashSet::new();
+    // Retain only coordinates, paint and edge indices in the canvas
+    // callback. Copying all node and edge strings made every pan expensive.
+    let id_to_idx: HashMap<&str, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.as_str(), i))
+        .collect();
+    let mut hovered_neighbors = HashSet::new();
+    let mut edge_pairs = Vec::with_capacity(res.edges.len());
     if let Some(hi) = hovered {
         hovered_neighbors.insert(hi);
-        for e in &edges {
-            if let (Some(&u), Some(&v)) = (
-                id_to_idx.get(e.source.as_str()),
-                id_to_idx.get(e.target.as_str()),
-            ) {
-                if u == hi {
-                    hovered_neighbors.insert(v);
-                } else if v == hi {
-                    hovered_neighbors.insert(u);
-                }
-            }
+    }
+    for e in &res.edges {
+        let (Some(&u), Some(&v)) = (
+            id_to_idx.get(e.source.as_str()),
+            id_to_idx.get(e.target.as_str()),
+        ) else {
+            continue;
+        };
+        edge_pairs.push((u, v));
+        if hovered == Some(u) {
+            hovered_neighbors.insert(v);
+        }
+        if hovered == Some(v) {
+            hovered_neighbors.insert(u);
         }
     }
-
-    // Build crisp vector GPU `Shape` inside `canvas_with` (single GPU batch even for 500+ nodes!)
-    let nodes_c = nodes.clone();
-    let edges_c = edges.clone();
-    let pos_c = positions.clone();
-    let center_c = center_id.clone();
-    let search_c = search_q.clone();
-    let hov_nb_c = hovered_neighbors.clone();
+    let mut occupied = Vec::with_capacity(nodes.len() + 56);
+    let mut points = Vec::with_capacity(nodes.len());
+    let mut ranked = Vec::new();
+    for (idx, (node, &position)) in nodes.iter().zip(positions).enumerate() {
+        let sp = world_to_screen(position, graph.canvas_size, zoom, pan);
+        let is_center = center_id == Some(node.id.as_str());
+        let is_hov = hovered == Some(idx);
+        let is_hit = !search_q.is_empty() && node.label.to_lowercase().contains(&search_q);
+        let highlight = is_center || is_hov || is_hit;
+        let r = node_radius(node, is_center, zoom);
+        let mut fill = node_fill_color(node, is_center, t);
+        if !highlight
+            && ((hovered.is_some() && !hovered_neighbors.contains(&idx)) || !search_q.is_empty())
+        {
+            fill = fill.alpha(0.22);
+        }
+        points.push((sp, r, fill, highlight, node.is_ghost));
+        if sp[0] < 0.0
+            || sp[0] > graph.canvas_size[0]
+            || sp[1] < 0.0
+            || sp[1] > graph.canvas_size[1]
+        {
+            continue;
+        }
+        occupied.push([sp[0] - r, sp[1] - r, sp[0] + r, sp[1] + r]);
+        let priority = if is_hov {
+            100_000
+        } else if is_center {
+            90_000
+        } else if is_hit {
+            80_000
+        } else if hovered_neighbors.contains(&idx) {
+            50_000 + node.degree as i32
+        } else {
+            node.degree as i32
+        };
+        ranked.push((idx, priority));
+    }
+    let max_labels = if compact_local {
+        22
+    } else if zoom >= 1.1 {
+        56
+    } else {
+        36
+    };
+    ranked.sort_by_key(|row| std::cmp::Reverse(row.1));
+    let mut label_els = Vec::with_capacity(max_labels);
+    for (idx, _) in ranked.into_iter().take(max_labels) {
+        let node = &nodes[idx];
+        let (sp, r, _, highlight, _) = points[idx];
+        let label_w = (10.0
+            + node
+                .label
+                .chars()
+                .take(25)
+                .map(|ch| if ch.is_ascii() { 6.6 } else { 11.8 })
+                .sum::<f32>())
+        .min(if compact_local { 108.0 } else { 146.0 });
+        let Some(rect) = label_position(
+            sp,
+            r,
+            [label_w, 17.0],
+            graph.canvas_size,
+            &occupied,
+            highlight,
+        ) else {
+            continue;
+        };
+        occupied.push(rect);
+        let color = if highlight {
+            t.text_primary
+        } else if node.is_ghost {
+            t.text_muted
+        } else {
+            t.text_secondary
+        };
+        label_els.push(
+            row()
+                .key(format!("{key}-lbl-{idx}"))
+                .absolute(rect[0], rect[1])
+                .w(label_w)
+                .h(17.0)
+                .px(3.0)
+                .radius(3.0)
+                .center()
+                .a11y_hidden()
+                .fill(t.content_bg.alpha(0.92))
+                .child(
+                    text(node.label.clone())
+                        .font(t.ty_small)
+                        .color(color)
+                        .truncate(),
+                ),
+        );
+    }
 
     let vector_layer = canvas_with(move |size, _scale| {
         let mut shape = Shape::new();
-        let mut idx_map: HashMap<&str, usize> = HashMap::with_capacity(nodes_c.len());
-        for (i, n) in nodes_c.iter().enumerate() {
-            idx_map.insert(n.id.as_str(), i);
-        }
-
-        // 1. Edges
-        for e in &edges_c {
-            let (Some(&u), Some(&v)) = (
-                idx_map.get(e.source.as_str()),
-                idx_map.get(e.target.as_str()),
-            ) else {
+        for &(u, v) in &edge_pairs {
+            let (Some(a), Some(b)) = (points.get(u), points.get(v)) else {
                 continue;
             };
-            let (Some(&pu), Some(&pv)) = (pos_c.get(u), pos_c.get(v)) else {
-                continue;
-            };
-            let su = world_to_screen(pu, size, zoom, pan);
-            let sv = world_to_screen(pv, size, zoom, pan);
+            let (su, sv) = (a.0, b.0);
             // Viewport cull edges fully off-screen
             if (su[0] < -40.0 && sv[0] < -40.0)
                 || (su[0] > size[0] + 40.0 && sv[0] > size[0] + 40.0)
@@ -1149,34 +1268,17 @@ fn build_interactive_graph_canvas(
             shape = shape.line(su, sv, width, LineCap::Round, col);
         }
 
-        // 2. Nodes (single GPU rounded_rect circle primitive per node!)
-        for (idx, node) in nodes_c.iter().enumerate() {
-            let Some(&wp) = pos_c.get(idx) else {
-                continue;
-            };
-            let sp = world_to_screen(wp, size, zoom, pan);
+        for &(sp, r, fill, highlight, is_ghost) in &points {
             if sp[0] < -24.0 || sp[0] > size[0] + 24.0 || sp[1] < -24.0 || sp[1] > size[1] + 24.0 {
                 continue;
             }
-            let is_center = center_c.as_deref() == Some(node.id.as_str());
-            let is_hov = hovered == Some(idx);
-            let is_search_hit =
-                !search_c.is_empty() && node.label.to_lowercase().contains(&search_c);
-            let dimmed = (hovered.is_some() && !hov_nb_c.contains(&idx))
-                || (!search_c.is_empty() && !is_search_hit);
-            let r = node_radius(node, is_center, zoom);
-            let mut fill = node_fill_color(node, is_center, &t_for_canvas);
-            if dimmed {
-                fill = fill.alpha(0.22);
-            }
-
-            if is_center || is_hov || is_search_hit {
+            if highlight {
                 let hr = r + 4.0;
                 shape =
                     shape.rounded_rect([sp[0] - hr, sp[1] - hr, hr * 2.0, hr * 2.0], hr, halo_col);
             }
 
-            if node.is_ghost {
+            if is_ghost {
                 // Hollow muted ring for uncreated ghost notes
                 shape = shape.rounded_rect([sp[0] - r, sp[1] - r, r * 2.0, r * 2.0], r, fill);
                 let inner_r = (r - 1.5).max(1.5);
@@ -1199,106 +1301,6 @@ fn build_interactive_graph_canvas(
     .w_full()
     .h_full()
     .a11y_hidden();
-
-    // Select crisp labels to show without clutter (always show hovered, center, search hits, and top-degree visible nodes)
-    let max_labels = if compact_local {
-        22
-    } else if zoom >= 1.1 {
-        56
-    } else {
-        36
-    };
-    let mut ranked: Vec<(usize, i32)> = nodes
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, node)| {
-            let wp = *positions.get(idx)?;
-            let sp = world_to_screen(wp, graph.canvas_size, zoom, pan);
-            if sp[0] < 12.0
-                || sp[0] > graph.canvas_size[0] - 12.0
-                || sp[1] < 12.0
-                || sp[1] > graph.canvas_size[1] - 24.0
-            {
-                return None;
-            }
-            let is_center = center_id.as_deref() == Some(node.id.as_str());
-            let is_hov = hovered == Some(idx);
-            let is_hit = !search_q.is_empty() && node.label.to_lowercase().contains(&search_q);
-            let priority = if is_hov {
-                100_000
-            } else if is_center {
-                90_000
-            } else if is_hit {
-                80_000
-            } else if hovered_neighbors.contains(&idx) {
-                50_000 + node.degree as i32
-            } else {
-                node.degree as i32
-            };
-            Some((idx, priority))
-        })
-        .collect();
-    ranked.sort_by_key(|a| std::cmp::Reverse(a.1));
-    ranked.truncate(max_labels);
-
-    let mut label_els: Vec<El> = Vec::with_capacity(ranked.len());
-    let mut placed_rects: Vec<[f32; 4]> = Vec::with_capacity(ranked.len());
-    for (idx, _) in ranked {
-        let node = &nodes[idx];
-        let wp = positions[idx];
-        let sp = world_to_screen(wp, graph.canvas_size, zoom, pan);
-        let is_center = center_id.as_deref() == Some(node.id.as_str());
-        let is_hov = hovered == Some(idx);
-        let r = node_radius(node, is_center, zoom);
-        let label_w = if compact_local { 108.0 } else { 132.0 };
-        let label_h = 16.0_f32;
-        let x0 =
-            (sp[0] - label_w * 0.5).clamp(4.0, (graph.canvas_size[0] - label_w - 4.0).max(4.0));
-        let y0 = (sp[1] + r + 4.0).clamp(4.0, (graph.canvas_size[1] - label_h - 4.0).max(4.0));
-        // Estimate tight label footprint for crisp collision declutter without dropping distant labels.
-        let approx_w = ((node.label.chars().count().min(14) as f32) * 9.5 + 10.0).min(label_w);
-        let cx = x0 + label_w * 0.5;
-        let cand_rect = [
-            cx - approx_w * 0.5 - 4.0,
-            y0 - 2.0,
-            cx + approx_w * 0.5 + 4.0,
-            y0 + label_h + 2.0,
-        ];
-        if !is_hov
-            && !is_center
-            && placed_rects.iter().any(|pr| {
-                cand_rect[0] < pr[2]
-                    && cand_rect[2] > pr[0]
-                    && cand_rect[1] < pr[3]
-                    && cand_rect[3] > pr[1]
-            })
-        {
-            continue;
-        }
-        placed_rects.push(cand_rect);
-
-        let col_txt = if is_hov || is_center {
-            t.text_primary
-        } else if node.is_ghost {
-            t.text_muted.alpha(0.75)
-        } else {
-            t.text_secondary
-        };
-        label_els.push(
-            row()
-                .key(format!("{key}-lbl-{idx}"))
-                .absolute(x0, y0)
-                .w(label_w)
-                .justify_center()
-                .a11y_hidden()
-                .child(
-                    text(node.label.clone())
-                        .font(t.ty_small)
-                        .color(col_txt)
-                        .truncate(),
-                ),
-        );
-    }
 
     let tgt_layout = target.clone();
     let tgt_move = target.clone();
@@ -1446,4 +1448,23 @@ fn build_interactive_graph_canvas(
         )
         .child(vector_layer)
         .children(label_els)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::label_position;
+
+    #[test]
+    fn graph_labels_avoid_nodes_edges_of_canvas_and_other_labels() {
+        let place = |center, occupied: &[[f32; 4]]| {
+            label_position(center, 6., [80., 17.], [320., 200.], occupied, false)
+        };
+        let below = place([100., 80.], &[]).unwrap();
+        assert!(below[1] > 86.);
+        let above = place([100., 80.], &[below]).unwrap();
+        assert!(above[3] < 74.);
+        assert!(place([100., 80.], &[above, below]).is_none());
+        let edge = place([313., 192.], &[]).unwrap();
+        assert!(edge[2] < 320. && edge[3] < 192.);
+    }
 }
