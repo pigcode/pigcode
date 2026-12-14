@@ -27,32 +27,7 @@ fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
-    // 1. Live `kb.search` results first
-    for (host_id, hit) in &state.kb.quick_switcher.results {
-        if !seen.insert((hit.kb_id.clone(), hit.note.rel_path.clone())) {
-            continue;
-        }
-        let kb_name = state
-            .kb
-            .kb_by_id(&hit.kb_id)
-            .map_or_else(|| hit.kb_id.0.clone(), |k| k.name.clone());
-        let host_dot = state
-            .host_meta(&host_id.0)
-            .filter(|h| !h.is_local)
-            .map(|h| h.dot);
-        out.push(SwitcherEntry {
-            host_id: host_id.clone(),
-            kb_id: hit.kb_id.clone(),
-            kb_name,
-            host_dot,
-            rel_path: hit.note.rel_path.clone(),
-            title: hit.note.title.clone(),
-            snippet: hit.snippet.clone(),
-            is_recent: false,
-        });
-    }
-
-    // 2. Supplement with recent notes & cached note summaries when results are still arriving or query is empty
+    // Keep recent notes at the top even when the live response is full.
     if q.is_empty() {
         for (host_id, kb_id, rel_path, title) in &state.kb.quick_switcher.recent {
             if !state.kb.quick_switcher.scope_all_kbs
@@ -60,7 +35,13 @@ fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
             {
                 continue;
             }
-            if !seen.insert((kb_id.clone(), rel_path.clone())) {
+            if !seen.insert((host_id.clone(), kb_id.clone(), rel_path.clone()))
+                || !state
+                    .kb
+                    .kbs
+                    .iter()
+                    .any(|kb| kb.id == *kb_id && kb.host_id == *host_id)
+            {
                 continue;
             }
             let kb_name = state
@@ -84,6 +65,39 @@ fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
         }
     }
 
+    // The first page can also contain previously opened notes.
+    for (host_id, hit) in &state.kb.quick_switcher.results {
+        if !seen.insert((
+            host_id.clone(),
+            hit.kb_id.clone(),
+            hit.note.rel_path.clone(),
+        )) {
+            continue;
+        }
+        let kb_name = state
+            .kb
+            .kb_by_id(&hit.kb_id)
+            .map_or_else(|| hit.kb_id.0.clone(), |k| k.name.clone());
+        let host_dot = state
+            .host_meta(&host_id.0)
+            .filter(|h| !h.is_local)
+            .map(|h| h.dot);
+        out.push(SwitcherEntry {
+            host_id: host_id.clone(),
+            kb_id: hit.kb_id.clone(),
+            kb_name,
+            host_dot,
+            rel_path: hit.note.rel_path.clone(),
+            title: hit.note.title.clone(),
+            snippet: hit.snippet.clone(),
+            is_recent: false,
+        });
+    }
+
+    if state.live_mode && !state.kb.quick_switcher.results.is_empty() {
+        return out;
+    }
+    let (words, tags) = pigcode_kb::index::split_search_text(&q);
     for kb in &state.kb.kbs {
         if !state.kb.quick_switcher.scope_all_kbs && state.kb.active_kb_id.as_ref() != Some(&kb.id)
         {
@@ -91,11 +105,26 @@ fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
         }
         if let Some(cache) = state.kb.caches.get(&kb.id) {
             for note in &cache.note_summaries {
-                let matches = q.is_empty()
-                    || note.title.to_lowercase().contains(&q)
-                    || note.rel_path.to_lowercase().contains(&q)
-                    || note.tags.iter().any(|tg| tg.to_lowercase().contains(&q));
-                if matches && seen.insert((kb.id.clone(), note.rel_path.clone())) {
+                if out.len() >= 30 {
+                    return out;
+                }
+                let matches = tags
+                    .iter()
+                    .all(|tag| note.tags.iter().any(|t| t.to_lowercase() == *tag))
+                    && (words.is_empty()
+                        || note.title.to_lowercase().contains(&words)
+                        || note.rel_path.to_lowercase().contains(&words)
+                        || note
+                            .tags
+                            .iter()
+                            .any(|tg| tg.to_lowercase().contains(&words))
+                        || note
+                            .aliases
+                            .iter()
+                            .any(|a| a.to_lowercase().contains(&words)));
+                if matches
+                    && seen.insert((kb.host_id.clone(), kb.id.clone(), note.rel_path.clone()))
+                {
                     let host_dot = state
                         .host_meta(&kb.host_id.0)
                         .filter(|h| !h.is_local)
@@ -115,56 +144,54 @@ fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
         }
     }
 
-    out.truncate(30);
     out
 }
 
-pub fn handle_quick_switcher_key(state: &mut DesktopState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
-    let entries = collect_entries(state);
+fn open_result(state: &mut DesktopState, host: HostId, kb: KbId, path: String) {
+    let pane = state.kb.active_pane;
+    state.kb_close_quick_switcher();
+    state.nav = crate::state::PrimaryNav::KnowledgeBase;
+    if state.kb.active_kb_id.as_ref() != Some(&kb) {
+        state.kb_select_active(kb.clone());
+    }
+    state.kb_open_note(host, kb, path, pane, false, None);
+}
+
+pub fn handle_quick_switcher_key(state: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.kb.quick_switcher.query.preedit().is_some() {
+        return false;
+    }
     match ev.key {
-        Key::Escape => {
-            state.kb_close_quick_switcher();
-            true
-        }
+        Key::Escape => state.kb_close_quick_switcher(),
         Key::Tab => {
             state.kb.quick_switcher.scope_all_kbs = !state.kb.quick_switcher.scope_all_kbs;
             state.kb_trigger_quick_switcher_search();
-            true
         }
-        Key::Down => {
-            if !entries.is_empty() {
-                state.kb.quick_switcher.selected_idx =
-                    (state.kb.quick_switcher.selected_idx + 1) % entries.len();
-            }
-            true
-        }
-        Key::Up => {
-            if !entries.is_empty() {
-                state.kb.quick_switcher.selected_idx = if state.kb.quick_switcher.selected_idx == 0
+        Key::Down | Key::Up => {
+            let count = collect_entries(state).len();
+            if count > 0 {
+                let qs = &mut state.kb.quick_switcher;
+                if ev.key == Key::Down && qs.selected_idx + 1 >= count && !qs.next_pages.is_empty()
                 {
-                    entries.len() - 1
-                } else {
-                    state.kb.quick_switcher.selected_idx - 1
-                };
+                    state.kb_search_next_page();
+                    return true;
+                }
+                let step = if ev.key == Key::Down { 1 } else { count - 1 };
+                qs.selected_idx = (qs.selected_idx + step) % count;
+                tx.scroll_into_view_in("kb-qs-results", format!("kb-qs-item-{}", qs.selected_idx));
             }
-            true
         }
         Key::Enter => {
-            if let Some(entry) = entries.get(state.kb.quick_switcher.selected_idx) {
-                let pane = state.kb.active_pane;
-                let host_id = entry.host_id.clone();
-                let kb_id = entry.kb_id.clone();
-                let rel_path = entry.rel_path.clone();
-                state.kb_close_quick_switcher();
-                state.nav = crate::state::PrimaryNav::KnowledgeBase;
-                state.kb_open_note(host_id, kb_id, rel_path, pane, true, None);
-            } else {
-                state.kb_close_quick_switcher();
+            if let Some(entry) = collect_entries(state)
+                .into_iter()
+                .nth(state.kb.quick_switcher.selected_idx)
+            {
+                open_result(state, entry.host_id, entry.kb_id, entry.rel_path);
             }
-            true
         }
-        _ => false,
+        _ => return false,
     }
+    true
 }
 
 pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
@@ -173,6 +200,9 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
     }
 
     let entries = collect_entries(state);
+    let qs = &state.kb.quick_switcher;
+    let busy = !qs.pending_hosts.is_empty();
+    let failed = !qs.failed_hosts.is_empty();
     let selected_idx = state
         .kb
         .quick_switcher
@@ -200,8 +230,11 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
         .width(None)
         .on_edit(|s: &mut DesktopState| &mut s.kb.quick_switcher.query)
         .on_key(|s: &mut DesktopState, ev, tx| handle_quick_switcher_key(s, ev, tx))
-        .on_change(|s: &mut DesktopState, _tx| {
-            s.kb_trigger_quick_switcher_search();
+        .on_change(|s: &mut DesktopState, tx| {
+            if s.kb.quick_switcher.query.preedit().is_none() {
+                s.kb_trigger_quick_switcher_search();
+                tx.scroll_into_view_in("kb-qs-results", "kb-qs-item-0");
+            }
         })
         .build(&t.kit)
         .key("kb_quick_switcher_input");
@@ -269,9 +302,15 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
     if entries.is_empty() {
         list = list.child(
             el().w_full().py(26.0).center().child(
-                text("没有匹配的笔记")
-                    .font(t.ty_caption)
-                    .color(t.text_muted),
+                text(if busy {
+                    "正在搜索…"
+                } else if failed {
+                    "未能完成搜索，请检查主机连接"
+                } else {
+                    "没有匹配的笔记"
+                })
+                .font(t.ty_caption)
+                .color(t.text_muted),
             ),
         );
     } else {
@@ -299,10 +338,7 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                         Color::TRANSPARENT
                     })
                     .on_press(move |s: &mut DesktopState| {
-                        let pane = s.kb.active_pane;
-                        s.kb_close_quick_switcher();
-                        s.nav = crate::state::PrimaryNav::KnowledgeBase;
-                        s.kb_open_note(hid.clone(), kid.clone(), rel.clone(), pane, true, None);
+                        open_result(s, hid.clone(), kid.clone(), rel.clone());
                     })
                     .child(
                         icon(
@@ -329,10 +365,17 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                                     .truncate(),
                             )
                             .child(
-                                text(entry.snippet.unwrap_or(entry.rel_path))
-                                    .font(t.ty_small)
-                                    .color(t.text_muted)
-                                    .truncate(),
+                                text(match entry.snippet {
+                                    Some(snippet)
+                                        if !snippet.is_empty() && snippet != entry.rel_path =>
+                                    {
+                                        format!("{}  ·  {snippet}", entry.rel_path)
+                                    }
+                                    _ => entry.rel_path,
+                                })
+                                .font(t.ty_small)
+                                .color(t.text_muted)
+                                .truncate(),
                             ),
                     )
                     .children(entry.host_dot.map(|dot| {
@@ -358,11 +401,49 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
         }
     }
 
-    let footer = row().w_full().h(30.0).px(14.0).center_y().child(
-        text("↑↓ 选择 · ↵ 打开 · Tab 切换检索范围 · Esc 关闭")
-            .font(t.ty_small)
-            .color(t.text_muted),
-    );
+    let total = qs.totals.values().sum::<u64>();
+    let status = if busy {
+        "正在搜索…".to_owned()
+    } else if failed {
+        format!("{} 台主机未响应", qs.failed_hosts.len())
+    } else if total > 0 {
+        format!("{} / {total} 篇", qs.results.len())
+    } else {
+        String::new()
+    };
+    let footer = row()
+        .w_full()
+        .h(34.0)
+        .px(14.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text("↑↓ 选择 · ↵ 打开 · Tab 切换范围 · Esc 关闭")
+                .font(t.ty_small)
+                .color(t.text_muted)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(text(status).font(t.ty_small).color(t.text_secondary))
+        .children((!busy && !qs.next_pages.is_empty()).then(|| {
+            let label = if failed { "重试" } else { "加载更多" };
+            instant_interactive(
+                el().key("kb-qs-more")
+                    .role("button")
+                    .label(label)
+                    .cursor(cursor)
+                    .h(24.0)
+                    .px(8.0)
+                    .center()
+                    .radius(6.0)
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .on_press(|s: &mut DesktopState| s.kb_search_next_page())
+                    .child(text(label).font(t.ty_caption).color(t.text_primary)),
+            )
+        }));
 
     let card = col()
         .key("kb-quick-switcher-card")
@@ -372,7 +453,7 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
         .max_w(580.0)
         .shrink()
         .radius(14.0)
-        .fill(t.elevated_bg)
+        .fill(t.elevated_bg.alpha(1.0))
         .border(0.5, t.hairline)
         .box_shadow(t.overlay_shadow_ambient)
         .box_shadow(t.overlay_shadow_key)

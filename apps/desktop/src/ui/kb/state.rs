@@ -1025,6 +1025,10 @@ pub struct KbQuickSwitcherState {
     pub selected_idx: usize,
     pub generation: u64,
     pub results: Vec<(HostId, KbSearchHit)>,
+    pub next_pages: BTreeMap<HostId, pigcode_protocol::kb::KbSearchParams>,
+    pub pending_hosts: HashSet<HostId>,
+    pub failed_hosts: HashSet<HostId>,
+    pub totals: HashMap<HostId, u64>,
     /// Recently opened notes: `(host_id, kb_id, rel_path, title)`.
     pub recent: Vec<(HostId, KbId, String, String)>,
 }

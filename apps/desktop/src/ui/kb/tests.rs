@@ -3119,3 +3119,122 @@ fn kb_find_in_note_keyboard_is_scoped_to_pane_and_never_changes_the_buffer() {
     assert_eq!(tab.editor.current_raw_markdown(), markdown);
     assert!(!tab.dirty);
 }
+
+#[test]
+fn kb_quick_switcher_scopes_pages_and_ignores_late_results() {
+    use crate::host_bridge::{BridgeEvent, KbSearchPurpose};
+    use pigcode_protocol::kb::{KbSearchHit, KbSearchResult};
+
+    let mut state = DesktopState::default();
+    state.load_kb_workspace_scene_fixture(false);
+    let local = state.kb.kbs[0].clone();
+    let other = state.kb.kbs[1].clone();
+    let source = state.kb.caches[&local.id].note_summaries[0].clone();
+    let page = |first: usize, last: usize, more: bool| {
+        let hits = (first..=last)
+            .map(|i| {
+                let mut note = source.clone();
+                note.note_key = format!("note-{i}");
+                note.title = format!("示例 {i:02}");
+                note.rel_path = format!("文档/示例 {i:02}.md");
+                KbSearchHit {
+                    kb_id: local.id.clone(),
+                    note,
+                    score: 1.,
+                    snippet: None,
+                    matched_fields: vec![],
+                    matched_anchor: None,
+                }
+            })
+            .collect();
+        KbSearchResult {
+            hits,
+            total_count: 34,
+            next_cursor: more.then(|| "off:30".into()),
+        }
+    };
+    state.live_mode = true;
+    state.kb.quick_switcher.open = true;
+    state.kb.quick_switcher.scope_all_kbs = true;
+    state.kb.quick_switcher.query.replace_text("示例");
+    state.kb_trigger_quick_switcher_search();
+    let generation = state.kb.quick_switcher.generation;
+    assert_eq!(state.kb.quick_switcher.pending_hosts.len(), 2);
+    let reply = |host_id, generation, result| BridgeEvent::KbSearchLoaded {
+        host_id,
+        purpose: KbSearchPurpose::QuickSwitcher { generation },
+        result,
+    };
+    state.apply_bridge_event(reply(
+        local.host_id.clone(),
+        generation - 1,
+        Ok(page(2, 3, false)),
+    ));
+    assert!(state.kb.quick_switcher.results.is_empty());
+    state.apply_bridge_event(reply(
+        local.host_id.clone(),
+        generation,
+        Ok(page(1, 30, true)),
+    ));
+    state.apply_bridge_event(reply(
+        other.host_id.clone(),
+        generation,
+        Err("主机离线".into()),
+    ));
+    assert_eq!(state.kb.quick_switcher.results.len(), 30);
+    assert!(
+        state
+            .kb
+            .quick_switcher
+            .failed_hosts
+            .contains(&other.host_id)
+    );
+    state.kb_search_next_page();
+    assert_eq!(
+        state.kb.quick_switcher.next_pages[&local.host_id]
+            .query
+            .cursor
+            .as_deref(),
+        Some("off:30")
+    );
+    state.apply_bridge_event(reply(
+        local.host_id.clone(),
+        generation,
+        Ok(page(30, 34, false)),
+    ));
+    state.apply_bridge_event(reply(
+        other.host_id,
+        generation,
+        Ok(KbSearchResult {
+            hits: vec![],
+            total_count: 0,
+            next_cursor: None,
+        }),
+    ));
+    assert!(state.kb.quick_switcher.failed_hosts.is_empty());
+    assert!(state.kb.quick_switcher.next_pages.is_empty());
+    assert_eq!(state.kb.quick_switcher.results.len(), 34);
+
+    let mut rt = Runtime::new(state, view, (960.0, 620.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        super::quick_switcher::handle_quick_switcher_key(
+            s,
+            &KeyEvent {
+                key: Key::Up,
+                mods: Mods::default(),
+            },
+            tx,
+        );
+    });
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.kb.quick_switcher.selected_idx, 33);
+    let list = element_rect(&rt, "kb-qs-results").unwrap();
+    let last = element_rect(&rt, "kb-qs-item-33").unwrap();
+    assert!(
+        last[1] >= list[1] && last[1] + last[3] <= list[1] + list[3] + 1.,
+        "{list:?} {last:?}"
+    );
+}

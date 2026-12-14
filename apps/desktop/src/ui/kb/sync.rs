@@ -3472,66 +3472,69 @@ impl DesktopState {
     }
 
     pub fn kb_close_quick_switcher(&mut self) {
-        self.kb.quick_switcher.open = false;
-        self.kb.quick_switcher.query.focused = false;
+        let qs = &mut self.kb.quick_switcher;
+        qs.open = false;
+        qs.query.focused = false;
+        qs.generation = qs.generation.wrapping_add(1);
+        qs.pending_hosts.clear();
+        qs.next_pages.clear();
+        qs.results.clear();
     }
 
     pub fn kb_trigger_quick_switcher_search(&mut self) {
-        self.kb.quick_switcher.generation = self.kb.quick_switcher.generation.saturating_add(1);
-        let search_gen = self.kb.quick_switcher.generation;
-        self.kb.quick_switcher.selected_idx = 0;
-        self.kb.quick_switcher.results.clear();
-
-        if !self.live_mode {
+        let qs = &mut self.kb.quick_switcher;
+        qs.generation = qs.generation.wrapping_add(1);
+        qs.selected_idx = 0;
+        qs.results.clear();
+        qs.next_pages.clear();
+        qs.pending_hosts.clear();
+        qs.failed_hosts.clear();
+        qs.totals.clear();
+        if !self.live_mode || !qs.open {
             return;
         }
-        let q = self.kb.quick_switcher.query.text.trim().to_owned();
-        let text_opt = (!q.is_empty()).then_some(q);
-
-        if !self.kb.quick_switcher.scope_all_kbs
-            && let Some(kb) = self.kb.active_kb().cloned()
-        {
-            self.send_bridge(BridgeCommand::KbSearch {
-                host_id: kb.host_id,
-                params: KbSearchParams {
-                    kb_id: Some(kb.id),
-                    kb_ids: Vec::new(),
-                    query: KbSearchQuery {
-                        text: text_opt,
-                        limit: Some(30),
-                        ..KbSearchQuery::default()
-                    },
-                },
-                purpose: KbSearchPurpose::QuickSwitcher {
-                    generation: search_gen,
-                },
-            });
-            return;
-        }
-
-        // Search across ALL KBs grouped by host!
+        let text = qs.query.text.trim();
         let mut by_host: BTreeMap<HostId, Vec<KbId>> = BTreeMap::new();
         for kb in &self.kb.kbs {
-            by_host
-                .entry(kb.host_id.clone())
-                .or_default()
-                .push(kb.id.clone());
+            if qs.scope_all_kbs || self.kb.active_kb_id.as_ref().is_none_or(|id| id == &kb.id) {
+                by_host
+                    .entry(kb.host_id.clone())
+                    .or_default()
+                    .push(kb.id.clone());
+            }
         }
         for (host_id, kb_ids) in by_host {
-            self.send_bridge(BridgeCommand::KbSearch {
+            qs.next_pages.insert(
                 host_id,
-                params: KbSearchParams {
+                KbSearchParams {
                     kb_id: None,
                     kb_ids,
                     query: KbSearchQuery {
-                        text: text_opt.clone(),
+                        text: (!text.is_empty()).then(|| text.to_owned()),
                         limit: Some(30),
                         ..KbSearchQuery::default()
                     },
                 },
-                purpose: KbSearchPurpose::QuickSwitcher {
-                    generation: search_gen,
-                },
+            );
+        }
+        self.kb_search_next_page();
+    }
+
+    /// Each host owns a separate cursor. Never replace the other hosts' pages
+    /// or repeat their requests when only one of them still has results.
+    pub fn kb_search_next_page(&mut self) {
+        let qs = &mut self.kb.quick_switcher;
+        if !qs.open || !qs.pending_hosts.is_empty() {
+            return;
+        }
+        let generation = qs.generation;
+        qs.failed_hosts.clear();
+        qs.pending_hosts.extend(qs.next_pages.keys().cloned());
+        for (host_id, params) in qs.next_pages.clone() {
+            self.send_bridge(BridgeCommand::KbSearch {
+                host_id,
+                params,
+                purpose: KbSearchPurpose::QuickSwitcher { generation },
             });
         }
     }
@@ -3652,6 +3655,10 @@ impl DesktopState {
                 deleted_files,
             } => {
                 self.kb.kbs.retain(|k| k.id != kb_id);
+                self.kb
+                    .quick_switcher
+                    .recent
+                    .retain(|(_, id, _, _)| *id != kb_id);
                 self.kb.caches.remove(&kb_id);
                 self.kb.evict_cached_assets_for_kb(&kb_id);
                 let host_kbs: Vec<KbSummary> = self
@@ -3986,6 +3993,12 @@ impl DesktopState {
                 result,
             } => {
                 let res = *result;
+                for (_, kid, path, title) in &mut self.kb.quick_switcher.recent {
+                    if *kid == kb_id && *path == from_rel_path {
+                        path.clone_from(&res.note.summary.rel_path);
+                        title.clone_from(&res.note.summary.title);
+                    }
+                }
                 // Update any open tabs pointing to the renamed note (match old path, new path,
                 // or note_key in case `HostEvent::KbNoteChanged` arrived just before the RPC reply).
                 for tb in &mut self.kb.tabs {
@@ -4035,6 +4048,10 @@ impl DesktopState {
                 rel_path,
                 trash_item,
             } => {
+                self.kb
+                    .quick_switcher
+                    .recent
+                    .retain(|(_, kid, path, _)| *kid != kb_id || *path != rel_path);
                 let dead_tabs: HashSet<String> = self
                     .kb
                     .tabs
@@ -4122,40 +4139,82 @@ impl DesktopState {
             BridgeEvent::KbSearchLoaded {
                 host_id,
                 purpose,
-                hits,
+                result,
             } => {
                 match purpose {
                     KbSearchPurpose::KbIndexHydrate { kb_id } => {
-                        let summaries = hits.into_iter().map(|h| h.note).collect();
-                        self.kb.caches.entry(kb_id).or_default().note_summaries = summaries;
-                        self.kb_rebuild_composer_kb_mentions();
+                        if let Ok(page) = result
+                            && let Some(cache) = self.kb.caches.get_mut(&kb_id)
+                        {
+                            cache.note_summaries = page.hits.into_iter().map(|h| h.note).collect();
+                            self.kb_rebuild_composer_kb_mentions();
+                        }
                     }
                     KbSearchPurpose::QuickSwitcher { generation } => {
-                        if generation == self.kb.quick_switcher.generation {
-                            for h in hits {
-                                self.kb.quick_switcher.results.push((host_id.clone(), h));
-                            }
-                            self.kb.quick_switcher.results.sort_by(|a, b| {
-                                b.1.score
-                                    .partial_cmp(&a.1.score)
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                                    .then_with(|| b.1.note.updated_at.cmp(&a.1.note.updated_at))
-                            });
+                        let qs = &mut self.kb.quick_switcher;
+                        if !qs.open
+                            || qs.generation != generation
+                            || !qs.pending_hosts.remove(&host_id)
+                        {
+                            return None;
                         }
+                        let Ok(page) = result else {
+                            qs.failed_hosts.insert(host_id);
+                            return None;
+                        };
+                        qs.totals.insert(host_id.clone(), page.total_count);
+                        if let Some(params) = qs.next_pages.get_mut(&host_id) {
+                            if page.next_cursor.is_some() && page.next_cursor != params.query.cursor
+                            {
+                                params.query.cursor = page.next_cursor;
+                            } else {
+                                qs.next_pages.remove(&host_id);
+                            }
+                        }
+                        let mut seen: HashSet<_> = qs
+                            .results
+                            .iter()
+                            .map(|(host, h)| {
+                                (host.clone(), h.kb_id.clone(), h.note.note_key.clone())
+                            })
+                            .collect();
+                        for hit in page.hits {
+                            if seen.insert((
+                                host_id.clone(),
+                                hit.kb_id.clone(),
+                                hit.note.note_key.clone(),
+                            )) {
+                                qs.results.push((host_id.clone(), hit));
+                            }
+                        }
+                        qs.results.sort_by(|a, b| {
+                            b.1.score
+                                .total_cmp(&a.1.score)
+                                .then_with(|| b.1.note.updated_at.cmp(&a.1.note.updated_at))
+                                .then_with(|| a.1.note.rel_path.cmp(&b.1.note.rel_path))
+                                .then_with(|| a.0.cmp(&b.0))
+                                .then_with(|| a.1.kb_id.cmp(&b.1.kb_id))
+                        });
                     }
                     KbSearchPurpose::WikilinkCompletion {
                         pane_index,
                         generation,
                     } => {
                         if let Some(tb) = self.kb.pane_active_tab_mut(pane_index)
+                            && tb.host_id == host_id
                             && tb.editor.wiki_search_gen == generation
                         {
-                            tb.editor.live_wiki_hits = hits;
+                            tb.editor.live_wiki_hits = result.map(|r| r.hits).unwrap_or_default();
                         }
                     }
-                    KbSearchPurpose::TagFilter { tag, .. } => {
-                        if self.kb.selected_tag.as_deref() == Some(tag.as_str()) {
-                            self.kb.tag_filter_hits = hits;
+                    KbSearchPurpose::TagFilter { kb_id, tag } => {
+                        if self.kb.active_kb_id.as_ref() == Some(&kb_id)
+                            && self.kb.selected_tag.as_deref() == Some(tag.as_str())
+                        {
+                            match result {
+                                Ok(page) => self.kb.tag_filter_hits = page.hits,
+                                Err(err) => self.show_toast(format!("标签筛选失败：{err}")),
+                            }
                         }
                     }
                 }

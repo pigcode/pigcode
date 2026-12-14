@@ -34,16 +34,15 @@ use pigcode_protocol::kb::{
     KbNoteCreateResult, KbNoteDeleteParams, KbNoteDeleteResult, KbNoteDetail, KbNoteReadParams,
     KbNoteReadResult, KbNoteRenameParams, KbNoteRenameResult, KbNoteRestoreParams,
     KbNoteRestoreResult, KbNoteType, KbNoteUpdateParams, KbNoteUpdateResult, KbOutlinkItem,
-    KbRegisterParams, KbRegisterResult, KbReindexParams, KbReindexResult, KbSearchHit,
-    KbSearchParams, KbSearchResult, KbSnapshotId, KbSnapshotSummary, KbSubscribeParams,
-    KbSubscribeResult, KbSummary, KbTemplateApplyParams, KbTemplateApplyResult,
-    KbTemplateListParams, KbTemplateListResult, KbTemplateSummary, KbTrashItem, KbTrashListParams,
-    KbTrashListResult, KbTrashPurgeParams, KbTrashPurgeResult, KbTreeNode, KbTreeParams,
-    KbTreeResult, KbTypeDeleteParams, KbTypeDeleteResult, KbTypeListParams, KbTypeListResult,
-    KbTypeUpsertParams, KbTypeUpsertResult, KbUnmountProjectParams, KbUnmountProjectResult,
-    KbUnregisterParams, KbUnregisterResult, KbViewDeleteParams, KbViewDeleteResult,
-    KbViewListParams, KbViewListResult, KbViewQueryParams, KbViewQueryResult, KbViewUpsertParams,
-    KbViewUpsertResult,
+    KbRegisterParams, KbRegisterResult, KbReindexParams, KbReindexResult, KbSearchParams,
+    KbSearchResult, KbSnapshotId, KbSnapshotSummary, KbSubscribeParams, KbSubscribeResult,
+    KbSummary, KbTemplateApplyParams, KbTemplateApplyResult, KbTemplateListParams,
+    KbTemplateListResult, KbTemplateSummary, KbTrashItem, KbTrashListParams, KbTrashListResult,
+    KbTrashPurgeParams, KbTrashPurgeResult, KbTreeNode, KbTreeParams, KbTreeResult,
+    KbTypeDeleteParams, KbTypeDeleteResult, KbTypeListParams, KbTypeListResult, KbTypeUpsertParams,
+    KbTypeUpsertResult, KbUnmountProjectParams, KbUnmountProjectResult, KbUnregisterParams,
+    KbUnregisterResult, KbViewDeleteParams, KbViewDeleteResult, KbViewListParams, KbViewListResult,
+    KbViewQueryParams, KbViewQueryResult, KbViewUpsertParams, KbViewUpsertResult,
 };
 use pigcode_protocol::methods::{
     AcpRegistryInstallParams, AcpRegistryInstallResult, AcpRegistryListParams,
@@ -1822,7 +1821,7 @@ pub enum BridgeEvent {
     KbSearchLoaded {
         host_id: HostId,
         purpose: KbSearchPurpose,
-        hits: Vec<KbSearchHit>,
+        result: Result<KbSearchResult, String>,
     },
     KbLinksLoaded {
         note_key: String,
@@ -5389,16 +5388,18 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             params,
             purpose,
         } => {
-            if let Ok(res) =
-                dispatch_typed::<_, KbSearchResult>(ctx, &host_id, shared::KB_SEARCH, Some(&params))
-                    .await
-            {
-                ctx.emitter.send(BridgeEvent::KbSearchLoaded {
-                    host_id,
-                    purpose,
-                    hits: res.hits,
-                });
-            }
+            let result = dispatch_typed::<_, KbSearchResult>(
+                ctx,
+                &host_id,
+                shared::KB_SEARCH,
+                Some(&params),
+            )
+            .await;
+            ctx.emitter.send(BridgeEvent::KbSearchLoaded {
+                host_id,
+                purpose,
+                result,
+            });
         }
         BridgeCommand::KbLinksRefresh {
             host_id,

@@ -3367,6 +3367,17 @@ fn scene_kb_workspace_settings_light(s: &mut DesktopState) {
     s.load_kb_workspace_scene_fixture(true);
 }
 
+fn scene_kb_search(s: &mut DesktopState) {
+    scene_kb_workspace_light(s);
+    s.kb.quick_switcher.open = true;
+}
+
+fn scene_kb_settings_wide(s: &mut DesktopState) {
+    scene_kb_workspace_settings_light(s);
+    s.appearance.full_width_page = true;
+    s.kb.settings_tab = crate::ui::kb::state::KbSettingsTab::Writing;
+}
+
 fn scene_kb_workspace_settings_dark(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Dark;
     s.load_kb_workspace_scene_fixture(true);
@@ -4171,6 +4182,8 @@ fn main() {
         ("assistant-create-dark", scene_assistant_create_dark),
         ("kb-workspace-light", scene_kb_workspace_light),
         ("kb-note-find", scene_kb_note_find),
+        ("kb-search", scene_kb_search),
+        ("kb-settings-wide", scene_kb_settings_wide),
         ("kb-workspace-dark", scene_kb_workspace_dark),
         (
             "kb-workspace-inspector-light",

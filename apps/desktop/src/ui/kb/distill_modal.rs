@@ -232,7 +232,7 @@ pub fn mount_kb_distill_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         .gap(12.0)
         .radius(14.0)
         .clip_rounded(14.0)
-        .fill(t.elevated_bg)
+        .fill(t.elevated_bg.alpha(1.0))
         .border(0.5, t.hairline)
         .box_shadow(t.overlay_shadow_ambient)
         .box_shadow(t.overlay_shadow_key)
