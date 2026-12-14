@@ -3238,3 +3238,49 @@ fn kb_quick_switcher_scopes_pages_and_ignores_late_results() {
         "{list:?} {last:?}"
     );
 }
+
+#[test]
+fn kb_mention_scope_follows_destination_and_preserves_a_stale_draft() {
+    use crate::state::HomeView;
+    let mut s = DesktopState::default();
+    s.load_kb_workspace_scene_fixture(false);
+    s.home_view = HomeView::NewThread;
+    s.selected_project_id = None;
+    let tab = s.kb.focused_tab().unwrap();
+    let (id, kb_id, host_id) = (tab.id.clone(), tab.kb_id.clone(), tab.host_id.clone());
+    s.selected_host_id = host_id.0.clone();
+    let kb = s.kb.kbs.iter_mut().find(|k| k.id == kb_id).unwrap();
+    kb.global_enabled = false;
+    kb.mounted_projects.clear();
+    s.kb_rebuild_composer_kb_mentions();
+    assert!(
+        s.composer
+            .available_kb_mentions
+            .iter()
+            .all(|m| m.kb_id != kb_id.0)
+    );
+    s.kb_send_tab_to_thread(&id, &mut rune::Tx::default());
+    assert!(s.composer.pending_kb_mentions.is_empty());
+
+    s.kb.kbs
+        .iter_mut()
+        .find(|k| k.id == kb_id)
+        .unwrap()
+        .global_enabled = true;
+    s.kb_send_tab_to_thread(&id, &mut rune::Tx::default());
+    s.composer.edit.replace_text("保留我输入的内容");
+    assert_eq!(s.composer.pending_kb_mentions.len(), 1);
+    s.live_mode = true;
+    s.selected_host_id = "other-host".to_owned();
+    s.refresh_composer_mcps();
+    assert!(
+        s.composer
+            .available_kb_mentions
+            .iter()
+            .all(|m| m.kb_id != kb_id.0)
+    );
+    assert!(s.kb_block_unavailable_mentions());
+    assert!(s.block_unavailable_draft());
+    assert_eq!(s.composer.pending_kb_mentions.len(), 1);
+    assert_eq!(s.composer.edit.text, "保留我输入的内容");
+}

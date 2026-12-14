@@ -66,6 +66,9 @@ impl DesktopState {
         if !self.live_mode {
             return false;
         }
+        if self.kb_block_unavailable_mentions() {
+            return true;
+        }
         if self
             .host_bridge
             .as_ref()

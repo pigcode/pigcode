@@ -2728,40 +2728,64 @@ impl DesktopState {
     // Slice 6: Composer `@` KB Mentions, Thread <-> KB Distill & Batch Approval
     // ------------------------------------------------------------------------
 
+    fn kb_visible_to_composer(&self, kb: &KbSummary) -> bool {
+        let host = self.active_composer_host_id();
+        let same_host = if host.is_empty() {
+            self.local_host_id.as_ref() == Some(&kb.host_id)
+        } else {
+            kb.host_id.0 == host
+        };
+        same_host
+            && (kb.global_enabled
+                || self.active_composer_project_id().is_some_and(|project| {
+                    !project.is_empty()
+                        && kb
+                            .mounted_projects
+                            .iter()
+                            .any(|m| m.project_id.0 == project)
+                }))
+    }
+
+    /// Revalidate restored and already staged chips before the composer is
+    /// consumed. A changed target must leave the draft intact.
+    pub(crate) fn kb_block_unavailable_mentions(&mut self) -> bool {
+        let pending = self
+            .pending_capability_enable
+            .as_ref()
+            .map(|p| &p.draft_snapshot.pending_kb_mentions)
+            .into_iter()
+            .flatten();
+        if let Some(mention) = self
+            .composer
+            .pending_kb_mentions
+            .iter()
+            .chain(pending)
+            .find(|mention| {
+                !self
+                    .kb
+                    .kbs
+                    .iter()
+                    .any(|kb| kb.id.0 == mention.kb_id && self.kb_visible_to_composer(kb))
+            })
+        {
+            self.show_toast(format!(
+                "当前会话无法读取「{}」，请切回原主机和项目，或移除引用后再发送",
+                mention.kb_name
+            ));
+            return true;
+        }
+        false
+    }
+
     /// Synchronizes `composer.available_kb_mentions` from same-host visible KBs when KB is enabled.
     pub fn kb_rebuild_composer_kb_mentions(&mut self) {
         if !self.kb_feature_enabled() {
             self.composer.available_kb_mentions.clear();
             return;
         }
-        let active_host = if !self.selected_host_id.is_empty() {
-            self.selected_host_id.clone()
-        } else {
-            self.local_host_id
-                .as_ref()
-                .map(|h| h.0.clone())
-                .unwrap_or_default()
-        };
-        let active_proj = match &self.home_view {
-            crate::state::HomeView::Thread(tid) => self
-                .threads
-                .iter()
-                .find(|t| &t.id == tid)
-                .map(|t| t.project_id.clone()),
-            _ => self.selected_project_id.clone(),
-        }
-        .filter(|p| !p.is_empty());
-
         let mut out: Vec<KbMentionRef> = Vec::new();
         for kb in &self.kb.kbs {
-            if !active_host.is_empty() && kb.host_id.0 != active_host {
-                continue;
-            }
-            let visible = kb.global_enabled
-                || active_proj
-                    .as_deref()
-                    .is_none_or(|pid| kb.mounted_projects.iter().any(|m| m.project_id.0 == pid));
-            if !visible {
+            if !self.kb_visible_to_composer(kb) {
                 continue;
             }
             let kid_str = kb.id.0.clone();
@@ -2847,11 +2871,14 @@ impl DesktopState {
         else {
             return;
         };
-        let kb_name = self
-            .kb
-            .kb_by_id(&kb_id)
-            .map(|k| k.name.clone())
-            .unwrap_or_else(|| "知识库".to_owned());
+        let Some(kb) = self.kb.kb_by_id(&kb_id) else {
+            return;
+        };
+        if !self.kb_visible_to_composer(kb) {
+            self.show_toast("请切换到同一主机上已挂载此知识库的项目，或在知识库设置中全局启用");
+            return;
+        }
+        let kb_name = kb.name.clone();
         let stem = filename_stem_from_rel_path(&rel_path);
         self.composer.push_pending_kb_mention(KbMentionRef {
             id: format!("note:{}:{rel_path}", kb_id.0),

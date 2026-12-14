@@ -11,13 +11,14 @@ import '../../state/kb.dart';
 /// Base entity (`@note:`, `@kb:`, `@folder:`, `@tag:`, `@type:`) to attach to
 /// the Thread Composer.
 Future<KbMentionRef?> showKbMentionPickerSheet(
-  BuildContext context,
-  WidgetRef ref,
-) {
+  BuildContext context, {
+  required HostId? hostId,
+  required ProjectId? projectId,
+}) {
   return showModalBottomSheet<KbMentionRef?>(
     context: context,
     isScrollControlled: true,
-    builder: (_) => const _KbMentionPickerSheet(),
+    builder: (_) => _KbMentionPickerSheet(hostId: hostId, projectId: projectId),
   );
 }
 
@@ -67,10 +68,7 @@ class StagedKbMentionsStrip extends StatelessWidget {
                     const SizedBox(width: 4),
                     Text(
                       mentions[i].chipLabel,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: colors.textPrimary,
-                      ),
+                      style: TextStyle(fontSize: 12, color: colors.textPrimary),
                     ),
                     const SizedBox(width: 2),
                     InkWell(
@@ -106,7 +104,10 @@ IconData _mentionIcon(KbMentionKind kind) => switch (kind) {
 };
 
 class _KbMentionPickerSheet extends ConsumerStatefulWidget {
-  const _KbMentionPickerSheet();
+  const _KbMentionPickerSheet({required this.hostId, required this.projectId});
+
+  final HostId? hostId;
+  final ProjectId? projectId;
 
   @override
   ConsumerState<_KbMentionPickerSheet> createState() =>
@@ -121,6 +122,7 @@ class _KbMentionPickerSheetState extends ConsumerState<_KbMentionPickerSheet> {
   void initState() {
     super.initState();
     Future<void>.microtask(() {
+      if (!mounted) return;
       final kbState = ref.read(kbProvider);
       if (kbState.kbs.isEmpty && kbState.isOnline) {
         unawaited(ref.read(kbProvider.notifier).refreshKbs());
@@ -135,15 +137,17 @@ class _KbMentionPickerSheetState extends ConsumerState<_KbMentionPickerSheet> {
   }
 
   List<KbMentionRef> _buildCandidates(KbState kbState) {
-    final activeKbId =
-        kbState.activeKbId ??
-        (kbState.kbs.isNotEmpty ? kbState.kbs.first.id : null);
+    bool visible(KbId id) =>
+        kbState.canMention(id, widget.hostId, widget.projectId);
+    final current = kbState.activeKbId;
+    final activeKbId = current != null && visible(current) ? current : null;
     final q = _queryController.text.trim().toLowerCase();
     final items = <KbMentionRef>[];
 
     switch (_kind) {
       case KbMentionKind.kb:
         for (final kb in kbState.kbs) {
+          if (!visible(kb.id)) continue;
           items.add(KbMentionRef.kb(kbId: kb.id, name: kb.name));
         }
       case KbMentionKind.note:
@@ -214,7 +218,9 @@ class _KbMentionPickerSheetState extends ConsumerState<_KbMentionPickerSheet> {
       top: false,
       child: Padding(
         key: const ValueKey<String>('kb-mention-picker-sheet'),
-        padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+        padding: EdgeInsets.only(
+          bottom: MediaQuery.viewInsetsOf(context).bottom,
+        ),
         child: ConstrainedBox(
           constraints: BoxConstraints(
             maxHeight: MediaQuery.sizeOf(context).height * 0.72,
@@ -254,13 +260,16 @@ class _KbMentionPickerSheetState extends ConsumerState<_KbMentionPickerSheet> {
                   key: const ValueKey<String>('kb-mention-kind-bar'),
                   selected: _kind,
                   onChanged: (next) => setState(() => _kind = next),
-                  options: const <({KbMentionKind value, String label, IconData? icon})>[
-                    (value: KbMentionKind.note, label: '笔记', icon: null),
-                    (value: KbMentionKind.kb, label: '知识库', icon: null),
-                    (value: KbMentionKind.folder, label: '目录', icon: null),
-                    (value: KbMentionKind.tag, label: '标签', icon: null),
-                    (value: KbMentionKind.type, label: '类型', icon: null),
-                  ],
+                  options:
+                      const <
+                        ({KbMentionKind value, String label, IconData? icon})
+                      >[
+                        (value: KbMentionKind.note, label: '笔记', icon: null),
+                        (value: KbMentionKind.kb, label: '知识库', icon: null),
+                        (value: KbMentionKind.folder, label: '目录', icon: null),
+                        (value: KbMentionKind.tag, label: '标签', icon: null),
+                        (value: KbMentionKind.type, label: '类型', icon: null),
+                      ],
                 ),
               ),
               Padding(
@@ -281,7 +290,15 @@ class _KbMentionPickerSheetState extends ConsumerState<_KbMentionPickerSheet> {
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 28),
                   child: Text(
-                    '暂无可引用项',
+                    _kind != KbMentionKind.kb &&
+                            kbState.activeKbId != null &&
+                            !kbState.canMention(
+                              kbState.activeKbId!,
+                              widget.hostId,
+                              widget.projectId,
+                            )
+                        ? '当前项目未挂载此知识库，请切换知识库或在桌面端挂载。'
+                        : '暂无可引用项',
                     textAlign: TextAlign.center,
                     style: TextStyle(fontSize: 13.5, color: colors.textMuted),
                   ),

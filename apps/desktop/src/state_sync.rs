@@ -3661,6 +3661,7 @@ impl DesktopState {
             self.select_project(&pid);
         } else {
             self.selected_project_id = None;
+            self.kb_rebuild_composer_kb_mentions();
             self.selected_project_name = "未选择项目".into();
             self.selected_worktree_id = None;
             if self.live_mode {
@@ -7999,7 +8000,7 @@ impl DesktopState {
         }
     }
 
-    fn active_composer_host_id(&self) -> String {
+    pub(crate) fn active_composer_host_id(&self) -> String {
         if let Some(th) = self.active_thread() {
             return th.host_id.clone();
         }
@@ -8011,7 +8012,7 @@ impl DesktopState {
         self.selected_host_id.clone()
     }
 
-    fn active_composer_project_id(&self) -> Option<String> {
+    pub(crate) fn active_composer_project_id(&self) -> Option<String> {
         if let Some(th) = self.active_thread() {
             return Some(th.project_id.clone());
         }
@@ -8036,6 +8037,7 @@ impl DesktopState {
     }
 
     pub fn refresh_composer_mcps(&mut self) {
+        self.kb_rebuild_composer_kb_mentions();
         if !self.live_mode {
             self.composer.available_mcps = self.settings.mcp_servers.clone();
             return;

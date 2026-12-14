@@ -398,6 +398,29 @@ void main() {
     );
 
     test(
+      'mentions only use global or explicitly mounted libraries on the destination host',
+      () async {
+        final h = await createConnectedHarness();
+        addTearDown(h.container.dispose);
+        final kb = h.container.read(kbProvider);
+        expect(kb.canMention('kb_arch', h.hostId, null), isTrue);
+        expect(kb.canMention('kb_arch', 'another-host', 'p'), isFalse);
+        expect(kb.canMention('kb_docs', h.hostId, null), isFalse);
+        expect(kb.canMention('kb_docs', h.hostId, 'p'), isFalse);
+        final mounted = KbSummary.fromJson({
+          ...kb.kbs.last.toJson(),
+          'mountedProjects': [
+            {'projectId': 'p', 'mountedAt': '2026-12-14T11:00:00Z'},
+          ],
+        });
+        final withMount = kb.copyWith(kbs: [mounted]);
+        expect(withMount.canMention('kb_docs', h.hostId, 'p'), isTrue);
+        expect(withMount.canMention('kb_docs', h.hostId, 'other'), isFalse);
+        expect(withMount.canMention('kb_docs', 'another-host', 'p'), isFalse);
+      },
+    );
+
+    test(
       'debounced autosave carries baseRevision and CONFLICT opens resolution without silent overwrite',
       () async {
         final h = await createConnectedHarness(

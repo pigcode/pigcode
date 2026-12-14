@@ -1053,6 +1053,23 @@ final class KbState {
     return null;
   }
 
+  /// Browsing a library as a paired user and attaching it to an Agent
+  /// conversation have different scopes. Check the destination each time.
+  bool canMention(KbId id, HostId? destinationHost, ProjectId? project) {
+    if (destinationHost == null || hostId != destinationHost) return false;
+    return kbs.any(
+      (kb) =>
+          kb.id == id &&
+          kb.hostId == destinationHost &&
+          (kb.globalEnabled ||
+              (project != null &&
+                  project.isNotEmpty &&
+                  kb.mountedProjects.any(
+                    (mount) => mount.projectId == project,
+                  ))),
+    );
+  }
+
   KbOpenTab? get activeTab {
     final key = activeTabKey;
     if (key == null) {

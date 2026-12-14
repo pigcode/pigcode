@@ -128,6 +128,7 @@ impl DesktopState {
         self.composer.edit.focused = focused;
         self.home_view = next;
         self.restore_available_draft();
+        self.kb_rebuild_composer_kb_mentions();
     }
 
     pub(crate) fn saved_draft_count(&self) -> usize {

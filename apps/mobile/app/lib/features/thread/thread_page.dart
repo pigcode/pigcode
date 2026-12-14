@@ -94,6 +94,7 @@ class _ThreadPageState extends ConsumerState<ThreadPage>
   }
 
   void _absorbStagedKbMentions() {
+    if (!mounted || composerHost != ref.read(kbProvider).hostId) return;
     final incoming = ref
         .read(kbProvider.notifier)
         .consumeStagedThreadMentions();
@@ -109,9 +110,27 @@ class _ThreadPageState extends ConsumerState<ThreadPage>
     });
   }
 
+  ProjectId? get _destinationProject {
+    final thread = ref.read(threadProvider);
+    return (thread.threadId == widget.threadId
+            ? thread.summary?.projectId
+            : null) ??
+        widget.initialSummary?.projectId ??
+        ref.read(sidebarProvider).findThread(widget.threadId)?.projectId;
+  }
+
   Future<void> _pickKbMention() async {
-    final picked = await showKbMentionPickerSheet(context, ref);
-    if (picked == null || !mounted) {
+    final picked = await showKbMentionPickerSheet(
+      context,
+      hostId: composerHost,
+      projectId: _destinationProject,
+    );
+    if (picked == null ||
+        !mounted ||
+        !targetReady ||
+        !ref
+            .read(kbProvider)
+            .canMention(picked.kbId, composerHost, _destinationProject)) {
       return;
     }
     setState(() {
@@ -152,6 +171,18 @@ class _ThreadPageState extends ConsumerState<ThreadPage>
   }
 
   Future<void> _send() async {
+    if (_stagedMentions.isNotEmpty) {
+      final kbState = ref.read(kbProvider);
+      final project = _destinationProject;
+      if (_stagedMentions.any(
+        (item) => !kbState.canMention(item.kbId, composerHost, project),
+      )) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('当前会话无法读取引用的知识库，请在桌面端挂载或移除引用。')),
+        );
+        return;
+      }
+    }
     final rawText = _composerController.text.trim();
     final text = composePromptWithKbMentions(rawText, _stagedMentions);
     final uploadedIds = readyImageIds;
