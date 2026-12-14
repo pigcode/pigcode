@@ -1001,7 +1001,7 @@ fn build_unregister_modal_body(state: &DesktopState, kb_name: &str, t: &PigcodeT
                 .color(t.text_primary),
         )
         .child(
-            text("默认操作仅从 Pigcode 主机取消注册并清理私有索引库，您的本地 Markdown 文件夹将 100% 完好保留。")
+            text("移除后，本地笔记和附件会保留。此主机上的版本历史、回收站和书签将被清除，重新挂载也无法找回。")
                 .font(t.ty_caption)
                 .color(t.text_secondary)
                 .wrap(),

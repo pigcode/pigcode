@@ -207,3 +207,131 @@ fn live_full_document_paste_and_property_edit_preserve_new_input_and_undo() {
         "第一段追加"
     );
 }
+
+#[test]
+fn live_rename_collision_restores_title_and_allows_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("重复.md"), "已有文件").unwrap();
+    let (_profile, mut rt, id) = live_note(root, "原名.md", "正文");
+    let request = |rt: &mut Runtime<DesktopState>| {
+        rt.update(|s, tx| {
+            let tab = s.kb.tab_by_id_mut(&id).unwrap();
+            tab.inline_title_edit.replace_text("重复");
+            s.kb_commit_inline_title(0, &id, true, tx);
+        });
+    };
+    request(&mut rt);
+    assert!(
+        poll_until(&mut rt, Duration::from_secs(3), |s| {
+            let tab = s.kb.tab_by_id(&id).unwrap();
+            tab.inline_title_edit.text == "原名" && tab.title == "原名"
+        }),
+        "failed rename must restore canonical title"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("重复.md")).unwrap(),
+        "已有文件"
+    );
+    std::fs::rename(root.join("重复.md"), root.join("其他.md")).unwrap();
+    request(&mut rt);
+    assert!(poll_until(&mut rt, Duration::from_secs(5), |s| s
+        .kb
+        .tab_by_id(&id)
+        .unwrap()
+        .rel_path
+        == "重复.md"));
+    assert_eq!(
+        std::fs::read_to_string(root.join("重复.md")).unwrap(),
+        "正文"
+    );
+}
+
+#[test]
+fn live_rename_waits_for_dirty_body_and_respects_writing_preferences() {
+    for enabled in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join(".pigcode-kb")).unwrap();
+        let mut manifest = pigcode_kb::KbManifest::default_with_name("示例", "");
+        manifest.links.auto_update_on_rename = enabled;
+        std::fs::write(
+            root.join(".pigcode-kb/manifest.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(root.join("引用.md"), "[[原名]]").unwrap();
+        let (_profile, mut rt, id) = live_note(root, "原名.md", "[[原名]]");
+        rt.paste("刚刚输入");
+        rt.frame(0.);
+        rt.update(|s, tx| {
+            s.kb.tab_by_id_mut(&id)
+                .unwrap()
+                .inline_title_edit
+                .replace_text("新名");
+            s.kb_commit_inline_title(0, &id, true, tx);
+        });
+        let expected = if enabled { "[[新名]]" } else { "[[原名]]" };
+        assert!(poll_until(&mut rt, Duration::from_secs(5), |s| {
+            let tab = s.kb.tab_by_id(&id).unwrap();
+            tab.rel_path == "新名.md" && !tab.dirty && tab.save_in_flight_seq.is_none()
+        }));
+        assert_eq!(
+            std::fs::read_to_string(root.join("引用.md")).unwrap(),
+            expected
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("新名.md")).unwrap(),
+            format!("{expected}刚刚输入")
+        );
+    }
+}
+
+#[test]
+fn exit_waits_for_writes_and_failure_cancels_pending_close() {
+    use crate::host_bridge::BridgeEvent;
+    use crate::ui::kb::ExitIntent;
+    let (s, id) = dirty_note_scene();
+    let mut rt = Runtime::new(s, view, (1200., 700.), Env::new(true, 1.));
+    rt.frame(0.);
+    rt.update(|s, tx| assert!(!s.kb_request_exit(ExitIntent::Quit, tx)));
+    let seq = rt
+        .state
+        .kb
+        .tab_by_id(&id)
+        .unwrap()
+        .save_in_flight_seq
+        .unwrap();
+    assert!(rt.state.kb.pending_exit.is_some());
+    rt.update(|s, tx| {
+        s.apply_bridge_event(BridgeEvent::KbNoteSaveFailed {
+            tab_id: id.clone(),
+            request_seq: seq,
+            error: "连接中断".into(),
+        });
+        assert!(s.kb_poll_write_deadlines(tx));
+        assert!(s.kb.pending_exit.is_none());
+        assert!(s.kb.tab_by_id(&id).unwrap().dirty);
+    });
+}
+
+#[test]
+fn unregister_refuses_unsaved_work_and_a_late_success_keeps_newer_edits() {
+    use crate::host_bridge::BridgeEvent;
+    let (mut s, id) = dirty_note_scene();
+    let tab = s.kb.tab_by_id(&id).unwrap();
+    let kb = tab.kb_id.clone();
+    let host = tab.host_id.clone();
+    s.kb_open_unregister_modal(kb.clone());
+    s.kb_submit_unregister();
+    assert!(s.kb.tab_by_id(&id).unwrap().dirty);
+    s.apply_bridge_event(BridgeEvent::KbUnregistered {
+        host_id: host,
+        kb_id: kb,
+        deleted_files: false,
+    });
+    assert_eq!(
+        s.kb.tab_by_id(&id).unwrap().editor.current_body_markdown(),
+        "本地输入"
+    );
+}

@@ -1302,7 +1302,6 @@ fn build_inline_title_header(
         }))
         .on_input_change(move |s: &mut DesktopState, _tx: &mut Tx| {
             if let Some(tb) = s.kb.tab_by_id_mut(&tid_change) {
-                tb.pending_rename_stem = None;
                 if tb.inline_title_edit.text.contains(['\r', '\n']) {
                     let flat = tb.inline_title_edit.text.replace(['\r', '\n'], " ");
                     tb.inline_title_edit.replace_text(flat);
@@ -1338,7 +1337,6 @@ fn build_inline_title_header(
                 let first_bid = if let Some(tb) = s.kb.tab_by_id_mut(&tid_key) {
                     let stem = filename_stem_from_rel_path(&tb.rel_path);
                     tb.inline_title_edit.replace_text(stem);
-                    tb.pending_rename_stem = None;
                     tb.editor.doc.blocks().first().map(|b| b.id)
                 } else {
                     None

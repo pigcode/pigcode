@@ -3071,6 +3071,7 @@ impl DesktopState {
             | BridgeEvent::KbNoteConflict { .. }
             | BridgeEvent::KbNoteSaveFailed { .. }
             | BridgeEvent::KbNoteRenamed { .. }
+            | BridgeEvent::KbNoteRenameFailed { .. }
             | BridgeEvent::KbNoteDeleted { .. }
             | BridgeEvent::KbNoteRestored { .. }
             | BridgeEvent::KbTrashLoaded { .. }

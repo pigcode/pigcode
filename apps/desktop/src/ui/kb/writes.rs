@@ -1,0 +1,292 @@
+//! File operations that must wait until the editor and the host agree.
+use std::time::{Duration, Instant};
+
+use pigcode_protocol::{
+    HostId,
+    kb::{KbConflictDetail, KbId, KbNoteRenameParams},
+};
+use rune::Tx;
+
+use super::state::{
+    KB_AUTOSAVE_DEBOUNCE_MS, KbConflictState, KbTabKind, KbTabState, filename_stem_from_rel_path,
+};
+use crate::{
+    host_bridge::BridgeCommand,
+    state::{DesktopState, PrimaryNav},
+};
+
+pub(super) struct PendingRename {
+    pub to: String,
+    pub sent: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExitIntent {
+    Close,
+    Quit,
+}
+
+impl KbTabState {
+    pub(super) fn has_pending_changes(&self) -> bool {
+        self.dirty
+            || self.save_in_flight_seq.is_some()
+            || self.conflict.is_some()
+            || self.pending_rename.is_some()
+            || !self.pending_properties.is_empty()
+            || self.editor.active_edit.preedit().is_some()
+            || self.inline_title_edit.preedit().is_some()
+            || self
+                .editor
+                .active_table_cell
+                .as_ref()
+                .is_some_and(|c| c.edit.preedit().is_some())
+    }
+
+    pub(super) fn renaming(&self) -> bool {
+        self.pending_rename.as_ref().is_some_and(|r| r.sent)
+    }
+
+    pub(super) fn cancel_pending_rename(&mut self) {
+        if self.pending_rename.take().is_some() {
+            let stem = filename_stem_from_rel_path(&self.rel_path);
+            self.inline_title_edit.replace_text(stem.clone());
+            self.title = stem;
+            self.close_after_ack = None;
+        }
+    }
+
+    pub(super) fn keep_conflict(&mut self, detail: KbConflictDetail) {
+        let (unified_diff, _, _) = pigcode_kb::unified_diff(
+            &format!("远端 rev.{}", detail.current_revision),
+            &detail.remote_note.raw_content,
+            &format!("本地修改 (基于 rev.{})", detail.expected_revision),
+            &self.editor.current_raw_markdown(),
+            3,
+        );
+        self.cancel_pending_rename();
+        self.close_after_ack = None;
+        self.save_after_ack = false;
+        self.conflict = Some(KbConflictState {
+            detail,
+            unified_diff,
+        });
+        self.save_error = None;
+        self.dirty = true;
+        self.dirty_since = None;
+    }
+}
+
+impl DesktopState {
+    /// Inline title, file tree and board moves all honour the same library
+    /// preference. A stale editor must never overwrite a refactored file.
+    pub(super) fn kb_request_rename(
+        &mut self,
+        host_id: HostId,
+        kb_id: KbId,
+        from: String,
+        to: String,
+        fallback_rev: Option<u64>,
+    ) {
+        if from == to {
+            return;
+        }
+        let ids: Vec<_> = self
+            .kb
+            .tabs
+            .iter()
+            .filter(|t| t.host_id == host_id && t.kb_id == kb_id && t.rel_path == from)
+            .map(|t| t.id.clone())
+            .collect();
+        let Some(first) = ids.first() else {
+            self.send_bridge(BridgeCommand::KbNoteRename {
+                host_id,
+                params: KbNoteRenameParams {
+                    kb_id,
+                    from_rel_path: from,
+                    to_rel_path: to,
+                    base_revision: fallback_rev,
+                    update_links: None,
+                },
+            });
+            return;
+        };
+        let mut owner = None;
+        for id in &ids {
+            if !self.kb_prepare_note_save(id) {
+                return;
+            }
+            let Some(tab) = self.kb.tab_by_id_mut(id) else {
+                return;
+            };
+            if let Some(pending) = &tab.pending_rename {
+                if pending.to != to {
+                    tab.inline_title_edit
+                        .replace_text(filename_stem_from_rel_path(&pending.to));
+                    self.show_toast("正在重命名，请稍后再试");
+                }
+                return;
+            }
+            if tab.conflict.is_some() || (tab.has_pending_changes() && owner.is_some()) {
+                for tab in &mut self.kb.tabs {
+                    if ids.contains(&tab.id) {
+                        tab.inline_title_edit
+                            .replace_text(filename_stem_from_rel_path(&from));
+                    }
+                }
+                self.show_toast("请先保存各分屏中的内容并解决冲突，再重命名");
+                return;
+            }
+            if tab.has_pending_changes() {
+                owner = Some(id);
+            }
+        }
+        let id = owner.unwrap_or(first);
+        let Some(tab) = self.kb.tab_by_id_mut(id) else {
+            return;
+        };
+        if !self.live_mode {
+            tab.rel_path = to;
+            tab.title = filename_stem_from_rel_path(&tab.rel_path);
+            tab.inline_title_edit.replace_text(tab.title.clone());
+            return;
+        }
+        tab.pending_rename = Some(PendingRename { to, sent: false });
+        self.kb_continue_rename(id);
+    }
+
+    pub(super) fn kb_continue_rename(&mut self, id: &str) {
+        let Some(tab) = self.kb.tab_by_id_mut(id) else {
+            return;
+        };
+        let Some(request) = tab.pending_rename.as_mut() else {
+            return;
+        };
+        if request.sent {
+            return;
+        }
+        if tab.dirty || tab.save_in_flight_seq.is_some() {
+            self.kb_save_tab_now(id);
+            return;
+        }
+        request.sent = true;
+        let cmd = BridgeCommand::KbNoteRename {
+            host_id: tab.host_id.clone(),
+            params: KbNoteRenameParams {
+                kb_id: tab.kb_id.clone(),
+                from_rel_path: tab.rel_path.clone(),
+                to_rel_path: request.to.clone(),
+                base_revision: Some(tab.revision),
+                update_links: None,
+            },
+        };
+        self.send_bridge(cmd);
+    }
+
+    /// Do not depend on pointer movement or a blinking caret to wake the
+    /// rendering loop for the last (debounced) write.
+    pub(crate) fn kb_poll_write_deadlines(&mut self, tx: &mut Tx) -> bool {
+        let debounce = Duration::from_millis(KB_AUTOSAVE_DEBOUNCE_MS);
+        if let Some(delay) = self
+            .kb
+            .tabs
+            .iter()
+            .filter(|t| {
+                t.dirty
+                    && !t.renaming()
+                    && t.save_in_flight_seq.is_none()
+                    && t.conflict.is_none()
+                    && t.editor.active_edit.preedit().is_none()
+                    && t.editor
+                        .active_table_cell
+                        .as_ref()
+                        .is_none_or(|c| c.edit.preedit().is_none())
+            })
+            .filter_map(|t| t.dirty_since)
+            .map(|since| debounce.saturating_sub(since.elapsed()))
+            .min()
+        {
+            tx.wake_after(delay.max(Duration::from_millis(1)));
+        }
+        let Some((intent, started)) = self.kb.pending_exit else {
+            return false;
+        };
+        let failed = self
+            .kb
+            .tabs
+            .iter()
+            .find(|t| {
+                t.conflict.is_some()
+                    || (t.dirty && t.save_error.is_some() && t.save_in_flight_seq.is_none())
+            })
+            .map(|t| t.id.clone());
+        if failed.is_some() || started.elapsed() >= Duration::from_secs(15) {
+            self.kb.pending_exit = None;
+            if let Some(id) = failed {
+                self.kb_reveal_unsaved(&id);
+            }
+            self.show_toast("尚有笔记未保存，已取消退出。请检查连接或处理版本冲突。");
+            return true;
+        }
+        if self.kb.tabs.iter().any(KbTabState::has_pending_changes) {
+            tx.wake_after(Duration::from_millis(150));
+            return false;
+        }
+        self.kb.pending_exit = None;
+        match intent {
+            ExitIntent::Quit => tx.quit(),
+            ExitIntent::Close => tx.close_window(),
+        }
+        true
+    }
+
+    fn kb_reveal_unsaved(&mut self, id: &str) {
+        if let Some(pane) = self
+            .kb
+            .panes
+            .iter()
+            .position(|p| p.tab_ids.iter().any(|k| k == id))
+        {
+            self.nav = PrimaryNav::KnowledgeBase;
+            self.kb.settings_open = false;
+            self.kb_select_tab(pane, id);
+        }
+    }
+
+    pub(crate) fn kb_request_exit(&mut self, intent: ExitIntent, tx: &mut Tx) -> bool {
+        let tabs: Vec<_> = self
+            .kb
+            .tabs
+            .iter()
+            .filter(|t| t.kind == KbTabKind::Note)
+            .map(|t| t.id.clone())
+            .collect();
+        self.kb.pending_exit = None;
+        for id in &tabs {
+            if !self.kb_prepare_note_save(id)
+                || self.kb.tab_by_id(id).is_some_and(|t| {
+                    t.conflict.is_some() || t.inline_title_edit.preedit().is_some()
+                })
+            {
+                self.kb_reveal_unsaved(id);
+                self.show_toast("请先完成输入或处理版本冲突，再关闭窗口");
+                return false;
+            }
+            if self.kb.tab_by_id(id).is_some_and(|t| {
+                t.inline_title_focused
+                    && t.pending_rename.is_none()
+                    && t.inline_title_edit.text.trim() != t.title
+            }) {
+                self.kb_commit_inline_title(self.kb.active_pane, id, false, tx);
+            }
+            if self.kb.tab_by_id(id).is_some_and(|t| t.dirty) {
+                self.kb_save_tab_now(id);
+            }
+        }
+        if self.kb.tabs.iter().any(KbTabState::has_pending_changes) {
+            self.kb.pending_exit = Some((intent, Instant::now()));
+            tx.wake_after(Duration::from_millis(50));
+            return false;
+        }
+        true
+    }
+}

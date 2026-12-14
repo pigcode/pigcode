@@ -15,14 +15,14 @@ use pigcode_protocol::kb::{
     KbFilterOp, KbGraphCluster, KbGraphEdge, KbGraphGlobalParams, KbGraphLocalParams, KbGraphNode,
     KbGraphResult, KbHistoryRestoreParams, KbId, KbImportExternalParams, KbImportReport,
     KbImportSourceKind, KbInboxConfig, KbLinkKind, KbLinksConfig, KbManifest, KbMountProjectParams,
-    KbNoteChangeKind, KbNoteCreateParams, KbNoteDeleteParams, KbNoteDetail, KbNoteRenameParams,
-    KbNoteRestoreParams, KbNoteSource, KbNoteSummary, KbNoteType, KbNoteUpdateParams,
-    KbPropertyDiagnostic, KbRegisterParams, KbReindexParams, KbSearchParams, KbSearchQuery,
-    KbSelectOption, KbSnapshotId, KbSnapshotReason, KbSortDirection, KbSortRule, KbSummary,
-    KbTemplateApplyParams, KbTrashPurgeParams, KbTreeNode, KbTreeNodeKind, KbTreeParams,
-    KbTypeDeleteParams, KbTypeUpsertParams, KbUnmountProjectParams, KbUnregisterParams,
-    KbViewDeleteParams, KbViewGroup, KbViewLayout, KbViewQueryParams, KbViewQueryResult, KbViewRow,
-    KbViewSource, KbViewUpsertParams,
+    KbNoteChangeKind, KbNoteCreateParams, KbNoteDeleteParams, KbNoteDetail, KbNoteRestoreParams,
+    KbNoteSource, KbNoteSummary, KbNoteType, KbNoteUpdateParams, KbPropertyDiagnostic,
+    KbRegisterParams, KbReindexParams, KbSearchParams, KbSearchQuery, KbSelectOption, KbSnapshotId,
+    KbSnapshotReason, KbSortDirection, KbSortRule, KbSummary, KbTemplateApplyParams,
+    KbTrashPurgeParams, KbTreeNode, KbTreeNodeKind, KbTreeParams, KbTypeDeleteParams,
+    KbTypeUpsertParams, KbUnmountProjectParams, KbUnregisterParams, KbViewDeleteParams,
+    KbViewGroup, KbViewLayout, KbViewQueryParams, KbViewQueryResult, KbViewRow, KbViewSource,
+    KbViewUpsertParams,
 };
 use pigcode_protocol::{
     ApprovalDecision as ProtoApprovalDecision, HostEvent, HostId, ProjectId, RunId, ThreadId,
@@ -39,7 +39,7 @@ use crate::ui::kb::approval_card::encode_kb_batch_approval_reason;
 use crate::ui::kb::editor::{block_row_key, extract_anchors_from_doc, strip_md_ext};
 use crate::ui::kb::graph_view::{compute_force_directed_layout, fit_graph_camera};
 use crate::ui::kb::state::{
-    KB_AUTOSAVE_DEBOUNCE_MS, KbCachedAsset, KbConflictState, KbDataViewTabState, KbDistillInputs,
+    KB_AUTOSAVE_DEBOUNCE_MS, KbCachedAsset, KbDataViewTabState, KbDistillInputs,
     KbDistillModalState, KbEmbedPreview, KbGraphCanvasState, KbImportModalState, KbInlineRename,
     KbInspectorTab, KbManageModal, KbSettingsTab, KbSplitMode, KbTabKind, KbTabState,
     KbTemplateApplyDraft, KbTypeEditorDraft, KbTypeFieldDraft, KbViewCreateDraft,
@@ -493,6 +493,16 @@ impl DesktopState {
             self.kb.manage_modal = None;
             return;
         };
+        if self
+            .kb
+            .tabs
+            .iter()
+            .any(|tab| tab.kb_id == kb_id && tab.has_pending_changes())
+        {
+            self.kb.manage_modal = None;
+            self.show_toast("此知识库还有未保存的笔记，请处理后再移除");
+            return;
+        }
         let delete_files = self.kb.draft.unregister_delete_files;
         let confirm_name = if delete_files {
             let typed = self.kb.draft.unregister_confirm_name.text.trim().to_owned();
@@ -954,7 +964,11 @@ impl DesktopState {
             } else if cleaned.contains('/') || cleaned.contains('\\') {
                 tb.inline_title_edit.replace_text(current_stem);
                 Some(Err("标题不能包含路径分隔符 / 或 \\"))
-            } else if cleaned == current_stem || tb.pending_rename_stem.as_deref() == Some(cleaned)
+            } else if cleaned == current_stem
+                || tb
+                    .pending_rename
+                    .as_ref()
+                    .is_some_and(|r| filename_stem_from_rel_path(&r.to) == cleaned)
             {
                 if tb.inline_title_edit.text != cleaned {
                     tb.inline_title_edit.replace_text(cleaned.to_owned());
@@ -966,9 +980,7 @@ impl DesktopState {
                     _ => format!("{cleaned}.md"),
                 };
                 let new_stem = cleaned.to_owned();
-                tb.inline_title_edit.replace_text(new_stem.clone());
-                tb.title = new_stem.clone();
-                tb.pending_rename_stem = Some(new_stem);
+                tb.inline_title_edit.replace_text(new_stem);
                 Some(Ok((
                     tb.host_id.clone(),
                     tb.kb_id.clone(),
@@ -982,21 +994,7 @@ impl DesktopState {
         if let Some(res) = rename_dispatch {
             match res {
                 Ok((host_id, kb_id, from_rel_path, to_rel_path, rev)) => {
-                    if self.live_mode {
-                        self.send_bridge(BridgeCommand::KbNoteRename {
-                            host_id,
-                            params: KbNoteRenameParams {
-                                kb_id,
-                                from_rel_path,
-                                to_rel_path,
-                                base_revision: Some(rev),
-                                update_links: Some(true),
-                            },
-                        });
-                    } else if let Some(tb) = self.kb.tab_by_id_mut(tab_id) {
-                        tb.rel_path = to_rel_path;
-                        tb.pending_rename_stem = None;
-                    }
+                    self.kb_request_rename(host_id, kb_id, from_rel_path, to_rel_path, Some(rev));
                 }
                 Err(msg) => {
                     self.show_toast(msg);
@@ -1123,16 +1121,13 @@ impl DesktopState {
             .as_deref()
             .and_then(|tid| self.kb.tab_by_id(tid))
             .map(|tb| tb.revision);
-        self.send_bridge(BridgeCommand::KbNoteRename {
+        self.kb_request_rename(
             host_id,
-            params: KbNoteRenameParams {
-                kb_id: rename.kb_id,
-                from_rel_path: rename.from_rel_path,
-                to_rel_path,
-                base_revision,
-                update_links: Some(true),
-            },
-        });
+            rename.kb_id,
+            rename.from_rel_path,
+            to_rel_path,
+            base_revision,
+        );
     }
 
     pub fn kb_delete_note(&mut self, kb_id: KbId, rel_path: String) {
@@ -1146,7 +1141,7 @@ impl DesktopState {
             .iter()
             .filter(|t| t.kb_id == kb_id && t.rel_path == rel_path)
         {
-            if tab.dirty || tab.conflict.is_some() || tab.save_in_flight_seq.is_some() {
+            if tab.has_pending_changes() {
                 self.show_toast("笔记仍有未保存的内容，请保存后再移入回收站");
                 return;
             }
@@ -1402,7 +1397,7 @@ impl DesktopState {
                 self.show_toast("请先处理笔记冲突，或将本地内容另存为副本");
                 return;
             }
-            if tab.dirty || tab.save_in_flight_seq.is_some() {
+            if tab.dirty || tab.save_in_flight_seq.is_some() || tab.pending_rename.is_some() {
                 tab.close_after_ack = Some(p);
                 self.kb_dispatch_save_tab(tab_id, KbSnapshotReason::Manual);
                 return;
@@ -1503,7 +1498,13 @@ impl DesktopState {
                 tb.dirty
                     && tb.conflict.is_none()
                     && tb.save_in_flight_seq.is_none()
+                    && !tb.renaming()
                     && tb.editor.active_edit.preedit().is_none()
+                    && tb
+                        .editor
+                        .active_table_cell
+                        .as_ref()
+                        .is_none_or(|cell| cell.edit.preedit().is_none())
                     && tb.dirty_since.is_some_and(|ts| ts.elapsed() >= threshold)
             })
             .map(|tb| tb.id.clone())
@@ -1519,7 +1520,7 @@ impl DesktopState {
 
     /// Synchronize the active editor before taking a snapshot. Never close or
     /// persist a tab while the platform still owns an IME composition.
-    fn kb_prepare_note_save(&mut self, tab_id: &str) -> bool {
+    pub(super) fn kb_prepare_note_save(&mut self, tab_id: &str) -> bool {
         let Some(tb) = self.kb.tab_by_id(tab_id) else {
             return false;
         };
@@ -1556,7 +1557,7 @@ impl DesktopState {
         if tb.kind != KbTabKind::Note || tb.conflict.is_some() {
             return;
         }
-        if tb.save_in_flight_seq.is_some() {
+        if tb.save_in_flight_seq.is_some() || tb.renaming() {
             tb.save_after_ack = true;
             return;
         }
@@ -2377,16 +2378,13 @@ impl DesktopState {
                 return;
             }
             if self.live_mode {
-                self.send_bridge(BridgeCommand::KbNoteRename {
+                self.kb_request_rename(
                     host_id,
-                    params: KbNoteRenameParams {
-                        kb_id: kb_id.clone(),
-                        from_rel_path: rel_path,
-                        to_rel_path,
-                        base_revision: Some(base_revision),
-                        update_links: Some(true),
-                    },
-                });
+                    kb_id.clone(),
+                    rel_path,
+                    to_rel_path,
+                    Some(base_revision),
+                );
             }
         } else {
             let val = target_group.map(Value::String).unwrap_or(Value::Null);
@@ -3785,7 +3783,7 @@ impl DesktopState {
                     .kb
                     .tabs
                     .iter()
-                    .filter(|t| t.kb_id == kb_id)
+                    .filter(|t| t.kb_id == kb_id && !t.has_pending_changes())
                     .map(|t| t.id.clone())
                     .collect();
                 self.kb.tabs.retain(|t| !dead_tabs.contains(&t.id));
@@ -4018,7 +4016,10 @@ impl DesktopState {
                 tb.apply_saved_detail(*note, body_changed && !newer_body);
                 tb.dirty = newer_body || !tb.pending_properties.is_empty();
                 tb.dirty_since = tb.dirty.then(Instant::now);
-                if tb.dirty {
+                if tb.pending_rename.is_some() {
+                    tb.close_after_ack = closing;
+                    self.kb_continue_rename(&tab_id);
+                } else if tb.dirty {
                     tb.close_after_ack = closing;
                     tb.anchors = extract_anchors_from_doc(&tb.editor.doc);
                     if resave {
@@ -4040,23 +4041,7 @@ impl DesktopState {
                     .tab_by_id_mut(&tab_id)
                     .filter(|t| t.save_in_flight_seq == Some(request_seq))?;
                 tb.save_in_flight_seq = None;
-                tb.save_after_ack = false;
-                tb.close_after_ack = None;
-                let detail = *conflict;
-                let (unified_diff, _, _) = pigcode_kb::unified_diff(
-                    &format!("远端 rev.{}", detail.current_revision),
-                    &detail.remote_note.raw_content,
-                    &format!("本地修改 (基于 rev.{})", detail.expected_revision),
-                    &tb.editor.current_raw_markdown(),
-                    3,
-                );
-                tb.conflict = Some(KbConflictState {
-                    detail,
-                    unified_diff,
-                });
-                tb.save_error = None;
-                tb.dirty = true;
-                tb.dirty_since = None;
+                tb.keep_conflict(*conflict);
                 self.show_toast("笔记有新版本，已保留本地修改");
                 None
             }
@@ -4075,7 +4060,35 @@ impl DesktopState {
                 tb.dirty = true;
                 tb.dirty_since = None;
                 tb.save_error = Some(error.clone());
+                tb.cancel_pending_rename();
                 self.show_toast(format!("笔记未保存：{error}"));
+                None
+            }
+            BridgeEvent::KbNoteRenameFailed {
+                host_id,
+                params,
+                error,
+            } => {
+                for t in &mut self.kb.tabs {
+                    if t.host_id == host_id
+                        && t.kb_id == params.kb_id
+                        && t.rel_path == params.from_rel_path
+                        && t.pending_rename
+                            .as_ref()
+                            .is_some_and(|p| p.to == params.to_rel_path)
+                    {
+                        t.cancel_pending_rename();
+                    }
+                }
+                self.kb.pending_exit = None;
+                self.show_toast(if error.contains("already exists") {
+                    format!(
+                        "已有同名笔记「{}」，请换一个名称",
+                        filename_stem_from_rel_path(&params.to_rel_path)
+                    )
+                } else {
+                    format!("重命名失败：{error}")
+                });
                 None
             }
             BridgeEvent::KbNoteRenamed {
@@ -4093,14 +4106,37 @@ impl DesktopState {
                 }
                 // Update any open tabs pointing to the renamed note (match old path, new path,
                 // or note_key in case `HostEvent::KbNoteChanged` arrived just before the RPC reply).
+                let mut finish = Vec::new();
                 for tb in &mut self.kb.tabs {
-                    if tb.kb_id == kb_id
+                    if tb.host_id == host_id
+                        && tb.kb_id == kb_id
                         && (tb.rel_path == from_rel_path
                             || tb.rel_path == res.note.summary.rel_path
                             || tb.note_key == res.note.summary.note_key)
                     {
                         let content_changed = tb.content_sha256 != res.note.content_sha256;
+                        let original_revision = tb.revision;
+                        tb.pending_rename = None;
                         tb.apply_saved_detail(res.note.clone(), !tb.dirty && content_changed);
+                        if tb.dirty && content_changed {
+                            tb.keep_conflict(pigcode_protocol::kb::KbConflictDetail {
+                                kb_id: kb_id.clone(),
+                                note_key: tb.note_key.clone(),
+                                rel_path: tb.rel_path.clone(),
+                                expected_revision: original_revision,
+                                current_revision: tb.revision,
+                                remote_note: res.note.clone(),
+                            });
+                        } else if tb.dirty || tb.close_after_ack.is_some() {
+                            finish.push((tb.id.clone(), tb.close_after_ack.take()));
+                        }
+                    }
+                }
+                for (id, close) in finish {
+                    if let Some(pane) = close {
+                        self.kb_close_tab(pane, &id);
+                    } else {
+                        self.kb_save_tab_now(&id);
                     }
                 }
                 // Hot-reload any clean open tabs whose backlinks were auto-refactored!
@@ -4148,7 +4184,9 @@ impl DesktopState {
                     .kb
                     .tabs
                     .iter()
-                    .filter(|t| t.kb_id == kb_id && t.rel_path == rel_path)
+                    .filter(|t| {
+                        t.kb_id == kb_id && t.rel_path == rel_path && !t.has_pending_changes()
+                    })
                     .map(|t| t.id.clone())
                     .collect();
                 self.kb.tabs.retain(|t| !dead_tabs.contains(&t.id));
@@ -4642,7 +4680,14 @@ impl DesktopState {
                             || previous_rel_path
                                 .as_deref()
                                 .is_some_and(|prev| tb.rel_path == prev));
-                    if !matches_tab {
+                    if !matches_tab || tb.host_id != *host_id {
+                        continue;
+                    }
+                    if tb
+                        .pending_rename
+                        .as_ref()
+                        .is_some_and(|p| p.sent && p.to == *rel_path)
+                    {
                         continue;
                     }
                     if *kind == KbNoteChangeKind::Deleted {

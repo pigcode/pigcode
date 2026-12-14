@@ -694,7 +694,7 @@ pub struct KbTabState {
     pub inline_title_edit: TextEdit,
     pub inline_title_focused: bool,
     /// Guards against duplicate `kb.note.rename` dispatch when `Enter` immediately blurs the title.
-    pub pending_rename_stem: Option<String>,
+    pub(super) pending_rename: Option<super::writes::PendingRename>,
     pub pinned: bool,
     pub revision: u64,
     pub content_sha256: String,
@@ -740,7 +740,7 @@ impl KbTabState {
             title: stem,
             inline_title_edit,
             inline_title_focused: false,
-            pending_rename_stem: None,
+            pending_rename: None,
             pinned: false,
             revision: detail.summary.revision,
             content_sha256: detail.content_sha256,
@@ -779,7 +779,7 @@ impl KbTabState {
             title: format!("{kb_name} · 关系图谱"),
             inline_title_edit: TextEdit::default(),
             inline_title_focused: false,
-            pending_rename_stem: None,
+            pending_rename: None,
             pinned: false,
             revision: 0,
             content_sha256: String::new(),
@@ -829,7 +829,7 @@ impl KbTabState {
             title,
             inline_title_edit: TextEdit::default(),
             inline_title_focused: false,
-            pending_rename_stem: None,
+            pending_rename: None,
             pinned: false,
             revision: 0,
             content_sha256: String::new(),
@@ -871,8 +871,7 @@ impl KbTabState {
         self.rel_path = detail.summary.rel_path;
         let stem = filename_stem_from_rel_path(&self.rel_path);
         self.title = stem.clone();
-        self.pending_rename_stem = None;
-        if !self.inline_title_focused {
+        if !self.inline_title_focused && self.pending_rename.is_none() {
             self.inline_title_edit.replace_text(stem);
         }
         self.revision = detail.summary.revision;
@@ -1102,6 +1101,7 @@ pub struct KbWorkspaceState {
     pub pending_focus_inline_title: Option<(usize, String)>,
 
     // Center workspace: multi-tab + split panes
+    pub(super) pending_exit: Option<(super::writes::ExitIntent, Instant)>,
     pub tabs: Vec<KbTabState>,
     pub panes: [KbPaneState; 2],
     pub active_pane: usize,
@@ -1170,6 +1170,7 @@ impl Default for KbWorkspaceState {
             inline_rename: None,
             pending_new_blank_note_rel: None,
             pending_focus_inline_title: None,
+            pending_exit: None,
             tabs: Vec::new(),
             panes: [KbPaneState::default(), KbPaneState::default()],
             active_pane: 0,

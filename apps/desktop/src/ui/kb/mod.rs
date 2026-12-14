@@ -25,6 +25,8 @@ pub mod quick_switcher;
 pub mod settings_panel;
 pub mod state;
 pub mod sync;
+mod writes;
+pub(crate) use writes::ExitIntent;
 
 #[cfg(test)]
 mod tests;

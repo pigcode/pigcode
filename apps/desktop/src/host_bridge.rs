@@ -1783,6 +1783,11 @@ pub enum BridgeEvent {
         request_seq: u64,
         error: String,
     },
+    KbNoteRenameFailed {
+        host_id: HostId,
+        params: KbNoteRenameParams,
+        error: String,
+    },
     KbNoteRenamed {
         host_id: HostId,
         kb_id: KbId,
@@ -5229,9 +5234,11 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     from_rel_path,
                     result: Box::new(res),
                 }),
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("重命名笔记失败: {err}"))),
+                Err(error) => ctx.emitter.send(BridgeEvent::KbNoteRenameFailed {
+                    host_id,
+                    params,
+                    error: error.to_string(),
+                }),
             }
         }
         BridgeCommand::KbNoteDelete { host_id, params } => {

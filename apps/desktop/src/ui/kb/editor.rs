@@ -1884,6 +1884,7 @@ impl DesktopState {
     /// Marks `tab_id` dirty after a user edit, updating `dirty_since` for 500ms autosave
     /// and ensuring any newly added image/note embeds start loading.
     pub fn kb_mark_tab_dirty(&mut self, tab_id: &str) {
+        self.kb.pending_exit = None;
         if let Some(tb) = self.kb.tab_by_id_mut(tab_id) {
             tb.dirty = true;
             tb.editor.find.refresh(&tb.editor.doc);

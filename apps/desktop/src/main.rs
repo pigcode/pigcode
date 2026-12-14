@@ -4209,6 +4209,7 @@ fn main() {
     spec.poll = Some(|s: &mut DesktopState, now, tx| {
         s.workbench.browser_pane.set_scale_factor(tx.scale());
         let mut changed = s.poll_runtime();
+        changed |= s.kb_poll_write_deadlines(tx);
         changed |= s.poll_pairing(tx);
         let (ghost_status, telemetry_changed) = s.poll_cua_visual_telemetry_with_change();
         changed |= telemetry_changed;
@@ -4257,6 +4258,20 @@ fn main() {
                 s.record_user_interaction(now);
             }
             let _ = s.poll_desktop_activity_heartbeat(now);
+        })
+        .on_close_request(|s: &mut DesktopState, tx| {
+            if s.kb_request_exit(ui::kb::ExitIntent::Close, tx) {
+                rune::CloseResponse::Close
+            } else {
+                rune::CloseResponse::Defer
+            }
+        })
+        .on_quit_request(|s: &mut DesktopState, tx| {
+            if s.kb_request_exit(ui::kb::ExitIntent::Quit, tx) {
+                rune::QuitResponse::Quit
+            } else {
+                rune::QuitResponse::Defer
+            }
         })
         .on_reopen(handle_app_reopen)
         .on_ime(DesktopState::on_ime);
