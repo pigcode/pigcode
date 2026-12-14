@@ -29,6 +29,7 @@ pub(crate) enum ExitIntent {
 impl KbTabState {
     pub(super) fn has_pending_changes(&self) -> bool {
         self.dirty
+            || self.upload.is_some()
             || self.has_property_draft()
             || self
                 .tasks
@@ -196,8 +197,8 @@ impl DesktopState {
         self.kb_schedule_workspace(tx);
         self.kb_poll_tasks(tx);
         self.kb_wake_library_refresh(tx);
-        self.kb_poll_link_checks(tx);
-        let mut mark_expired = false;
+        self.kb_poll_graph_views(tx);
+        let mut mark_expired = self.kb_poll_images(tx);
         let now = Instant::now();
         for tab in &mut self.kb.tabs {
             if let Some((_, until)) = tab.editor.reveal_mark {
@@ -253,7 +254,9 @@ impl DesktopState {
             self.show_toast("尚有笔记未保存，已取消退出。请检查连接或处理版本冲突。");
             return true;
         }
-        if self.kb.tabs.iter().any(KbTabState::has_pending_changes) {
+        if self.kb.tabs.iter().any(KbTabState::has_pending_changes)
+            || self.kb.caches.values().any(|c| c.settings_pending != 0)
+        {
             tx.wake_after(Duration::from_millis(150));
             return false;
         }
@@ -283,11 +286,30 @@ impl DesktopState {
 
     pub(crate) fn kb_request_exit(&mut self, intent: ExitIntent, tx: &mut Tx) -> bool {
         self.kb.pending_exit = None;
+        if self.kb.template_apply_draft.pending.is_some() {
+            self.show_toast("正在创建模板笔记，请稍后再退出");
+            return false;
+        }
         if self.kb.capture.has_draft() || self.kb.capture.busy {
             self.kb.capture.open = true;
             self.kb.capture.error = Some("退出前请保存这份记录，或确认丢弃草稿。".into());
             tx.focus_when_shown("kb-capture-body", false);
             return false;
+        }
+        if let Some(id) = self
+            .kb
+            .tabs
+            .iter()
+            .find(|t| t.upload.is_some())
+            .map(|t| t.id.clone())
+        {
+            self.kb_reveal_unsaved(&id);
+            self.show_toast("请先完成图片插入，再退出");
+            return false;
+        }
+        if self.kb.settings_open {
+            self.kb_commit_registry_text_if_changed();
+            self.kb_commit_manifest_text_if_changed();
         }
         let tabs: Vec<_> = self
             .kb
@@ -323,7 +345,10 @@ impl DesktopState {
                 self.kb_save_tab_now(id);
             }
         }
-        if self.kb.tabs.iter().any(KbTabState::has_pending_changes) || self.kb_await_layout(tx) {
+        if self.kb.tabs.iter().any(KbTabState::has_pending_changes)
+            || self.kb.caches.values().any(|c| c.settings_pending != 0)
+            || self.kb_await_layout(tx)
+        {
             self.kb.pending_exit = Some((intent, Instant::now()));
             tx.wake_after(Duration::from_millis(50));
             return false;

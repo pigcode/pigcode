@@ -471,7 +471,9 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         })
         .on_paste_content(|s: &mut DesktopState, content, tx| {
             if s.nav == PrimaryNav::KnowledgeBase {
-                s.kb_paste_selection(content.text(), tx);
+                if tx.focused() != Some("kb-workspace-root") || !s.kb_paste_images(content, tx) {
+                    s.kb_paste_selection(content.text(), tx);
+                }
                 return;
             }
             if let Some(terminal) = s.focused_terminal_mut() {
@@ -1059,11 +1061,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             return true;
         }
         if state.kb.manage_modal.is_some() {
-            let import_busy = matches!(
-                state.kb.manage_modal,
-                Some(crate::ui::kb::state::KbManageModal::ImportExternal)
-            ) && state.kb.import_modal.importing;
-            if !import_busy {
+            if !state.kb.modal_busy() {
                 state.kb.manage_modal = None;
             }
             return true;

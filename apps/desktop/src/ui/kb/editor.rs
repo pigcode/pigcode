@@ -288,7 +288,15 @@ pub fn build_live_editor_body(
                 Cow::Owned(format!("kb-p{pane_idx}-{tid_for_key}-row-{id}"))
             },
             move |s: &DesktopState, i| {
-                build_block_row(s, pane_idx, &tid_for_build, i, &t_for_rows, &pt_for_rows)
+                build_block_row(
+                    s,
+                    pane_idx,
+                    &tid_for_build,
+                    i,
+                    pane_width,
+                    &t_for_rows,
+                    &pt_for_rows,
+                )
             },
         )
         .virtual_row_heights(move |s: &DesktopState, i| {
@@ -387,6 +395,7 @@ pub fn build_live_editor_body(
 
     let tid_layout = tab_id.clone();
     let tid_move = tab_id.clone();
+    let tid_drop = tab_id.clone();
     let tid_click_bg = tab_id.clone();
     let viewport = format!("kb-p{pane_idx}-{tab_id}-viewport");
     let resume_id = tab_id.clone();
@@ -429,6 +438,15 @@ pub fn build_live_editor_body(
         .fill(t.page_bg)
         .scroll(ScrollSpec {
             stick_bottom: false,
+        })
+        .on_drop_files(move |s: &mut DesktopState, paths, tx| {
+            s.kb_focus_pane(pane_idx);
+            let files = paths
+                .iter()
+                .filter(|p| crate::composer::path_looks_like_image(p))
+                .map(rune::FileHandle::from_path)
+                .collect();
+            s.kb_insert_images(&tid_drop, files, tx);
         })
         .on_scroll_offset(move |pos| {
             scroll_y_cell.set(pos.offset[1]);
@@ -542,6 +560,7 @@ fn build_block_row(
     pane_idx: usize,
     tab_id: &str,
     idx: usize,
+    pane_width: f32,
     t: &KbTheme,
     pt: &PigcodeTheme,
 ) -> El {
@@ -591,7 +610,7 @@ fn build_block_row(
                 ..
             } => build_live_embed_block(
                 state,
-                pane_idx,
+                (pane_idx, pane_width),
                 tab,
                 block,
                 target,
@@ -730,6 +749,7 @@ fn build_textual_block(
             .on_input_selection(move |s: &mut DesktopState, tx| {
                 s.kb_editor_on_input_selection(pane_idx, &tid_sel, tx);
             })
+            .on_input_paste(|s: &mut DesktopState, content, tx| s.kb_paste_images(content, tx))
             .on_input_copy(move |s: &mut DesktopState, _cut, _tx| {
                 if let Some(tb) = s.kb.tab_by_id_mut(&tid_copy) {
                     let selected = tb.editor.active_edit.selected().to_owned();
@@ -1374,7 +1394,7 @@ fn build_table_cell(
 #[allow(clippy::too_many_arguments)]
 fn build_live_embed_block(
     state: &DesktopState,
-    pane_idx: usize,
+    (pane_idx, pane_width): (usize, f32),
     tab: &KbTabState,
     block: &BlockNode,
     target: &str,
@@ -1385,7 +1405,15 @@ fn build_live_embed_block(
     pt: &PigcodeTheme,
 ) -> El {
     let preview = match embed_kind {
-        EmbedKind::Image => build_live_image_embed(state, &tab.kb_id, target, alias, t),
+        EmbedKind::Image => build_live_image_embed(
+            state,
+            &tab.kb_id,
+            target,
+            alias,
+            t,
+            pane_width,
+            format!("kb-image-p{pane_idx}-{}-{}", tab.id, block.id.0),
+        ),
         EmbedKind::Note => build_live_note_embed(state, pane_idx, &tab.kb_id, target, alias, t),
     };
     build_dual_source_and_preview_block(pane_idx, tab, block, is_active, preview, false, t, pt)
@@ -1397,99 +1425,116 @@ fn build_live_image_embed(
     target: &str,
     alias: Option<&str>,
     t: &KbTheme,
+    pane_width: f32,
+    key: String,
 ) -> El {
     let caption = alias.filter(|a| !a.is_empty()).unwrap_or(target);
     let clean_rel = target.trim().trim_start_matches("./");
     let cache_key = (kb_id.clone(), clean_rel.to_owned());
 
-    let graphic = if let Some(cached) = state.kb.asset_cache.get(&cache_key)
-        && let Some(img) = &cached.image
-        && img.is_ready()
-    {
+    let image = state
+        .kb
+        .asset_cache
+        .get(&cache_key)
+        .and_then(|entry| entry.image.as_ref());
+    let graphic = if let Some(img) = image.filter(|img| img.is_ready() && img.error().is_none()) {
         let natural = img
             .intrinsic_size()
             .or_else(|| img.size().map(|[w, h]| [w as f32, h as f32]))
-            .unwrap_or([480.0, 240.0]);
-        let max_w = 640.0_f32;
-        let max_h = 340.0_f32;
-        let scale = (max_w / natural[0].max(1.0))
-            .min(max_h / natural[1].max(1.0))
-            .min(1.0);
-        let draw_w = (natural[0] * scale).max(48.0);
-        let draw_h = (natural[1] * scale).max(36.0);
-        el().w_full().py(12.0).px(12.0).center().child(
-            el().key(format!("kb-img-pixels-{}-{clean_rel}", kb_id.0))
-                .size(draw_w, draw_h)
-                .radius(6.0)
-                .clip_rounded(6.0)
-                .pixels(img.pixels()),
+            .unwrap_or([480., 240.]);
+        let gutter = if pane_width < 480. { 40. } else { 72. };
+        let max_width = (pane_width - gutter - 26.).clamp(24., 600.);
+        let scale = (max_width / natural[0].max(1.))
+            .min(340. / natural[1].max(1.))
+            .min(1.);
+        let title = caption.to_owned();
+        let photo = img.clone();
+        el().w_full().padding(12.).center().child(
+            el().key(key)
+                .role("button")
+                .label(format!("放大图片 {caption}"))
+                .help("点击放大图片")
+                .cursor(t.interactive_cursor)
+                .size((natural[0] * scale).max(1.), (natural[1] * scale).max(1.))
+                .radius(6.)
+                .clip_rounded(6.)
+                .pixels(img.pixels())
+                .on_press(move |s: &mut DesktopState| {
+                    s.open_image_lightbox(title.clone(), photo.clone())
+                }),
         )
-    } else if state.kb.loading_assets.contains(&cache_key) {
+    } else if state.kb.loading_assets.contains(&cache_key)
+        || image.is_some_and(|img| !img.is_ready())
+    {
         row()
             .w_full()
-            .h(76.0)
+            .h(76.)
+            .px(12.)
             .center()
-            .gap(8.0)
+            .gap(7.)
             .child(
-                icon(&icons::FILE_IMAGE, 16.0)
+                icon(&icons::FILE_IMAGE, 16.)
                     .color(t.text_muted)
                     .a11y_hidden(),
             )
             .child(
-                text(format!("正在通过分块传输加载资源 {clean_rel}…"))
-                    .font(t.ty_caption)
-                    .color(t.text_muted),
-            )
-    } else if let Some(err) = state.kb.failed_assets.get(&cache_key) {
-        row()
-            .w_full()
-            .h(72.0)
-            .px(16.0)
-            .center()
-            .gap(8.0)
-            .child(
-                icon(&icons::ALERT_CIRCLE, 15.0)
-                    .color(t.text_muted)
-                    .a11y_hidden(),
-            )
-            .child(
-                text(format!("未找到资源「{clean_rel}」({err})"))
-                    .font(t.ty_caption)
-                    .color(t.text_muted)
-                    .truncate(),
-            )
-    } else {
-        let kb_req = kb_id.clone();
-        let rel_req = clean_rel.to_owned();
-        row()
-            .w_full()
-            .h(76.0)
-            .center()
-            .gap(8.0)
-            .child(
-                icon(&icons::FILE_IMAGE, 16.0)
-                    .color(t.text_muted)
-                    .a11y_hidden(),
-            )
-            .child(
-                text(format!("资源图片 · {clean_rel}"))
+                text("正在加载图片…")
                     .font(t.ty_caption)
                     .color(t.text_secondary),
             )
+    } else {
+        let id = kb_id.clone();
+        let path = clean_rel.to_owned();
+        let error = state.kb.failed_assets.get(&cache_key);
+        let failed = error.is_some() || image.is_some();
+        let action = if failed { "重试" } else { "加载预览" };
+        let status = if image.is_some() {
+            "无法解码这张图片"
+        } else if failed {
+            "未能加载图片"
+        } else {
+            "图片预览"
+        };
+        row()
+            .w_full()
+            .min_h(72.)
+            .px(14.)
+            .center()
+            .gap(8.)
             .child(
-                el().key(format!("kb-img-load-{}-{clean_rel}", kb_id.0))
+                icon(
+                    if failed {
+                        &icons::ALERT_CIRCLE
+                    } else {
+                        &icons::FILE_IMAGE
+                    },
+                    15.,
+                )
+                .color(t.text_muted)
+                .a11y_hidden(),
+            )
+            .child(
+                text(status)
+                    .font(t.ty_caption)
+                    .color(t.text_secondary)
+                    .min_w(0.)
+                    .shrink()
+                    .truncate()
+                    .help(error.cloned().unwrap_or_else(|| clean_rel.to_string())),
+            )
+            .child(
+                el().key(format!("{key}-retry"))
                     .role("button")
-                    .label(format!("加载图片资源 {clean_rel}"))
-                    .px(8.0)
-                    .py(3.0)
-                    .radius(5.0)
+                    .label(format!("{action} {clean_rel}"))
+                    .px(10.)
+                    .h(26.)
+                    .center()
+                    .radius(13.)
                     .border(0.5, t.control_border)
                     .cursor(t.interactive_cursor)
                     .hover(t.surface_active)
-                    .on_press(move |s: &mut DesktopState| {
-                        s.kb_request_asset_load(&kb_req, &rel_req);
-                    })
-                    .child(text("加载预览").font(t.ty_small).color(t.text_primary)),
+                    .on_press(move |s: &mut DesktopState| s.kb_request_asset_load(&id, &path))
+                    .child(text(action).font(t.ty_small).color(t.text_primary)),
             )
     };
 

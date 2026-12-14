@@ -1,13 +1,7 @@
-//! Left pane of the Desktop 「知识库」 workspace (Obsidian Simplicity):
-//! - Single 36px top row: multi-host KB switcher (`工程架构知识库 ⌄`) left, instant `+` blank note &
-//!   `⋯` menu right (ZERO second tab bar!).
-//! - Single calm scrollable list directly below:
-//!   - Pure flat file tree (`28px` single-line rows, filename stem, ZERO permanent per-row buttons;
-//!     right-click `on_secondary_press` context menu for create note / create folder / rename /
-//!     toggle bookmark / move to trash)
-//!   - Below the tree (separated by generous breathing space): ultra-quiet collapsible sections
-//!     (`书签`, `标签`, `回收站`, all collapsed by default).
+//! Library navigation and a windowed file tree. Tool sections share the
+//! tree scroll viewport, with primary navigation kept in reach above it.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use pigcode_protocol::kb::{KbAgentPolicy, KbId, KbTreeNode, KbTreeNodeKind};
@@ -21,7 +15,7 @@ use crate::host_bridge::format_relative_timestamp;
 use crate::state::DesktopState;
 use crate::ui::icons;
 use crate::ui::kb::state::{
-    KbTabKind, KbTreeContextMenu, agent_policy_label, filename_stem_from_rel_path,
+    KbDataCache, KbTabKind, KbTreeContextMenu, agent_policy_label, filename_stem_from_rel_path,
 };
 use crate::ui::kb::{ICON_GRAPH, ICON_MORE_HORIZONTAL, ICON_TABLE, ICON_TAG, ICON_TRASH};
 use crate::ui::settings::instant_interactive;
@@ -665,29 +659,26 @@ fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme) -> El {
                         .wrap(),
                 ),
         );
-    } else {
-        let active_rel = state
-            .kb
-            .focused_tab()
-            .filter(|tb| tb.kb_id == kb_id && tb.kind == KbTabKind::Note)
-            .map(|tb| tb.rel_path.as_str());
-        let mut rows = Vec::new();
-        for node in nodes {
-            append_tree_node(&mut rows, state, &host_id, &kb_id, node, 0, active_rel, t);
-        }
-        list = list.children(rows);
+    } else if let Some(cache) = cache {
+        list = list.child(tree_rows(state, kb, cache, t));
     }
 
-    // Keep the library tools visually distinct from the folder hierarchy.
-    list = list
-        .child(
-            el().key("kb-sections-divider")
-                .w_full()
-                .pt(12.)
-                .pb(9.)
-                .px(6.0)
-                .child(hairline(t.hairline).w_full().a11y_hidden()),
-        )
+    // Keep the tree as the sole growth stack in its viewport. All library
+    // tools stay reachable even when thousands of notes are expanded.
+    let limit = ((state.window_size[1] - 185.) * 0.47).clamp(114., 355.);
+    let tools = col()
+        .key("kb-sections-scroll")
+        .w_full()
+        .px(6.)
+        .pt(5.)
+        .pb(8.)
+        .gap(1.)
+        .min_h(0.)
+        .max_h(limit)
+        .shrink()
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .child(build_bookmarks_section(state, &host_id, &kb_id, t))
         .child(build_views_section(state, &kb_id, t))
         .child(build_analysis_row(state, &kb_id, KbTabKind::GlobalGraph, t))
@@ -695,12 +686,143 @@ fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(build_tags_section(state, &host_id, &kb_id, t))
         .child(build_trash_section(state, &kb_id, t));
 
-    list
+    col()
+        .w_full()
+        .grow(1.)
+        .shrink()
+        .min_h(0.)
+        .child(list)
+        .child(
+            el().key("kb-sections-divider")
+                .w_full()
+                .px(12.)
+                .child(hairline(t.hairline).w_full().a11y_hidden()),
+        )
+        .child(tools)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn append_tree_node(
-    rows: &mut Vec<El>,
+// Store only tree coordinates. Copying nodes would duplicate entire
+// subtrees. Rebuild once per expansion or tree replacement, never per frame.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TreeRow {
+    parent: Option<usize>,
+    child: usize,
+    depth: usize,
+}
+
+impl KbDataCache {
+    pub(super) fn invalidate_tree_rows(&mut self) {
+        self.tree_rows.take();
+        self.tree_version = self.tree_version.wrapping_add(1);
+    }
+    fn visible_tree(&self) -> &[TreeRow] {
+        fn walk(
+            cache: &KbDataCache,
+            items: &[KbTreeNode],
+            parent: Option<usize>,
+            depth: usize,
+            out: &mut Vec<TreeRow>,
+        ) {
+            for (child, node) in items.iter().enumerate() {
+                let position = out.len();
+                out.push(TreeRow {
+                    parent,
+                    child,
+                    depth,
+                });
+                if node.kind == KbTreeNodeKind::Folder
+                    && cache.expanded_folders.contains(&node.rel_path)
+                {
+                    walk(cache, &node.children, Some(position), depth + 1, out);
+                }
+            }
+        }
+        self.tree_rows.get_or_init(|| {
+            let mut out = Vec::with_capacity(self.tree.len());
+            walk(self, &self.tree, None, 0, &mut out);
+            out
+        })
+    }
+    fn node_at(&self, index: usize) -> Option<(&KbTreeNode, usize)> {
+        let loc = self.visible_tree().get(index)?;
+        let siblings = if let Some(parent) = loc.parent {
+            &self.node_at(parent)?.0.children
+        } else {
+            &self.tree
+        };
+        Some((siblings.get(loc.child)?, loc.depth))
+    }
+}
+
+fn tree_rows(
+    state: &DesktopState,
+    kb: &pigcode_protocol::kb::KbSummary,
+    cache: &KbDataCache,
+    t: &PigcodeTheme,
+) -> El {
+    let host = kb.host_id.clone();
+    let id = kb.id.clone();
+    let keys = id.clone();
+    let heights = id.clone();
+    let theme = t.clone();
+    let active = state
+        .kb
+        .focused_tab()
+        .filter(|tab| tab.kb_id == id && tab.host_id == host && tab.kind == KbTabKind::Note)
+        .map(|t| t.rel_path.clone());
+    let rename = state
+        .kb
+        .inline_rename
+        .as_ref()
+        .filter(|r| r.kb_id == id)
+        .map(|r| r.from_rel_path.clone());
+    let selected = rename
+        .as_ref()
+        .map(|p| format!("kb-tree-rename-{p}"))
+        .or_else(|| active.as_ref().map(|p| format!("kb-tree-note-{p}")));
+    let version = (id.0.clone(), cache.tree_version, rename.clone());
+    col()
+        .w_full()
+        .key(format!("kb-tree-rows-{}", id.0))
+        .gap(1.)
+        .growth(rune::GrowthSpec::default())
+        .virtual_rows(
+            cache.visible_tree().len(),
+            31.,
+            move |s: &DesktopState, i| {
+                let Some((node, _)) = s.kb.caches.get(&keys).and_then(|c| c.node_at(i)) else {
+                    return Cow::Owned(format!("kb-missing-{i}"));
+                };
+                let kind = match node.kind {
+                    KbTreeNodeKind::Folder => "dir",
+                    KbTreeNodeKind::Asset => "asset",
+                    KbTreeNodeKind::Note if rename.as_ref() == Some(&node.rel_path) => "rename",
+                    KbTreeNodeKind::Note => "note",
+                };
+                Cow::Owned(format!("kb-tree-{kind}-{}", node.rel_path))
+            },
+            move |s: &DesktopState, i| {
+                let Some((node, depth)) = s.kb.caches.get(&id).and_then(|c| c.node_at(i)) else {
+                    return el();
+                };
+                tree_node(s, &host, &id, node, depth, active.as_deref(), &theme)
+            },
+        )
+        .virtual_row_heights(move |s: &DesktopState, i| {
+            let (node, _) = s.kb.caches.get(&heights)?.node_at(i)?;
+            Some(if node.kind == KbTreeNodeKind::Asset {
+                26.
+            } else {
+                31.
+            })
+        })
+        .virtual_rows_version(version)
+        .virtual_overscan(0.65, 0.4)
+        .reveal_selected(true)
+        .virtual_selected_row(selected.as_deref())
+}
+
+fn tree_node(
     state: &DesktopState,
     host_id: &pigcode_protocol::HostId,
     kb_id: &KbId,
@@ -708,7 +830,7 @@ fn append_tree_node(
     depth: usize,
     active_rel: Option<&str>,
     t: &PigcodeTheme,
-) {
+) -> El {
     let cursor = t.interactive_cursor();
     let indent = 8.0 + (depth as f32) * 14.0;
 
@@ -723,9 +845,8 @@ fn append_tree_node(
             let folder_path = node.rel_path.clone();
             let folder_ctx = node.rel_path.clone();
 
-            let row_el = instant_interactive(
+            instant_interactive(
                 row()
-                    .key(format!("kb-tree-dir-{}", node.rel_path))
                     .role("button")
                     .label(format!(
                         "{}文件夹 {}",
@@ -744,7 +865,9 @@ fn append_tree_node(
                     .press(t.selected)
                     .on_press(move |s: &mut DesktopState| {
                         s.kb.tree_context_menu = None;
-                        let set = &mut s.kb.caches.entry(kid.clone()).or_default().expanded_folders;
+                        let cache = s.kb.caches.entry(kid.clone()).or_default();
+                        cache.invalidate_tree_rows();
+                        let set = &mut cache.expanded_folders;
                         if !set.remove(&folder_path) {
                             set.insert(folder_path.clone());
                         }
@@ -791,14 +914,7 @@ fn append_tree_node(
                             .shrink()
                             .min_w(0.0),
                     ),
-            );
-            rows.push(row_el);
-
-            if expanded {
-                for child in &node.children {
-                    append_tree_node(rows, state, host_id, kb_id, child, depth + 1, active_rel, t);
-                }
-            }
+            )
         }
         KbTreeNodeKind::Note => {
             // Inline rename input row if currently renaming this note (triggered via right-click menu).
@@ -806,10 +922,9 @@ fn append_tree_node(
                 && ren.kb_id == *kb_id
                 && ren.from_rel_path == node.rel_path
             {
-                let rename_row = row()
-                    .key(format!("kb-tree-rename-{}", node.rel_path))
+                return row()
                     .w_full()
-                    .h(30.0)
+                    .h(31.0)
                     .pl(indent)
                     .pr(6.0)
                     .gap(4.0)
@@ -861,8 +976,6 @@ fn append_tree_node(
                                     .a11y_hidden(),
                             ),
                     ));
-                rows.push(rename_row);
-                return;
             }
 
             let selected = active_rel == Some(node.rel_path.as_str());
@@ -877,9 +990,8 @@ fn append_tree_node(
             let title_ctx = display_title.clone();
 
             // Pure single-line Obsidian tree row — ZERO permanent per-row buttons!
-            let mut item = instant_interactive(
+            let item = instant_interactive(
                 row()
-                    .key(format!("kb-tree-note-{}", node.rel_path))
                     .role("button")
                     .label(format!("打开笔记 {display_title}"))
                     .checked(selected)
@@ -946,47 +1058,32 @@ fn append_tree_node(
                     ),
             );
             if selected {
-                // Mounted only after the target exists in the freshly indexed tree.
-                let key = format!("kb-tree-note-{}", node.rel_path);
-                item = item.child(
-                    el().key(format!("{key}-reveal"))
-                        .absolute(0., 0.)
-                        .size(0., 0.)
-                        .a11y_hidden()
-                        .on_mount(move |_: &mut DesktopState, tx| {
-                            tx.scroll_into_view_in("kb-tree-scroll", key.clone());
-                        }),
-                );
+                item
             } else {
-                item = item.hover(t.hover).press(t.selected);
+                item.hover(t.hover).press(t.selected)
             }
-            rows.push(item);
         }
-        KbTreeNodeKind::Asset => {
-            let row_el = row()
-                .key(format!("kb-tree-asset-{}", node.rel_path))
-                .w_full()
-                .h(26.0)
-                .pl(indent + 6.0)
-                .pr(6.0)
-                .gap(6.0)
-                .center_y()
-                .child(
-                    icon(&icons::FILE_IMAGE, 12.0)
-                        .color(t.text_muted)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(node.name.clone())
-                        .font(t.ty_small)
-                        .color(t.text_muted)
-                        .truncate()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0),
-                );
-            rows.push(row_el);
-        }
+        KbTreeNodeKind::Asset => row()
+            .w_full()
+            .h(26.0)
+            .pl(indent + 6.0)
+            .pr(6.0)
+            .gap(6.0)
+            .center_y()
+            .child(
+                icon(&icons::FILE_IMAGE, 12.0)
+                    .color(t.text_muted)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(node.name.clone())
+                    .font(t.ty_small)
+                    .color(t.text_muted)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            ),
     }
 }
 

@@ -5,6 +5,7 @@
 //!   Fruchterman-Reingold layout, wheel/pinch zoom + drag pan + node drag, monochrome-first degree
 //!   scaling, ghost node hollow styling, search highlight, and `笔记类型` / `#tag` / folder filters).
 
+mod search;
 use std::collections::{HashMap, HashSet};
 
 use pigcode_protocol::kb::{KbGraphNode, KbGraphResult, KbId};
@@ -211,9 +212,16 @@ fn apply_edges_gravity_and_step(
         disp[v][1] += fy;
     }
 
-    // Gentle central gravity so disconnected components remain compact and legible
-    let gravity = 0.085;
+    // A disconnected note has no spring attracting it to the cluster.
+    // Increase gravity only outside the dense core of a small graph.
+    let radius_sq = k * k * pos.len() as f32;
     for i in 0..pos.len() {
+        let [x, y] = pos[i];
+        let gravity = if pos.len() <= 120 {
+            0.085 + ((x * x + y * y) / radius_sq).min(1.5)
+        } else {
+            0.085
+        };
         disp[i][0] -= pos[i][0] * gravity;
         disp[i][1] -= pos[i][1] * gravity;
     }
@@ -507,6 +515,12 @@ pub fn build_global_graph_center_view(
     // Keep search/filters together and put zoom on its own row in a narrow pane.
     let compact = pane_width < 520.;
     let tid_search = tab_id.clone();
+    let search_target = GraphTarget::GlobalTab {
+        pane_idx,
+        tab_id: tab_id.clone(),
+    };
+    let search_key = search_target.clone();
+    let search_bar = search::bar(graph, &tab_id, pane_idx, t);
     let search_box = row()
         .h(24.0)
         .grow(1.)
@@ -523,6 +537,18 @@ pub fn build_global_graph_center_view(
             text_input(&graph.search_query, t.ty_small)
                 .key(format!("kb-graph-search-p{pane_idx}"))
                 .label("搜索图谱节点")
+                .help("按标题或路径定位，上下键切换，回车打开")
+                .on_input_key(move |s: &mut DesktopState, ev, tx| {
+                    search::input(s, &search_key, ev, tx)
+                })
+                .on_input_change(move |s: &mut DesktopState, tx| {
+                    if let Some(g) = graph_state_mut(s, &search_target)
+                        && g.search_query.preedit().is_none()
+                    {
+                        g.update_matches();
+                        tx.instant();
+                    }
+                })
                 .placeholder(
                     if pane_width < 350. {
                         "定位"
@@ -808,6 +834,7 @@ pub fn build_global_graph_center_view(
         .w_full()
         .min_h(0.0)
         .child(toolbar)
+        .children(search_bar)
         .child(hairline(t.hairline).w_full().a11y_hidden())
         .child(canvas_area)
 }
@@ -1140,8 +1167,10 @@ fn build_interactive_graph_canvas(
     let center_id = res.center_node_id.as_deref();
     let zoom = graph.zoom;
     let pan = graph.pan;
-    let hovered = graph.hovered_idx;
-    let search_q = graph.search_query.text.trim().to_lowercase();
+    let selected = graph.selected_hit();
+    let hovered = graph.hovered_idx.or(selected);
+    let searching = !graph.search_query.text.trim().is_empty();
+    let hits: HashSet<_> = graph.matches.iter().copied().collect();
     let page_bg = t.content_bg;
     let edge_base = if t.dark {
         Color::WHITE.alpha(0.14)
@@ -1189,13 +1218,15 @@ fn build_interactive_graph_canvas(
         let sp = world_to_screen(position, graph.canvas_size, zoom, pan);
         let is_center = center_id == Some(node.id.as_str());
         let is_hov = hovered == Some(idx);
-        let is_hit = !search_q.is_empty() && node.label.to_lowercase().contains(&search_q);
+        let is_hit = hits.contains(&idx);
         let highlight = is_center || is_hov || is_hit;
         let r = node_radius(node, is_center, zoom);
-        let mut fill = node_fill_color(node, is_center, t);
-        if !highlight
-            && ((hovered.is_some() && !hovered_neighbors.contains(&idx)) || !search_q.is_empty())
-        {
+        let mut fill = if selected == Some(idx) {
+            t.text_primary
+        } else {
+            node_fill_color(node, is_center, t)
+        };
+        if !highlight && ((hovered.is_some() && !hovered_neighbors.contains(&idx)) || searching) {
             fill = fill.alpha(0.22);
         }
         points.push((sp, r, fill, highlight, node.is_ghost));
@@ -1258,7 +1289,13 @@ fn build_interactive_graph_canvas(
         } else {
             t.text_secondary
         };
-        label_els.push(
+        let target_label = target.clone();
+        let action = if node.is_ghost {
+            "前往引用来源"
+        } else {
+            "打开笔记"
+        };
+        label_els.push(instant_interactive(
             row()
                 .key(format!("{key}-lbl-{idx}"))
                 .absolute(rect[0], rect[1])
@@ -1267,15 +1304,29 @@ fn build_interactive_graph_canvas(
                 .px(3.0)
                 .radius(3.0)
                 .center()
-                .a11y_hidden()
-                .fill(t.content_bg.alpha(0.92))
+                .role("button")
+                .label(format!("{action} {}", node.label))
+                .help(
+                    node.rel_path
+                        .clone()
+                        .unwrap_or_else(|| format!("查看「{}」的引用来源", node.label)),
+                )
+                .cursor(t.interactive_cursor())
+                .on_press_tx(move |s: &mut DesktopState, tx| {
+                    search::open(s, &target_label, idx, tx.mods().cmd || tx.mods().ctrl, tx)
+                })
+                .fill(if selected == Some(idx) {
+                    t.surface_active
+                } else {
+                    t.content_bg.alpha(0.92)
+                })
                 .child(
                     text(node.label.clone())
                         .font(t.ty_small)
                         .color(color)
                         .truncate(),
                 ),
-        );
+        ));
     }
 
     let vector_layer = canvas_with(move |size, _scale| {
@@ -1367,6 +1418,7 @@ fn build_interactive_graph_canvas(
                     || (prev[1] - g.canvas_size[1]).abs() > 24.0
                 {
                     fit_graph_camera(g);
+                    g.center_hit();
                 }
             }
         })
@@ -1380,7 +1432,7 @@ fn build_interactive_graph_canvas(
                 }
             },
         )
-        .on_drag(move |s: &mut DesktopState, drag: &mut Drag, _tx: &mut Tx| {
+        .on_drag(move |s: &mut DesktopState, drag: &mut Drag, tx: &mut Tx| {
             let lp = [drag.x, drag.y];
             match drag.phase {
                 Phase::Down => {
@@ -1416,40 +1468,18 @@ fn build_interactive_graph_canvas(
                     }
                 }
                 Phase::Up => {
-                    let clicked_node: Option<(KbId, KbGraphNode, usize)> = {
-                        let kb_id = graph_kb_id(s, &tgt_drag);
-                        let pane = match &tgt_drag {
-                            GraphTarget::LocalInspector => s.kb.active_pane,
-                            GraphTarget::GlobalTab { pane_idx, .. } => *pane_idx,
-                        };
-                        graph_state_mut(s, &tgt_drag).and_then(|g| {
-                            let dragged = g.dragged_idx.take();
-                            g.pan_anchor = None;
-                            let was_click = !g.drag_moved;
-                            g.drag_moved = false;
-                            if was_click
-                                && let Some(idx) = dragged
-                                && let Some(res) = &g.result
-                                && let Some(node) = res.nodes.get(idx)
-                                && let Some(kid) = kb_id
-                            {
-                                Some((kid, node.clone(), pane))
-                            } else {
-                                None
-                            }
-                        })
-                    };
-                    if let Some((kb_id, node, pane)) = clicked_node {
-                        if let Some(rel) = node.rel_path {
-                            if let Some(host_id) = s.kb.kb_by_id(&kb_id).map(|k| k.host_id.clone())
-                            {
-                                let mods = drag.press_mods();
-                                let target = s.kb_destination(pane, mods.cmd || mods.ctrl);
-                                s.kb_open_note(host_id, kb_id, rel, target, false, None);
-                            }
-                        } else if node.is_ghost {
-                            s.kb_navigate_wikilink(&kb_id, &node.label, pane, false);
+                    let clicked = graph_state_mut(s, &tgt_drag).and_then(|g| {
+                        let dragged = g.dragged_idx.take();
+                        g.pan_anchor = None;
+                        if std::mem::take(&mut g.drag_moved) {
+                            None
+                        } else {
+                            dragged
                         }
+                    });
+                    if let Some(index) = clicked {
+                        let mods = drag.press_mods();
+                        search::open(s, &tgt_drag, index, mods.cmd || mods.ctrl, tx);
                     }
                 }
             }

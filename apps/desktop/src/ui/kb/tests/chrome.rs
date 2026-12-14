@@ -424,3 +424,99 @@ fn a_library_without_templates_does_not_offer_a_template_submission_dead_end() {
     assert!(rt.find("kb-menu-new-folder").is_some());
     assert!(rt.find("kb-menu-import").is_some());
 }
+
+#[test]
+fn a_large_folder_mounts_only_visible_rows_and_reveals_a_selected_note_offscreen() {
+    use pigcode_protocol::kb::{KbTreeNode, KbTreeNodeKind};
+    let mut s = DesktopState::default();
+    s.load_kb_workspace_scene_fixture(false);
+    let kb = s.kb.active_kb().unwrap().clone();
+    let folder = "资料";
+    let mut tree = s.kb.caches[&kb.id].tree[0].clone();
+    tree.kind = KbTreeNodeKind::Folder;
+    tree.name = folder.into();
+    tree.rel_path = folder.into();
+    tree.children = (0..2000)
+        .map(|i| KbTreeNode {
+            kind: KbTreeNodeKind::Note,
+            name: format!("笔记{i}.md"),
+            rel_path: format!("资料/笔记{i}.md"),
+            note_key: Some(format!("n{i}")),
+            note_id: None,
+            title: None,
+            note_type: None,
+            mime_type: None,
+            byte_size: None,
+            updated_at: None,
+            children: vec![],
+        })
+        .collect();
+    s.kb_apply_bridge_event(crate::host_bridge::BridgeEvent::KbTreeLoaded {
+        kb_id: kb.id.clone(),
+        root: vec![tree],
+        total_notes: 2000,
+    });
+    let mut rt = Runtime::new(s, view, (1270., 720.), Env::new(false, 1.));
+    settle(&mut rt);
+    let dir = "kb-tree-dir-资料";
+    if rt.find("kb-tree-note-资料/笔记0.md").is_none() {
+        rt.click(dir);
+        settle(&mut rt);
+    }
+    let count = |rt: &Runtime<DesktopState>| {
+        rt.elements()
+            .iter()
+            .filter(|e| {
+                e.key
+                    .as_ref()
+                    .is_some_and(|k| k.starts_with("kb-tree-note-"))
+            })
+            .count()
+    };
+    assert!(rt.find("kb-tree-note-资料/笔记0.md").is_some());
+    assert!(count(&rt) < 80, "mounted {} rows", count(&rt));
+    rt.click(dir);
+    settle(&mut rt);
+    assert_eq!(count(&rt), 0);
+    let last = "资料/笔记1999.md";
+    rt.update(|s, _| {
+        let id = s.kb.focused_tab().unwrap().id.clone();
+        let tab = s.kb.tab_by_id_mut(&id).unwrap();
+        tab.rel_path = last.into();
+        s.kb_select_tab(0, &id);
+    });
+    settle(&mut rt);
+    let rect = element_rect(&rt, "kb-tree-note-资料/笔记1999.md").expect("selected note mounted");
+    let left = element_rect(&rt, "kb-tree-scroll").unwrap();
+    assert!(
+        rect[1] >= left[1] - 1. && rect[1] + rect[3] <= left[1] + left[3] + 1.,
+        "{rect:?} in {left:?}"
+    );
+    assert!(count(&rt) < 80);
+}
+
+#[test]
+fn an_earlier_settings_ack_does_not_overwrite_subsequent_input_or_move_the_caret() {
+    let mut s = DesktopState::default();
+    s.load_kb_workspace_scene_fixture(true);
+    let mut kb = s.kb.active_kb().unwrap().clone();
+    kb.name = "计划".into();
+    s.kb.draft.settings_name.replace_text("计划");
+    s.kb.draft.settings_desc.replace_text("正在编辑的简介");
+    s.kb.draft.settings_desc.anchor = 3;
+    s.kb.draft.settings_desc.focus = 3;
+    s.kb.draft.settings_desc.focused = true;
+    s.kb.draft.manifest_inbox_dir.replace_text("稍后处理");
+    s.kb_apply_bridge_event(crate::host_bridge::BridgeEvent::KbMutated {
+        host_id: kb.host_id.clone(),
+        kb: kb.clone(),
+        select_kb: false,
+        toast: "已保存".into(),
+    });
+    assert_eq!(s.kb.draft.settings_desc.text, "正在编辑的简介");
+    assert_eq!(s.kb.draft.settings_desc.focus, 3);
+    assert_eq!(s.kb.draft.manifest_inbox_dir.text, "稍后处理");
+    let other = s.kb.kbs.iter().find(|k| k.id != kb.id).unwrap().clone();
+    s.kb_select_active(other.id);
+    assert_eq!(s.kb.draft.settings_desc.text, other.description);
+}

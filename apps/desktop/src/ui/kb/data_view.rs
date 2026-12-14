@@ -2754,7 +2754,11 @@ pub fn build_apply_template_modal_body(state: &DesktopState, t: &PigcodeTheme) -
                                 .key("kb-tpl-title-input")
                                 .autofocus()
                                 .label("新笔记标题")
-                                .placeholder("例如：2026-12-08 架构评审", t.text_muted)
+                                .placeholder("例如 本周复盘", t.text_muted)
+                                .on_input_change(|s: &mut DesktopState, _| {
+                                    s.kb_preview_template_path()
+                                })
+                                .on_input_key(submit_template_key)
                                 .single_line()
                                 .w_full()
                                 .color(t.text_primary)
@@ -2785,7 +2789,18 @@ pub fn build_apply_template_modal_body(state: &DesktopState, t: &PigcodeTheme) -
                             text_input(&draft.target_rel_path, t.ty_caption)
                                 .key("kb-tpl-path-input")
                                 .label("目标相对路径")
-                                .placeholder("留空将按标题自动生成 .md", t.text_muted)
+                                .placeholder(
+                                    if draft.suggested.is_empty() {
+                                        "留空按标题自动生成 .md".into()
+                                    } else {
+                                        draft.suggested.clone()
+                                    },
+                                    t.text_muted,
+                                )
+                                .on_input_change(|s: &mut DesktopState, _| {
+                                    s.kb.template_apply_draft.error = None
+                                })
+                                .on_input_key(submit_template_key)
                                 .single_line()
                                 .w_full()
                                 .color(t.text_primary)
@@ -2844,6 +2859,27 @@ pub fn build_apply_template_modal_body(state: &DesktopState, t: &PigcodeTheme) -
         form = form.child(vars_col);
     }
 
+    if let Some(error) = &draft.error {
+        form = form.child(
+            text(error.clone())
+                .key("kb-tpl-error")
+                .role("alert")
+                .label(error.clone())
+                .font(t.ty_caption)
+                .color(t.danger)
+                .wrap_anywhere()
+                .max_lines(3),
+        );
+    }
+    if draft.pending.is_some() {
+        return form
+            .child(
+                text("正在创建笔记…")
+                    .font(t.ty_caption)
+                    .color(t.text_secondary),
+            )
+            .inert();
+    }
     form.child(
         row()
             .w_full()
@@ -2867,6 +2903,25 @@ pub fn build_apply_template_modal_body(state: &DesktopState, t: &PigcodeTheme) -
 // ============================================================================
 // Helpers
 // ============================================================================
+
+fn submit_template_key(s: &mut DesktopState, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key != Key::Enter {
+        return false;
+    }
+    let d = &s.kb.template_apply_draft;
+    if d.title.preedit().is_some() || d.target_rel_path.preedit().is_some() {
+        return false;
+    }
+    if !ev.mods.cmd
+        && !ev.mods.ctrl
+        && let Some(key) = d.extra_vars.keys().next()
+    {
+        tx.focus(format!("kb-tpl-var-{key}"), false);
+    } else {
+        s.kb_submit_apply_template();
+    }
+    true
+}
 
 fn dv_chip(
     key: impl Into<String>,

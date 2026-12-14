@@ -99,6 +99,7 @@ impl Workspace {
             let cache = kb.caches.entry(id.clone()).or_default();
             cache.restored_folders = true;
             cache.expanded_folders = self.expanded.iter().cloned().collect();
+            cache.invalidate_tree_rows();
         }
     }
 }

@@ -76,6 +76,10 @@ fn quick_search_opens_beside_without_replacing_the_source_or_seeding_a_random_no
     key(&mut rt, Key::Command('o'), false);
     rt.paste("检查");
     settle(&mut rt);
+    assert!(
+        rt.state.kb.quick_switcher.open,
+        "search can be opened again immediately from a split"
+    );
     rt.click("kb-qs-beside-0");
     settle(&mut rt);
     assert_open(&mut rt, 1, "手册/检查.md");
@@ -292,4 +296,188 @@ fn repeated_outgoing_links_collapse_without_hiding_different_headings() {
     assert!(rt.find("kb-outlink-item-0").is_some());
     assert!(rt.find("kb-outlink-item-1").is_none());
     assert!(rt.find("kb-outlink-item-2").is_some());
+}
+
+#[test]
+fn graph_search_cycles_matches_reveals_nodes_and_opens_beside_without_losing_the_graph() {
+    let (root, _p, mut rt, _) = notes();
+    rt.click("kb-section-graph");
+    assert!(poll_until(&mut rt, Duration::from_secs(6), |s| s
+        .kb
+        .focused_tab()
+        .and_then(|t| t.graph.as_ref())
+        .and_then(|g| g.result.as_ref())
+        .is_some()));
+    settle(&mut rt);
+    let graph = rt.state.kb.focused_tab().unwrap().id.clone();
+    key(&mut rt, Key::Command('f'), false);
+    assert_eq!(rt.presented_focus_key(), Some("kb-graph-search-p0"));
+    rt.paste(".md");
+    settle(&mut rt);
+    assert!(rt.find("kb-graph-result-p0").is_some());
+    let first = rt
+        .state
+        .kb
+        .focused_tab()
+        .unwrap()
+        .graph
+        .as_ref()
+        .unwrap()
+        .pan;
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    assert_ne!(
+        rt.state
+            .kb
+            .focused_tab()
+            .unwrap()
+            .graph
+            .as_ref()
+            .unwrap()
+            .pan,
+        first
+    );
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    assert!(rt.find("kb-graph-result-p0").is_none());
+    rt.paste("没有此节点");
+    settle(&mut rt);
+    assert!(rt.find("kb-graph-no-hit-p0").is_some());
+    rt.click("kb-graph-search-clear-p0");
+    settle(&mut rt);
+    rt.paste("手册/检查");
+    settle(&mut rt);
+    assert!(rt.find("kb-graph-result-p0").is_some());
+    key(&mut rt, Key::Enter, false);
+    assert_open(&mut rt, 1, "手册/检查.md");
+    assert_eq!(rt.state.kb.pane_active_tab(0).unwrap().id, graph);
+    assert!(!root.path().join("没有此节点.md").exists());
+    assert_ne!(rt.presented_focus_key(), Some("kb-inline-title-p1"));
+}
+
+#[test]
+fn a_missing_graph_node_opens_its_reference_and_never_creates_a_placeholder_file() {
+    let root = tempfile::tempdir().unwrap();
+    let body = "查看 [[临时条目]]，这里还没有正文。";
+    let (_profile, mut rt, _) = writing::live_note(root.path(), "初稿.md", body);
+    settle(&mut rt);
+    rt.click("kb-section-graph");
+    assert!(poll_until(&mut rt, Duration::from_secs(6), |s| s
+        .kb
+        .focused_tab()
+        .and_then(|t| t.graph.as_ref())
+        .and_then(|g| g.result.as_ref())
+        .is_some_and(|r| r.nodes.iter().any(|n| n.is_ghost))));
+    settle(&mut rt);
+    let graph = rt.state.kb.focused_tab().unwrap().graph.as_ref().unwrap();
+    let ghost = graph
+        .result
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .position(|n| n.is_ghost)
+        .unwrap();
+    let label = format!("kb-global-graph-canvas-p0-lbl-{ghost}");
+    assert!(rt.find(&label).is_some());
+    rt.click(&label);
+    settle(&mut rt);
+    assert_open(&mut rt, 0, "初稿.md");
+    assert!(
+        rt.state
+            .kb
+            .focused_tab()
+            .unwrap()
+            .editor
+            .reveal_mark
+            .is_some()
+    );
+    assert!(!root.path().join("临时条目.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("初稿.md")).unwrap(),
+        body
+    );
+}
+
+#[test]
+fn a_visible_graph_tracks_link_changes_without_resetting_zoom_for_plain_text_edits() {
+    let root = tempfile::tempdir().unwrap();
+    let (_p, mut rt, id) = writing::live_note(root.path(), "讨论.md", "[[缺少说明]]");
+    rt.update(|s, _| {
+        s.kb.split_mode = KbSplitMode::Horizontal;
+        s.kb_open_global_graph(1);
+    });
+    let wait = |rt: &mut Desk, expected| {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(7) {
+            rt.update(|s, tx| {
+                s.poll_runtime();
+                s.kb_poll_write_deadlines(tx);
+            });
+            rt.frame(0.);
+            if rt
+                .state
+                .kb
+                .pane_active_tab(1)
+                .and_then(|t| t.graph.as_ref())
+                .and_then(|g| g.result.as_ref())
+                .is_some_and(|r| r.edges.len() == expected)
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(17));
+        }
+        false
+    };
+    assert!(wait(&mut rt, 1));
+    let update = |rt: &mut Desk, value: &str| {
+        rt.update(|s, tx| {
+            let block = &s.kb.tab_by_id(&id).unwrap().editor.doc.blocks()[0];
+            s.kb_editor_focus_block_from_doc(0, &id, block.id, 0, block.raw.len(), tx);
+        });
+        settle(rt);
+        rt.paste(value);
+        settle(rt);
+        rt.update(|s, _| s.kb_save_tab_now(&id));
+    };
+    update(&mut rt, "换为普通说明");
+    assert!(
+        wait(&mut rt, 0),
+        "the graph should drop a removed reference"
+    );
+    rt.update(|s, _| {
+        s.kb.pane_active_tab_mut(1)
+            .unwrap()
+            .graph
+            .as_mut()
+            .unwrap()
+            .zoom = 1.8
+    });
+    update(&mut rt, "改成另一句普通说明");
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(960) {
+        rt.update(|s, tx| {
+            s.poll_runtime();
+            s.kb_poll_write_deadlines(tx);
+        });
+        rt.frame(0.);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        rt.state
+            .kb
+            .pane_active_tab(1)
+            .unwrap()
+            .graph
+            .as_ref()
+            .unwrap()
+            .zoom,
+        1.8
+    );
 }

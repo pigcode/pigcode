@@ -177,11 +177,7 @@ fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
     // Cached metadata may be stale or missing body text. Do not
     // reinsert it when the host returned an authoritative empty page.
     let qs = &state.kb.quick_switcher;
-    if state.live_mode
-        && (!qs.results.is_empty()
-            || !qs.totals.is_empty()
-            || !q.is_empty() && (qs.due.is_some() || !qs.pending_hosts.is_empty()))
-    {
+    if state.live_mode && (!qs.results.is_empty() || !qs.totals.is_empty()) {
         return out;
     }
     let (words, tags) = pigcode_kb::index::split_search_text(&q);
@@ -377,11 +373,14 @@ pub fn handle_quick_switcher_key(state: &mut DesktopState, ev: &KeyEvent, tx: &m
                 state.kb_trigger_quick_switcher_search();
             }
             if !state.kb.quick_switcher.pending_hosts.is_empty()
-                && state.kb.quick_switcher.results.is_empty()
+                && collect_entries(state).is_empty()
             {
                 state.kb.quick_switcher.queued_open = Some(beside);
             } else {
                 open_selected(state, beside);
+                if !state.kb.quick_switcher.open {
+                    tx.focus_when_shown("kb-workspace-root", false);
+                }
             }
         }
         _ => return false,
@@ -581,6 +580,7 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                 .label(format!("在另一侧打开 {}", entry.title))
                 .on_press_tx(move |s: &mut DesktopState, tx| {
                     tx.instant();
+                    tx.focus_when_shown("kb-workspace-root", false);
                     open_result(
                         s,
                         host.clone(),
@@ -625,6 +625,7 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                     })
                     .on_press_tx(move |s: &mut DesktopState, tx| {
                         tx.instant();
+                        tx.focus_when_shown("kb-workspace-root", false);
                         open_result(
                             s,
                             hid.clone(),
@@ -659,11 +660,7 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                                     Some(snippet)
                                         if !snippet.is_empty() && snippet != entry.rel_path =>
                                     {
-                                        format!(
-                                            "{}  ·  {}",
-                                            entry.rel_path,
-                                            super::chrome::excerpt(&snippet)
-                                        )
+                                        format!("{}  ·  {}", entry.rel_path, snippet)
                                     }
                                     _ => entry.rel_path,
                                 },

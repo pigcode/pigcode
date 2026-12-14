@@ -21,6 +21,7 @@ pub mod editor;
 mod find;
 pub mod graph_view;
 mod home;
+mod images;
 pub mod import_modal;
 pub mod inspector;
 pub mod left_pane;

@@ -213,52 +213,75 @@ impl DesktopState {
         });
     }
 
-    /// Only the host that owns the KB can interpret the root path.
+    /// A response may arrive while another field is being edited. Merge
+    /// clean fields only, and never transfer a draft across libraries.
     pub fn kb_load_settings_draft(&mut self, summary: &KbSummary) {
         let d = &mut self.kb.draft;
+        let same = d.loaded_kb_id.as_ref() == Some(&summary.id);
+        if same
+            && self
+                .kb
+                .caches
+                .get(&summary.id)
+                .is_some_and(|c| c.settings_pending != 0)
+        {
+            return;
+        }
+        let merge = |edit: &mut rune::TextEdit, base: &mut String, next: &str| {
+            if edit.text != next
+                && (!same
+                    || (!edit.focused
+                        && edit.preedit().is_none()
+                        && edit.text.trim() == base.as_str()))
+            {
+                edit.replace_text(next.to_owned());
+            }
+            next.clone_into(base);
+        };
         d.loaded_kb_id = Some(summary.id.clone());
-        d.settings_name.replace_text(summary.name.clone());
-        d.settings_desc.replace_text(summary.description.clone());
+        merge(&mut d.settings_name, &mut d.committed_name, &summary.name);
+        merge(
+            &mut d.settings_desc,
+            &mut d.committed_desc,
+            &summary.description,
+        );
         d.settings_global_enabled = summary.global_enabled;
         d.settings_policy = summary.default_agent_policy;
         d.settings_trash_days = summary.trash_retention_days;
-
-        if let Some(m) = summary.manifest.as_deref().cloned() {
-            d.manifest_daily_enabled = m.daily_notes.enabled;
-            d.committed_daily_dir = m.daily_notes.dir.clone();
-            d.manifest_daily_dir.replace_text(m.daily_notes.dir);
-            d.committed_daily_pattern = m.daily_notes.filename_pattern.clone();
-            d.manifest_daily_pattern
-                .replace_text(m.daily_notes.filename_pattern);
-            d.committed_daily_template = m.daily_notes.template.unwrap_or_default();
-            d.manifest_daily_template
-                .replace_text(d.committed_daily_template.clone());
-            d.manifest_inbox_enabled = m.inbox.enabled;
-            d.committed_inbox_dir = m.inbox.dir.clone();
-            d.manifest_inbox_dir.replace_text(m.inbox.dir);
-            d.manifest_asset_strategy = m.assets.strategy;
-            d.committed_asset_dir = m.assets.dir.clone();
-            d.manifest_asset_dir.replace_text(m.assets.dir);
-            d.manifest_asset_dedup = m.assets.dedup_by_hash;
-            d.manifest_auto_update_links = m.links.auto_update_on_rename;
-        } else {
-            d.manifest_daily_enabled = true;
-            d.committed_daily_dir = "daily".into();
-            d.manifest_daily_dir.replace_text("daily");
-            d.committed_daily_pattern = "{{YYYY}}/{{YYYY}}-{{MM}}-{{DD}}.md".into();
-            d.manifest_daily_pattern
-                .replace_text("{{YYYY}}/{{YYYY}}-{{MM}}-{{DD}}.md");
-            d.committed_daily_template.clear();
-            d.manifest_daily_template.replace_text("");
-            d.manifest_inbox_enabled = true;
-            d.committed_inbox_dir = "inbox".into();
-            d.manifest_inbox_dir.replace_text("inbox");
-            d.manifest_asset_strategy = KbAssetStrategy::CentralFolder;
-            d.committed_asset_dir = "assets".into();
-            d.manifest_asset_dir.replace_text("assets");
-            d.manifest_asset_dedup = false;
-            d.manifest_auto_update_links = true;
-        }
+        let m = summary.manifest.as_deref();
+        d.manifest_daily_enabled = m.is_none_or(|m| m.daily_notes.enabled);
+        merge(
+            &mut d.manifest_daily_dir,
+            &mut d.committed_daily_dir,
+            m.map_or("daily", |m| &m.daily_notes.dir),
+        );
+        merge(
+            &mut d.manifest_daily_pattern,
+            &mut d.committed_daily_pattern,
+            m.map_or("{{YYYY}}/{{YYYY}}-{{MM}}-{{DD}}.md", |m| {
+                &m.daily_notes.filename_pattern
+            }),
+        );
+        merge(
+            &mut d.manifest_daily_template,
+            &mut d.committed_daily_template,
+            m.and_then(|m| m.daily_notes.template.as_deref())
+                .unwrap_or_default(),
+        );
+        d.manifest_inbox_enabled = m.is_none_or(|m| m.inbox.enabled);
+        merge(
+            &mut d.manifest_inbox_dir,
+            &mut d.committed_inbox_dir,
+            m.map_or("inbox", |m| &m.inbox.dir),
+        );
+        d.manifest_asset_strategy = m.map_or(KbAssetStrategy::CentralFolder, |m| m.assets.strategy);
+        merge(
+            &mut d.manifest_asset_dir,
+            &mut d.committed_asset_dir,
+            m.map_or("assets", |m| &m.assets.dir),
+        );
+        d.manifest_asset_dedup = m.is_some_and(|m| m.assets.dedup_by_hash);
+        d.manifest_auto_update_links = m.is_none_or(|m| m.links.auto_update_on_rename);
     }
 
     // ------------------------------------------------------------------------
@@ -552,6 +575,13 @@ impl DesktopState {
 
     /// Saves registry-level KB settings (`name`, `description`, `global_enabled`, `default_agent_policy`,
     /// `trash_retention_days`) WITHOUT touching `.pigcode-kb/manifest.json` (zero-intrusion!).
+    fn kb_submit_configuration(&mut self, host_id: HostId, params: KbConfigureParams) {
+        let cache = self.kb.caches.entry(params.kb_id.clone()).or_default();
+        cache.settings_pending += 1;
+        cache.settings_error = None;
+        self.send_bridge(BridgeCommand::KbConfigure { host_id, params });
+    }
+
     pub fn kb_save_registry_settings(&mut self) {
         let Some(kb) = self.kb.active_kb().cloned() else {
             return;
@@ -559,19 +589,38 @@ impl DesktopState {
         let name = self.kb.draft.settings_name.text.trim().to_owned();
         let desc = self.kb.draft.settings_desc.text.trim().to_owned();
         let retention = self.kb.draft.settings_trash_days.clamp(1, 3650);
+        if self.kb.draft.loaded_kb_id.as_ref() != Some(&kb.id) {
+            return;
+        }
+        self.kb.draft.committed_name = if name.is_empty() {
+            kb.name.clone()
+        } else {
+            name.clone()
+        };
+        self.kb.draft.committed_desc = desc.clone();
         if self.live_mode {
-            self.send_bridge(BridgeCommand::KbConfigure {
-                host_id: kb.host_id,
-                params: KbConfigureParams {
+            let pending = self
+                .kb
+                .caches
+                .get(&kb.id)
+                .is_some_and(|c| c.settings_pending > 0);
+            self.kb_submit_configuration(
+                kb.host_id,
+                KbConfigureParams {
                     kb_id: kb.id,
-                    name: (!name.is_empty()).then_some(name),
-                    description: Some(desc),
-                    global_enabled: Some(self.kb.draft.settings_global_enabled),
-                    default_agent_policy: Some(self.kb.draft.settings_policy),
-                    trash_retention_days: Some(retention),
+                    name: (!name.is_empty() && (pending || name != kb.name)).then_some(name),
+                    description: (pending || desc != kb.description).then_some(desc),
+                    global_enabled: (pending
+                        || self.kb.draft.settings_global_enabled != kb.global_enabled)
+                        .then_some(self.kb.draft.settings_global_enabled),
+                    default_agent_policy: (pending
+                        || self.kb.draft.settings_policy != kb.default_agent_policy)
+                        .then_some(self.kb.draft.settings_policy),
+                    trash_retention_days: (pending || retention != kb.trash_retention_days)
+                        .then_some(retention),
                     manifest: None,
                 },
-            });
+            );
         } else {
             if let Some(slot) = self.kb.kbs.iter_mut().find(|k| k.id == kb.id) {
                 if !name.is_empty() {
@@ -593,12 +642,19 @@ impl DesktopState {
         };
         let trimmed_name = self.kb.draft.settings_name.text.trim().to_owned();
         let trimmed_desc = self.kb.draft.settings_desc.text.trim().to_owned();
+        let d = &mut self.kb.draft;
+        if d.loaded_kb_id.as_ref() != Some(&kb.id)
+            || d.settings_name.preedit().is_some()
+            || d.settings_desc.preedit().is_some()
+        {
+            return;
+        }
         if trimmed_name.is_empty() {
-            self.kb.draft.settings_name.replace_text(kb.name.clone());
-            if trimmed_desc == kb.description {
+            d.settings_name.replace_text(d.committed_name.clone());
+            if trimmed_desc == d.committed_desc {
                 return;
             }
-        } else if trimmed_name == kb.name && trimmed_desc == kb.description {
+        } else if trimmed_name == d.committed_name && trimmed_desc == d.committed_desc {
             return;
         }
         self.kb_save_registry_settings();
@@ -702,9 +758,9 @@ impl DesktopState {
                 .map_or_else(pigcode_kb::default_ignore_globs, |m| m.ignore_globs.clone()),
         };
         if self.live_mode {
-            self.send_bridge(BridgeCommand::KbConfigure {
-                host_id: kb.host_id,
-                params: KbConfigureParams {
+            self.kb_submit_configuration(
+                kb.host_id,
+                KbConfigureParams {
                     kb_id: kb.id,
                     name: None,
                     description: None,
@@ -713,7 +769,7 @@ impl DesktopState {
                     trash_retention_days: None,
                     manifest: Some(manifest),
                 },
-            });
+            );
         } else {
             self.show_toast("已保存写作设置");
         }
@@ -810,9 +866,13 @@ impl DesktopState {
     // Reveal a note only when the user navigates, never during routine index refreshes.
     fn kb_reveal_note_in_tree(&mut self, kb_id: &KbId, path: &str) {
         let cache = self.kb.caches.entry(kb_id.clone()).or_default();
+        let before = cache.expanded_folders.len();
         cache
             .expanded_folders
             .extend(path.match_indices('/').map(|(i, _)| path[..i].to_owned()));
+        if cache.expanded_folders.len() != before {
+            cache.invalidate_tree_rows();
+        }
     }
 
     /// Opens a note by `(host_id, kb_id, rel_path)` in `target_pane`.
@@ -954,12 +1014,10 @@ impl DesktopState {
         let rel_path = self.kb_next_note_path(&kb.id, prefix, "未命名");
 
         if !prefix.is_empty() {
-            self.kb
-                .caches
-                .entry(kb.id.clone())
-                .or_default()
-                .expanded_folders
-                .insert(prefix.to_owned());
+            let cache = self.kb.caches.entry(kb.id.clone()).or_default();
+            if cache.expanded_folders.insert(prefix.to_owned()) {
+                cache.invalidate_tree_rows();
+            }
         }
         self.kb.settings_open = false;
         self.kb.manage_modal = None;
@@ -1653,6 +1711,15 @@ impl DesktopState {
     pub fn kb_close_tab(&mut self, pane_idx: usize, tab_id: &str) {
         self.kb.tab_picker = None;
         let p = pane_idx.min(1);
+        if self
+            .kb
+            .tab_by_id(tab_id)
+            .is_some_and(|t| t.upload.is_some())
+        {
+            self.kb_select_tab(p, tab_id);
+            self.show_toast("请先完成图片插入，再关闭笔记");
+            return;
+        }
         if self.kb.tab_by_id(tab_id).is_some_and(|t| t.pinned) {
             self.show_toast("已钉选标签页需先取消钉选才能关闭");
             return;
@@ -2259,6 +2326,7 @@ impl DesktopState {
                 return Some((tb.host_id.clone(), params));
             }
             let gs = tb.graph.as_mut()?;
+            gs.refresh_after = None;
             gs.loading = self.live_mode;
             let params = KbGraphGlobalParams {
                 kb_id: tb.kb_id.clone(),
@@ -2479,10 +2547,14 @@ impl DesktopState {
 
     pub(super) fn kb_refresh_visible_views(&mut self, kb_id: &KbId) {
         for tab in &mut self.kb.tabs {
-            if tab.kb_id == *kb_id
-                && let Some(check) = tab.link_check.as_mut()
-            {
+            if tab.kb_id != *kb_id {
+                continue;
+            }
+            if let Some(check) = tab.link_check.as_mut() {
                 check.invalidate();
+            }
+            if let Some(g) = tab.graph.as_mut() {
+                g.refresh_after = Some(Instant::now() + Duration::from_millis(400));
             }
         }
         self.kb_refresh_visible_tasks(kb_id);
@@ -3045,9 +3117,27 @@ impl DesktopState {
                 }
             }
         }
+        self.kb_preview_template_path();
+    }
+
+    pub(super) fn kb_preview_template_path(&mut self) {
+        let draft = &self.kb.template_apply_draft;
+        if let (Some(id), Some(slug)) = (&self.kb.active_kb_id, &draft.selected_slug) {
+            self.kb.template_apply_draft.suggested =
+                self.kb_template_destination(id, slug, &draft.title.text);
+            self.kb.template_apply_draft.error = None;
+        }
     }
 
     pub fn kb_submit_apply_template(&mut self) {
+        let draft = &self.kb.template_apply_draft;
+        if draft.pending.is_some()
+            || draft.title.preedit().is_some()
+            || draft.target_rel_path.preedit().is_some()
+            || draft.extra_vars.values().any(|var| var.preedit().is_some())
+        {
+            return;
+        }
         let Some(kb) = self.kb.active_kb().cloned() else {
             self.show_toast("请先选择一个知识库");
             return;
@@ -3062,7 +3152,6 @@ impl DesktopState {
             .target_rel_path
             .text
             .trim()
-            .trim_matches('/')
             .to_owned();
         let requested_title = self.kb.template_apply_draft.title.text.trim();
         let auto_title = target_rel_path.is_empty() && requested_title.is_empty();
@@ -3070,6 +3159,15 @@ impl DesktopState {
             target_rel_path = self.kb_template_destination(&kb.id, &slug, requested_title);
         } else if !target_rel_path.to_ascii_lowercase().ends_with(".md") {
             target_rel_path.push_str(".md");
+        }
+        if pigcode_kb::normalize_user_rel_path(&target_rel_path).is_err()
+            || filename_stem_from_rel_path(&target_rel_path)
+                .trim()
+                .is_empty()
+        {
+            self.kb.template_apply_draft.error =
+                Some("请填写库内的相对文件路径，例如 会议/周报.md".into());
+            return;
         }
         let title = if requested_title.is_empty() {
             Some(filename_stem_from_rel_path(&target_rel_path))
@@ -3084,8 +3182,12 @@ impl DesktopState {
             }
         }
         let pane_idx = self.kb.active_pane.min(1);
-        self.kb.manage_modal = None;
         if self.live_mode {
+            if matches!(self.kb.manage_modal, Some(KbManageModal::ApplyTemplate)) {
+                self.kb.template_apply_draft.error = None;
+                self.kb.template_apply_draft.pending =
+                    Some((kb.id.clone(), target_rel_path.clone()));
+            }
             if auto_title {
                 self.kb.pending_new_blank_note_rel = Some((kb.id.clone(), target_rel_path.clone()));
             }
@@ -3102,6 +3204,7 @@ impl DesktopState {
                 target_pane: pane_idx,
             });
         } else {
+            self.kb.manage_modal = None;
             self.show_toast(format!("已套用模板并创建 {target_rel_path}"));
         }
     }
@@ -3584,7 +3687,17 @@ impl DesktopState {
         let Some(host_id) = self.kb.kb_by_id(&kb_id).map(|k| k.host_id.clone()) else {
             return;
         };
+        let open_paths = self
+            .kb
+            .tabs
+            .iter()
+            .filter(|tab| {
+                tab.kind == KbTabKind::Note && tab.host_id == host_id && tab.kb_id == kb_id
+            })
+            .map(|t| t.rel_path.clone())
+            .collect();
         self.send_bridge(BridgeCommand::KbHistoryRestore {
+            open_paths,
             host_id,
             params: KbHistoryRestoreParams {
                 kb_id,
@@ -3848,7 +3961,12 @@ impl DesktopState {
         if self.kb.loading_assets.contains(&key) {
             return;
         }
-        let cached_sha256 = self.kb.asset_cache.get(&key).map(|a| a.sha256.clone());
+        let cached_sha256 = self
+            .kb
+            .asset_cache
+            .get(&key)
+            .filter(|a| a.image.as_ref().is_some_and(|img| img.error().is_none()))
+            .map(|a| a.sha256.clone());
         self.kb.failed_assets.remove(&key);
         self.kb.loading_assets.insert(key);
         self.send_bridge(BridgeCommand::KbAssetLoad {
@@ -3955,6 +4073,7 @@ impl DesktopState {
                     query: KbSearchQuery {
                         text: (!text.is_empty()).then(|| text.to_owned()),
                         match_all: Some(!qs.related),
+                        include_snippets: text.is_empty().then_some(false),
                         limit: Some(30),
                         ..KbSearchQuery::default()
                     },
@@ -4121,6 +4240,56 @@ impl DesktopState {
                 self.kb.import_modal.error = Some(error);
                 None
             }
+            BridgeEvent::KbConfigured {
+                host_id,
+                kb_id,
+                result,
+            } => {
+                let cache = self.kb.caches.get_mut(&kb_id)?;
+                cache.settings_pending = cache.settings_pending.saturating_sub(1);
+                match result {
+                    Ok(summary) => {
+                        if self
+                            .kb
+                            .kbs
+                            .iter()
+                            .any(|k| k.id == kb_id && k.host_id == host_id)
+                        {
+                            let _ = self.kb_apply_bridge_event(BridgeEvent::KbMutated {
+                                host_id,
+                                kb: *summary,
+                                select_kb: false,
+                                toast: String::new(),
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        let message = format!("设置未保存，{error}");
+                        cache.settings_error = Some(message.clone());
+                        self.kb.pending_exit = None;
+                        if self.kb.active_kb_id.as_ref() == Some(&kb_id)
+                            && let Some(kb) = self.kb.active_kb().cloned()
+                        {
+                            // Revert switches to what is actually in force on the host.
+                            // Text remains editable and will retry on the next commit.
+                            self.kb.draft.committed_name = kb.name.clone();
+                            self.kb.draft.committed_desc = kb.description.clone();
+                            if let Some(m) = kb.manifest.as_ref() {
+                                let d = &mut self.kb.draft;
+                                d.committed_daily_dir = m.daily_notes.dir.clone();
+                                d.committed_daily_pattern = m.daily_notes.filename_pattern.clone();
+                                d.committed_daily_template =
+                                    m.daily_notes.template.clone().unwrap_or_default();
+                                d.committed_inbox_dir = m.inbox.dir.clone();
+                                d.committed_asset_dir = m.assets.dir.clone();
+                            }
+                            self.kb_load_settings_draft(&kb);
+                        }
+                        self.show_toast(message);
+                    }
+                }
+                None
+            }
             BridgeEvent::KbMutated {
                 host_id,
                 kb,
@@ -4146,7 +4315,9 @@ impl DesktopState {
                 } else if self.kb.active_kb_id.as_ref() == Some(&kb.id) {
                     self.kb_load_settings_draft(&kb);
                 }
-                self.show_toast(toast);
+                if !toast.is_empty() {
+                    self.show_toast(toast);
+                }
                 None
             }
             BridgeEvent::KbUnregistered {
@@ -4237,6 +4408,7 @@ impl DesktopState {
                     && !cache.restored_folders
                     && cache.expanded_folders.is_empty();
                 cache.tree = root;
+                cache.invalidate_tree_rows();
                 cache.total_notes = total_notes;
                 cache.tree_loaded = true;
                 cache.tree_error = None;
@@ -4300,7 +4472,8 @@ impl DesktopState {
                         .tabs
                         .iter()
                         .filter(|tb| {
-                            tb.kb_id == kb_id
+                            tb.host_id == host_id
+                                && tb.kb_id == kb_id
                                 && (tb.rel_path == detail.summary.rel_path
                                     || tb.note_key == detail.summary.note_key)
                                 && !tb.dirty
@@ -4339,6 +4512,16 @@ impl DesktopState {
             } => {
                 if self
                     .kb
+                    .template_apply_draft
+                    .pending
+                    .as_ref()
+                    .is_some_and(|(kb, path)| *kb == kb_id && *path == rel_path)
+                {
+                    self.kb.template_apply_draft.pending = None;
+                    self.kb.template_apply_draft.error = Some(error.clone());
+                }
+                if self
+                    .kb
                     .pending_new_blank_note_rel
                     .as_ref()
                     .is_some_and(|(kb, path)| *kb == kb_id && *path == rel_path)
@@ -4357,6 +4540,18 @@ impl DesktopState {
             } => {
                 let detail = *note;
                 let created_rel = detail.summary.rel_path.clone();
+                if self
+                    .kb
+                    .template_apply_draft
+                    .pending
+                    .as_ref()
+                    .is_some_and(|(kb, path)| *kb == kb_id && *path == created_rel)
+                {
+                    self.kb.template_apply_draft = Default::default();
+                    if matches!(self.kb.manage_modal, Some(KbManageModal::ApplyTemplate)) {
+                        self.kb.manage_modal = None;
+                    }
+                }
                 let should_focus_title = self
                     .kb
                     .pending_new_blank_note_rel
@@ -4753,19 +4948,17 @@ impl DesktopState {
                 kb_id,
                 result,
             } => {
-                self.kb.inspector.selected_snapshot_diff = None;
-                for rel in &result.restored_paths {
-                    self.send_bridge(BridgeCommand::KbNoteRead {
-                        host_id: host_id.clone(),
-                        kb_id: kb_id.clone(),
-                        rel_path: Some(rel.clone()),
-                        note_key: None,
-                        target_pane: 0,
-                        open_in_new_tab: false,
-                        reveal: None,
-                        is_hot_reload: true,
-                        is_embed_preview: false,
-                    });
+                if self
+                    .kb
+                    .kb_by_id(&kb_id)
+                    .is_none_or(|kb| kb.host_id != host_id)
+                {
+                    return None;
+                }
+                if self.kb.focused_tab().is_some_and(|t| {
+                    t.kb_id == kb_id && result.restored_paths.contains(&t.rel_path)
+                }) {
+                    self.kb.inspector.selected_snapshot_diff = None;
                 }
                 self.kb_refresh_kb_contents(&kb_id);
                 self.kb_refresh_inspector_for_focused();
@@ -4944,10 +5137,16 @@ impl DesktopState {
                             return None;
                         }
                     };
+                    if gs.result.as_ref() == Some(&res) {
+                        gs.loading = false;
+                        return None;
+                    }
                     let positions = compute_force_directed_layout(&res, gs.canvas_size);
                     gs.result = Some(res);
                     gs.positions = positions;
                     fit_graph_camera(gs);
+                    gs.search_origin = None;
+                    gs.update_matches();
                     gs.hovered_idx = None;
                     gs.dragged_idx = None;
                     gs.loading = false;
@@ -5078,6 +5277,15 @@ impl DesktopState {
             }
             BridgeEvent::KbBookmarksLoaded { kb_id, items } => {
                 self.kb.caches.entry(kb_id).or_default().bookmarks = items;
+                None
+            }
+            BridgeEvent::KbImagesUploaded {
+                kb_id,
+                tab_id,
+                paths,
+                error,
+            } => {
+                self.kb_images_uploaded(&tab_id, &kb_id, paths, error);
                 None
             }
             BridgeEvent::KbAssetLoaded {

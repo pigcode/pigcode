@@ -583,6 +583,7 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
         "beta.md history timeline must expose RenameRefactor batch snapshot"
     );
 
+    let beta_before_restore = rt.state.kb.tab_by_id(&beta_tab_id).unwrap().revision;
     let rename_batch = rt
         .state
         .kb
@@ -598,6 +599,10 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
         poll_until(&mut rt, Duration::from_secs(10), |s| {
             has_bookmark(s, "alpha.md")
                 && !has_bookmark(s, "adr/alpha-renamed.md")
+                && s.kb.tab_by_id(&beta_tab_id).is_some_and(|t| {
+                    t.revision > beta_before_restore
+                        && !t.editor.current_body_markdown().contains("alpha-renamed")
+                })
                 && s.kb
                     .tab_by_id(&alpha_tab_id)
                     .is_some_and(|t| t.rel_path == "alpha.md")
@@ -611,7 +616,6 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
     );
 
     // 10. Soft-delete to Trash (`kb.note.delete`), Trash list & Restore (`kb.note.restore`)!
-    let _ = beta_tab_id;
     rt.update(|s, _| {
         s.kb_delete_note(kb_id.clone(), "beta.md".into());
     });
@@ -621,7 +625,8 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
                 .get(&kb_id)
                 .is_some_and(|c| c.trash.iter().any(|item| item.original_path == "beta.md"))
         }),
-        "soft-deleted note must appear in trash list"
+        "soft-deleted note must appear in trash list, last notification: {:?}",
+        rt.state.toast_message
     );
     let trash_id = rt.state.kb.caches[&kb_id]
         .trash
@@ -3379,6 +3384,7 @@ fn kb_reconnect_replaces_only_the_disconnected_hosts_subscriptions() {
 
 mod capture;
 mod chrome;
+mod images;
 mod link_check;
 mod navigation;
 mod recovery;

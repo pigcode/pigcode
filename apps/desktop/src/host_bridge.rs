@@ -1048,6 +1048,7 @@ pub enum BridgeCommand {
         snapshot_id: KbSnapshotId,
     },
     KbHistoryRestore {
+        open_paths: std::collections::HashSet<String>,
         host_id: HostId,
         params: KbHistoryRestoreParams,
     },
@@ -1150,6 +1151,12 @@ pub enum BridgeCommand {
     KbBookmarksSet {
         host_id: HostId,
         params: KbBookmarksSetParams,
+    },
+    KbInsertImages {
+        host_id: HostId,
+        kb_id: KbId,
+        tab_id: String,
+        files: Vec<rune::FileHandle>,
     },
     KbAssetLoad {
         host_id: HostId,
@@ -1796,6 +1803,11 @@ pub enum BridgeEvent {
         purpose: KbFolderPickPurpose,
         path: String,
     },
+    KbConfigured {
+        host_id: HostId,
+        kb_id: KbId,
+        result: Result<Box<KbSummary>, String>,
+    },
     KbMutated {
         host_id: HostId,
         kb: KbSummary,
@@ -2002,6 +2014,12 @@ pub enum BridgeEvent {
     KbBookmarksLoaded {
         kb_id: KbId,
         items: Vec<KbBookmarkItem>,
+    },
+    KbImagesUploaded {
+        kb_id: KbId,
+        tab_id: String,
+        paths: Vec<String>,
+        error: Option<String>,
     },
     KbAssetLoaded {
         kb_id: KbId,
@@ -5129,24 +5147,19 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             }
         }
         BridgeCommand::KbConfigure { host_id, params } => {
-            match dispatch_typed::<_, KbConfigureResult>(
+            let result = dispatch_typed::<_, KbConfigureResult>(
                 ctx,
                 &host_id,
                 desktop_only::KB_CONFIGURE,
                 Some(&params),
             )
             .await
-            {
-                Ok(res) => ctx.emitter.send(BridgeEvent::KbMutated {
-                    host_id,
-                    kb: res.kb,
-                    toast: "已保存知识库配置".into(),
-                    select_kb: false,
-                }),
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("保存知识库配置失败: {err}"))),
-            }
+            .map(|reply| Box::new(reply.kb));
+            ctx.emitter.send(BridgeEvent::KbConfigured {
+                host_id,
+                kb_id: params.kb_id,
+                result,
+            });
         }
         BridgeCommand::KbMountProject { host_id, params } => {
             match dispatch_typed::<_, KbMountProjectResult>(
@@ -5532,7 +5545,11 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     .send(BridgeEvent::Error(format!("加载历史差异失败: {err}"))),
             }
         }
-        BridgeCommand::KbHistoryRestore { host_id, params } => {
+        BridgeCommand::KbHistoryRestore {
+            host_id,
+            params,
+            open_paths,
+        } => {
             let kb_id = params.kb_id.clone();
             match dispatch_typed::<_, KbHistoryRestoreResult>(
                 ctx,
@@ -5542,11 +5559,46 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             )
             .await
             {
-                Ok(result) => ctx.emitter.send(BridgeEvent::KbHistoryRestored {
-                    host_id,
-                    kb_id,
-                    result,
-                }),
+                Ok(result) => {
+                    // Refresh the actual open documents before announcing completion.
+                    // A batch can also mention removed files and view/type metadata.
+                    for path in result
+                        .restored_paths
+                        .iter()
+                        .filter(|p| open_paths.contains(*p))
+                    {
+                        let read = KbNoteReadParams {
+                            kb_id: kb_id.clone(),
+                            rel_path: Some(path.clone()),
+                            note_key: None,
+                            anchor: None,
+                        };
+                        if let Ok(row) = dispatch_typed::<_, KbNoteReadResult>(
+                            ctx,
+                            &host_id,
+                            shared::KB_NOTE_READ,
+                            Some(&read),
+                        )
+                        .await
+                        {
+                            ctx.emitter.send(BridgeEvent::KbNoteLoaded {
+                                host_id: host_id.clone(),
+                                kb_id: kb_id.clone(),
+                                note: Box::new(row.note),
+                                target_pane: 0,
+                                open_in_new_tab: false,
+                                reveal: None,
+                                is_hot_reload: true,
+                                is_embed_preview: false,
+                            });
+                        }
+                    }
+                    ctx.emitter.send(BridgeEvent::KbHistoryRestored {
+                        host_id,
+                        kb_id,
+                        result,
+                    });
+                }
                 Err(err) => ctx
                     .emitter
                     .send(BridgeEvent::Error(format!("回滚版本失败: {err}"))),
@@ -5920,7 +5972,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             target_pane,
         } => {
             let kb_id = params.kb_id.clone();
-            match dispatch_typed::<_, KbTemplateApplyResult>(
+            match dispatch_typed_detailed::<_, KbTemplateApplyResult>(
                 ctx,
                 &host_id,
                 shared::KB_TEMPLATE_APPLY,
@@ -5928,23 +5980,32 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             )
             .await
             {
-                Ok(res) => {
-                    if let Some(note) = res.note {
-                        let title = note.summary.title.clone();
-                        ctx.emitter.send(BridgeEvent::KbNoteCreated {
-                            host_id,
-                            kb_id,
-                            note: Box::new(note),
-                            target_pane,
-                            toast: Some(format!("已应用模板创建「{title}」")),
-                        });
-                    }
+                Ok(KbTemplateApplyResult {
+                    note: Some(note), ..
+                }) => {
+                    let title = note.summary.title.clone();
+                    ctx.emitter.send(BridgeEvent::KbNoteCreated {
+                        host_id,
+                        kb_id,
+                        note: Box::new(note),
+                        target_pane,
+                        toast: Some(format!("已应用模板创建「{title}」")),
+                    });
                 }
-                Err(err) => ctx.emitter.send(BridgeEvent::KbNoteCreateFailed {
-                    kb_id,
-                    rel_path: params.target_rel_path,
-                    error: format!("应用模板失败：{err}"),
-                }),
+                result => {
+                    let error = match result {
+                        Err(e) if e.code == Some(ErrorCode::Conflict) => {
+                            "该路径已有笔记，请更换路径或清空路径使用自动命名。".to_owned()
+                        }
+                        Err(e) => format!("应用模板失败，{}", e.message),
+                        Ok(_) => "主机没有返回新笔记，请刷新目录确认。".to_owned(),
+                    };
+                    ctx.emitter.send(BridgeEvent::KbNoteCreateFailed {
+                        kb_id,
+                        rel_path: params.target_rel_path,
+                        error,
+                    });
+                }
             }
         }
         BridgeCommand::KbDailyOpen {
@@ -6017,109 +6078,63 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     .send(BridgeEvent::Error(format!("更新书签失败: {err}"))),
             }
         }
+        BridgeCommand::KbInsertImages {
+            host_id,
+            kb_id,
+            tab_id,
+            files,
+        } => {
+            let target = resolve_rpc_target(ctx, &host_id);
+            let emitter = ctx.emitter.clone();
+            drop(tokio::spawn(async move {
+                let mut paths = Vec::new();
+                let mut error = None;
+                match target {
+                    Ok(target) => {
+                        for file in files {
+                            match kb_images::upload(&target, &kb_id, file).await {
+                                Ok((asset, bytes)) => {
+                                    paths.push(asset.rel_path.clone());
+                                    emitter.send(BridgeEvent::KbAssetLoaded {
+                                        kb_id: kb_id.clone(),
+                                        asset,
+                                        bytes: Some(bytes),
+                                        not_modified: false,
+                                    });
+                                }
+                                Err(reason) => {
+                                    error.get_or_insert(reason);
+                                }
+                            }
+                        }
+                    }
+                    Err(offline) => error = Some(offline),
+                }
+                emitter.send(BridgeEvent::KbImagesUploaded {
+                    tab_id,
+                    kb_id,
+                    paths,
+                    error,
+                });
+            }));
+        }
         BridgeCommand::KbAssetLoad {
             host_id,
             kb_id,
             rel_path,
             cached_sha256,
         } => {
-            let target = match resolve_rpc_target(ctx, &host_id) {
-                Ok(t) => t,
-                Err(err) => {
-                    ctx.emitter.send(BridgeEvent::KbAssetFailed {
-                        kb_id,
-                        rel_path,
-                        error: err,
-                    });
-                    return;
-                }
-            };
+            let target = resolve_rpc_target(ctx, &host_id);
             let emitter = ctx.emitter.clone();
             drop(tokio::spawn(async move {
-                let mut offset = 0u64;
-                let mut assembled: Vec<u8> = Vec::new();
-                let mut meta: Option<KbAssetSummary> = None;
-                let max_bytes = u32::try_from(KB_ASSET_MAX_CHUNK_BYTES).ok();
-                loop {
-                    let params = KbAssetReadChunkParams {
-                        kb_id: kb_id.clone(),
-                        rel_path: rel_path.clone(),
-                        offset,
-                        max_bytes,
-                        if_none_match_sha256: if offset == 0 {
-                            cached_sha256.clone()
-                        } else {
-                            None
-                        },
-                    };
-                    match target
-                        .call_typed::<_, KbAssetReadChunkResult>(
-                            shared::KB_ASSET_READ_CHUNK,
-                            Some(&params),
-                        )
-                        .await
-                    {
-                        Ok(chunk) => {
-                            if chunk.not_modified {
-                                emitter.send(BridgeEvent::KbAssetLoaded {
-                                    kb_id,
-                                    asset: chunk.asset,
-                                    bytes: None,
-                                    not_modified: true,
-                                });
-                                return;
-                            }
-                            if meta.is_none() {
-                                assembled.reserve(
-                                    usize::try_from(chunk.asset.byte_size.min(16 * 1024 * 1024))
-                                        .unwrap_or(0),
-                                );
-                                meta = Some(chunk.asset.clone());
-                            }
-                            match BASE64_STANDARD.decode(&chunk.data_base64) {
-                                Ok(raw) => assembled.extend_from_slice(&raw),
-                                Err(err) => {
-                                    emitter.send(BridgeEvent::KbAssetFailed {
-                                        kb_id,
-                                        rel_path,
-                                        error: format!("资源解码失败: {err}"),
-                                    });
-                                    return;
-                                }
-                            }
-                            if !chunk.has_more {
-                                break;
-                            }
-                            offset = chunk.next_offset.unwrap_or_else(|| {
-                                offset.saturating_add(u64::from(chunk.chunk_bytes))
-                            });
-                            if assembled.len() > 24 * 1024 * 1024 {
-                                emitter.send(BridgeEvent::KbAssetFailed {
-                                    kb_id,
-                                    rel_path,
-                                    error: "资源文件超过预览大小上限 (24 MB)".into(),
-                                });
-                                return;
-                            }
-                        }
-                        Err(err) => {
-                            emitter.send(BridgeEvent::KbAssetFailed {
-                                kb_id,
-                                rel_path,
-                                error: err,
-                            });
-                            return;
-                        }
-                    }
-                }
-                if let Some(asset) = meta {
-                    emitter.send(BridgeEvent::KbAssetLoaded {
+                emitter.send(match target {
+                    Ok(target) => kb_images::download(target, kb_id, rel_path, cached_sha256).await,
+                    Err(error) => BridgeEvent::KbAssetFailed {
                         kb_id,
-                        asset,
-                        bytes: Some(Arc::from(assembled.into_boxed_slice())),
-                        not_modified: false,
-                    });
-                }
+                        rel_path,
+                        error,
+                    },
+                });
             }));
         }
         BridgeCommand::Shutdown => {}
@@ -6720,6 +6735,7 @@ fn spawn_workspace_git_refresh(
 mod agent_setup;
 mod connections;
 mod hydration;
+mod kb_images;
 mod remote_profiles;
 mod terminal;
 mod workspace_git;

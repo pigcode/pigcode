@@ -11,7 +11,7 @@ use crate::{
 };
 use rune::{El, Family, ScrollSpec, TextStyle, col, el, hairline, icon, row, text};
 
-pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El {
+pub(super) fn welcome(state: &DesktopState, pane: usize, width: f32, t: &PigcodeTheme) -> El {
     let restoring = state.kb.session.restoring();
     if restoring || (state.live_mode && state.kb.active_kb().is_none() && !state.kb.registry_loaded)
     {
@@ -68,10 +68,18 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El
     } else {
         "kb-home-start"
     };
+    let populated = state.kb.active_kb().is_some();
+    let wide = width >= 740.;
     let mut content = col()
         .key(format!("{content_key}-{pane}"))
         .w_full()
-        .max_w(592.)
+        .max_w(if !populated {
+            592.
+        } else if state.appearance.full_width_page {
+            1120.
+        } else {
+            780.
+        })
         .gap(14.);
     let title = TextStyle::new(25., 650.).family(Family::Sans).lh(34.);
     let mut actions = row()
@@ -97,7 +105,7 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El
         let mut heading = col()
             .key(format!("kb-home-heading-{pane}"))
             .w_full()
-            .gap(5.)
+            .gap(7.)
             .child(
                 row()
                     .w_full()
@@ -141,7 +149,7 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El
             row()
                 .key(format!("kb-home-search-{pane}"))
                 .role("button")
-                .label("搜索笔记、视图或笔记类型")
+                .label("搜索笔记、正文、视图或标签")
                 .cursor(t.interactive_cursor())
                 .w_full()
                 .h(44.)
@@ -161,7 +169,7 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El
                         .a11y_hidden(),
                 )
                 .child(
-                    text("搜索笔记、视图或笔记类型")
+                    text("搜索标题、正文、视图或 #标签")
                         .font(t.ty_ui)
                         .color(t.text_secondary)
                         .grow(1.)
@@ -221,14 +229,13 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El
                 |s| s.kb_reopen_closed(),
             ));
         }
-        content = content.child(actions);
         if let Some(cache) = cache
             && !cache.views.is_empty()
         {
             let mut shortcuts = row()
                 .key(format!("kb-home-views-{pane}"))
-                .w_full()
-                .pt(8.)
+                .shrink()
+                .min_w(0.)
                 .gap(5.)
                 .flex_wrap()
                 .center_y();
@@ -273,8 +280,9 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El
                     t,
                 ));
             }
-            content = content.child(shortcuts);
+            actions = actions.child(shortcuts);
         }
+        content = content.child(actions);
         if let Some(cache) = cache
             && !cache.note_summaries.is_empty()
         {
@@ -286,21 +294,30 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El
                 .filter(|(h, k, _, _)| *k == kb.id && *h == kb.host_id)
                 .map(|(_, _, p, _)| p.as_str())
                 .collect();
-            let mut items: Vec<_> = cache.note_summaries.iter().collect();
-            items.sort_by_cached_key(|n| {
-                (
+            let tasks = cache.task_overview.as_ref().filter(|r| r.total > 0);
+            let compact = width < 500. || (wide && tasks.is_some());
+            // A short bounded ranking avoids sorting every note or allocating
+            // a lowercase copy of every path each time a pointer moves.
+            let mut items = Vec::with_capacity(6);
+            for n in &cache.note_summaries {
+                let guide = matches!(n.rel_path.as_str(), "从这里开始.md" | "首页.md" | "欢迎.md")
+                    || n.rel_path.eq_ignore_ascii_case("readme.md")
+                    || n.rel_path.eq_ignore_ascii_case("index.md");
+                let key = (
                     recent
                         .iter()
                         .position(|p| *p == n.rel_path)
                         .unwrap_or(usize::MAX),
-                    !matches!(
-                        n.rel_path.to_lowercase().as_str(),
-                        "readme.md" | "index.md" | "从这里开始.md" | "首页.md" | "欢迎.md"
-                    ),
+                    !guide,
                     std::cmp::Reverse(n.updated_at.as_str()),
                     n.rel_path.as_str(),
-                )
-            });
+                );
+                let at = items.partition_point(|(rank, _)| rank < &key);
+                if at < 5 {
+                    items.insert(at, (key, n));
+                    items.truncate(5);
+                }
+            }
             let mut list = col()
                 .key(format!("kb-home-list-{pane}"))
                 .w_full()
@@ -316,12 +333,12 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El
                         .center_y()
                         .child(
                             text(if recent.is_empty() {
-                                "笔记"
+                                "最近更新"
                             } else {
                                 "继续阅读"
                             })
-                            .font(t.ty_caption)
-                            .color(t.text_secondary),
+                            .font(t.ty_ui_medium)
+                            .color(t.text_primary),
                         )
                         .child(el().grow(1.))
                         .child(super::chrome::control(
@@ -348,7 +365,10 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El
                             t,
                         )),
                 );
-            for note in items.into_iter().take(5) {
+            for (_, note) in items
+                .into_iter()
+                .take(if !wide && tasks.is_some() { 3 } else { 5 })
+            {
                 let path = note.rel_path.clone();
                 let (host, id) = (kb.host_id.clone(), kb.id.clone());
                 let stem = filename_stem_from_rel_path(&path);
@@ -395,7 +415,7 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El
                                 .min_w(0.)
                                 .truncate(),
                         )
-                        .children((!note.folder.is_empty()).then(|| {
+                        .children((!compact && !note.folder.is_empty()).then(|| {
                             text(note.folder.clone())
                                 .font(t.ty_caption)
                                 .color(t.text_muted)
@@ -411,7 +431,21 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El
                         ),
                 ));
             }
-            content = content.child(list);
+            if let Some(page) = tasks {
+                let preview = task_preview(page, pane, t);
+                content = content.child(if wide {
+                    row()
+                        .w_full()
+                        .gap(28.)
+                        .items_start()
+                        .child(el().w(0.).grow(1.).shrink().min_w(0.).child(list))
+                        .child(el().w(0.).grow(1.).shrink().min_w(0.).child(preview))
+                } else {
+                    col().w_full().gap(12.).child(list).child(preview)
+                });
+            } else {
+                content = content.child(list);
+            }
         }
     } else {
         content = content
@@ -500,13 +534,158 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El
         .grow(1.)
         .shrink()
         .min_h(0.)
-        .px(24.)
-        .py(26.)
+        .px(if width < 500. { 16. } else { 28. })
+        .pt(if populated && wide { 52. } else { 24. })
+        .pb(32.)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
         .items_center()
-        .child(el().grow(0.68))
+        .children((!populated).then(|| el().grow(0.68)))
         .child(content)
         .child(el().grow(1.))
+}
+
+fn task_preview(
+    page: &pigcode_protocol::kb::KbTaskListResult,
+    pane: usize,
+    t: &PigcodeTheme,
+) -> El {
+    use super::chrome;
+    let mut list = col()
+        .w_full()
+        .pt(6.)
+        .gap(3.)
+        .key(format!("kb-home-task-list-{pane}"))
+        .child(hairline(t.hairline).w_full().a11y_hidden())
+        .child(
+            row()
+                .w_full()
+                .pt(9.)
+                .pb(3.)
+                .pl(8.)
+                .center_y()
+                .gap(7.)
+                .child(text("待办事项").font(t.ty_ui_medium).color(t.text_primary))
+                .child(
+                    text(page.remaining.to_string())
+                        .font(t.ty_caption)
+                        .color(t.text_secondary),
+                )
+                .child(el().grow(1.))
+                .child(chrome::control(
+                    row()
+                        .key(format!("kb-home-tasks-{pane}"))
+                        .role("button")
+                        .label("查看全部待办")
+                        .px(8.)
+                        .h(26.)
+                        .center_y()
+                        .gap(4.)
+                        .on_press_tx(move |s: &mut DesktopState, tx| {
+                            tx.instant();
+                            let target = s.kb_click_pane(pane, tx);
+                            s.kb_open_tasks(target);
+                        })
+                        .child(text("全部待办").font(t.ty_caption).color(t.text_secondary))
+                        .child(
+                            icon(&icons::CHEVRON_RIGHT, 10.)
+                                .color(t.text_muted)
+                                .a11y_hidden(),
+                        ),
+                    false,
+                    t,
+                )),
+        );
+    if page.items.is_empty() {
+        return list.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.)
+                .padding(8.)
+                .child(
+                    icon(&icons::CHECK, 15.)
+                        .color(t.text_secondary)
+                        .a11y_hidden(),
+                )
+                .child(text("已完成全部待办").color(t.text_secondary).font(t.ty_ui)),
+        );
+    }
+    // Show one example per source before filling spare rows from that source.
+    let mut seen = std::collections::HashSet::new();
+    let (first, rest): (Vec<_>, Vec<_>) = page
+        .items
+        .iter()
+        .partition(|item| seen.insert(item.rel_path.as_str()));
+    for (i, entry) in first.into_iter().chain(rest).take(3).enumerate() {
+        let label = chrome::excerpt(&entry.label);
+        let name = if label.trim().is_empty() {
+            "未命名待办".to_owned()
+        } else {
+            label
+        };
+        let path = filename_stem_from_rel_path(&entry.rel_path);
+        let kb = page.kb_id.clone();
+        let item = entry.clone();
+        list = list.child(chrome::control(
+            row()
+                .key(format!("kb-home-task-{pane}-{i}"))
+                .role("button")
+                .label(format!("在「{path}」中查看 {name}"))
+                .help(format!("{} · 第 {} 行", entry.rel_path, entry.line))
+                .w_full()
+                .min_h(58.)
+                .px(8.)
+                .py(7.)
+                .gap(10.)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.)
+                        .shrink()
+                        .min_w(0.)
+                        .gap(4.)
+                        .child(
+                            text(name.clone())
+                                .font(t.ty_ui)
+                                .color(t.text_primary)
+                                .truncate()
+                                .help_when_truncated(name),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(5.)
+                                .center_y()
+                                .child(
+                                    icon(&icons::FILE_TEXT, 12.)
+                                        .color(t.text_muted)
+                                        .a11y_hidden(),
+                                )
+                                .child(
+                                    text(path)
+                                        .font(t.ty_caption)
+                                        .color(t.text_secondary)
+                                        .shrink()
+                                        .min_w(0.)
+                                        .truncate(),
+                                ),
+                        ),
+                )
+                .child(
+                    icon(&icons::CHEVRON_RIGHT, 11.)
+                        .color(t.text_muted)
+                        .a11y_hidden(),
+                )
+                .on_press_tx(move |s: &mut DesktopState, tx| {
+                    tx.focus("kb-workspace-root", false);
+                    s.kb_open_task_source(&kb, &item, pane, tx.mods().cmd || tx.mods().ctrl);
+                    tx.instant();
+                }),
+            false,
+            t,
+        ));
+    }
+    list
 }

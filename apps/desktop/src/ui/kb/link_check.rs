@@ -147,9 +147,9 @@ impl Report {
 }
 
 impl DesktopState {
-    /// Only a visible report should re-read the graph. Coalesce file watcher
+    /// Only a visible graph or report re-reads its data. Coalesce file watcher
     /// bursts, including the writes generated while editing the other pane.
-    pub(super) fn kb_poll_link_checks(&mut self, tx: &mut Tx) {
+    pub(super) fn kb_poll_graph_views(&mut self, tx: &mut Tx) {
         if !self.live_mode
             || self.nav != crate::state::PrimaryNav::KnowledgeBase
             || self.kb.settings_open
@@ -163,13 +163,16 @@ impl DesktopState {
             let Some(tab) = self.kb.pane_active_tab(pane) else {
                 continue;
             };
-            let Some(check) = tab.link_check.as_ref() else {
-                continue;
+            let deadline = if let Some(check) = &tab.link_check {
+                (!check.loading).then_some(check.refresh_after).flatten()
+            } else if let Some(graph) = &tab.graph {
+                (!graph.loading && graph.dragged_idx.is_none() && graph.pan_anchor.is_none())
+                    .then_some(graph.refresh_after)
+                    .flatten()
+            } else {
+                None
             };
-            if check.loading {
-                continue;
-            }
-            let Some(deadline) = check.refresh_after else {
+            let Some(deadline) = deadline else {
                 continue;
             };
             let delay = deadline.saturating_duration_since(Instant::now());

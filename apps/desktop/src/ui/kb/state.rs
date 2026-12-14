@@ -194,6 +194,10 @@ pub struct KbGraphCanvasState {
     pub filter_folder: Option<String>,
     pub filter_popover_open: bool,
     pub search_query: TextEdit,
+    pub(super) matches: Vec<usize>,
+    pub(super) match_position: usize,
+    pub(super) search_origin: Option<(f32, [f32; 2])>,
+    pub(super) refresh_after: Option<Instant>,
     pub loading: bool,
 }
 
@@ -217,6 +221,10 @@ impl Default for KbGraphCanvasState {
             filter_folder: None,
             filter_popover_open: false,
             search_query: TextEdit::default(),
+            matches: Vec::new(),
+            match_position: 0,
+            search_origin: None,
+            refresh_after: None,
             loading: false,
         }
     }
@@ -344,6 +352,9 @@ impl Default for KbTypeEditorDraft {
 /// Form draft for `套用模板` modal (`kb.template.apply`).
 #[derive(Debug, Clone, Default)]
 pub struct KbTemplateApplyDraft {
+    pub(super) suggested: String,
+    pub(super) pending: Option<(KbId, String)>,
+    pub(super) error: Option<String>,
     pub selected_slug: Option<String>,
     pub target_rel_path: TextEdit,
     pub title: TextEdit,
@@ -783,6 +794,7 @@ pub struct KbTabState {
     pub data_view: Option<KbDataViewTabState>,
     pub(super) link_check: Option<Box<super::link_check::LinkCheck>>,
     pub(super) tasks: Option<Box<super::tasks::TaskList>>,
+    pub(super) upload: Option<Box<super::images::ImageInsert>>,
 }
 
 impl KbTabState {
@@ -830,6 +842,7 @@ impl KbTabState {
             data_view: None,
             link_check: None,
             tasks: None,
+            upload: None,
         }
     }
 
@@ -878,6 +891,7 @@ impl KbTabState {
             data_view: None,
             link_check: None,
             tasks: None,
+            upload: None,
         }
     }
 
@@ -1004,6 +1018,10 @@ pub struct KbPaneState {
 #[derive(Debug, Clone, Default)]
 pub struct KbDataCache {
     pub tree: Vec<KbTreeNode>,
+    pub(super) tree_rows: std::cell::OnceCell<Vec<super::left_pane::TreeRow>>,
+    pub(super) tree_version: u64,
+    pub(super) settings_pending: usize,
+    pub(super) settings_error: Option<String>,
     pub tree_loaded: bool,
     pub tree_error: Option<String>,
     pub reindexing: bool,
@@ -1061,6 +1079,8 @@ pub struct KbManageDraft {
     pub new_folder_name: TextEdit,
     // Active KB Settings draft
     pub loaded_kb_id: Option<KbId>,
+    pub(super) committed_name: String,
+    pub(super) committed_desc: String,
     pub settings_name: TextEdit,
     pub settings_desc: TextEdit,
     pub settings_global_enabled: bool,
@@ -1106,6 +1126,8 @@ impl Default for KbManageDraft {
             unregister_confirm_name: TextEdit::default(),
             new_folder_name: TextEdit::default(),
             loaded_kb_id: None,
+            committed_name: String::new(),
+            committed_desc: String::new(),
             settings_name: TextEdit::default(),
             settings_desc: TextEdit::default(),
             settings_global_enabled: false,
@@ -1342,6 +1364,14 @@ impl Default for KbWorkspaceState {
 }
 
 impl KbWorkspaceState {
+    pub(crate) fn modal_busy(&self) -> bool {
+        match self.manage_modal {
+            Some(KbManageModal::ImportExternal) => self.import_modal.importing,
+            Some(KbManageModal::ApplyTemplate) => self.template_apply_draft.pending.is_some(),
+            _ => false,
+        }
+    }
+
     /// Returns the currently selected `KbSummary`, if any.
     #[must_use]
     pub fn active_kb(&self) -> Option<&KbSummary> {

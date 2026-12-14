@@ -3063,6 +3063,7 @@ impl DesktopState {
             | BridgeEvent::KbTreeFailed { .. }
             | BridgeEvent::KbFolderPicked { .. }
             | BridgeEvent::KbMutated { .. }
+            | BridgeEvent::KbConfigured { .. }
             | BridgeEvent::KbImportCompleted { .. }
             | BridgeEvent::KbImportFailed { .. }
             | BridgeEvent::KbUnregistered { .. }
@@ -3106,6 +3107,7 @@ impl DesktopState {
             | BridgeEvent::KbTemplatesLoaded { .. }
             | BridgeEvent::KbBookmarksLoaded { .. }
             | BridgeEvent::KbAssetLoaded { .. }
+            | BridgeEvent::KbImagesUploaded { .. }
             | BridgeEvent::KbAssetFailed { .. } => {}
         }
     }

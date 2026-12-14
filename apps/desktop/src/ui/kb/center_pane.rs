@@ -113,6 +113,7 @@ fn build_editor_pane(
                 );
 
                 let mut pane_col = col().grow(1.0).shrink().min_w(0.0).min_h(0.0).w_full();
+                pane_col = pane_col.children(super::images::status(tab, pane_idx, t));
                 if tab.editor.find.open {
                     pane_col = pane_col.child(super::find::bar(pane_idx, tab, t));
                 }
@@ -132,7 +133,7 @@ fn build_editor_pane(
             }
         }
     } else {
-        super::home::welcome(state, pane_idx, t)
+        super::home::welcome(state, pane_idx, pane_width, t)
     };
 
     let pane = col()
@@ -609,6 +610,10 @@ fn mount_pane_more_popover(
                     tx.focus(format!("kb-inline-title-p{pane_idx}"), false);
                 },
             ))
+            .children((tab.editor.view_mode != ViewMode::Reading).then(|| {
+                item("image", "插入图片…", &icons::FILE_IMAGE)
+                    .on_press_tx(move |s: &mut DesktopState, tx| s.kb_pick_images(pane_idx, tx))
+            }))
             .child(item("add-prop", "添加属性", &icons::PLUS).on_press_tx(
                 move |s: &mut DesktopState, tx| {
                     tx.instant();
@@ -1561,6 +1566,8 @@ fn build_frontmatter_property_bar(
             let key_enter = key.clone();
             let tid_edit = tab_id.clone();
             row()
+                .key(format!("kb-property-edit-p{pane_idx}-{key}"))
+                .focus_return("kb-workspace-root")
                 .grow(1.0)
                 .gap(6.0)
                 .center_y()
@@ -1694,6 +1701,33 @@ fn build_frontmatter_property_bar(
         body = body.child(
             row()
                 .key(format!("kb-prop-add-row-p{pane_idx}"))
+                .focus_return("kb-workspace-root")
+                .on_key_preview(move |s: &mut DesktopState, ev, tx| {
+                    let Some(tab) = s.kb.pane_active_tab_mut(pane_idx) else {
+                        return false;
+                    };
+                    let draft = &mut tab.prop_draft;
+                    if !draft.adding_open
+                        || draft.adding_key.preedit().is_some()
+                        || draft.adding_val.preedit().is_some()
+                    {
+                        return false;
+                    }
+                    match ev.key {
+                        Key::Escape => {
+                            draft.adding_open = false;
+                            draft.adding_key = Default::default();
+                            draft.adding_val = Default::default();
+                            tx.focus("kb-workspace-root", false);
+                            true
+                        }
+                        Key::Enter if tx.focused() == Some("kb-prop-add-key-input") => {
+                            tx.focus("kb-prop-add-val-input", false);
+                            true
+                        }
+                        _ => false,
+                    }
+                })
                 .w_full()
                 .px(10.0)
                 .pt(4.0)

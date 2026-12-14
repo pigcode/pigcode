@@ -15,7 +15,7 @@ use crate::ui::kb::data_view::{
 use crate::ui::kb::state::{KbManageModal, KbSettingsTab};
 use crate::ui::settings::{
     build_inline_choice_pill, instant_interactive, pill_primary_btn, pill_secondary_btn,
-    quiet_text_btn, settings_field_input, settings_group_header,
+    quiet_text_btn, settings_field_input, settings_flat_row, settings_group_section,
 };
 use crate::ui::theme::{HostDotColor, PigcodeTheme};
 
@@ -61,12 +61,27 @@ pub fn build_kb_settings_view(state: &DesktopState, t: &PigcodeTheme, _layer: &m
         .key("kb-settings-header")
         .w_full()
         .center_y()
-        .gap(16.0)
+        .gaps(8., 16.)
+        .flex_wrap()
         .child(
             text("知识库设置")
                 .font(t.ty_page_title)
                 .color(t.text_primary)
                 .grow(1.0),
+        )
+        .children(
+            state
+                .kb
+                .active_kb_id
+                .as_ref()
+                .and_then(|id| state.kb.caches.get(id))
+                .filter(|c| c.settings_pending != 0)
+                .map(|_| {
+                    text("正在保存…")
+                        .key("kb-settings-saving")
+                        .font(t.ty_caption)
+                        .color(t.text_secondary)
+                }),
         )
         .child(header_actions);
 
@@ -93,6 +108,21 @@ pub fn build_kb_settings_view(state: &DesktopState, t: &PigcodeTheme, _layer: &m
         KbSettingsTab::Writing => build_writing_tab(state, t),
     };
 
+    let status = state
+        .kb
+        .active_kb_id
+        .as_ref()
+        .and_then(|id| state.kb.caches.get(id))
+        .and_then(|cache| cache.settings_error.as_ref())
+        .map(|error| {
+            text(error.clone())
+                .key("kb-settings-error")
+                .role("alert")
+                .label(error.clone())
+                .font(t.ty_caption)
+                .color(t.danger)
+                .wrap_anywhere()
+        });
     let mut content_col = col()
         .key("kb-settings-content-col")
         .w_full()
@@ -100,6 +130,7 @@ pub fn build_kb_settings_view(state: &DesktopState, t: &PigcodeTheme, _layer: &m
         .gap(16.0)
         .child(header)
         .child(sub_tabs)
+        .children(status)
         .child(body);
 
     if !state.appearance.full_width_page {
@@ -112,10 +143,14 @@ pub fn build_kb_settings_view(state: &DesktopState, t: &PigcodeTheme, _layer: &m
         .label("知识库设置页")
         .grow(1.0)
         .shrink()
-        .min_w(340.0)
+        .min_w(0.0)
         .h_full()
         .fill(t.content_bg)
-        .px(32.0)
+        .px(if state.window_size[0] < 950. {
+            18.
+        } else {
+            32.
+        })
         .py(24.0)
         .items_center()
         .scroll(ScrollSpec {
@@ -150,7 +185,6 @@ fn build_general_tab(state: &DesktopState, t: &PigcodeTheme) -> El {
         let active_group = col()
             .key("kb-settings-group-general-active")
             .w_full()
-            .child(settings_group_header(kb.name.clone(), None, t))
             .child(kb_clean_row(
                 "名称",
                 None,
@@ -183,16 +217,20 @@ fn build_general_tab(state: &DesktopState, t: &PigcodeTheme) -> El {
             .child(hairline(t.hairline).w_full().a11y_hidden())
             .child(kb_clean_row("回收站保留", None, trash_choice, t));
 
-        tab_col = tab_col.child(active_group);
+        tab_col = tab_col.child(settings_group_section(
+            kb.name.clone(),
+            None,
+            active_group,
+            t,
+        ));
     }
 
     let import_group = col()
         .key("kb-settings-group-import")
         .w_full()
-        .child(hairline(t.hairline).w_full().a11y_hidden())
         .child(kb_clean_row(
-            "外部迁移",
-            Some("单向只读复制 Obsidian 笔记库或 Markdown 文件夹，源目录不会被修改"),
+            "导入笔记",
+            Some("复制 Obsidian 或 Markdown 文件夹，保留源目录中的原件。"),
             pill_secondary_btn(
                 "kb-settings-import-btn",
                 "导入外部目录…",
@@ -204,7 +242,7 @@ fn build_general_tab(state: &DesktopState, t: &PigcodeTheme) -> El {
             t,
         ));
 
-    tab_col.child(import_group)
+    tab_col.child(settings_group_section("迁移", None, import_group, t))
 }
 
 fn build_kb_list_group(state: &DesktopState, t: &PigcodeTheme) -> El {
@@ -219,20 +257,22 @@ fn build_kb_list_group(state: &DesktopState, t: &PigcodeTheme) -> El {
         )
     });
 
-    let mut group = col()
-        .key("kb-settings-group-registry")
-        .w_full()
-        .child(settings_group_header("知识库", header_right, t));
+    let mut group = col().key("kb-settings-group-registry").w_full();
 
     if state.kb.kbs.is_empty() {
-        return group.child(kb_clean_row(
-            "暂无知识库",
-            None,
-            pill_primary_btn("kb-settings-empty-create", "新建", t, |s| {
-                s.kb_open_create_modal();
-            }),
+        return settings_group_section(
+            "知识库",
+            header_right,
+            group.child(kb_clean_row(
+                "暂无知识库",
+                None,
+                pill_primary_btn("kb-settings-empty-create", "新建", t, |s| {
+                    s.kb_open_create_modal();
+                }),
+                t,
+            )),
             t,
-        ));
+        );
     }
 
     for (idx, kb) in state.kb.kbs.iter().enumerate() {
@@ -308,8 +348,9 @@ fn build_kb_list_group(state: &DesktopState, t: &PigcodeTheme) -> El {
             row()
                 .key(format!("kb-settings-row-{}", kb.id.0))
                 .w_full()
-                .min_h(48.0)
-                .py(7.0)
+                .min_h(54.0)
+                .px(16.)
+                .py(10.0)
                 .gap(12.0)
                 .center_y()
                 .child(left_btn)
@@ -317,7 +358,7 @@ fn build_kb_list_group(state: &DesktopState, t: &PigcodeTheme) -> El {
         );
     }
 
-    group
+    settings_group_section("知识库", header_right, group, t)
 }
 
 // ============================================================================
@@ -375,14 +416,11 @@ fn build_agent_tab(state: &DesktopState, t: &PigcodeTheme) -> El {
         .filter(|p| p.host_id == kb.host_id.0)
         .collect();
 
-    let mut mounts_group = col()
-        .key("kb-settings-group-mounts")
-        .w_full()
-        .child(settings_group_header("关联项目", None, t));
+    let mut mounts_group = col().key("kb-settings-group-mounts").w_full();
 
     if same_host_projects.is_empty() {
         mounts_group = mounts_group.child(
-            el().w_full().py(14.0).child(
+            el().w_full().px(16.).py(16.0).child(
                 text("暂无同主机项目")
                     .font(t.ty_caption)
                     .color(t.text_muted),
@@ -441,8 +479,8 @@ fn build_agent_tab(state: &DesktopState, t: &PigcodeTheme) -> El {
         .key("kb-settings-pane-agent")
         .w_full()
         .gap(22.0)
-        .child(main_rows)
-        .child(mounts_group)
+        .child(settings_group_section("Agent 访问权限", None, main_rows, t))
+        .child(settings_group_section("关联项目", None, mounts_group, t))
 }
 
 // ============================================================================
@@ -464,7 +502,7 @@ fn build_writing_tab(state: &DesktopState, t: &PigcodeTheme) -> El {
     let inbox_on = state.kb.draft.manifest_inbox_enabled;
 
     let mut list = col()
-        .key("kb-settings-pane-writing")
+        .key("kb-settings-daily-group")
         .w_full()
         .child(kb_clean_row(
             "每日日记",
@@ -534,11 +572,13 @@ fn build_writing_tab(state: &DesktopState, t: &PigcodeTheme) -> El {
         );
     }
 
-    list = list
-        .child(hairline(t.hairline).w_full().a11y_hidden())
+    let daily = list;
+    let mut list = col()
+        .w_full()
+        .key("kb-settings-inbox-group")
         .child(kb_clean_row(
-            "收件箱",
-            None,
+            "使用收件箱",
+            Some("快速记录默认保存在这里。关闭后将保存到知识库根目录。"),
             Switch::new(inbox_on)
                 .flat()
                 .label("收件箱")
@@ -573,8 +613,10 @@ fn build_writing_tab(state: &DesktopState, t: &PigcodeTheme) -> El {
             );
     }
 
-    list = list
-        .child(hairline(t.hairline).w_full().a11y_hidden())
+    let inbox = list;
+    let list = col()
+        .w_full()
+        .key("kb-settings-files-group")
         .child(kb_clean_row(
             "资源目录",
             None,
@@ -619,23 +661,30 @@ fn build_writing_tab(state: &DesktopState, t: &PigcodeTheme) -> El {
             t,
         ));
 
-    list
+    col()
+        .key("kb-settings-pane-writing")
+        .w_full()
+        .gap(22.)
+        .child(settings_group_section("日记", None, daily, t))
+        .child(settings_group_section("快速记录", None, inbox, t))
+        .child(settings_group_section("文件与链接", None, list, t))
 }
 
 // ============================================================================
-// Shared Clean Flat Hairline Primitives
+// One-line variant of the shared settings row
 // ============================================================================
 
 fn kb_clean_row(title: impl Into<String>, desc: Option<&str>, control: El, t: &PigcodeTheme) -> El {
-    let mut left = col().grow(1.0).shrink().min_w(124.).gap(2.0).child(
+    if let Some(caption) = desc {
+        return settings_flat_row(title, caption, control, t);
+    }
+    let left = col().grow(1.0).shrink().min_w(124.).gap(2.0).child(
         text(title.into())
             .font(t.ty_ui_medium)
             .color(t.text_primary),
     );
-    if let Some(caption) = desc {
-        left = left.child(text(caption).font(t.ty_caption).color(t.text_muted).wrap());
-    }
     row()
+        .px(16.)
         .w_full()
         .min_h(54.)
         .py(11.)
@@ -714,9 +763,7 @@ pub fn mount_kb_manage_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut
             Color::BLACK.alpha(0.22)
         })
         .on_press(|s: &mut DesktopState| {
-            let import_busy = matches!(s.kb.manage_modal, Some(KbManageModal::ImportExternal))
-                && s.kb.import_modal.importing;
-            if !import_busy {
+            if !s.kb.modal_busy() {
                 s.kb.manage_modal = None;
             }
         })
@@ -752,9 +799,7 @@ pub fn mount_kb_manage_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut
         // Block input to the underlying note even when a non-text control
         // (for example a template chip) is selected in the dialog.
         .modal_tx(true, |s: &mut DesktopState, tx| {
-            if matches!(s.kb.manage_modal, Some(KbManageModal::ImportExternal))
-                && s.kb.import_modal.importing
-            {
+            if s.kb.modal_busy() {
                 return;
             }
             s.kb.manage_modal = None;

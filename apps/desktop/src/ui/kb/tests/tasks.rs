@@ -160,3 +160,35 @@ fn a_burst_of_a_hundred_disk_changes_shares_one_round_of_library_queries() {
     }
     assert_eq!(counts, [1; 5]);
 }
+
+#[test]
+fn overview_keeps_tasks_and_recent_notes_in_reach_at_each_pane_width() {
+    let root = tempfile::tempdir().unwrap();
+    let (_p, mut rt, id) = writing::live_note(
+        root.path(),
+        "开会.md",
+        "决议\n\n- [ ] 明天下午提交 [[排期]]\n",
+    );
+    rt.click("kb-nav-overview");
+    assert!(wait_for(&mut rt, "kb-home-task-0-0"));
+    let recent = "kb-home-item-0-开会.md";
+    let tasks = "kb-home-task-0-0";
+    let rect = |rt: &Desk, key: &str| element_rect(rt, key).unwrap();
+    let a = rect(&rt, recent);
+    let b = rect(&rt, tasks);
+    assert!(a[0] + a[2] < b[0], "{a:?} {b:?}");
+    rt.set_viewport((960., 660.), 1.);
+    paint(&mut rt);
+    let a = rect(&rt, recent);
+    let b = rect(&rt, tasks);
+    assert!(a[1] + a[3] < b[1] && b[0] + b[2] < 960., "{a:?} {b:?}");
+    rt.click(tasks);
+    paint(&mut rt);
+    let tab = rt.state.kb.focused_tab().unwrap();
+    assert_eq!(tab.id, id);
+    assert!(tab.editor.reveal_mark.is_some());
+    rt.click("kb-nav-overview");
+    paint(&mut rt);
+    rt.click("kb-home-tasks-0");
+    assert!(wait_for(&mut rt, "kb-task-toggle-p0-0"));
+}

@@ -172,3 +172,113 @@ fn deliberately_collapsed_tree_survives_a_real_restart() {
         "closed folder reopened"
     );
 }
+
+#[test]
+fn saving_or_cancelling_a_property_does_not_move_typing_to_the_filename() {
+    let root = tempfile::tempdir().unwrap();
+    let (_p, mut rt, id) =
+        writing::live_note(root.path(), "保留文件名.md", "---\nowner: 小李\n---\n正文");
+    paint(&mut rt);
+    edit_owner(&mut rt);
+    key(&mut rt, 's');
+    assert_eq!(rt.presented_focus_key(), Some("kb-workspace-root"));
+    assert!(poll_until(&mut rt, WAIT, |s| s
+        .kb
+        .tab_by_id(&id)
+        .is_some_and(|t| !t.has_pending_changes())));
+    rt.click("kb-prop-val-p0-owner");
+    paint(&mut rt);
+    rt.paste("忽略");
+    paint(&mut rt);
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    paint(&mut rt);
+    assert_eq!(rt.presented_focus_key(), Some("kb-workspace-root"));
+    rt.click("kb-prop-add-btn-p0");
+    paint(&mut rt);
+    rt.paste("priority");
+    paint(&mut rt);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    paint(&mut rt);
+    assert_eq!(rt.presented_focus_key(), Some("kb-prop-add-val-input"));
+    rt.paste("3");
+    paint(&mut rt);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    paint(&mut rt);
+    assert_eq!(rt.presented_focus_key(), Some("kb-workspace-root"));
+    assert!(poll_until(&mut rt, WAIT, |s| s
+        .kb
+        .tab_by_id(&id)
+        .is_some_and(|t| !t.has_pending_changes())));
+    let disk = std::fs::read_to_string(root.path().join("保留文件名.md")).unwrap();
+    assert!(
+        disk.contains("priority:") && disk.contains("新负责人") && !disk.contains("忽略"),
+        "{disk}"
+    );
+    assert_eq!(
+        rt.state.kb.tab_by_id(&id).unwrap().inline_title_edit.text,
+        "保留文件名"
+    );
+}
+
+#[test]
+fn template_previews_a_unique_filename_and_keeps_the_form_until_success() {
+    let root = tempfile::tempdir().unwrap();
+    let meta = root.path().join(".pigcode-kb/templates");
+    std::fs::create_dir_all(&meta).unwrap();
+    std::fs::write(meta.join("week.md"), "## {{title}}\n\n- [ ] 复查").unwrap();
+    let (_profile, mut rt, _) = writing::live_note(root.path(), "周报.md", "原来的周报");
+    let kb = rt.state.kb.active_kb_id.clone().unwrap();
+    assert!(poll_until(&mut rt, WAIT, |s| s.kb.caches[&kb]
+        .templates
+        .len()
+        == 1));
+    rt.update(|s, _| s.kb_open_apply_template_modal());
+    paint(&mut rt);
+    rt.paste("周报");
+    paint(&mut rt);
+    assert_eq!(rt.state.kb.template_apply_draft.suggested, "周报 2.md");
+    rt.click("kb-tpl-path-input");
+    rt.paste("周报.md");
+    paint(&mut rt);
+    rt.click("kb-tpl-submit");
+    paint(&mut rt);
+    assert!(poll_until(&mut rt, WAIT, |s| s
+        .kb
+        .template_apply_draft
+        .error
+        .is_some()));
+    assert!(rt.find("kb-tpl-error").is_some());
+    assert_eq!(rt.state.kb.template_apply_draft.title.text, "周报");
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("周报.md")).unwrap(),
+        "原来的周报"
+    );
+    rt.update(|s, tx| {
+        s.kb.template_apply_draft.target_rel_path.replace_text("");
+        tx.focus("kb-tpl-title-input", false);
+    });
+    paint(&mut rt);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    paint(&mut rt);
+    assert!(poll_until(&mut rt, WAIT, |s| s.kb.manage_modal.is_none()
+        && s.kb
+            .focused_tab()
+            .is_some_and(|t| t.rel_path == "周报 2.md")));
+    assert!(
+        std::fs::read_to_string(root.path().join("周报 2.md"))
+            .unwrap()
+            .contains("## 周报")
+    );
+}

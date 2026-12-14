@@ -99,7 +99,7 @@ impl DesktopState {
                 query: None,
                 checked: Some(false),
                 offset: None,
-                limit: Some(3),
+                limit: Some(16),
             },
         });
     }
@@ -283,7 +283,7 @@ impl DesktopState {
             return;
         };
         let undoing = list.undo.as_ref() == Some(&params);
-        list.undo = (!undoing).then(|| KbTaskSetCheckedParams {
+        list.undo = (!undoing).then_some(KbTaskSetCheckedParams {
             checked: !params.checked,
             base_revision: saved.revision,
             expected_sha256: saved.content_sha256,
