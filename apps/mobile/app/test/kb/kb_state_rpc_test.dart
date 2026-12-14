@@ -340,6 +340,64 @@ void main() {
     );
 
     test(
+      'late search results do not replace the newer query or another library',
+      () async {
+        final h = await createConnectedHarness();
+        addTearDown(h.container.dispose);
+        final notifier = h.container.read(kbProvider.notifier);
+        final started = Completer<void>();
+        final release = Completer<void>();
+        h.transport.onRequest = (req, t) async {
+          if (req.method == RpcMethods.kbSearch && !started.isCompleted) {
+            started.complete();
+            await release.future;
+          }
+          h.server.handleRequest(req, t);
+        };
+        final slow = notifier.searchNotes(text: '分库 WAL');
+        await started.future;
+        await notifier.searchNotes(text: 'arch-diagram');
+        final current = h.container
+            .read(kbProvider)
+            .searchHits
+            .map((hit) => hit.note.relPath)
+            .toList();
+        release.complete();
+        await slow;
+        final after = h.container.read(kbProvider);
+        expect(after.searchQueryText, 'arch-diagram');
+        expect(after.searchHits.map((hit) => hit.note.relPath), current);
+        await notifier.selectKb(after.kbs.last.id);
+        expect(h.container.read(kbProvider).searchHits, isEmpty);
+        expect(h.container.read(kbProvider).isSearching, isFalse);
+      },
+    );
+
+    test(
+      'offline search finds cached paths and combines nested tags with text',
+      () async {
+        final h = await createConnectedHarness();
+        addTearDown(h.container.dispose);
+        final notifier = h.container.read(kbProvider.notifier);
+        await notifier.openNote('engineering/架构决策.md');
+        await notifier.openNote('engineering/存储设计.md');
+        await h.container.read(connectionProvider.notifier).disconnect();
+        await notifier.searchNotes(text: 'engineering/架构决策.md');
+        expect(
+          h.container.read(kbProvider).searchHits.single.note.title,
+          '架构决策',
+        );
+        await notifier.searchNotes(text: '架构 #architecture');
+        expect(
+          h.container.read(kbProvider).searchHits.single.note.title,
+          '架构决策',
+        );
+        await notifier.searchNotes(text: '架构 #缺失标签');
+        expect(h.container.read(kbProvider).searchHits, isEmpty);
+      },
+    );
+
+    test(
       'debounced autosave carries baseRevision and CONFLICT opens resolution without silent overwrite',
       () async {
         final h = await createConnectedHarness(

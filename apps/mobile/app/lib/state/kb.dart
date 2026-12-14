@@ -970,6 +970,8 @@ final class KbState {
     this.searchTypeFilter,
     this.searchHits = const <KbSearchHit>[],
     this.isSearching = false,
+    this.nextSearchCursor,
+    this.searchTotalCount = 0,
     this.openTabs = const <KbOpenTab>[],
     this.activeTabKey,
     this.backlinks = const <KbBacklinkItem>[],
@@ -1014,6 +1016,8 @@ final class KbState {
   final String? searchTypeFilter;
   final List<KbSearchHit> searchHits;
   final bool isSearching;
+  final String? nextSearchCursor;
+  final int searchTotalCount;
   final List<KbOpenTab> openTabs;
   final String? activeTabKey;
   final List<KbBacklinkItem> backlinks;
@@ -1152,6 +1156,9 @@ final class KbState {
     bool clearSearchTypeFilter = false,
     List<KbSearchHit>? searchHits,
     bool? isSearching,
+    String? nextSearchCursor,
+    bool clearSearchCursor = false,
+    int? searchTotalCount,
     List<KbOpenTab>? openTabs,
     String? activeTabKey,
     bool clearActiveTabKey = false,
@@ -1208,6 +1215,10 @@ final class KbState {
           : (searchTypeFilter ?? this.searchTypeFilter),
       searchHits: searchHits ?? this.searchHits,
       isSearching: isSearching ?? this.isSearching,
+      nextSearchCursor: clearSearchCursor
+          ? null
+          : nextSearchCursor ?? this.nextSearchCursor,
+      searchTotalCount: searchTotalCount ?? this.searchTotalCount,
       openTabs: openTabs ?? this.openTabs,
       activeTabKey: clearActiveTabKey
           ? null
@@ -1291,6 +1302,7 @@ final class KbNotifier extends Notifier<KbState> {
   StreamSubscription<KbNotificationEvent>? _notifSub;
   int _boundSessionId = 0;
   int _attachGeneration = 0;
+  int _searchGeneration = 0;
   KbId? _subscribedKbId;
   bool _disposed = false;
   Future<void>? _flushingDrafts;
@@ -1347,7 +1359,11 @@ final class KbNotifier extends Notifier<KbState> {
       } else if (!next.isReady && _boundSessionId != 0) {
         unawaited(_detachClient());
         if (!_disposed) {
-          state = state.copyWith(isOnline: false);
+          state = state.copyWith(
+            isOnline: false,
+            isSearching: false,
+            clearSearchCursor: true,
+          );
         }
       }
     });
@@ -1534,6 +1550,7 @@ final class KbNotifier extends Notifier<KbState> {
     final wrapper = _ownedRpcWrapper;
     _ownedRpcWrapper = null;
     _activeClient = null;
+    ++_searchGeneration;
     _flushingDrafts = null;
     _inFlightOwnWrites.clear();
     _lastOwnWrittenRevision.clear();
@@ -1588,6 +1605,7 @@ final class KbNotifier extends Notifier<KbState> {
       if (nextActive == null || !sanitized.any((k) => k.id == nextActive)) {
         nextActive = sanitized.isNotEmpty ? sanitized.first.id : null;
       }
+      if (state.activeKbId != nextActive) clearSearch();
       state = state.copyWith(
         kbs: List<KbSummary>.unmodifiable(sanitized),
         activeKbId: nextActive,
@@ -1622,6 +1640,7 @@ final class KbNotifier extends Notifier<KbState> {
     final previousSub = _subscribedKbId;
 
     if (!_disposed) {
+      if (state.activeKbId != kbId) clearSearch();
       state = state.copyWith(
         activeKbId: kbId,
         isLoadingTree: true,
@@ -3159,6 +3178,20 @@ final class KbNotifier extends Notifier<KbState> {
   // Search, Bookmarks, Daily Note
   // ---------------------------------------------------------------------------
 
+  void clearSearch() {
+    ++_searchGeneration;
+    state = state.copyWith(
+      searchQueryText: '',
+      clearSearchFolderPrefix: true,
+      clearSearchTagFilter: true,
+      clearSearchTypeFilter: true,
+      clearSearchCursor: true,
+      searchHits: const [],
+      searchTotalCount: 0,
+      isSearching: false,
+    );
+  }
+
   Future<void> searchNotes({
     String? text,
     String? folderPrefix,
@@ -3167,14 +3200,24 @@ final class KbNotifier extends Notifier<KbState> {
     bool clearTag = false,
     String? noteType,
     bool clearType = false,
+    bool loadMore = false,
   }) async {
+    final cursor = loadMore ? state.nextSearchCursor : null;
+    if (loadMore && (cursor == null || state.isSearching)) return;
     final kbId = state.activeKbId;
+    final client = _activeClient;
+    final generation = ++_searchGeneration;
+    bool current() =>
+        !_disposed &&
+        generation == _searchGeneration &&
+        identical(client, _activeClient) &&
+        state.activeKbId == kbId;
     final nextText = text ?? state.searchQueryText;
     final nextFolder = clearFolder
         ? null
-        : (folderPrefix ?? state.searchFolderPrefix);
-    final nextTag = clearTag ? null : (tag ?? state.searchTagFilter);
-    final nextType = clearType ? null : (noteType ?? state.searchTypeFilter);
+        : folderPrefix ?? state.searchFolderPrefix;
+    final nextTag = clearTag ? null : tag ?? state.searchTagFilter;
+    final nextType = clearType ? null : noteType ?? state.searchTypeFilter;
 
     state = state.copyWith(
       searchQueryText: nextText,
@@ -3185,45 +3228,67 @@ final class KbNotifier extends Notifier<KbState> {
       searchTypeFilter: nextType,
       clearSearchTypeFilter: nextType == null,
       isSearching: true,
+      clearSearchCursor: !loadMore,
+      searchHits: loadMore ? state.searchHits : const [],
+      searchTotalCount: loadMore ? state.searchTotalCount : 0,
       clearErrorMessage: true,
     );
 
-    final client = _activeClient;
     if (kbId == null || client == null) {
-      // Offline lightweight fallback across cached notes.
-      final q = nextText.trim().toLowerCase();
-      final offlineHits = <KbSearchHit>[];
-      for (final cached in offlineCache.recentNotesNewestFirst) {
-        if (cached.kbId != kbId) {
-          continue;
-        }
-        final note = cached.detail.summary;
-        if (nextTag != null && !note.tags.contains(nextTag)) {
-          continue;
-        }
-        if (nextType != null && note.noteType != nextType) {
-          continue;
-        }
-        if (nextFolder != null && !note.relPath.startsWith(nextFolder)) {
-          continue;
-        }
-        if (q.isEmpty ||
-            note.title.toLowerCase().contains(q) ||
-            cached.detail.body.toLowerCase().contains(q)) {
-          offlineHits.add(
-            KbSearchHit(
-              kbId: kbId ?? cached.kbId,
-              note: note,
-              score: 1.0,
-              snippet: cached.detail.body.length > 100
-                  ? '${cached.detail.body.substring(0, 100)}…'
-                  : cached.detail.body,
-            ),
-          );
+      final words = <String>[];
+      final tags = <String>{?nextTag};
+      for (final term in nextText.trim().split(RegExp(r'\s+'))) {
+        if (term.startsWith('#') && !term.startsWith('##') && term.length > 1) {
+          tags.add(term.substring(1));
+        } else if (term.isNotEmpty) {
+          words.add(term.toLowerCase());
         }
       }
+      final offlineHits = <KbSearchHit>[];
+      for (final cached in offlineCache.recentNotesNewestFirst) {
+        if (cached.kbId != kbId) continue;
+        final note = cached.detail.summary;
+        if (!tags.every(
+          (tag) => note.tags.any((t) => t == tag || t.startsWith('$tag/')),
+        )) {
+          continue;
+        }
+        if (nextType != null && note.noteType != nextType) continue;
+        if (nextFolder != null &&
+            nextFolder.isNotEmpty &&
+            !note.relPath.startsWith(
+              nextFolder.endsWith('/') ? nextFolder : '$nextFolder/',
+            )) {
+          continue;
+        }
+        final draft = offlineCache.getDraft(cached.kbId, note.relPath);
+        final body =
+            state.findTab(cached.kbId, note.relPath)?.workingRawContent ??
+            draft?.rawContent ??
+            cached.detail.body;
+        final fields = [
+          note.relPath,
+          note.title,
+          ...note.aliases,
+          ...note.tags,
+          body,
+        ].join('\n').toLowerCase();
+        if (words.isNotEmpty && !words.any(fields.contains)) continue;
+        offlineHits.add(
+          KbSearchHit(
+            kbId: cached.kbId,
+            note: note,
+            score: 1,
+            snippet: String.fromCharCodes(
+              body.runes.take(100),
+            ).replaceAll('\n', ' '),
+          ),
+        );
+      }
       state = state.copyWith(
-        searchHits: List<KbSearchHit>.unmodifiable(offlineHits),
+        searchHits: List.unmodifiable(offlineHits),
+        searchTotalCount: offlineHits.length,
+        clearSearchCursor: true,
         isSearching: false,
       );
       return;
@@ -3236,21 +3301,31 @@ final class KbNotifier extends Notifier<KbState> {
           query: KbSearchQuery(
             text: nextText.trim().isEmpty ? null : nextText.trim(),
             folderPrefix: nextFolder,
-            tags: nextTag != null ? <String>[nextTag] : const <String>[],
-            noteTypes: nextType != null ? <String>[nextType] : const <String>[],
+            tags: [?nextTag],
+            noteTypes: [?nextType],
             limit: KbConstants.defaultSearchLimit,
+            cursor: cursor,
           ),
         ),
       );
-      if (!_disposed && state.activeKbId == kbId) {
-        state = state.copyWith(
-          searchHits: List<KbSearchHit>.unmodifiable(res.hits),
-          isSearching: false,
-        );
-      }
+      if (!current()) return;
+      final hits = <String, KbSearchHit>{
+        if (loadMore)
+          for (final hit in state.searchHits) hit.note.noteKey: hit,
+        for (final hit in res.hits)
+          if (hit.kbId == kbId) hit.note.noteKey: hit,
+      };
+      state = state.copyWith(
+        searchHits: List.unmodifiable(hits.values),
+        searchTotalCount: res.totalCount,
+        nextSearchCursor: res.nextCursor,
+        clearSearchCursor: res.nextCursor == null || res.nextCursor == cursor,
+        isSearching: false,
+      );
     } catch (err) {
+      if (!current()) return;
       await _handleRpcFailure(err);
-      if (!_disposed) {
+      if (current()) {
         state = state.copyWith(
           isSearching: false,
           errorMessage: describeError(err),

@@ -123,10 +123,22 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
     super.dispose();
   }
 
+  @override
+  void didUpdateWidget(covariant KbBrowserPane oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.searchActive && !widget.searchActive) {
+      _searchDebounce?.cancel();
+      _searchController.clear();
+    }
+  }
+
   void _onSearchChanged(String value) {
     _searchDebounce?.cancel();
+    final active = ref.read(kbProvider).activeKbId;
     _searchDebounce = Timer(const Duration(milliseconds: 220), () {
-      if (mounted) {
+      if (mounted &&
+          widget.searchActive &&
+          active == ref.read(kbProvider).activeKbId) {
         unawaited(ref.read(kbProvider.notifier).searchNotes(text: value));
       }
     });
@@ -265,7 +277,9 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
               enabled: kbState.isOnline,
               onTap: () {
                 Navigator.of(sheetCtx).pop();
-                unawaited(confirmKbDeleteNoteDialog(context, ref, note.relPath));
+                unawaited(
+                  confirmKbDeleteNoteDialog(context, ref, note.relPath),
+                );
               },
             ),
             const SizedBox(height: 8),
@@ -301,9 +315,7 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 48),
               child: Text(
-                kbState.isOnline
-                    ? '当前知识库尚无笔记，点击右上角「+」开始写作'
-                    : '离线模式下暂无缓存目录',
+                kbState.isOnline ? '当前知识库尚无笔记，点击右上角「+」开始写作' : '离线模式下暂无缓存目录',
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 13.5, color: colors.textMuted),
               ),
@@ -502,9 +514,7 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
                   Icon(
                     Icons.description_outlined,
                     size: 16,
-                    color: isSelected
-                        ? colors.textPrimary
-                        : colors.textMuted,
+                    color: isSelected ? colors.textPrimary : colors.textMuted,
                   ),
                   const SizedBox(width: 10),
                   Expanded(
@@ -764,7 +774,11 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: <Widget>[
-                      Icon(Icons.add_rounded, size: 15, color: colors.textMuted),
+                      Icon(
+                        Icons.add_rounded,
+                        size: 15,
+                        color: colors.textMuted,
+                      ),
                       const SizedBox(width: 4),
                       Text(
                         '新建视图',
@@ -1036,14 +1050,18 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
                   controller: _searchController,
                   autofocus: true,
                   onChanged: _onSearchChanged,
-                  onSubmitted: (v) => unawaited(notifier.searchNotes(text: v)),
+                  onSubmitted: (v) {
+                    _searchDebounce?.cancel();
+                    unawaited(notifier.searchNotes(text: v));
+                  },
                   decoration: InputDecoration(
-                    hintText: '搜索笔记',
+                    hintText: '标题、路径、正文或 #标签',
                     isDense: true,
                     prefixIcon: const Icon(Icons.search_rounded, size: 18),
                     suffixIcon: _searchController.text.isNotEmpty
                         ? IconButton(
                             onPressed: () {
+                              _searchDebounce?.cancel();
                               _searchController.clear();
                               unawaited(notifier.searchNotes(text: ''));
                             },
@@ -1058,12 +1076,17 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
                 TextButton(
                   key: const ValueKey<String>('kb-search-close'),
                   onPressed: () {
+                    _searchDebounce?.cancel();
                     _searchController.clear();
+                    notifier.clearSearch();
                     widget.onSearchActiveChanged!(false);
                   },
                   child: Text(
                     '取消',
-                    style: TextStyle(fontSize: 13.5, color: colors.textSecondary),
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      color: colors.textSecondary,
+                    ),
                   ),
                 ),
               ],
@@ -1131,7 +1154,7 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
           ),
         const PigcodeHairline(),
         Expanded(
-          child: kbState.isSearching
+          child: kbState.isSearching && kbState.searchHits.isEmpty
               ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
               : kbState.searchHits.isEmpty
               ? Center(
@@ -1142,9 +1165,28 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
                 )
               : ListView.separated(
                   padding: const EdgeInsets.only(bottom: 32),
-                  itemCount: kbState.searchHits.length,
+                  itemCount:
+                      kbState.searchHits.length +
+                      (kbState.nextSearchCursor != null ? 1 : 0),
                   separatorBuilder: (_, _) => const PigcodeHairline(indent: 16),
                   itemBuilder: (context, index) {
+                    if (index == kbState.searchHits.length) {
+                      return Center(
+                        child: TextButton(
+                          key: const ValueKey('kb-search-more'),
+                          onPressed: kbState.isSearching
+                              ? null
+                              : () => unawaited(
+                                  notifier.searchNotes(loadMore: true),
+                                ),
+                          child: Text(
+                            kbState.isSearching
+                                ? '正在加载…'
+                                : '加载更多（已显示 ${kbState.searchHits.length} / ${kbState.searchTotalCount}）',
+                          ),
+                        ),
+                      );
+                    }
                     final hit = kbState.searchHits[index];
                     return ListTile(
                       key: ValueKey<String>(
@@ -1163,21 +1205,22 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
                           color: colors.textPrimary,
                         ),
                       ),
-                      subtitle:
-                          hit.snippet != null && hit.snippet!.trim().isNotEmpty
-                          ? Padding(
-                              padding: const EdgeInsets.only(top: 3),
-                              child: Text(
-                                hit.snippet!,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 12.5,
-                                  color: colors.textSecondary,
-                                ),
-                              ),
-                            )
-                          : null,
+                      subtitle: Padding(
+                        padding: const EdgeInsets.only(top: 3),
+                        child: Text(
+                          [
+                            hit.note.relPath,
+                            if (hit.snippet?.trim().isNotEmpty == true)
+                              hit.snippet!,
+                          ].join('\n'),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: colors.textSecondary,
+                          ),
+                        ),
+                      ),
                       onTap: () => unawaited(_openPath(hit.note.relPath)),
                     );
                   },
@@ -1375,10 +1418,7 @@ class _RenameNoteDialogState extends State<_RenameNoteDialog> {
             const SizedBox(height: 8),
             SwitchListTile.adaptive(
               contentPadding: EdgeInsets.zero,
-              title: const Text(
-                '自动重构反向双链引用',
-                style: TextStyle(fontSize: 13),
-              ),
+              title: const Text('自动重构反向双链引用', style: TextStyle(fontSize: 13)),
               value: _updateLinks,
               onChanged: (v) => setState(() => _updateLinks = v),
             ),
@@ -1395,9 +1435,7 @@ class _RenameNoteDialogState extends State<_RenameNoteDialog> {
           onPressed: () {
             final next = _ctrl.text.trim();
             if (next.isNotEmpty && next != widget.fromRelPath) {
-              Navigator.of(
-                context,
-              ).pop((to: next, updateLinks: _updateLinks));
+              Navigator.of(context).pop((to: next, updateLinks: _updateLinks));
             }
           },
           child: const Text('确认重命名'),

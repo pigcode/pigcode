@@ -676,6 +676,53 @@ void main() {
       },
     );
 
+    testWidgets('search loads the next page without duplicates and clears the cursor on cancel',
+        (tester) async {
+      final h = await createWidgetHarness();
+      addTearDown(h.container.dispose);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: h.container,
+        child: MaterialApp(
+          theme: PigcodeTheme.light(),
+          home: const KbWorkspacePage(),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      final notes = h.server.notesByKb['kb_arch']!.values.map((n) =>
+          KbSearchHit(kbId: 'kb_arch', note: n.toSummary(), score: 1)).toList();
+      final cursors = <String?>[];
+      h.latestTransport().onRequest = (req, t) {
+        if (req.method != RpcMethods.kbSearch) {
+          h.server.handleRequest(req, t);
+          return;
+        }
+        final query = KbSearchParams.fromJson(req.params! as Map<String, Object?>).query;
+        cursors.add(query.cursor);
+        t.respondSuccess(req.id, KbSearchResult(
+          hits: query.cursor == null ? [notes.first] : notes,
+          nextCursor: query.cursor == null ? 'off:1' : null,
+          totalCount: 2,
+        ).toJson());
+      };
+      await tester.tap(find.byKey(const ValueKey('kb-browser-search-button')));
+      await tester.pumpAndSettle();
+      final more = find.byKey(const ValueKey('kb-search-more'));
+      expect(more, findsOneWidget);
+      await tester.tap(more);
+      await tester.pumpAndSettle();
+      final state = h.container.read(kbProvider);
+      expect(cursors, [null, 'off:1']);
+      expect(state.searchHits, hasLength(2));
+      expect(state.nextSearchCursor, isNull);
+      expect(more, findsNothing);
+      for (final hit in notes) {
+        expect(find.byKey(ValueKey('kb-search-hit-${hit.note.relPath}')), findsOneWidget);
+      }
+      await tester.tap(find.byKey(const ValueKey('kb-search-close')));
+      await tester.pumpAndSettle();
+      expect(h.container.read(kbProvider).searchHits, isEmpty);
+    });
+
     testWidgets('save failure retains input and the retry button saves the same tab',
         (tester) async {
       final h = await createWidgetHarness();

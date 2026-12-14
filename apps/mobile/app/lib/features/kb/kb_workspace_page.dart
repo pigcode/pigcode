@@ -387,8 +387,10 @@ class _KbWorkspacePageState extends ConsumerState<KbWorkspacePage> {
                       onPressed: () {
                         final next = !_searchActive;
                         setState(() => _searchActive = next);
-                        if (next && kbState.searchHits.isEmpty) {
+                        if (next) {
                           unawaited(notifier.searchNotes());
+                        } else {
+                          notifier.clearSearch();
                         }
                       },
                       icon: Icon(
