@@ -747,6 +747,50 @@ impl KbIndex {
         Ok(out)
     }
 
+    /// The local graph deduplicates links by (source, target, kind), excludes
+    /// self-edges and includes unresolved targets. Count the same edges without
+    /// constructing a graph for every item in a search response.
+    pub fn note_link_counts(&self, key: &str) -> Result<(u64, u64), EngineError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT
+                (SELECT count(*) FROM (
+                    SELECT DISTINCT source_note_key, kind FROM links
+                    WHERE target_note_key = ?1 AND source_note_key <> ?1
+                )),
+                (SELECT count(*) FROM (
+                    SELECT DISTINCT coalesce(target_note_key, 'ghost:' || normalized_key), kind
+                    FROM links WHERE source_note_key = ?1
+                    AND (target_note_key <> ?1 OR (target_note_key IS NULL AND normalized_key <> ''))
+                ))",
+        )?;
+        let (incoming, outgoing) = stmt.query_row([key], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        Ok((incoming as u64, outgoing as u64))
+    }
+
+    pub fn note_aliases(&self, key: &str) -> Result<Vec<String>, EngineError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT frontmatter_json FROM notes WHERE note_key = ?1")?;
+        let Some(raw) = stmt.query_row([key], |row| row.get::<_, Option<String>>(0))? else {
+            return Ok(Vec::new());
+        };
+        let fm: Value = serde_json::from_str(&raw)?;
+        let aliases = match fm.get("aliases") {
+            Some(Value::Array(values)) => values.as_slice(),
+            Some(value) => std::slice::from_ref(value),
+            None => &[],
+        };
+        Ok(aliases
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|alias| !alias.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
     pub fn list_bookmarks(&self) -> Result<Vec<String>, EngineError> {
         let mut stmt = self
             .conn
@@ -782,7 +826,9 @@ impl KbIndex {
     /// Hybrid FTS5 trigram + 1–2 char CJK/short-term + camelCase + structured + 1–2 hop graph search.
     pub fn search_deterministic(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, EngineError> {
         let limit = if query.limit == 0 { 50 } else { query.limit };
-        let trimmed_q = query.text.trim();
+        let (text, mut tags) = split_search_text(&query.text);
+        tags.extend(query.tags.iter().cloned());
+        let trimmed_q = text.as_str();
         let terms = split_query_terms(trimmed_q);
 
         // Step 1: Collect candidate note_keys + FTS text directly from notes_fts (avoids full-scanning
@@ -834,6 +880,20 @@ impl KbIndex {
                     }
                 }
             }
+            // Paths aren't in the Markdown FTS columns. Match the complete
+            // query against the relative path and avoid interpreting SQL
+            // wildcard characters in user-supplied folder or file names.
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT note_key FROM notes WHERE instr(lower(rel_path), lower(?1)) > 0",
+            )?;
+            let rows = stmt.query_map([trimmed_q], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                let key = row?;
+                if !matched.contains_key(&key) {
+                    let tags = self.note_tags(&key)?.join(" ");
+                    matched.insert(key, (String::new(), tags, String::new()));
+                }
+            }
             if matched.is_empty() {
                 return Ok(Vec::new());
             }
@@ -873,40 +933,13 @@ impl KbIndex {
             }
             sql.push_str(&format!(" AND n.note_key IN ({})", placeholders.join(",")));
         }
-        if let Some(nt) = &query.note_type {
-            sql_params.push(nt.clone());
-            sql.push_str(&format!(" AND n.note_type = ?{}", sql_params.len()));
-        }
-        if let Some(fp) = &folder_clean
-            && !fp.is_empty()
-        {
-            sql_params.push(fp.clone());
-            let p1 = sql_params.len();
-            sql_params.push(format!("{}/%", escape_like(fp)));
-            let p2 = sql_params.len();
-            sql.push_str(&format!(
-                " AND (n.folder = ?{p1} OR n.rel_path LIKE ?{p2} ESCAPE '\\')"
-            ));
-        }
-        for tag in &query.tags {
-            let clean_tag = tag.trim().trim_start_matches('#').to_string();
-            if !clean_tag.is_empty() {
-                sql_params.push(clean_tag);
-                let p = sql_params.len();
-                sql.push_str(&format!(
-                    " AND EXISTS (SELECT 1 FROM note_tags t WHERE t.note_key = n.note_key AND t.tag = ?{p})"
-                ));
-            }
-        }
-        for (pk, pv) in &query.properties {
-            sql_params.push(pk.clone());
-            let p1 = sql_params.len();
-            sql_params.push(pv.clone());
-            let p2 = sql_params.len();
-            sql.push_str(&format!(
-                " AND EXISTS (SELECT 1 FROM note_properties p WHERE p.note_key = n.note_key AND p.prop_key = ?{p1} AND lower(p.text_val) = lower(?{p2}))"
-            ));
-        }
+        append_search_scope(
+            &mut sql,
+            &mut sql_params,
+            query,
+            folder_clean.as_deref(),
+            &tags,
+        );
 
         let q_lower = trimmed_q.to_lowercase();
         let primary_tokens: Vec<String> = trimmed_q
@@ -933,7 +966,7 @@ impl KbIndex {
                 let Some((aliases, tags_str, body)) = cands.get(&note_key) else {
                     continue;
                 };
-                let score = score_candidate(
+                let mut score = score_candidate(
                     &q_lower,
                     &primary_tokens,
                     &expanded_tokens,
@@ -942,6 +975,12 @@ impl KbIndex {
                     tags_str,
                     body,
                 );
+                let path = rel_path.to_lowercase();
+                if path == q_lower || path.strip_suffix(".md") == Some(&q_lower) {
+                    score += 180.0;
+                } else if path.contains(&q_lower) {
+                    score += 35.0;
+                }
                 if score <= 0.0 {
                     continue;
                 }
@@ -1033,8 +1072,9 @@ impl KbIndex {
                     let remaining = max_graph_hits - graph_added;
                     let neighbors = self.filtered_neighbor_summaries(
                         src_key,
-                        query.note_type.as_deref(),
-                        &query.tags,
+                        query,
+                        folder_clean.as_deref(),
+                        &tags,
                         remaining.saturating_add(5),
                     )?;
                     for nb in neighbors {
@@ -1052,7 +1092,7 @@ impl KbIndex {
                             title: nb.title,
                             note_type: nb.note_type,
                             score: nb_score,
-                            snippet: format!("Connected ({hop}-hop) to matching note"),
+                            snippet: format!("与搜索结果相隔 {hop} 层双链"),
                             tags: nb_tags,
                             matched_via_graph: true,
                             updated_at: nb.updated_at,
@@ -1078,7 +1118,8 @@ impl KbIndex {
     fn filtered_neighbor_summaries(
         &self,
         note_key: &str,
-        note_type: Option<&str>,
+        query: &SearchQuery,
+        folder: Option<&str>,
         required_tags: &[String],
         row_limit: usize,
     ) -> Result<Vec<NeighborSummaryRow>, EngineError> {
@@ -1092,20 +1133,7 @@ impl KbIndex {
              )",
         );
         let mut q_params: Vec<String> = vec![note_key.to_string()];
-        if let Some(nt) = note_type {
-            q_params.push(nt.to_string());
-            sql.push_str(&format!(" AND n.note_type = ?{}", q_params.len()));
-        }
-        for tag in required_tags {
-            let clean = tag.trim().trim_start_matches('#');
-            if !clean.is_empty() {
-                q_params.push(clean.to_string());
-                sql.push_str(&format!(
-                    " AND EXISTS (SELECT 1 FROM note_tags t WHERE t.note_key = n.note_key AND t.tag = ?{})",
-                    q_params.len()
-                ));
-            }
-        }
+        append_search_scope(&mut sql, &mut q_params, query, folder, required_tags);
         sql.push_str(&format!(
             " ORDER BY n.updated_at DESC, n.rel_path ASC LIMIT {}",
             row_limit.max(1)
@@ -2219,6 +2247,68 @@ fn is_cjk(c: char) -> bool {
 }
 
 /// Splits a query into whitespace terms plus camelCase sub-tokens (for code identifier recall).
+/// Standalone hashtags constrain the results. Keep C#, punctuation and
+/// an isolated '#' available as ordinary full-text search terms.
+#[must_use]
+pub fn split_search_text(input: &str) -> (String, Vec<String>) {
+    let mut words = Vec::new();
+    let mut tags = Vec::new();
+    for word in input.split_whitespace() {
+        if let Some(tag) = word.strip_prefix('#')
+            && !tag.is_empty()
+            && !tag.starts_with('#')
+        {
+            tags.push(tag.to_owned());
+        } else {
+            words.push(word);
+        }
+    }
+    (words.join(" "), tags)
+}
+
+fn append_search_scope(
+    sql: &mut String,
+    sql_params: &mut Vec<String>,
+    query: &SearchQuery,
+    folder: Option<&str>,
+    tags: &[String],
+) {
+    if let Some(nt) = &query.note_type {
+        sql_params.push(nt.clone());
+        sql.push_str(&format!(" AND n.note_type = ?{}", sql_params.len()));
+    }
+    if let Some(fp) = folder
+        && !fp.is_empty()
+    {
+        sql_params.push(fp.to_owned());
+        let p1 = sql_params.len();
+        sql_params.push(format!("{}/%", escape_like(fp)));
+        let p2 = sql_params.len();
+        sql.push_str(&format!(
+            " AND (n.folder = ?{p1} OR n.rel_path LIKE ?{p2} ESCAPE '\\')"
+        ));
+    }
+    for tag in tags {
+        let clean_tag = tag.trim().trim_start_matches('#').to_string();
+        if !clean_tag.is_empty() {
+            sql_params.push(clean_tag);
+            let p = sql_params.len();
+            sql.push_str(&format!(
+                    " AND EXISTS (SELECT 1 FROM note_tags t WHERE t.note_key = n.note_key AND t.tag = ?{p})"
+                ));
+        }
+    }
+    for (pk, pv) in &query.properties {
+        sql_params.push(pk.clone());
+        let p1 = sql_params.len();
+        sql_params.push(pv.clone());
+        let p2 = sql_params.len();
+        sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM note_properties p WHERE p.note_key = n.note_key AND p.prop_key = ?{p1} AND lower(p.text_val) = lower(?{p2}))"
+            ));
+    }
+}
+
 fn split_query_terms(query: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();

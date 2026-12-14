@@ -2295,24 +2295,37 @@ impl KnowledgeBaseManager {
             .unwrap_or(KB_DEFAULT_SEARCH_LIMIT)
             .clamp(1, MAX_KB_QUERY_LIMIT) as usize;
 
-        let mut all_hits: Vec<KbSearchHit> = Vec::new();
-
+        // Count all matches but only hydrate summaries that can land on this
+        // page. For a cross-library merge we need each library's top offset+limit.
+        let local_offset = if kb_ids.len() == 1 { offset } else { 0 };
+        let local_limit = if kb_ids.len() == 1 {
+            limit
+        } else {
+            offset.saturating_add(limit)
+        };
+        let mut total_count = 0u64;
+        let mut all_hits = Vec::new();
+        let mut seen = HashSet::new();
         for kb_id in kb_ids {
+            if !seen.insert(kb_id) {
+                continue;
+            }
             let (_, managed) = self.resolve_managed(kb_id).await?;
             let engine_arc = Arc::clone(&managed.engine);
             let kb_id_clone = kb_id.clone();
             let q = query.clone();
 
-            let kb_hits = tokio::task::spawn_blocking(move || {
+            let (count, kb_hits) = tokio::task::spawn_blocking(move || {
                 let guard = engine_arc
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                run_single_kb_search(&guard, &kb_id_clone, &q)
+                run_single_kb_search(&guard, &kb_id_clone, &q, local_offset, local_limit)
             })
             .await
             .map_err(|err| KbManagerError::Internal(format!("KB search join error: {err}")))?
             .map_err(|err| map_engine_error(kb_id, None, err))?;
 
+            total_count += count as u64;
             all_hits.extend(kb_hits);
         }
 
@@ -2322,10 +2335,14 @@ impl KnowledgeBaseManager {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| b.note.updated_at.cmp(&a.note.updated_at))
                 .then_with(|| a.note.rel_path.cmp(&b.note.rel_path))
+                .then_with(|| a.kb_id.cmp(&b.kb_id))
         });
 
-        let total_count = all_hits.len() as u64;
-        let paged: Vec<KbSearchHit> = all_hits.into_iter().skip(offset).take(limit).collect();
+        let paged: Vec<KbSearchHit> = all_hits
+            .into_iter()
+            .skip(offset - local_offset)
+            .take(limit)
+            .collect();
         let next_offset = offset.saturating_add(paged.len());
         let next_cursor =
             ((next_offset as u64) < total_count).then(|| format!("off:{next_offset}"));
@@ -3739,7 +3756,9 @@ fn run_single_kb_search(
     engine: &KbEngine,
     kb_id: &KbId,
     query: &KbSearchQuery,
-) -> Result<Vec<KbSearchHit>, EngineError> {
+    offset: usize,
+    limit: usize,
+) -> Result<(usize, Vec<KbSearchHit>), EngineError> {
     // If a declarative `filter` AST or multi-`note_types` list is supplied, evaluate allowed note
     // keys using the authoritative Data View AST engine first so search & views share 100% identical
     // filter semantics.
@@ -3765,7 +3784,7 @@ fn run_single_kb_search(
                 &def,
                 &ViewQueryOptions {
                     offset: 0,
-                    limit: 10_000,
+                    limit: usize::MAX,
                     now_override: None,
                 },
             )?;
@@ -3798,29 +3817,39 @@ fn run_single_kb_search(
         folder_prefix: query.folder_prefix.clone(),
         tags: query.tags.clone(),
         properties: Vec::new(),
-        limit: MAX_KB_QUERY_LIMIT as usize,
+        limit: usize::MAX,
         expand_graph_hops: if query.near_note_key.is_some() { 2 } else { 1 },
     };
 
-    let raw_hits = engine.search(&core_query)?;
-    let mut out = Vec::with_capacity(raw_hits.len());
-
-    for hit in raw_hits {
-        if let Some(ref allowed) = allowed_keys
-            && !allowed.contains(&hit.note_key)
-        {
-            continue;
+    let mut raw_hits = engine.search(&core_query)?;
+    if let Some(allowed) = &allowed_keys {
+        raw_hits.retain(|hit| allowed.contains(&hit.note_key));
+    }
+    if !near_keys.is_empty() {
+        for hit in &mut raw_hits {
+            if near_keys.contains(&hit.note_key) {
+                hit.score += 2.5;
+            }
         }
+        raw_hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+        });
+    }
+    let count = raw_hits.len();
+    let mut out = Vec::with_capacity(limit.min(count.saturating_sub(offset)));
+    let (words, inline_tags) = pigcode_kb::index::split_search_text(&core_query.text);
+    let q_lower = words.to_lowercase();
+
+    for hit in raw_hits.into_iter().skip(offset).take(limit) {
         let Some(summary) = engine.index().get_note_summary_by_key(&hit.note_key)? else {
             continue;
         };
         let wire_summary = note_summary_to_wire(engine.index(), &summary);
-        let mut score = hit.score;
         let mut matched_fields = Vec::new();
-        if let Some(ref q_text) = query.text
-            && !q_text.trim().is_empty()
-        {
-            let q_lower = q_text.trim().to_lowercase();
+        if !q_lower.is_empty() {
             if wire_summary.title.to_lowercase().contains(&q_lower) {
                 matched_fields.push("title".to_owned());
             }
@@ -3831,6 +3860,16 @@ fn run_single_kb_search(
             {
                 matched_fields.push("aliases".to_owned());
             }
+            if wire_summary.rel_path.to_lowercase().contains(&q_lower) {
+                matched_fields.push("path".to_owned());
+            }
+            if wire_summary
+                .tags
+                .iter()
+                .any(|tag| tag.to_lowercase().contains(&q_lower))
+            {
+                matched_fields.push("tags".to_owned());
+            }
             if matched_fields.is_empty() {
                 matched_fields.push(if hit.matched_via_graph {
                     "graph".to_owned()
@@ -3839,24 +3878,24 @@ fn run_single_kb_search(
                 });
             }
         }
-        if near_keys.contains(&hit.note_key) {
-            score += 2.5;
-            if !matched_fields.iter().any(|f| f == "graph") {
-                matched_fields.push("graph".to_owned());
-            }
+        if !inline_tags.is_empty() && !matched_fields.iter().any(|f| f == "tags") {
+            matched_fields.push("tags".to_owned());
+        }
+        if near_keys.contains(&hit.note_key) && !matched_fields.iter().any(|f| f == "graph") {
+            matched_fields.push("graph".to_owned());
         }
 
         out.push(KbSearchHit {
             kb_id: kb_id.clone(),
             note: wire_summary,
-            score,
+            score: hit.score,
             snippet: (!hit.snippet.is_empty()).then_some(hit.snippet),
             matched_fields,
             matched_anchor: None,
         });
     }
 
-    Ok(out)
+    Ok((count, out))
 }
 
 #[cfg(test)]

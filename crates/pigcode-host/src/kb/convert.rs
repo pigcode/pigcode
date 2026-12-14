@@ -170,25 +170,17 @@ pub fn extract_aliases(fm: Option<&Map<String, Value>>) -> Vec<String> {
     }
 }
 
-/// Queries live backlink and outlink counts for a single `note_key` using `pigcode_kb::query_local_graph`.
+/// Count incoming and outgoing edges without materializing neighbor nodes.
 #[must_use]
 pub fn query_link_counts(index: &KbIndex, note_key: &str) -> (u64, u64) {
-    pigcode_kb::query_local_graph(index, note_key, 1, true)
-        .ok()
-        .and_then(|graph| {
-            graph
-                .nodes
-                .into_iter()
-                .find(|n| n.id == note_key)
-                .map(|n| (n.in_degree as u64, n.out_degree as u64))
-        })
-        .unwrap_or((0, 0))
+    index.note_link_counts(note_key).unwrap_or_default()
 }
 
 /// Projects a [`NoteSummary`] + live tags/aliases/link-counts into [`KbNoteSummary`].
 #[must_use]
 pub fn note_summary_to_wire(index: &KbIndex, summary: &NoteSummary) -> KbNoteSummary {
-    note_summary_to_wire_with_aliases(index, summary, Vec::new())
+    let aliases = index.note_aliases(&summary.note_key).unwrap_or_default();
+    note_summary_to_wire_with_aliases(index, summary, aliases)
 }
 
 /// Projects a [`NoteSummary`] with pre-extracted `aliases` into [`KbNoteSummary`].

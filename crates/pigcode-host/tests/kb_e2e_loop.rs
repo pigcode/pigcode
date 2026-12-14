@@ -4829,6 +4829,39 @@ async fn kb_slice7_import_external_2200_notes_zero_mutation_and_perf_regression(
         read_spec.note.summary.revision + 1
     );
 
+    // The per-page cap must not hide the tail of a large knowledge base.
+    let mut cursor = None;
+    let mut seen = std::collections::HashSet::new();
+    for expected in [500, 500, 500, 500, 200] {
+        let page: KbSearchResult = desktop_call(
+            &host,
+            shared::KB_SEARCH,
+            &KbSearchParams {
+                kb_id: Some(kb_id.clone()),
+                kb_ids: vec![],
+                query: KbSearchQuery {
+                    limit: Some(500),
+                    cursor,
+                    ..Default::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.total_count, 2200);
+        assert_eq!(page.hits.len(), expected);
+        for hit in &page.hits {
+            assert!(
+                seen.insert(hit.note.rel_path.clone()),
+                "repeated note: {}",
+                hit.note.rel_path
+            );
+        }
+        cursor = page.next_cursor;
+    }
+    assert!(cursor.is_none());
+    assert_eq!(seen.len(), 2200);
+
     // 7. Performance Regression Gate B: 2,200-note FTS5 search (< 50 ms).
     let search_cjk_started = std::time::Instant::now();
     let search_cjk: KbSearchResult = desktop_call(

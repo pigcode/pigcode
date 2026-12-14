@@ -1824,3 +1824,69 @@ fn rebuilding_the_index_does_not_create_new_revisions_for_unchanged_files() {
         note.content
     );
 }
+
+#[test]
+fn search_respects_paths_and_tag_filters_across_lexical_and_graph_hits() {
+    let dir = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let mut kb = KbEngine::init_new(
+        dir.path(),
+        data.path(),
+        &KbManifest::default_with_name("检索", ""),
+    )
+    .unwrap();
+    for (path, body, tags, status) in [
+        (
+            "技术资料/部署_100%/手册.md",
+            "部署脚本 [[其他/记录]]",
+            "运维/生产",
+            "done",
+        ),
+        (
+            "技术资料/部署_100%/备忘.md",
+            "部署脚本",
+            "运维/测试",
+            "pending",
+        ),
+        ("其他/记录.md", "操作历史", "运维/生产", "pending"),
+        ("技术资料/部署A1000/手册.md", "说明", "说明", "done"),
+    ] {
+        kb.create_note(CreateNoteRequest {
+            rel_path: path.into(),
+            content: body.into(),
+            properties: Some(json_map(json!({"tags":[tags], "status":status}))),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    let search = |query: SearchQuery| kb.search(&query).unwrap();
+    let by_path = search(SearchQuery {
+        text: "技术资料/部署_100%/手册.md".to_owned(),
+        ..Default::default()
+    });
+    assert_eq!(by_path[0].rel_path, "技术资料/部署_100%/手册.md");
+    assert!(by_path[0].tags.iter().any(|tag| tag == "运维"));
+    let by_folder = search(SearchQuery {
+        text: "技术资料".into(),
+        ..Default::default()
+    });
+    assert_eq!(by_folder.len(), 3);
+    let by_tag = search(SearchQuery {
+        text: "部署脚本 #运维/生产".into(),
+        ..Default::default()
+    });
+    assert_eq!(by_tag.len(), 1);
+    assert_eq!(by_tag[0].rel_path, "技术资料/部署_100%/手册.md");
+    let scope = search(SearchQuery {
+        text: "部署脚本".into(),
+        folder_prefix: Some("技术资料/部署_100%".into()),
+        properties: vec![("status".into(), "done".into())],
+        expand_graph_hops: 2,
+        ..Default::default()
+    });
+    assert_eq!(
+        scope.len(),
+        1,
+        "graph hits must obey the same filters as text hits"
+    );
+}
