@@ -243,13 +243,22 @@ fn build_left_header_row(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
             ))
             .child(switcher_action_row(
                 "kb-menu-refresh",
-                "刷新索引",
+                if active_kb
+                    .and_then(|k| state.kb.caches.get(&k.id))
+                    .is_some_and(|c| c.reindexing)
+                {
+                    "正在刷新索引…"
+                } else {
+                    "刷新索引"
+                },
                 &icons::REFRESH,
                 t,
                 |s| {
                     s.kb.left_more_menu_open = false;
-                    if let Some(id) = s.kb.active_kb_id.clone() {
-                        s.kb_refresh_kb_contents(&id);
+                    if s.kb.active_kb().is_some() {
+                        s.kb_reindex_active(false);
+                    } else {
+                        s.kb_refresh_all_hosts();
                     }
                 },
             ))
@@ -499,6 +508,9 @@ fn switcher_action_row(
 
 fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme) -> El {
     let Some(kb) = state.kb.active_kb() else {
+        if state.live_mode && !state.kb.registry_loaded {
+            return col().w_full().grow(1.);
+        }
         return empty_left_placeholder(
             "尚未创建或挂载知识库",
             "点击顶部知识库下拉菜单新建或挂载已有本地目录。",
@@ -524,7 +536,24 @@ fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme) -> El {
             stick_bottom: false,
         });
 
-    if nodes.is_empty() {
+    if nodes.is_empty() && cache.is_some_and(|c| c.tree_error.is_some()) {
+        let id = kb_id.clone();
+        list = list
+            .child(empty_left_placeholder(
+                "无法读取目录",
+                "请确认主机在线，且笔记目录仍可访问。",
+                t,
+            ))
+            .child(crate::ui::settings::quiet_text_btn(
+                "kb-tree-retry",
+                "重新加载",
+                t.text_primary,
+                t,
+                move |s| s.kb_refresh_kb_contents(&id),
+            ));
+    } else if state.live_mode && nodes.is_empty() && !cache.is_some_and(|c| c.tree_loaded) {
+        list = list.child(text("正在读取目录…").font(t.ty_caption).color(t.text_muted));
+    } else if nodes.is_empty() {
         list = list.child(
             col()
                 .key("kb-tree-empty-placeholder")

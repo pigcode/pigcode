@@ -642,6 +642,14 @@ impl KbIndex {
             .map_err(EngineError::Sqlite)
     }
 
+    /// Count indexed notes without materializing each summary for a registry refresh.
+    pub fn note_count(&self) -> Result<u64, EngineError> {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM notes", [], |row| row.get::<_, i64>(0))
+            .map(|count| count as u64)
+            .map_err(EngineError::Sqlite)
+    }
+
     pub fn list_notes(&self, folder_prefix: Option<&str>) -> Result<Vec<NoteSummary>, EngineError> {
         let mut out = Vec::new();
         if let Some(prefix) = folder_prefix {

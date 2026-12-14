@@ -1722,6 +1722,10 @@ pub enum BridgeEvent {
         host_id: HostId,
         kbs: Vec<KbSummary>,
     },
+    KbListFailed {
+        host_id: HostId,
+        error: String,
+    },
     KbFolderPicked {
         purpose: KbFolderPickPurpose,
         path: String,
@@ -1745,7 +1749,12 @@ pub enum BridgeEvent {
         deleted_files: bool,
     },
     KbReindexed {
-        result: KbReindexResult,
+        kb_id: KbId,
+        result: Result<KbReindexResult, String>,
+    },
+    KbTreeFailed {
+        kb_id: KbId,
+        error: String,
     },
     KbTreeLoaded {
         kb_id: KbId,
@@ -4865,9 +4874,10 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     host_id,
                     kbs: res.kbs,
                 }),
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("加载知识库列表失败: {err}"))),
+                Err(err) => ctx.emitter.send(BridgeEvent::KbListFailed {
+                    host_id,
+                    error: err.to_string(),
+                }),
             }
         }
         BridgeCommand::KbPickFolder { purpose } => {
@@ -5033,19 +5043,20 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     .send(BridgeEvent::Error(format!("取消项目挂载失败: {err}"))),
             }
         }
-        BridgeCommand::KbReindex { host_id, params } => match dispatch_typed::<_, KbReindexResult>(
-            ctx,
-            &host_id,
-            desktop_only::KB_REINDEX,
-            Some(&params),
-        )
-        .await
-        {
-            Ok(result) => ctx.emitter.send(BridgeEvent::KbReindexed { result }),
-            Err(err) => ctx
-                .emitter
-                .send(BridgeEvent::Error(format!("重建索引失败: {err}"))),
-        },
+        BridgeCommand::KbReindex { host_id, params } => {
+            let result = dispatch_typed::<_, KbReindexResult>(
+                ctx,
+                &host_id,
+                desktop_only::KB_REINDEX,
+                Some(&params),
+            )
+            .await
+            .map_err(|err| err.to_string());
+            ctx.emitter.send(BridgeEvent::KbReindexed {
+                kb_id: params.kb_id,
+                result,
+            });
+        }
         BridgeCommand::KbSubscribe { host_id, kb_id } => {
             let params = KbSubscribeParams { kb_id };
             drop(
@@ -5068,9 +5079,10 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     root: res.root,
                     total_notes: res.total_notes,
                 }),
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("加载目录树失败: {err}"))),
+                Err(err) => ctx.emitter.send(BridgeEvent::KbTreeFailed {
+                    kb_id,
+                    error: err.to_string(),
+                }),
             }
         }
         BridgeCommand::KbNoteRead {

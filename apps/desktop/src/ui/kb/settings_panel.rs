@@ -215,7 +215,7 @@ fn build_kb_list_group(state: &DesktopState, t: &PigcodeTheme) -> El {
             "重建索引",
             t.text_muted,
             t,
-            |s| s.kb_reindex_active(false),
+            |s| s.kb_reindex_active(true),
         )
     });
 

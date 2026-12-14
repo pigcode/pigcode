@@ -12,6 +12,43 @@ use crate::{
 use rune::{El, Family, ScrollSpec, TextStyle, col, el, hairline, icon, row, text};
 
 pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El {
+    if state.live_mode && state.kb.active_kb().is_none() && !state.kb.registry_loaded {
+        let failed = state.local_host_error.is_some() || state.kb.registry_error.is_some();
+        return col()
+            .key(format!("kb-home-loading-{pane}"))
+            .w_full()
+            .grow(1.)
+            .center()
+            .gap(12.)
+            .child(
+                icon(&ICON_BOOK_OPEN, 24.)
+                    .color(t.text_secondary)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(if failed {
+                    "暂时无法打开知识库"
+                } else {
+                    "正在打开知识库…"
+                })
+                .font(t.ty_ui_medium)
+                .color(t.text_secondary),
+            )
+            .children(
+                (state.kb.registry_error.is_some() && state.local_host_error.is_none()).then(
+                    || {
+                        pill_secondary_btn(
+                            format!("kb-home-retry-{pane}"),
+                            "重新加载",
+                            None,
+                            false,
+                            t,
+                            |s| s.kb_refresh_all_hosts(),
+                        )
+                    },
+                ),
+            );
+    }
     let content_key = if state.kb.active_kb().is_some() {
         "kb-home-loaded"
     } else {
@@ -31,7 +68,9 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, t: &PigcodeTheme) -> El
         .center_y();
     if let Some(kb) = state.kb.active_kb() {
         let cache = state.kb.caches.get(&kb.id);
-        let count = cache.map_or(kb.note_count, |c| c.total_notes);
+        let count = cache
+            .filter(|c| !state.live_mode || c.tree_loaded)
+            .map_or(kb.note_count, |c| c.total_notes);
         let host = state.host_meta(&kb.host_id.0);
         let subtitle = if let Some(host) = host {
             format!(

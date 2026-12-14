@@ -327,7 +327,7 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
 
     let search_input = TextInput::new(&state.kb.quick_switcher.query)
         .plain()
-        .label("快速搜索并切换知识库笔记")
+        .label("搜索笔记、视图、笔记类型或标签")
         .placeholder("搜索笔记、路径、视图、笔记类型或 #标签…")
         .width(None)
         .on_edit(|s: &mut DesktopState| &mut s.kb.quick_switcher.query)
@@ -597,6 +597,7 @@ fn scope_pill(
     let mut pill = instant_interactive(
         el().key(key)
             .role("tab")
+            .checked(active)
             .label(label)
             .cursor(t.interactive_cursor())
             .h(22.0)

@@ -339,6 +339,9 @@ struct ManagedKb {
     root_path: PathBuf,
     data_dir: PathBuf,
     engine: Arc<Mutex<KbEngine>>,
+    /// Registry restore installs the watcher immediately. The first client of
+    /// this library reconciles downtime changes before using its saved index.
+    reconciled: tokio::sync::OnceCell<()>,
 }
 
 /// Called under the same per-KB lock as explicit bookmark edits. A damaged
@@ -455,7 +458,7 @@ impl KnowledgeBaseManager {
 
         for rec in records {
             let kb_id = KbId(rec.id.clone());
-            if let Err(err) = self.ensure_engine_for_record(&rec).await {
+            if let Err(err) = self.attach_engine_for_record(&rec).await {
                 warn!(
                     kb_id = %kb_id.0,
                     root = %rec.root_path,
@@ -558,6 +561,32 @@ impl KnowledgeBaseManager {
         &self,
         record: &KbRecord,
     ) -> Result<Arc<ManagedKb>, KbManagerError> {
+        let managed = self.attach_engine_for_record(record).await?;
+        // Do not stall unrelated host startup or serve the old index while
+        // simultaneous tree/search requests race the first disk scan.
+        managed
+            .reconciled
+            .get_or_try_init(|| async {
+                let engine = Arc::clone(&managed.engine);
+                tokio::task::spawn_blocking(move || {
+                    engine
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .reindex_all(false)
+                        .map(|_| ())
+                })
+                .await
+                .map_err(|err| KbManagerError::Internal(format!("KB refresh join error: {err}")))?
+                .map_err(|err| map_engine_error(&KbId(record.id.clone()), None, err))
+            })
+            .await?;
+        Ok(managed)
+    }
+
+    async fn attach_engine_for_record(
+        &self,
+        record: &KbRecord,
+    ) -> Result<Arc<ManagedKb>, KbManagerError> {
         {
             let guard = self
                 .inner
@@ -613,6 +642,7 @@ impl KnowledgeBaseManager {
             root_path: PathBuf::from(&record.root_path),
             data_dir: self.kb_data_dir(&kb_id),
             engine: Arc::new(Mutex::new(engine)),
+            reconciled: tokio::sync::OnceCell::new(),
         });
 
         let mut guard = self
@@ -667,10 +697,7 @@ impl KnowledgeBaseManager {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let has_meta = guard.has_meta_dir();
-                        let count = guard
-                            .list_notes(None)
-                            .map(|notes| notes.len() as u64)
-                            .unwrap_or(0);
+                        let count = guard.index().note_count().unwrap_or(0);
                         let manifest = guard
                             .manifest()
                             .ok()
@@ -833,6 +860,7 @@ impl KnowledgeBaseManager {
             root_path: PathBuf::from(&record.root_path),
             data_dir: self.kb_data_dir(&kb_id),
             engine: Arc::new(Mutex::new(engine)),
+            reconciled: tokio::sync::OnceCell::new_with(Some(())),
         });
 
         self.inner
@@ -1007,6 +1035,7 @@ impl KnowledgeBaseManager {
             root_path: PathBuf::from(&record.root_path),
             data_dir: self.kb_data_dir(&kb_id),
             engine: Arc::new(Mutex::new(engine)),
+            reconciled: tokio::sync::OnceCell::new_with(Some(())),
         });
 
         self.inner
@@ -1149,6 +1178,7 @@ impl KnowledgeBaseManager {
             root_path: PathBuf::from(&record.root_path),
             data_dir: self.kb_data_dir(&kb_id),
             engine: Arc::new(Mutex::new(engine)),
+            reconciled: tokio::sync::OnceCell::new_with(Some(())),
         });
 
         self.inner
@@ -1421,7 +1451,7 @@ impl KnowledgeBaseManager {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let report = guard.reindex_all(full_rebuild)?;
-            let total = guard.list_notes(None)?.len() as u64;
+            let total = guard.index().note_count()?;
             Ok::<_, EngineError>((
                 report.indexed_notes as u64,
                 report.indexed_assets as u64,

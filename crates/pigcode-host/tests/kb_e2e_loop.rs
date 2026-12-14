@@ -6084,3 +6084,71 @@ async fn kb_premerge_p1_mcp_schema_snapshot_rollback_and_approval_toctou() {
     drop(lease);
     host.shutdown().await;
 }
+
+/// The watcher cannot observe writes made while the host is down. The first
+/// client must see the current directory without manually rebuilding the index.
+#[tokio::test]
+async fn kb_restart_reconciles_external_files_before_first_tree_and_search() {
+    let profile = TempDir::new().unwrap();
+    let vault = TempDir::new().unwrap();
+    let root = vault.path();
+    fs::write(root.join("旧文.md"), "应当消失").unwrap();
+    fs::write(root.join("修改.md"), "旧内容").unwrap();
+    let mut host = boot_test_host(profile.path()).await;
+    let registered: KbRegisterResult = desktop_call(
+        &host,
+        desktop_only::KB_REGISTER,
+        &KbRegisterParams {
+            root_path: root.display().to_string(),
+            name: Some("重启测试".into()),
+            description: None,
+            global_enabled: Some(false),
+            default_agent_policy: None,
+            trash_retention_days: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(registered.kb.note_count, 2);
+    let kb_id = registered.kb.id;
+    host.shutdown().await;
+    drop(host);
+
+    fs::remove_file(root.join("旧文.md")).unwrap();
+    fs::create_dir(root.join("新目录")).unwrap();
+    fs::write(root.join("新目录/加入.md"), "本周记录\n\n[[修改]]").unwrap();
+    fs::write(root.join("修改.md"), "本周记录，应用关闭期间在外部修改。").unwrap();
+    fs::write(root.join("新目录/日报.md"), "日报正文").unwrap();
+
+    let mut host = boot_test_host(profile.path()).await;
+    let tree = KbTreeParams {
+        kb_id: kb_id.clone(),
+        folder_prefix: None,
+        include_assets: Some(true),
+    };
+    let search = KbSearchParams {
+        kb_id: Some(kb_id),
+        kb_ids: vec![],
+        query: KbSearchQuery {
+            text: Some("本周记录".into()),
+            ..Default::default()
+        },
+    };
+    let (t, q) = tokio::join!(
+        desktop_call::<_, KbTreeResult>(&host, shared::KB_TREE, &tree),
+        desktop_call::<_, KbSearchResult>(&host, shared::KB_SEARCH, &search)
+    );
+    let t = t.unwrap();
+    let q = q.unwrap();
+    assert_eq!(t.total_notes, 3);
+    assert!(!t.root.iter().any(|n| n.rel_path == "旧文.md"));
+    for path in ["新目录/加入.md", "修改.md"] {
+        assert!(q.hits.iter().any(|h| h.note.rel_path == path), "{path}");
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("修改.md")).unwrap(),
+        "本周记录，应用关闭期间在外部修改。"
+    );
+    assert!(!root.join(".pigcode-kb").exists());
+    host.shutdown().await;
+}

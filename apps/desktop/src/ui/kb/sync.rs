@@ -86,6 +86,7 @@ impl DesktopState {
         if !self.live_mode {
             return;
         }
+        self.kb.registry_error = None;
         let host_ids: Vec<HostId> = self
             .store
             .host_slots()
@@ -127,6 +128,7 @@ impl DesktopState {
         };
         let entry = self.kb.caches.entry(kb_id.clone()).or_default();
         entry.resubscribe = false;
+        entry.tree_error = None;
         if !entry.subscribed {
             entry.subscribed = true;
             self.send_bridge(BridgeCommand::KbSubscribe {
@@ -741,6 +743,11 @@ impl DesktopState {
         let Some(kb) = self.kb.active_kb().cloned() else {
             return;
         };
+        let cache = self.kb.caches.entry(kb.id.clone()).or_default();
+        if self.live_mode && std::mem::replace(&mut cache.reindexing, true) {
+            self.show_toast("正在核对知识库文件，请稍候");
+            return;
+        }
         self.send_bridge(BridgeCommand::KbReindex {
             host_id: kb.host_id,
             params: KbReindexParams {
@@ -2216,6 +2223,17 @@ impl DesktopState {
         self.kb_data_view_requery(tab_id);
     }
 
+    fn kb_refresh_visible_views(&mut self, kb_id: &KbId) {
+        let ids: Vec<_> = (0..self.kb.panes.len())
+            .filter_map(|p| self.kb.pane_active_tab(p))
+            .filter(|t| &t.kb_id == kb_id && t.data_view.is_some())
+            .map(|t| t.id.clone())
+            .collect();
+        for id in ids {
+            self.kb_data_view_requery(&id);
+        }
+    }
+
     /// Executes `kb.view.query` authoritatively against the Host (or re-projects offline fixture data).
     pub fn kb_data_view_requery(&mut self, tab_id: &str) {
         let Some(dv) = self
@@ -3674,7 +3692,18 @@ impl DesktopState {
     /// Handles KB-specific `BridgeEvent`s pushed from `HostBridge`. Returns `true` if handled.
     pub fn kb_apply_bridge_event(&mut self, event: BridgeEvent) -> Option<BridgeEvent> {
         match event {
+            BridgeEvent::KbListFailed { host_id, error } => {
+                if self.local_host_id.as_ref() == Some(&host_id) {
+                    self.kb.registry_error = Some(error.clone());
+                }
+                self.show_toast(format!("加载知识库失败：{error}"));
+                None
+            }
             BridgeEvent::KbListLoaded { host_id, kbs } => {
+                if self.local_host_id.as_ref() == Some(&host_id) {
+                    self.kb.registry_loaded = true;
+                    self.kb.registry_error = None;
+                }
                 let resubscribe: Vec<_> = kbs
                     .iter()
                     .filter(|kb| {
@@ -3864,13 +3893,26 @@ impl DesktopState {
                 });
                 None
             }
-            BridgeEvent::KbReindexed { result } => {
-                let kb_id = result.kb_id.clone();
-                self.kb_refresh_kb_contents(&kb_id);
-                self.show_toast(format!(
-                    "索引重建完成：{} 篇笔记 · {} 个资源（{}ms）",
-                    result.indexed_notes, result.indexed_assets, result.duration_ms
-                ));
+            BridgeEvent::KbReindexed { kb_id, result } => {
+                let cache = self.kb.caches.get_mut(&kb_id)?;
+                cache.reindexing = false;
+                match result {
+                    Ok(result) => {
+                        self.kb_refresh_kb_contents(&kb_id);
+                        self.kb_refresh_visible_views(&kb_id);
+                        self.show_toast(format!(
+                            "已刷新知识库索引 · 用时 {} ms",
+                            result.duration_ms
+                        ));
+                    }
+                    Err(error) => self.show_toast(format!("刷新知识库索引失败：{error}")),
+                }
+                None
+            }
+            BridgeEvent::KbTreeFailed { kb_id, error } => {
+                let cache = self.kb.caches.get_mut(&kb_id)?;
+                cache.tree_error = Some(error.clone());
+                self.show_toast(format!("无法读取笔记目录：{error}"));
                 None
             }
             BridgeEvent::KbTreeLoaded {
@@ -3882,6 +3924,8 @@ impl DesktopState {
                 let first_load = cache.tree.is_empty() && cache.expanded_folders.is_empty();
                 cache.tree = root;
                 cache.total_notes = total_notes;
+                cache.tree_loaded = true;
+                cache.tree_error = None;
                 if first_load {
                     for node in &cache.tree {
                         if node.kind == KbTreeNodeKind::Folder {
@@ -4694,6 +4738,7 @@ impl DesktopState {
                 if self.kb.active_kb_id.as_ref() == Some(kb_id) {
                     self.kb_refresh_kb_contents(kb_id);
                 }
+                self.kb_refresh_visible_views(kb_id);
                 // Both a rename and a history rollback can change the note path.
                 if let Some(previous) = previous_rel_path {
                     for (host, id, path, title) in &mut self.kb.quick_switcher.recent {

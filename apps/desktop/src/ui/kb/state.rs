@@ -931,6 +931,9 @@ pub struct KbPaneState {
 #[derive(Debug, Clone, Default)]
 pub struct KbDataCache {
     pub tree: Vec<KbTreeNode>,
+    pub tree_loaded: bool,
+    pub tree_error: Option<String>,
+    pub reindexing: bool,
     pub total_notes: u64,
     pub expanded_folders: HashSet<String>,
     pub note_summaries: Vec<KbNoteSummary>,
@@ -1108,6 +1111,9 @@ pub const KB_ASSET_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 pub struct KbWorkspaceState {
     /// All known Knowledge Bases across local + connected remote hosts.
     pub kbs: Vec<KbSummary>,
+    /// Do not offer to create a library until the first local response arrives.
+    pub registry_loaded: bool,
+    pub registry_error: Option<String>,
     pub active_kb_id: Option<KbId>,
     pub active_host_id: Option<HostId>,
     pub caches: HashMap<KbId, KbDataCache>,
@@ -1182,6 +1188,8 @@ impl Default for KbWorkspaceState {
     fn default() -> Self {
         Self {
             kbs: Vec::new(),
+            registry_loaded: false,
+            registry_error: None,
             active_kb_id: None,
             active_host_id: None,
             caches: HashMap::new(),

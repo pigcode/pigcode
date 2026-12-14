@@ -479,3 +479,57 @@ fn failed_table_save_is_visible_and_blocks_close_until_explicit_discard() {
     }));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), new_text);
 }
+
+#[test]
+fn startup_distinguishes_loading_failed_and_truly_empty_registry() {
+    use crate::host_bridge::BridgeEvent;
+    use pigcode_protocol::HostId;
+    let host = HostId("local".into());
+    let s = DesktopState {
+        nav: PrimaryNav::KnowledgeBase,
+        live_mode: true,
+        local_host_id: Some(host.clone()),
+        ..Default::default()
+    };
+    let mut rt = Runtime::new(s, view, (960., 620.), Env::new(true, 1.));
+    rt.frame(0.);
+    assert!(rt.find("kb-home-loading-0").is_some());
+    assert!(rt.find("kb-empty-register-kb").is_none());
+    rt.update(|s, _| {
+        s.apply_bridge_event(BridgeEvent::KbListFailed {
+            host_id: host.clone(),
+            error: "连接中断".into(),
+        })
+    });
+    rt.frame(0.);
+    assert!(rt.find("kb-home-retry-0").is_some());
+    rt.update(|s, _| {
+        s.apply_bridge_event(BridgeEvent::KbListLoaded {
+            host_id: host,
+            kbs: Vec::new(),
+        })
+    });
+    rt.frame(0.);
+    assert!(rt.find("kb-empty-register-kb").is_some());
+    assert!(rt.find("kb-home-loading-0").is_none());
+}
+
+#[test]
+fn sidebar_index_refresh_starts_a_real_reconciliation_and_updates_visible_views() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_profile, mut rt, _) = open_editable_table(dir.path());
+    let kb = rt.state.kb.active_kb_id.clone().unwrap();
+    std::fs::write(dir.path().join("新到.md"), "刷新目录").unwrap();
+    rt.click("kb-left-more-btn");
+    rt.frame(0.);
+    rt.click("kb-menu-refresh");
+    rt.frame(0.);
+    assert!(rt.state.kb.caches[&kb].reindexing);
+    assert!(poll_until(&mut rt, Duration::from_secs(8), |s| {
+        let cache = &s.kb.caches[&kb];
+        !cache.reindexing
+            && cache.total_notes == 2
+            && cache.note_summaries.len() == 2
+            && view_result(s).is_some_and(|v| v.rows.iter().any(|r| r.note.rel_path == "新到.md"))
+    }));
+}
