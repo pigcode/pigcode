@@ -181,6 +181,53 @@ void main() {
   });
 
   group('KbOfflineCache & Outline Helpers', () {
+    test('draft writes are serialized across tabs and a stale ack cannot remove new text', () async {
+      final root = await Directory.systemTemp.createTemp('pigcode-kb-drafts-');
+      addTearDown(() => root.delete(recursive: true));
+      final store = FileSystemKbLocalStore(baseDirectory: root);
+      final cache = KbOfflineCache(store: store);
+      const original = KbPendingDraft(
+        kbId: 'a',
+        relPath: 'a.md',
+        rawContent: '第一版',
+        baseRevision: 1,
+        queuedAtIso: '2026-12-14T12:00:00Z',
+      );
+      final edited = original.copyWith(rawContent: '第二版');
+      await Future.wait([
+        cache.enqueueDraft(original),
+        cache.enqueueDraft(edited),
+        cache.enqueueDraft(KbPendingDraft.fromJson({...original.toJson(), 'relPath': 'b.md'})),
+      ]);
+      await cache.removeDraft('a', 'a.md', expected: original);
+      final reopened = KbOfflineCache(store: store);
+      await reopened.hydrate();
+      expect(reopened.getDraft('a', 'a.md')!.rawContent, '第二版');
+      expect(reopened.getDraft('a', 'b.md')!.rawContent, '第一版');
+    });
+
+    test('a failed disk write is not reported as a queued draft and can be retried', () async {
+      final root = await Directory.systemTemp.createTemp('pigcode-kb-drafts-');
+      addTearDown(() => root.delete(recursive: true));
+      final blocker = File('${root.path}/meta');
+      await blocker.writeAsString('占用目录位置');
+      final cache = KbOfflineCache(
+        store: FileSystemKbLocalStore(baseDirectory: root),
+      );
+      const draft = KbPendingDraft(
+        kbId: 'a',
+        relPath: 'a.md',
+        rawContent: '未保存',
+        baseRevision: 1,
+        queuedAtIso: '2026-12-14T12:00:00Z',
+      );
+      await expectLater(cache.enqueueDraft(draft), throwsA(isA<FileSystemException>()));
+      expect(cache.pendingDrafts, isEmpty);
+      await blocker.delete();
+      await cache.enqueueDraft(draft);
+      expect(cache.getDraft('a', 'a.md'), same(draft));
+    });
+
     test('bounds recent notes LRU, redacts rootPath, and persists drafts', () async {
       final store = InMemoryKbLocalStore();
       final offline = KbOfflineCache(store: store, maxRecentNotes: 2);

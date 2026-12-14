@@ -1,6 +1,10 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:path_provider/path_provider.dart';
+
+const String kbPendingDraftsStorageKey = 'kb_pending_drafts_v1';
+
 /// Pure-Dart local persistence abstraction for Mobile Knowledge Base offline
 /// note snapshots, pending drafts, and SHA-256 chunked asset binaries.
 abstract interface class KbLocalStore {
@@ -72,7 +76,7 @@ final class FileSystemKbLocalStore implements KbLocalStore {
     : _baseDirectoryOverride = baseDirectory;
 
   final Directory? _baseDirectoryOverride;
-  Directory? _resolvedRoot;
+  Future<Directory>? _root;
 
   static final RegExp _safeSegment = RegExp(r'[^A-Za-z0-9._-]');
 
@@ -84,14 +88,24 @@ final class FileSystemKbLocalStore implements KbLocalStore {
     return cleaned;
   }
 
-  Future<Directory> _ensureRoot() async {
-    final cached = _resolvedRoot;
-    if (cached != null) {
-      return cached;
-    }
+  Future<Directory> _ensureRoot() =>
+      _root ??= _resolveRoot().onError<Object>((error, stack) {
+        _root = null;
+        Error.throwWithStackTrace(error, stack);
+      });
+
+  Future<Directory> _resolveRoot() async {
     Directory dir;
     if (_baseDirectoryOverride != null) {
       dir = _baseDirectoryOverride;
+    } else if (Platform.isAndroid) {
+      final support = await getApplicationSupportDirectory();
+      dir = Directory('${support.path}/pigcode_kb_cache');
+      // Older builds wrote drafts under cacheDir, which Android may evict.
+      final legacy = Directory('${Directory.systemTemp.path}/pigcode_kb_cache');
+      if (!await dir.exists() && await legacy.exists()) {
+        await legacy.rename(dir.path);
+      }
     } else {
       final home = Platform.environment['HOME'];
       if ((Platform.isIOS || Platform.isMacOS) &&
@@ -105,7 +119,6 @@ final class FileSystemKbLocalStore implements KbLocalStore {
     if (!await dir.exists()) {
       await dir.create(recursive: true);
     }
-    _resolvedRoot = dir;
     return dir;
   }
 
@@ -148,7 +161,9 @@ final class FileSystemKbLocalStore implements KbLocalStore {
       await tmp.writeAsString(value, flush: true);
       await tmp.rename(file.path);
     } catch (_) {
-      // Best-effort cache persistence; never crash editing flows on disk errors.
+      // A draft may be the only remaining copy. Its caller must keep the
+      // editor open if durable storage is unavailable.
+      if (key == kbPendingDraftsStorageKey) rethrow;
     }
   }
 

@@ -201,7 +201,7 @@ final class KbOfflineCache {
   }) : _clock = clock ?? DateTime.now;
 
   static const String _cacheKey = 'kb_offline_cache_v1';
-  static const String _draftsKey = 'kb_pending_drafts_v1';
+  static const String _draftsKey = kbPendingDraftsStorageKey;
 
   final KbLocalStore store;
   final int maxRecentNotes;
@@ -225,6 +225,7 @@ final class KbOfflineCache {
 
   bool _hydrated = false;
   Future<void>? _hydrateFuture;
+  Future<void> _draftWrites = Future<void>.value();
 
   bool get isHydrated => _hydrated;
   int get cachedNoteCount => _recentNotes.length;
@@ -401,18 +402,22 @@ final class KbOfflineCache {
 
   Future<void> enqueueDraft(KbPendingDraft draft) async {
     await hydrate();
-    _pendingDrafts[draft.key] = draft;
-    await _persistDrafts();
+    await _writeDrafts((next) => next[draft.key] = draft);
   }
 
   KbPendingDraft? getDraft(KbId kbId, String relPath) =>
       _pendingDrafts[noteKeyFor(kbId, relPath)];
 
-  Future<void> removeDraft(KbId kbId, String relPath) async {
+  Future<void> removeDraft(
+    KbId kbId,
+    String relPath, {
+    KbPendingDraft? expected,
+  }) async {
     await hydrate();
-    if (_pendingDrafts.remove(noteKeyFor(kbId, relPath)) != null) {
-      await _persistDrafts();
-    }
+    final key = noteKeyFor(kbId, relPath);
+    await _writeDrafts((next) {
+      if (expected == null || identical(next[key], expected)) next.remove(key);
+    });
   }
 
   Future<void> clearAll() async {
@@ -422,6 +427,7 @@ final class KbOfflineCache {
         await inFlight;
       } catch (_) {}
     }
+    await _draftWrites;
     _recentNotes.clear();
     _cachedKbsByHost.clear();
     _cachedTreesByKb.clear();
@@ -446,8 +452,24 @@ final class KbOfflineCache {
     await store.writeJsonString(_cacheKey, jsonEncode(payload));
   }
 
-  Future<void> _persistDrafts() async {
-    final payload = _pendingDrafts.values.map((d) => d.toJson()).toList();
-    await store.writeJsonString(_draftsKey, jsonEncode(payload));
+  // All tabs share one file. Serialize the complete read-modify-write, publish
+  // only committed drafts, and let a later retry proceed after a disk error.
+  Future<void> _writeDrafts(void Function(Map<String, KbPendingDraft>) edit) {
+    final write = _draftWrites.then((_) async {
+      final next = Map.of(_pendingDrafts);
+      edit(next);
+      if (next.length == _pendingDrafts.length &&
+          next.entries.every(
+            (e) => identical(e.value, _pendingDrafts[e.key]),
+          )) {
+        return;
+      }
+      await store.writeJsonString(_draftsKey, jsonEncode(next.values.toList()));
+      _pendingDrafts
+        ..clear()
+        ..addAll(next);
+    });
+    _draftWrites = write.catchError((Object _) {});
+    return write;
   }
 }

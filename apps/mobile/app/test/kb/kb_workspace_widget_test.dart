@@ -676,6 +676,49 @@ void main() {
       },
     );
 
+    testWidgets('save failure retains input and the retry button saves the same tab',
+        (tester) async {
+      final h = await createWidgetHarness();
+      addTearDown(h.container.dispose);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: h.container,
+          child: MaterialApp(
+            theme: PigcodeTheme.dark(),
+            home: const KbWorkspacePage(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      const path = 'engineering/架构决策.md';
+      await tester.tap(find.byKey(const ValueKey('kb-tree-note-$path')));
+      await tester.pumpAndSettle();
+      final key = h.container.read(kbProvider).activeTab!.key;
+      final notifier = h.container.read(kbProvider.notifier);
+      h.latestTransport().onRequest = (req, transport) {
+        if (req.method == RpcMethods.kbNoteUpdate) {
+          transport.respondFailure(
+            req.id,
+            code: ErrorCode.internalError,
+            message: '暂时无法保存',
+          );
+        } else {
+          h.server.handleRequest(req, transport);
+        }
+      };
+      notifier.editTabContent(key, '请保留这段文字');
+      expect(await notifier.saveTabNow(key), isFalse);
+      await tester.pumpAndSettle();
+      expect(h.container.read(kbProvider).activeTab!.isDirty, isTrue);
+      final retry = find.byKey(const ValueKey('kb-save-retry'));
+      expect(retry, findsOneWidget);
+      h.server.attach(h.latestTransport());
+      await tester.tap(retry);
+      await tester.pumpAndSettle();
+      expect(h.server.notesByKb['kb_arch']![path]!.rawContent, '请保留这段文字');
+      expect(retry, findsNothing);
+    });
+
     testWidgets(
       'offline banner, pending draft badge, and reconnect conflict-copy banner render cleanly in dark theme',
       (tester) async {
@@ -739,12 +782,11 @@ void main() {
             h.server.notesByKb['kb_arch']!['engineering/架构决策.md']!;
         remoteRecord.rawContent = '# 架构决策\n\n桌面端离线期间更新内容';
         remoteRecord.revision += 1;
-        await tester.runAsync(() async {
-          await h.container
-              .read(connectionProvider.notifier)
-              .connectToHost(h.hostId);
-          await Future<void>.delayed(const Duration(milliseconds: 50));
-        });
+        // The fake driver and serialized host selection use the widget test's
+        // clock. Keep reconnect in that zone and advance it with pump below.
+        await h.container
+            .read(connectionProvider.notifier)
+            .connectToHost(h.hostId);
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 50));
 

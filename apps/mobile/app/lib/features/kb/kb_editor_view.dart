@@ -265,9 +265,7 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
     }
     _committingInlineTitle = true;
     try {
-      await ref
-          .read(kbProvider.notifier)
-          .renameTabInlineTitle(tab.key, raw);
+      await ref.read(kbProvider.notifier).renameTabInlineTitle(tab.key, raw);
     } finally {
       _committingInlineTitle = false;
       if (mounted) {
@@ -745,9 +743,12 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
                               'kb-editor-tab-close-${item.relPath}',
                             ),
                             tooltip: '关闭标签页',
-                            onPressed: () {
+                            onPressed: () async {
                               Navigator.of(sheetCtx).pop();
-                              ref.read(kbProvider.notifier).closeTab(item.key);
+                              final closed = await ref
+                                  .read(kbProvider.notifier)
+                                  .closeTab(item.key);
+                              if (!mounted || !closed) return;
                               if (ref.read(kbProvider).openTabs.isEmpty &&
                                   widget.showBackToBrowser) {
                                 widget.onBackToBrowser?.call();
@@ -935,10 +936,7 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
                   unawaited(
                     ref
                         .read(kbProvider.notifier)
-                        .toggleBookmark(
-                          relPath: tab.relPath,
-                          title: tab.title,
-                        ),
+                        .toggleBookmark(relPath: tab.relPath, title: tab.title),
                   );
                 },
               ),
@@ -1057,8 +1055,7 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
       if (uploaded != null) {
         _controller.replaceSelection('\n![[${uploaded.relPath}]]\n');
       } else {
-        final errMsg =
-            ref.read(kbProvider).errorMessage ?? '图片上传失败，请稍后重试。';
+        final errMsg = ref.read(kbProvider).errorMessage ?? '图片上传失败，请稍后重试。';
         _showUploadErrorSnackBar(errMsg);
       }
     } catch (err) {
@@ -1443,6 +1440,36 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
             onDismiss: (path) =>
                 ref.read(kbProvider.notifier).dismissConflictCopyNotice(path),
           ),
+          if (tab.saveStatus == KbSaveStatus.error)
+            Container(
+              color: colors.dangerTint,
+              padding: const EdgeInsets.only(left: 16, right: 6),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.error_outline_rounded,
+                    size: 16,
+                    color: colors.danger,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      tab.saveError ?? '未能保存笔记，已保留当前编辑。',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12, color: colors.textPrimary),
+                    ),
+                  ),
+                  TextButton(
+                    key: const ValueKey('kb-save-retry'),
+                    onPressed: () => unawaited(
+                      ref.read(kbProvider.notifier).saveTabNow(tab.key),
+                    ),
+                    child: const Text('重试保存'),
+                  ),
+                ],
+              ),
+            ),
           // Only shown when a real third-party remote edit arrived while dirty.
           if (tab.hasPendingRemoteUpdate)
             Container(
@@ -1479,7 +1506,9 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
                       minimumSize: const Size(0, 26),
                     ),
                     onPressed: () => unawaited(
-                      ref.read(kbProvider.notifier).reloadTabFromRemote(tab.key),
+                      ref
+                          .read(kbProvider.notifier)
+                          .reloadTabFromRemote(tab.key),
                     ),
                     child: const Text('加载远端', style: TextStyle(fontSize: 11.5)),
                   ),
@@ -1574,9 +1603,10 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
                                         color: colors.textMuted,
                                       ),
                                     ),
-                                    if (tab.note.diagnostics.isNotEmpty) ...<
-                                      Widget
-                                    >[
+                                    if (tab
+                                        .note
+                                        .diagnostics
+                                        .isNotEmpty) ...<Widget>[
                                       const SizedBox(width: 6),
                                       PigcodeStatusDot(
                                         key: const ValueKey<String>(
@@ -1729,12 +1759,8 @@ class _MoreMenuRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = PigcodeColors.of(context);
-    final fg = enabled
-        ? (labelColor ?? colors.textPrimary)
-        : colors.textMuted;
-    final ic = enabled
-        ? (iconColor ?? colors.textSecondary)
-        : colors.textMuted;
+    final fg = enabled ? (labelColor ?? colors.textPrimary) : colors.textMuted;
+    final ic = enabled ? (iconColor ?? colors.textSecondary) : colors.textMuted;
     return InkWell(
       onTap: enabled ? onTap : null,
       child: Padding(
@@ -1744,10 +1770,7 @@ class _MoreMenuRow extends StatelessWidget {
             Icon(icon, size: 19, color: ic),
             const SizedBox(width: 14),
             Expanded(
-              child: Text(
-                label,
-                style: TextStyle(fontSize: 14.5, color: fg),
-              ),
+              child: Text(label, style: TextStyle(fontSize: 14.5, color: fg)),
             ),
             ?trailing,
           ],
