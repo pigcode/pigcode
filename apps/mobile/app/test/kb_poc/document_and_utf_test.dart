@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pigcode_mobile/features/kb_poc/benchmark_generator.dart';
 import 'package:pigcode_mobile/features/kb_poc/delta_input_bridge.dart';
 import 'package:pigcode_mobile/features/kb_poc/document_model.dart';
+import 'package:pigcode_mobile/features/kb_poc/markdown_parser.dart';
 import 'package:pigcode_mobile/features/kb_poc/projection.dart';
 import 'package:pigcode_mobile/features/kb_poc/utf_offset.dart';
 
@@ -269,6 +270,24 @@ void main() {
       expect(diff2.oldEnd, equals(4));
       expect(diff2.inserted, equals('🎉'));
     });
+  });
+
+  test('paragraph shortcuts match the incremental parser and preserve indented blocks', () {
+    for (final source in [
+      '', '  ', '中文 🚀 [[链接|文字]] 与 **强调** 和 #标签',
+      'https://pigcode.dev/docs', '# 标题', '  - [x] 完成', '2) 有序项',
+      '  ***', '   ___', '  ![[资源.png]]', '> [!note] 备注',
+      r'$$ x $$', '   ~~~text', '   + 正文', '    普通段落',
+    ]) {
+      final single = MarkdownBlockParser.parseSingleBlock(source);
+      final doc = DocumentBuffer.fromMarkdown(source);
+      final parsed = doc.blocks.single;
+      expect(doc.toMarkdown(), source);
+      expect(parsed.kind, single.kind, reason: source);
+      expect(parsed.inlineNodes.map((n) => n.kind), single.inlineNodes.map((n) => n.kind));
+    }
+    final table = DocumentBuffer.fromMarkdown('姓名 | 备注\n--- | ---\n小张 | 一条说明');
+    expect(table.blocks.single.kind, BlockKind.table);
   });
 
   group('Standardized 10,000-line benchmark generator (LP-5)', () {

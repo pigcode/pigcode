@@ -422,12 +422,13 @@ class _KbWorkspacePageState extends ConsumerState<KbWorkspacePage> {
               ),
             ),
           ),
-          // Single deduplicated 28pt offline/sync bar (invisible when online & synced).
-          KbSyncStatusStrip(
-            kbState: kbState,
-            onNavigateToHosts: widget.onNavigateToHosts,
-            onRetrySync: () => unawaited(notifier.flushPendingDrafts()),
-          ),
+          // The empty state already provides a single way to pair a host.
+          if (kbState.kbs.isNotEmpty || kbState.pendingDrafts.isNotEmpty)
+            KbSyncStatusStrip(
+              kbState: kbState,
+              onNavigateToHosts: widget.onNavigateToHosts,
+              onRetrySync: () => unawaited(notifier.flushPendingDrafts()),
+            ),
           // Conflict-copy banners (only shown when an offline draft hit conflict).
           KbConflictCopyBanners(
             notices: kbState.conflictCopyNotices,

@@ -105,6 +105,30 @@ void main() {
       );
     }
 
+    testWidgets('empty library has one pairing action without a redundant offline strip',
+        (tester) async {
+      final container = ProviderContainer(
+        overrides: [
+          secureStoreProvider.overrideWithValue(InMemorySecureStore()),
+          kbLocalStoreProvider.overrideWithValue(InMemoryKbLocalStore()),
+        ],
+      );
+      addTearDown(container.dispose);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          theme: PigcodeTheme.light(),
+          home: const AppShell(autoBootstrap: false, initialTab: AppShell.kbTab),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      expect(find.text('前往配对主机'), findsOneWidget);
+      expect(find.byKey(const ValueKey('kb-offline-banner')), findsNothing);
+      await tester.tap(find.text('前往配对主机'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<IndexedStack>(find.byType(IndexedStack).first).index, AppShell.hostsTab);
+    });
+
     testWidgets(
       'AppShell shows 「知识库」 tab by default, hides it when enableKb=false, and launches directly when launchKbDirectly=true',
       (tester) async {

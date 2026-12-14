@@ -54,6 +54,16 @@ abstract final class MarkdownBlockParser {
     caseSensitive: false,
   );
 
+  // Most lines are blank or ordinary text. Keep them off the block-regex
+  // path, but retain any potential GFM table header for look-ahead below.
+  static final RegExp _blockStart = RegExp(r'^[#>!`~$*+_0-9-]');
+  static ParsedBlock _paragraph(String source) => ParsedBlock(
+    kind: BlockKind.paragraph,
+    source: source,
+    metadata: const BlockMetadata(),
+    inlineNodes: parseInlineNodes(source),
+  );
+
   /// Parses a full Markdown document into isolated YAML frontmatter and
   /// `'\n'`-separated body blocks matching `fixtures/kb_live_preview` schema v1.
   static ParsedDocument parseDocument(String markdown) {
@@ -93,9 +103,10 @@ abstract final class MarkdownBlockParser {
     while (lineIdx < lines.length) {
       final firstText = lines[lineIdx];
 
-      // Empty blank line -> single-line empty paragraph block (lossless `\n` join).
-      if (firstText.trim().isEmpty) {
-        blocks.add(parseSingleBlock(firstText));
+      final leading = firstText.trimLeft();
+      if (leading.isEmpty ||
+          (!_blockStart.hasMatch(leading) && !firstText.contains('|'))) {
+        blocks.add(_paragraph(firstText));
         lineIdx += 1;
         continue;
       }
@@ -459,13 +470,7 @@ abstract final class MarkdownBlockParser {
       }
     }
 
-    // Default: paragraph.
-    return ParsedBlock(
-      kind: BlockKind.paragraph,
-      source: source,
-      metadata: const BlockMetadata(),
-      inlineNodes: parseInlineNodes(source),
-    );
+    return _paragraph(source);
   }
 
   /// Parses inline syntax nodes inside `[startOffset, endOffset)` of [source].
