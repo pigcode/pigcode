@@ -3371,3 +3371,5 @@ fn kb_reconnect_replaces_only_the_disconnected_hosts_subscriptions() {
     assert!(s.kb.caches[&second.id].subscribed);
     assert!(s.kb.caches[&first.id].subscribed);
 }
+
+mod writing;

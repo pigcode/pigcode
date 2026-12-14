@@ -5187,7 +5187,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 Ok(res) => ctx.emitter.send(BridgeEvent::KbNoteUpdated {
                     kb_id,
                     tab_id,
-                    sent_body: params.body.unwrap_or_default(),
+                    sent_body: params.body.or(params.raw_content).unwrap_or_default(),
                     sent_properties: params.properties,
                     note: Box::new(res.note),
                     request_seq,

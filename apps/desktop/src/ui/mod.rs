@@ -463,6 +463,10 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
             tx.live_only();
         })
         .on_paste_content(|s: &mut DesktopState, content, tx| {
+            if s.nav == PrimaryNav::KnowledgeBase {
+                s.kb_paste_selection(content.text(), tx);
+                return;
+            }
             if let Some(terminal) = s.focused_terminal_mut() {
                 terminal.paste(content.text());
                 return;

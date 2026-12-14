@@ -1568,6 +1568,16 @@ impl DesktopState {
         tb.save_in_flight_seq = Some(seq);
         tb.save_after_ack = false;
         tb.save_error = None;
+        let body = tb.editor.current_body_markdown();
+        // During the first save after a full-document paste the editor still
+        // owns the header as text. A second save must not prefix it again.
+        let pasted_document = tb.editor.doc.frontmatter().is_none()
+            && pigcode_kb::extract_frontmatter(&body).is_some();
+        let (raw_content, body) = if pasted_document {
+            (Some(body), None)
+        } else {
+            (None, Some(body))
+        };
         let cmd = BridgeCommand::KbNoteUpdate {
             host_id: tb.host_id.clone(),
             tab_id: tab_id.to_owned(),
@@ -1575,8 +1585,8 @@ impl DesktopState {
                 kb_id: tb.kb_id.clone(),
                 rel_path: tb.rel_path.clone(),
                 base_revision: tb.revision,
-                raw_content: None,
-                body: Some(tb.editor.current_body_markdown()),
+                raw_content,
+                body,
                 properties: (!tb.pending_properties.is_empty())
                     .then(|| tb.pending_properties.clone()),
                 note_type: None,
@@ -3999,11 +4009,13 @@ impl DesktopState {
                 // Markdown hard break or a blank line is a real edit.
                 let newer_body = tb.editor.current_body_markdown() != sent_body
                     || tb.editor.active_edit.preedit().is_some();
-                let fm_changed =
-                    tb.properties != note.properties || tb.note_type != note.summary.note_type;
+                let body_changed = note.body != sent_body;
+                if !body_changed {
+                    tb.editor.doc.sync_frontmatter(&note.raw_content);
+                }
                 let resave = std::mem::take(&mut tb.save_after_ack);
                 let closing = tb.close_after_ack.take();
-                tb.apply_saved_detail(*note, fm_changed && !newer_body);
+                tb.apply_saved_detail(*note, body_changed && !newer_body);
                 tb.dirty = newer_body || !tb.pending_properties.is_empty();
                 tb.dirty_since = tb.dirty.then(Instant::now);
                 if tb.dirty {

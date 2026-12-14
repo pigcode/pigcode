@@ -2748,35 +2748,64 @@ impl DesktopState {
     }
 
     pub fn kb_editor_undo(&mut self, pane_idx: usize, tab_id: &str, tx: &mut Tx) {
-        self.kb_editor_flush_table_cell(tab_id);
-        let _ = self.kb_editor_sync_active_to_doc(tab_id);
-        let restored = self
-            .kb
-            .tab_by_id_mut(tab_id)
-            .and_then(|tb| tb.editor.doc.undo());
-        if let Some(sel) = restored {
-            if let Some(tb) = self.kb.tab_by_id_mut(tab_id) {
-                tb.editor.bump_structure();
-            }
-            self.kb_mark_tab_dirty(tab_id);
-            self.kb_editor_set_doc_selection(pane_idx, tab_id, sel, tx);
-        }
+        self.kb_editor_history(pane_idx, tab_id, false, tx);
     }
 
     pub fn kb_editor_redo(&mut self, pane_idx: usize, tab_id: &str, tx: &mut Tx) {
+        self.kb_editor_history(pane_idx, tab_id, true, tx);
+    }
+
+    fn kb_editor_history(&mut self, pane_idx: usize, tab_id: &str, redo: bool, tx: &mut Tx) {
+        if self.kb.tab_by_id(tab_id).is_none_or(|tb| {
+            tb.editor.view_mode == ViewMode::Reading
+                || tb.editor.active_edit.preedit().is_some()
+                || tb
+                    .editor
+                    .active_table_cell
+                    .as_ref()
+                    .is_some_and(|c| c.edit.preedit().is_some())
+        }) {
+            return;
+        }
         self.kb_editor_flush_table_cell(tab_id);
         let _ = self.kb_editor_sync_active_to_doc(tab_id);
-        let restored = self
-            .kb
-            .tab_by_id_mut(tab_id)
-            .and_then(|tb| tb.editor.doc.redo());
+        let Some(tb) = self.kb.tab_by_id_mut(tab_id) else {
+            return;
+        };
+        let ed = &mut tb.editor;
+        let restored = if redo { ed.doc.redo() } else { ed.doc.undo() };
         if let Some(sel) = restored {
-            if let Some(tb) = self.kb.tab_by_id_mut(tab_id) {
-                tb.editor.bump_structure();
-            }
+            // Undo preserves block IDs. Drop the old TextEdit before routing
+            // selection, otherwise the next save replays the removed bytes.
+            ed.active_block = None;
+            ed.active_edit = Default::default();
+            ed.active_table_cell = None;
+            ed.popup_armed = false;
+            ed.bump_structure();
             self.kb_mark_tab_dirty(tab_id);
             self.kb_editor_set_doc_selection(pane_idx, tab_id, sel, tx);
+            tx.instant();
         }
+    }
+
+    /// Rune routes a paste to the application root once a multi-block
+    /// selection has transferred focus out of the inline text input.
+    pub fn kb_paste_selection(&mut self, text: &str, tx: &mut Tx) -> bool {
+        if text.is_empty()
+            || tx.focused() != Some("kb-workspace-root")
+            || self.kb.settings_open
+            || self.kb.manage_modal.is_some()
+        {
+            return false;
+        }
+        let Some(tab) = self.kb.focused_tab().filter(|tab| {
+            tab.editor.view_mode != ViewMode::Reading && tab.editor.is_cross_block_selection()
+        }) else {
+            return false;
+        };
+        let id = tab.id.clone();
+        self.kb_editor_replace_selection(self.kb.active_pane, &id, text, tx);
+        true
     }
 
     pub fn kb_editor_select_all(&mut self, pane_idx: usize, tab_id: &str, tx: &mut Tx) {

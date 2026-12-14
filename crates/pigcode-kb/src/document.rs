@@ -232,6 +232,18 @@ impl DocumentBuffer {
         content + (self.blocks.len() - 1)
     }
 
+    /// Refresh metadata acknowledged by the host while keeping the body,
+    /// selection offsets, block IDs, and both undo stacks intact.
+    pub fn sync_frontmatter(&mut self, markdown: &str) {
+        if let Some(header) = extract_frontmatter(markdown) {
+            self.frontmatter = Some(header.frontmatter);
+            self.frontmatter_separator = header.separator;
+        } else {
+            self.frontmatter = None;
+            self.frontmatter_separator.clear();
+        }
+    }
+
     pub fn frontmatter(&self) -> Option<&Frontmatter> {
         self.frontmatter.as_ref()
     }

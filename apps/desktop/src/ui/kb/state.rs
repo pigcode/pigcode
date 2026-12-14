@@ -662,11 +662,9 @@ impl KbNoteEditorState {
     /// Serializes the body-only Markdown (excluding frontmatter block) for `kb.note.update`.
     #[must_use]
     pub fn current_body_markdown(&self) -> String {
-        let full = self.doc.to_markdown();
-        match pigcode_kb::extract_frontmatter(&full) {
-            Some(ef) => full[ef.body_start..].to_owned(),
-            None => full,
-        }
+        // DocumentBuffer already separates the original header. Re-parsing a
+        // user's new body here would discard a freshly pasted YAML block.
+        self.doc.body_markdown()
     }
 
     /// Serializes complete raw Markdown (including frontmatter if present).
