@@ -57,7 +57,9 @@ class KbBlockItemWidget extends StatefulWidget {
 
   Widget _render(BuildContext context) {
     final colors = PigcodeColors.of(context);
-    final projection = controller.projectionForBlock(block);
+    final projection = block.isTaskItem && !isEditorFocused && controller.selection.isCollapsed
+        ? projectBlock(block,null,controller.mode)
+        : controller.projectionForBlock(block);
     final activeSelection = controller.document.selectionRangeInBlock(block.id);
     final isBlockActive = activeSelection != null;
     final sel = controller.selection;
@@ -507,9 +509,9 @@ class _KbTextBlockWidgetState extends State<_KbTextBlockWidget> {
           GestureDetector(
             key: ValueKey<String>('kb-task-checkbox-${widget.block.id}'),
             behavior: HitTestBehavior.opaque,
-            onTap: () => widget.controller?.toggleTaskCheckbox(widget.block.id),
+            onTap: widget.controller?.mode==ViewMode.reading?null:() => widget.controller?.toggleTaskCheckbox(widget.block.id),
             child: Padding(
-              padding: const EdgeInsets.only(top: 3, right: 8),
+              padding: const EdgeInsets.only(top: 3, right: 10,bottom:5),
               child: Container(
                 width: 18,
                 height: 18,
@@ -519,7 +521,7 @@ class _KbTextBlockWidgetState extends State<_KbTextBlockWidget> {
                   border: Border.all(
                     color: checked
                         ? widget.colors.primaryBg
-                        : widget.colors.controlBorder,
+                        : widget.colors.textMuted,
                     width: 1.2,
                   ),
                 ),

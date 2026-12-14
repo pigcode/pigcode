@@ -121,6 +121,160 @@ void main() {
       );
     }
 
+    testWidgets('手机待办搜索、勾选、撤销和定位长文原文', (tester) async {
+      final h = await createWidgetHarness();
+      addTearDown(h.container.dispose);
+      tester.view.physicalSize = const Size(360, 680);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final source = h.server.notesByKb['kb_arch']!['engineering/架构决策.md']!;
+      source.rawContent = '背景信息\n\n' * 60 + '- [ ] 校验发行包\n- [x] 已确认';
+      final original = source.rawContent;
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: h.container,
+          child: MaterialApp(
+            theme: PigcodeTheme.light(),
+            home: const KbWorkspacePage(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      Future<void> tap(String key) async {
+        await tester.tap(find.byKey(ValueKey(key)));
+        await tester.pumpAndSettle();
+      }
+
+      await tap('kb-section-tasks');
+      expect(find.text('校验发行包'), findsOneWidget);
+      await tap('kb-tasks-done');
+      expect(find.text('已确认'), findsOneWidget);
+      await tap('kb-tasks-all');
+      await tester.enterText(
+        find.byKey(const ValueKey('kb-tasks-query')),
+        '发行',
+      );
+      await tester.pump(const Duration(milliseconds: 240));
+      await tester.pumpAndSettle();
+      expect(find.text('已确认'), findsNothing);
+      await tap('kb-tasks-box-0');
+      expect(source.rawContent, contains('- [x] 校验发行包'));
+      await tap('kb-tasks-undo');
+      expect(source.rawContent, original);
+      await tap('kb-tasks-source-0');
+      expect(h.container.read(kbProvider).activeTab?.relPath, source.relPath);
+      expect(find.byKey(const ValueKey('kb-editor-back')), findsOneWidget);
+      final scroller = find.descendant(
+        of: find.byKey(
+          const ValueKey('kb-editor-scroll-kb_arch::engineering/架构决策.md'),
+        ),
+        matching: find.byType(Scrollable),
+      );
+      expect(
+        tester.state<ScrollableState>(scroller.first).position.pixels,
+        greaterThan(500),
+      );
+      final task=DocumentBuffer.fromMarkdown(original).blocks.firstWhere((b)=>b.isTaskItem);
+      expect(find.byKey(ValueKey('kb-task-checkbox-${task.id}')).hitTestable(),findsOneWidget);
+      await tap('kb-editor-back');
+      expect(find.byKey(const ValueKey('kb-tasks-page')),findsOneWidget);
+      expect(tester.widget<TextField>(find.byKey(const ValueKey('kb-tasks-query'))).controller!.text,'发行');
+      expect(find.text('已确认'),findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('手机窄窗快速记录可收起、恢复并保存多行待办', (tester) async {
+      final h = await createWidgetHarness();
+      addTearDown(h.container.dispose);
+      tester.view.physicalSize = const Size(320, 626);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: h.container,
+          child: MaterialApp(
+            theme: PigcodeTheme.dark(),
+            home: const KbWorkspacePage(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      Future<void> tap(String key) async {
+        await tester.tap(find.byKey(ValueKey(key)));
+        await tester.pumpAndSettle();
+      }
+
+      await tap('kb-browser-add-button');
+      await tap('kb-quick-capture-button');
+      await tap('kb-capture-task');
+      tester.view.viewInsets = const FakeViewPadding(bottom: 254);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('归档/收件箱'), findsOneWidget);
+      const body = '完成手机端复查\n- [x] 对照发行清单';
+      await tester.enterText(
+        find.byKey(const ValueKey('kb-capture-body')),
+        body,
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      await tap('kb-capture-close');
+      tester.view.resetViewInsets();
+      await tester.pumpAndSettle();
+      await tap('kb-section-tasks');
+      await tap('kb-tasks-new');
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('kb-capture-body')))
+            .controller!
+            .text,
+        body,
+      );
+      await tap('kb-capture-save');
+      expect(
+        h.server.notesByKb['kb_arch']!['归档/收件箱/完成手机端复查.md']?.rawContent,
+        '- [ ] 完成手机端复查\n- [x] 对照发行清单',
+      );
+      expect(find.text('完成手机端复查'), findsOneWidget);
+      expect(find.byKey(const ValueKey('kb-tasks-page')), findsOneWidget);
+    });
+
+    testWidgets('上传中切换笔记不向新的编辑器插入原图', (tester) async {
+      final h = await createWidgetHarness();
+      addTearDown(h.container.dispose);
+      final notifier = h.container.read(kbProvider.notifier);
+      final other = (await notifier.openNote('engineering/存储设计.md'))!;
+      await notifier.openNote('engineering/架构决策.md');
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: h.container,
+          child: MaterialApp(theme: PigcodeTheme.light(), home: const KbNoteEditorPage()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      RpcRequest? held;
+      h.latestTransport().onRequest = (req, transport) {
+        if (req.method == RpcMethods.kbAssetUploadChunk) {
+          held = req;
+        } else {
+          h.server.handleRequest(req, transport);
+        }
+      };
+      await tester.tap(find.byKey(const ValueKey('kb-editor-more-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('kb-menu-insert-image')));
+      await tester.pumpAndSettle();
+      expect(held, isNotNull);
+      notifier.activateTab(other.key);
+      await tester.pumpAndSettle();
+      h.server.handleRequest(held!, h.latestTransport());
+      await tester.pumpAndSettle();
+      final now = h.container.read(kbProvider).activeTab!;
+      expect(now.key, other.key);
+      expect(now.workingRawContent, other.workingRawContent);
+      expect(now.isDirty, isFalse);
+      expect(h.server.invokedMethods, isNot(contains(RpcMethods.kbNoteUpdate)));
+    });
+
     testWidgets('旧版未绑定主机的草稿可以在本机取回，不能默认为当前主机提交', (tester) async {
       final h = await createWidgetHarness();
       addTearDown(h.container.dispose);

@@ -424,6 +424,7 @@ final class KbOfflineCache {
             name: kb.name,
             noteCount: kb.noteCount,
             rootPath: null,
+            inboxDir: kb.inboxDir,
             trashRetentionDays: kb.trashRetentionDays,
             updatedAt: kb.updatedAt,
           ),

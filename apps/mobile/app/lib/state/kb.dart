@@ -10,6 +10,7 @@ import '../features/kb/kb_asset_cache.dart';
 import '../features/kb/kb_local_store.dart';
 import '../features/kb/kb_offline_cache.dart';
 import '../features/kb/kb_sha256.dart';
+import '../features/kb_poc/document_model.dart' as markdown;
 import '../features/kb_poc/editor_controller.dart';
 import 'providers.dart'
     show
@@ -22,6 +23,8 @@ export '../features/kb/kb_asset_cache.dart';
 export '../features/kb/kb_local_store.dart';
 export '../features/kb/kb_offline_cache.dart';
 export '../features/kb/kb_sha256.dart';
+
+part 'kb_actions.dart';
 
 /// Strongly-typed server-to-client real-time Knowledge Base notifications.
 sealed class KbNotificationEvent {
@@ -111,6 +114,10 @@ abstract interface class KbRpcClient {
   Future<KbTemplateApplyResult> applyTemplate(KbTemplateApplyParams params);
 
   Future<KbDailyOpenResult> openDaily(KbDailyOpenParams params);
+
+  Future<KbTaskListResult> listTasks(KbTaskListParams params);
+
+  Future<KbTaskSetCheckedResult> setTaskChecked(KbTaskSetCheckedParams params);
 
   Future<KbBookmarksListResult> listBookmarks(KbBookmarksListParams params);
 
@@ -436,6 +443,22 @@ final class PigcodeKbRpcClient implements KbRpcClient {
   );
 
   @override
+  Future<KbTaskListResult> listTasks(KbTaskListParams params) => _invoke(
+    RpcMethods.kbTaskList,
+    params: params.toJson(),
+    fromJson: KbTaskListResult.fromJson,
+  );
+
+  @override
+  Future<KbTaskSetCheckedResult> setTaskChecked(
+    KbTaskSetCheckedParams params,
+  ) => _invoke(
+    RpcMethods.kbTaskSetChecked,
+    params: params.toJson(),
+    fromJson: KbTaskSetCheckedResult.fromJson,
+  );
+
+  @override
   Future<KbBookmarksListResult> listBookmarks(KbBookmarksListParams params) =>
       _invoke(
         RpcMethods.kbBookmarksList,
@@ -505,6 +528,7 @@ KbSummary sanitizeKbSummaryForMobile(KbSummary kb) {
     name: kb.name,
     noteCount: kb.noteCount,
     rootPath: null,
+    inboxDir: kb.inboxDir,
     trashRetentionDays: kb.trashRetentionDays,
     updatedAt: kb.updatedAt,
   );
@@ -1335,6 +1359,21 @@ final class KbNotifier extends Notifier<KbState> {
   int _tagGeneration = 0;
   Future<void>? _subscriptionTail;
   final Set<String> _fileOperations = {};
+  KbState get _libraryState => state;
+  final _editorTarget = Expando<int>('kb-source-block');
+
+  int? takeTargetBlock(KbOpenTab tab) {
+    final index = _editorTarget[tab.editorSession];
+    _editorTarget[tab.editorSession] = null;
+    return index;
+  }
+
+  void revealSourceBlock(KbOpenTab tab, int index) {
+    if (!_sameEditor(tab) || state.activeTabKey != tab.key) return;
+    _editorTarget[tab.editorSession] = index;
+    state = state.copyWith(activeTabKey: tab.key);
+  }
+
   KbId? _subscribedKbId;
   bool _disposed = false;
   Future<void>? _flushingDrafts;
@@ -4616,10 +4655,18 @@ final class KbNotifier extends Notifier<KbState> {
     );
     if (!_currentClient(client) || owner != offlineCache.hostId) return null;
 
+    if (first.notModified &&
+        (cachedSha == null ||
+            first.asset.relPath != relPath ||
+            first.asset.sha256.toLowerCase() != cachedSha.toLowerCase())) {
+      throw StateError('无法确认本地图片是否为最新版本。');
+    }
     if (first.notModified && cachedSha != null) {
       final cachedBytes = await assetCache.getBySha256(cachedSha);
       if (!_currentClient(client) || owner != offlineCache.hostId) return null;
-      if (cachedBytes != null) {
+      if (cachedBytes != null &&
+          cachedBytes.length == first.asset.byteSize &&
+          kbSha256Hex(cachedBytes) == cachedSha.toLowerCase()) {
         await assetCache.touchPath(
           hostId: owner,
           kbId: kbId,
@@ -4639,117 +4686,93 @@ final class KbNotifier extends Notifier<KbState> {
         );
       }
       // Cache blob missing on disk; re-fetch cleanly without ifNoneMatchSha256.
-      return _downloadAssetUnconditional(
+      return _downloadAsset(
         owner: owner,
         client: client,
         kbId: kbId,
         relPath: relPath,
       );
     }
-
-    final buffer = BytesBuilder(copy: false);
-    if (first.dataBase64.isNotEmpty) {
-      buffer.add(base64Decode(first.dataBase64));
-    }
-    var hasMore = first.hasMore;
-    var nextOffset = first.nextOffset ?? first.chunkBytes;
-    var summary = first.asset;
-
-    while (hasMore) {
-      final chunk = await client.readAssetChunk(
-        KbAssetReadChunkParams(
-          kbId: kbId,
-          relPath: relPath,
-          offset: nextOffset,
-          maxBytes: KbConstants.assetMaxChunkBytes,
-        ),
-      );
-      if (!_currentClient(client) || owner != offlineCache.hostId) return null;
-      if (chunk.dataBase64.isNotEmpty) {
-        buffer.add(base64Decode(chunk.dataBase64));
-      }
-      summary = chunk.asset;
-      hasMore = chunk.hasMore;
-      nextOffset = chunk.nextOffset ?? (nextOffset + chunk.chunkBytes);
-      if (chunk.chunkBytes == 0 && hasMore) {
-        break;
-      }
-    }
-
-    final assembled = buffer.takeBytes();
-    final actualSha = kbSha256Hex(assembled);
-    if (summary.sha256.isNotEmpty &&
-        actualSha.toLowerCase() != summary.sha256.toLowerCase()) {
-      throw StateError(
-        'Asset SHA-256 mismatch for "$relPath": expected ${summary.sha256}, got $actualSha.',
-      );
-    }
-
-    await assetCache.put(
-      hostId: owner,
+    return _downloadAsset(
+      owner: owner,
+      client: client,
       kbId: kbId,
       relPath: relPath,
-      sha256: summary.sha256.isNotEmpty ? summary.sha256 : actualSha,
-      mimeType: summary.mimeType,
-      bytes: assembled,
+      first: first,
     );
-    if (!_currentClient(client) || owner != offlineCache.hostId) return null;
-    if (!_disposed) {
-      state = state.copyWith(assetCacheBytes: assetCache.totalBytes);
-    }
-
-    return KbLoadedAsset(bytes: assembled, summary: summary, fromCache: false);
   }
 
-  Future<KbLoadedAsset?> _downloadAssetUnconditional({
+  /// The first request can be conditional. A missing or damaged local blob
+  /// must take exactly the same verification path on an unconditional retry.
+  Future<KbLoadedAsset?> _downloadAsset({
     required HostId? owner,
     required KbRpcClient client,
     required KbId kbId,
     required String relPath,
+    KbAssetReadChunkResult? first,
   }) async {
     final buffer = BytesBuilder(copy: false);
-    var offset = 0;
-    var hasMore = true;
-    KbAssetSummary? summary;
-
-    while (hasMore) {
-      final chunk = await client.readAssetChunk(
-        KbAssetReadChunkParams(
-          kbId: kbId,
-          relPath: relPath,
-          offset: offset,
-          maxBytes: KbConstants.assetMaxChunkBytes,
-        ),
-      );
-      if (!_currentClient(client) || owner != offlineCache.hostId) return null;
-      if (chunk.dataBase64.isNotEmpty) {
-        buffer.add(base64Decode(chunk.dataBase64));
+    KbAssetSummary? expected;
+    while (true) {
+      final offset = buffer.length;
+      final chunk =
+          first ??
+          await client.readAssetChunk(
+            KbAssetReadChunkParams(
+              kbId: kbId,
+              relPath: relPath,
+              offset: offset,
+              maxBytes: KbConstants.assetMaxChunkBytes,
+            ),
+          );
+      first = null;
+      if (!_currentClient(client) || owner != offlineCache.hostId) {
+        return null;
       }
-      summary = chunk.asset;
-      hasMore = chunk.hasMore;
-      offset = chunk.nextOffset ?? (offset + chunk.chunkBytes);
-      if (chunk.chunkBytes == 0 && hasMore) {
+      final asset = chunk.asset;
+      if (chunk.notModified ||
+          asset.relPath != relPath ||
+          asset.byteSize > 50 * 1024 * 1024 ||
+          asset.byteSize < 0 ||
+          (expected != null &&
+              (expected.byteSize != asset.byteSize ||
+                  expected.sha256 != asset.sha256))) {
+        throw StateError('图片大小或版本已变化，请重试。');
+      }
+      expected = asset;
+      final piece = base64Decode(chunk.dataBase64);
+      final end = offset + piece.length;
+      if (chunk.offset != offset ||
+          chunk.chunkBytes != piece.length ||
+          piece.length > KbConstants.assetMaxChunkBytes ||
+          end > asset.byteSize ||
+          chunk.hasMore != (end < asset.byteSize) ||
+          (chunk.hasMore && (piece.isEmpty || chunk.nextOffset != end))) {
+        throw StateError('图片分块不完整，请重试。');
+      }
+      buffer.add(piece);
+      if (!chunk.hasMore) {
         break;
       }
     }
-    if (summary == null) {
-      return null;
-    }
     final assembled = buffer.takeBytes();
-    final actualSha = kbSha256Hex(assembled);
+    final actual = kbSha256Hex(assembled);
+    if (expected.sha256.isEmpty || expected.sha256.toLowerCase() != actual) {
+      throw StateError('图片校验失败，请重试。');
+    }
     await assetCache.put(
       hostId: owner,
       kbId: kbId,
       relPath: relPath,
-      sha256: summary.sha256.isNotEmpty ? summary.sha256 : actualSha,
-      mimeType: summary.mimeType,
+      sha256: actual,
+      mimeType: expected.mimeType,
       bytes: assembled,
     );
-    if (!_currentClient(client) || owner != offlineCache.hostId) return null;
-    if (!_disposed) {
-      state = state.copyWith(assetCacheBytes: assetCache.totalBytes);
+    if (!_currentClient(client) || owner != offlineCache.hostId) {
+      return null;
     }
-    return KbLoadedAsset(bytes: assembled, summary: summary, fromCache: false);
+    state = state.copyWith(assetCacheBytes: assetCache.totalBytes);
+    return KbLoadedAsset(bytes: assembled, summary: expected, fromCache: false);
   }
 
   /// Uploads an asset in `<= 32768`-byte chunks (`KbConstants.assetMaxChunkBytes`)
@@ -4793,6 +4816,11 @@ final class KbNotifier extends Notifier<KbState> {
         if (!_currentClient(client) || owner != offlineCache.hostId) {
           return null;
         }
+        if (!res.completed ||
+            res.uploadId != uploadId ||
+            res.bytesReceived != 0) {
+          throw StateError('图片未完整上传。');
+        }
         uploaded = res.asset;
       } else {
         var offset = 0;
@@ -4818,6 +4846,11 @@ final class KbNotifier extends Notifier<KbState> {
           if (!_currentClient(client) || owner != offlineCache.hostId) {
             return null;
           }
+          if (res.completed != isFinal ||
+              res.uploadId != uploadId ||
+              res.bytesReceived != end) {
+            throw StateError('图片未完整上传。');
+          }
           if (isFinal) {
             uploaded = res.asset;
           }
@@ -4825,25 +4858,34 @@ final class KbNotifier extends Notifier<KbState> {
         }
       }
 
-      if (uploaded != null) {
-        await assetCache.put(
-          hostId: owner,
-          kbId: kbId,
-          relPath: uploaded.relPath,
-          sha256: uploaded.sha256.isNotEmpty ? uploaded.sha256 : sha256,
-          mimeType: uploaded.mimeType,
-          bytes: bytes,
+      if (uploaded == null ||
+          uploaded.byteSize != bytes.length ||
+          uploaded.sha256.toLowerCase() != sha256 ||
+          uploaded.relPath.startsWith('/') ||
+          uploaded.relPath
+              .split('/')
+              .any((e) => e.isEmpty || e == '.' || e == '..')) {
+        throw StateError('上传后的文件位置或内容不匹配。');
+      }
+      await assetCache.put(
+        hostId: owner,
+        kbId: kbId,
+        relPath: uploaded.relPath,
+        sha256: sha256,
+        mimeType: uploaded.mimeType,
+        bytes: bytes,
+      );
+      if (!_currentClient(client) || owner != offlineCache.hostId) {
+        return null;
+      }
+      if (!_disposed) {
+        state = state.copyWith(
+          assetCacheBytes: assetCache.totalBytes,
+          statusMessage: '已上传资源：${uploaded.relPath}',
+          clearErrorMessage: true,
         );
-        if (!_currentClient(client) || owner != offlineCache.hostId) {
-          return null;
-        }
-        if (!_disposed) {
-          state = state.copyWith(
-            assetCacheBytes: assetCache.totalBytes,
-            statusMessage: '已上传资源：${uploaded.relPath}',
-            clearErrorMessage: true,
-          );
-        }
+      }
+      if (state.activeKbId == kbId) {
         unawaited(refreshTree(kbId: kbId));
       }
       return uploaded;
@@ -4868,8 +4910,9 @@ final class KbNotifier extends Notifier<KbState> {
     switch (event) {
       case KbChangedEvent(:final params):
         if (params.kind == KbChangeKind.updated && params.kb == null) {
-          if (state.activeKbId == params.kbId)
+          if (state.activeKbId == params.kbId) {
             unawaited(loadBookmarks(kbId: params.kbId));
+          }
         } else {
           unawaited(refreshKbs());
         }

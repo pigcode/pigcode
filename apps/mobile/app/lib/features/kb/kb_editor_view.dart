@@ -204,6 +204,8 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
   final LayerLink _toolbarLink = LayerLink();
 
   Timer? _caretBlinkTimer;
+  Timer? _markTimer;
+  int? _markedBlock;
   bool _caretVisible = true;
   bool _navTitleVisible = false;
   final _committingTitles = <Object>{};
@@ -269,6 +271,7 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
   @override
   void dispose() {
     _caretBlinkTimer?.cancel();
+    _markTimer?.cancel();
     _scrollController.removeListener(_onScrollChanged);
     _inlineTitleFocusNode.removeListener(_onInlineTitleFocusChanged);
     _focusNode.removeListener(_onFocusChanged);
@@ -314,7 +317,11 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
     _loadedSession = tab?.editorSession;
     _loadedTabKey = tab?.key;
     _loadedReloadVersion = tab?.editorReloadVersion ?? -1;
-    if (switched) _navTitleVisible = false;
+    if (switched) {
+      _navTitleVisible = false;
+      _markedBlock = null;
+      _markTimer?.cancel();
+    }
     if (tab == null) {
       _controller.loadMarkdown('');
       _inlineTitleController.clear();
@@ -613,7 +620,21 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
     if (index < 0 || index >= _controller.blockCount) return;
     final key = _loadedTabKey;
     final id = _controller.blocks[index].id;
-    _controller.jumpToBlockIndex(index);
+    final block = _controller.document.blockAt(index);
+    if (block.isTaskItem && _controller.mode != ViewMode.source) {
+      // Placing the cursor on the Markdown prefix exposes "- [ ]".
+      // A navigation jump should leave the interactive checkmark in place.
+      _controller.setCaret(id, block.source.length);
+    } else {
+      _controller.jumpToBlockIndex(index);
+    }
+    _markTimer?.cancel();
+    setState(() => _markedBlock = id);
+    _markTimer = Timer(const Duration(milliseconds: 1700), () {
+      if (mounted) {
+        setState(() => _markedBlock = null);
+      }
+    });
     if (!_scrollController.hasClients) return;
     // Estimate a jump for an unmounted SliverList child. Once laid out,
     // reveal its actual bounds rather than relying on uniform row heights.
@@ -1337,13 +1358,27 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
   }
 
   Future<void> _uploadAndInsertImage(KbOpenTab tab) async {
+    final originalHost = ref.read(kbProvider).hostId;
+    final selected = _controller.selection;
+    bool originalEditor() {
+      if (!mounted) {
+        return false;
+      }
+      final current = ref.read(kbProvider);
+      return current.hostId == originalHost &&
+          identical(current.activeTab?.editorSession, tab.editorSession) &&
+          identical(_loadedSession, tab.editorSession) &&
+          current.activeTab?.relPath == tab.relPath &&
+          _controller.mode != ViewMode.reading;
+    }
+
     try {
       final picker = ref.read(imageAttachmentPickerProvider);
       final picked = await picker.pickImages(
         source: ImageAttachmentPickSource.gallery,
         maxRemaining: 1,
       );
-      if (picked.isEmpty || !mounted) {
+      if (picked.isEmpty || !originalEditor()) {
         return;
       }
       final image = picked.first;
@@ -1359,6 +1394,31 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
         return;
       }
       if (uploaded != null) {
+        if (ref.read(kbProvider).hostId != originalHost) {
+          return;
+        }
+        if (!originalEditor() ||
+            _controller.isComposing ||
+            selected != _controller.selection ||
+            ref.read(kbProvider).activeTab?.workingRawContent !=
+                tab.workingRawContent) {
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+            SnackBar(
+              content: const Text('图片已保存。原文或光标已变动，未自动插入。'),
+              action: SnackBarAction(
+                label: '复制链接',
+                onPressed: () {
+                  unawaited(
+                    Clipboard.setData(
+                      ClipboardData(text: '![[${uploaded.relPath}]]'),
+                    ),
+                  );
+                },
+              ),
+            ),
+          );
+          return;
+        }
         _controller.replaceSelection('\n![[${uploaded.relPath}]]\n');
       } else {
         final errMsg = ref.read(kbProvider).errorMessage ?? '图片上传失败，请稍后重试。';
@@ -1528,6 +1588,18 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
     final colors = PigcodeColors.of(context);
     final kbState = ref.watch(kbProvider);
     _syncActiveTabIfNeeded(kbState);
+    if (kbState.activeTab case final tab?) {
+      final target = ref.read(kbProvider.notifier).takeTargetBlock(tab);
+      if (target != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted &&
+              identical(tab.editorSession, _loadedSession) &&
+              !_controller.isComposing) {
+            _jumpToBlock(target);
+          }
+        });
+      }
+    }
 
     ref.listen<KbState>(kbProvider, (prev, next) {
       final prevConflict = prev?.activeTab?.activeConflict;
@@ -1942,21 +2014,29 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
                         itemCount: doc.blockCount,
                         itemBuilder: (context, index) {
                           final block = doc.blockAt(index);
-                          return KbBlockItemWidget(
-                            block: block,
-                            controller: _controller,
-                            registry: _registry,
-                            isEditorFocused: _focusNode.hasPrimaryFocus,
-                            caretVisible: _caretVisible,
-                            onTapPosition: _handleBlockTap,
-                            onLongPressPosition: _handleBlockLongPress,
-                            onEditTableCell: _handleEditTableCell,
-                            embedImageBuilder: (ctx, target) =>
-                                _KbChunkedAssetImage(
-                                  kbId: tab.kbId,
-                                  relPath: target,
-                                ),
-                            onOpenEmbedNote: _handleNavigateLink,
+                          return DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: _markedBlock == block.id
+                                  ? colors.warningTint
+                                  : Colors.transparent,
+                              borderRadius: BorderRadius.circular(5),
+                            ),
+                            child: KbBlockItemWidget(
+                              block: block,
+                              controller: _controller,
+                              registry: _registry,
+                              isEditorFocused: _focusNode.hasPrimaryFocus,
+                              caretVisible: _caretVisible,
+                              onTapPosition: _handleBlockTap,
+                              onLongPressPosition: _handleBlockLongPress,
+                              onEditTableCell: _handleEditTableCell,
+                              embedImageBuilder: (ctx, target) =>
+                                  _KbChunkedAssetImage(
+                                    kbId: tab.kbId,
+                                    relPath: target,
+                                  ),
+                              onOpenEmbedNote: _handleNavigateLink,
+                            ),
                           );
                         },
                       ),

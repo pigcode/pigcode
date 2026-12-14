@@ -1,0 +1,288 @@
+part of 'kb.dart';
+
+String kbCaptureFolder(KbSummary kb) => kb.inboxDir ?? 'inbox';
+
+String kbCaptureStem(String title, String body, DateTime now) {
+  final first =
+      body
+          .split('\n')
+          .map((s) => s.trim())
+          .where((s) => s.isNotEmpty)
+          .firstOrNull ??
+      '';
+  final value = title.trim().isEmpty
+      ? first
+            .replaceFirst(RegExp(r'^[#>*+ \-]+'), '')
+            .replaceFirst(RegExp(r'^\[[ xX]\]\s+'), '')
+      : title.trim();
+  final stem = String.fromCharCodes(
+    value
+        .replaceFirst(RegExp(r'\.md$', caseSensitive: false), '')
+        .replaceAll(RegExp(r'[\x00-\x1f/\\:*?"<>|#\[\]]'), '')
+        .runes
+        .take(48),
+  ).trim().replaceAll(RegExp(r'^\.+|\.+$'), '').trim();
+  return stem.isEmpty
+      ? '速记 ${now.toIso8601String().substring(0, 16).replaceAll('T', ' ').replaceAll(':', '-')}'
+      : stem;
+}
+
+String kbCaptureBody(String text, {required bool tasks}) {
+  if (!tasks) return text;
+  final check = RegExp(r'^(?:[-+*]|\d+[.)])\s+\[[ xX]\](?:\s|$)');
+  return text
+      .split('\n')
+      .map((line) => line.trim())
+      .where((s) => s.isNotEmpty)
+      .map((s) => check.hasMatch(s) ? s : '- [ ] $s')
+      .join('\n');
+}
+
+/// Resolve the index only in the matching document. Task positions come from
+/// the host's Markdown parser and refer to blocks excluding YAML.
+int? kbTaskBlock(KbOpenTab tab, KbTaskItem item) {
+  if (tab.relPath != item.relPath ||
+      kbSha256Utf8(tab.workingRawContent) != item.contentSha256) {
+    return null;
+  }
+  final blocks = markdown.DocumentBuffer.fromMarkdown(
+    tab.workingRawContent,
+  ).blocks;
+  final i = item.blockIndex;
+  if (i < 0 || i >= blocks.length || !blocks[i].isTaskItem) return null;
+  return i;
+}
+
+int? kbSearchBlock(String raw, String query) {
+  final terms = query
+      .toLowerCase()
+      .trim()
+      .split(RegExp(r'\s+'))
+      .where((t) => t.isNotEmpty && !t.startsWith('#'))
+      .toSet();
+  if (terms.isEmpty) return null;
+  final phrase = terms.join(' ');
+  final blocks = markdown.DocumentBuffer.fromMarkdown(raw).blocks;
+  int? index;
+  var best = 0;
+  for (var i = 0; i < blocks.length; i++) {
+    final source = blocks[i].source.toLowerCase();
+    if (source.contains(phrase)) return i;
+    final count = terms.where(source.contains).length;
+    if (count > best) {
+      best = count;
+      index = i;
+    }
+  }
+  return index;
+}
+
+extension KbLibraryActions on KbNotifier {
+  bool _stillHere(KbSummary lib) =>
+      !_disposed &&
+      _libraryState.activeKbId == lib.id &&
+      _libraryState.activeKb?.hostId == lib.hostId;
+
+  Future<String> saveCapture(
+    KbSummary lib, {
+    required String title,
+    required String text,
+    required bool tasks,
+  }) async {
+    final client = _activeClient;
+    if (client == null || !_stillHere(lib)) {
+      throw StateError('请先连接最初的知识库，内容仍在草稿中。');
+    }
+    if (text.trim().isEmpty) throw StateError('请输入要保存的内容。');
+    final dir = kbCaptureFolder(lib);
+    if (dir.isNotEmpty &&
+        dir.split('/').any((p) => p.isEmpty || p == '.' || p == '..')) {
+      throw StateError('收件箱目录无效，请检查写作设置。');
+    }
+    final prefix = dir.isEmpty ? '' : '$dir/';
+    final stem = kbCaptureStem(title, text, ref.read(clockProvider)());
+    final body = kbCaptureBody(text, tasks: tasks);
+    for (var i = 1; i <= 20; i++) {
+      if (!_currentClient(client) || !_stillHere(lib)) break;
+      final target = i == 1 ? '$prefix$stem.md' : '$prefix$stem $i.md';
+      // Work which is still local must never be shadowed by a new file.
+      if (_libraryState.findTab(lib.id, target) != null ||
+          offlineCache.getDraft(lib.id, target) != null) {
+        continue;
+      }
+      try {
+        final result = await client.createNote(
+          KbNoteCreateParams(kbId: lib.id, relPath: target, body: body),
+        );
+        final path = result.note.summary.relPath;
+        if (_currentClient(client) && _stillHere(lib)) {
+          _recordOwnWrittenRevision(
+            KbOfflineCache.noteKeyFor(lib.id, path),
+            result.note.summary.revision,
+          );
+          // A successful create remains authoritative even if this device
+          // cannot warm its local cache. A retry would duplicate the note.
+          try {
+            await offlineCache.cacheNote(lib.id, result.note);
+          } catch (_) {
+            if (_currentClient(client)) reportError('已保存到主机，但未能更新离线缓存。');
+          }
+          if (_currentClient(client) && _stillHere(lib)) {
+            unawaited(refreshTree(kbId: lib.id));
+          }
+        }
+        return path;
+      } on RpcRemoteException catch (e) {
+        if (e.code != ErrorCode.conflict) rethrow;
+      }
+    }
+    if (!_currentClient(client) || !_stillHere(lib)) {
+      throw StateError('连接已改变，请返回原知识库。');
+    }
+    throw StateError('同名笔记较多，请换个标题。');
+  }
+
+  Future<KbTaskListResult> queryTasks(
+    KbSummary lib, {
+    bool? checked,
+    String query = '',
+    int offset = 0,
+    int limit = 40,
+  }) async {
+    if (!_stillHere(lib)) throw StateError('知识库已切换，请重新打开。');
+    final client = _activeClient;
+    if (client == null) {
+      return _cachedTasks(lib.id, checked, query, offset, limit);
+    }
+    final result = await client.listTasks(
+      KbTaskListParams(
+        kbId: lib.id,
+        checked: checked,
+        query: query.trim().isEmpty ? null : query.trim(),
+        offset: offset,
+        limit: limit,
+      ),
+    );
+    if (!_currentClient(client) || !_stillHere(lib) || result.kbId != lib.id) {
+      throw StateError('知识库连接已改变。');
+    }
+    return result;
+  }
+
+  KbTaskListResult _cachedTasks(
+    KbId id,
+    bool? checked,
+    String query,
+    int offset,
+    int limit,
+  ) {
+    final items = <KbTaskItem>[];
+    final needle = query.trim().toLowerCase();
+    for (final cached in offlineCache.recentNotesNewestFirst) {
+      if (cached.kbId != id) continue;
+      final note = cached.detail;
+      final path = note.summary.relPath;
+      final body =
+          _libraryState.findTab(id, path)?.workingRawContent ??
+          offlineCache.getDraft(id, path)?.rawContent ??
+          note.rawContent;
+      final blocks = markdown.DocumentBuffer.fromMarkdown(body).blocks;
+      final sha = kbSha256Utf8(body);
+      var line = 1;
+      for (final (i, b) in blocks.indexed) {
+        if (b.isTaskItem) {
+          final label = b.source
+              .substring(b.metadata.taskBracketEndUtf16)
+              .trim();
+          if (needle.isEmpty ||
+              label.toLowerCase().contains(needle) ||
+              path.toLowerCase().contains(needle)) {
+            items.add(
+              KbTaskItem(
+                relPath: path,
+                label: label,
+                blockIndex: i,
+                checked: b.metadata.taskChecked!,
+                revision: note.summary.revision,
+                contentSha256: sha,
+                line: line,
+              ),
+            );
+          }
+        }
+        line += '\n'.allMatches(b.source + b.separatorAfter).length;
+      }
+    }
+    items.sort(
+      (a, b) => a.relPath == b.relPath
+          ? a.blockIndex.compareTo(b.blockIndex)
+          : a.relPath.compareTo(b.relPath),
+    );
+    final filtered = items
+        .where((t) => checked == null || t.checked == checked)
+        .toList();
+    return KbTaskListResult(
+      kbId: id,
+      total: items.length,
+      remaining: items.where((t) => !t.checked).length,
+      items: filtered.skip(offset).take(limit).toList(),
+      nextOffset: offset + limit < filtered.length ? offset + limit : null,
+    );
+  }
+
+  /// Return the inverse operation with the acknowledged revision for Undo.
+  Future<KbTaskSetCheckedParams> applyTask(
+    KbSummary lib,
+    KbTaskSetCheckedParams change,
+  ) async {
+    final client = _activeClient;
+    if (client == null || !_stillHere(lib) || lib.id != change.kbId) {
+      throw StateError('重新连接原主机后才能更改待办。');
+    }
+    final path = change.relPath;
+    final tab = _libraryState.findTab(lib.id, path);
+    final key = KbOfflineCache.noteKeyFor(lib.id, path);
+    if (tab?.isDirty == true ||
+        tab?.activeConflict != null ||
+        _saveTails.containsKey(key) ||
+        offlineCache.getDraft(lib.id, path) != null ||
+        !_fileOperations.add(key)) {
+      throw StateError('来源笔记有尚未保存的更改，请先保存。');
+    }
+    try {
+      final result = await client.setTaskChecked(change);
+      if (!_currentClient(client) || !_stillHere(lib)) {
+        throw StateError('连接已切换，请在原知识库中核对待办。');
+      }
+      final undo = KbTaskSetCheckedParams(
+        kbId: lib.id,
+        relPath: path,
+        blockIndex: change.blockIndex,
+        checked: !change.checked,
+        baseRevision: result.revision,
+        expectedSha256: result.contentSha256,
+      );
+      if (tab != null && _sameEditor(tab)) {
+        await openNote(path, kbId: lib.id, activate: false);
+      } else if (tab == null &&
+          offlineCache.readCachedNote(lib.id, path) != null) {
+        try {
+          final read = await client.readNote(
+            KbNoteReadParams(kbId: lib.id, relPath: path),
+          );
+          if (_currentClient(client) && _stillHere(lib)) {
+            await offlineCache.cacheNote(lib.id, read.note);
+          }
+        } catch (_) {
+          if (_currentClient(client)) reportError('待办已更新，本地缓存暂未刷新。');
+        }
+      }
+      return undo;
+    } on RpcRemoteException catch (e) {
+      if (e.code == ErrorCode.conflict) throw StateError('原文已更改，列表已刷新，请核对后重试。');
+      rethrow;
+    } finally {
+      if (_currentClient(client)) _fileOperations.remove(key);
+    }
+  }
+}

@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:pigcode_mobile/features/kb_poc/document_model.dart';
 import 'package:pigcode_mobile/state/kb.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
@@ -134,6 +135,7 @@ final class FakeKbHostServer {
         hasMetaLayer: true,
         hostId: hostId,
         id: 'kb_arch',
+        inboxDir: '归档/收件箱',
         name: '工程架构知识库',
         noteCount: 2,
         // Intentionally inject a secret host rootPath to verify Mobile redacts & never renders it!
@@ -706,6 +708,80 @@ tags:
         t.respondSuccess(
           req.id,
           KbDistillCommitResult(note: rec.toDetail()).toJson(),
+        );
+      case RpcMethods.kbTaskList:
+        final p = KbTaskListParams.fromJson(params);
+        final all = <KbTaskItem>[];
+        final words = p.query?.toLowerCase() ?? '';
+        final notes = notesByKb[p.kbId]?.values.toList() ?? [];
+        notes.sort((a, b) => a.relPath.compareTo(b.relPath));
+        for (final n in notes) {
+          final blocks = DocumentBuffer.fromMarkdown(n.rawContent).blocks;
+          for (final (i, b) in blocks.indexed) {
+            if (!b.isTaskItem) {
+              continue;
+            }
+            final label = b.source
+                .substring(b.metadata.taskBracketEndUtf16)
+                .trim();
+            if (!label.toLowerCase().contains(words) &&
+                !n.relPath.toLowerCase().contains(words)) {
+              continue;
+            }
+            all.add(
+              KbTaskItem(
+                blockIndex: i,
+                checked: b.metadata.taskChecked!,
+                contentSha256: kbSha256Utf8(n.rawContent),
+                label: label,
+                line: i + 1,
+                relPath: n.relPath,
+                revision: n.revision,
+              ),
+            );
+          }
+        }
+        final offset = p.offset ?? 0;
+        final limit = p.limit ?? 40;
+        final matches = all
+            .where((item) => p.checked == null || p.checked == item.checked)
+            .toList();
+        t.respondSuccess(
+          req.id,
+          KbTaskListResult(
+            kbId: p.kbId,
+            items: matches.skip(offset).take(limit).toList(),
+            remaining: all.where((i) => !i.checked).length,
+            total: all.length,
+            nextOffset: offset + limit < matches.length ? offset + limit : null,
+          ).toJson(),
+        );
+      case RpcMethods.kbTaskSetChecked:
+        final p = KbTaskSetCheckedParams.fromJson(params);
+        final n = notesByKb[p.kbId]?[p.relPath];
+        if (n == null ||
+            n.revision != p.baseRevision ||
+            kbSha256Utf8(n.rawContent) != p.expectedSha256) {
+          t.respondFailure(
+            req.id,
+            code: ErrorCode.conflict,
+            message: 'stale checkbox',
+          );
+          return;
+        }
+        final doc = DocumentBuffer.fromMarkdown(n.rawContent);
+        final b = doc.blocks[p.blockIndex];
+        if (b.metadata.taskChecked != p.checked) {
+          doc.toggleTaskCheckbox(b.id);
+        }
+        n.rawContent = doc.toMarkdown();
+        n.revision += 1;
+        t.respondSuccess(
+          req.id,
+          KbTaskSetCheckedResult(
+            revision: n.revision,
+            contentSha256: kbSha256Utf8(n.rawContent),
+          ).toJson(),
         );
       case RpcMethods.kbBookmarksList:
         final p = KbBookmarksListParams.fromJson(params);

@@ -89,6 +89,173 @@ void main() {
       );
     }
 
+    test('待办写入校验版本和摘要，冲突时不改变本地草稿', () async {
+      final h = await createConnectedHarness(
+        debounce: const Duration(seconds: 30),
+      );
+      addTearDown(h.container.dispose);
+      final n = h.container.read(kbProvider.notifier);
+      final lib = h.container.read(kbProvider).activeKb!;
+      final tab = (await n.openNote('engineering/架构决策.md'))!;
+      final record = h.server.notesByKb[lib.id]![tab.relPath]!;
+      final before = record.rawContent;
+      final initial = await n.queryTasks(lib, checked: false, query: '32 KiB');
+      final item = initial.items.single;
+      expect(kbTaskBlock(tab, item), item.blockIndex);
+      final edit = KbTaskSetCheckedParams(
+        kbId: lib.id,
+        relPath: item.relPath,
+        blockIndex: item.blockIndex,
+        checked: true,
+        baseRevision: item.revision,
+        expectedSha256: item.contentSha256,
+      );
+      final undo = await n.applyTask(lib, edit);
+      expect(record.rawContent, before.replaceFirst('[ ]', '[x]'));
+      expect(
+        h.container.read(kbProvider).activeTab!.workingRawContent,
+        record.rawContent,
+      );
+      await n.applyTask(lib, undo);
+      expect(record.rawContent, before);
+      record.rawContent += '主机新增';
+      await expectLater(n.applyTask(lib, edit), throwsStateError);
+      expect(record.rawContent, endsWith('主机新增'));
+      n.editTabContent(tab.key, '保留这份本地草稿');
+      final requests = h.server.invokedMethods.length;
+      await expectLater(n.applyTask(lib, edit), throwsStateError);
+      expect(
+        h.server.invokedMethods.skip(requests),
+        isNot(contains(RpcMethods.kbTaskSetChecked)),
+      );
+      expect(
+        h.container.read(kbProvider).activeTab!.workingRawContent,
+        '保留这份本地草稿',
+      );
+    });
+
+    test('速记使用原主机的收件箱，避免重名，不打开新标签或串到新库', () async {
+      final h = await createConnectedHarness();
+      addTearDown(h.container.dispose);
+      final n = h.container.read(kbProvider.notifier);
+      final lib = h.container.read(kbProvider).activeKb!;
+      final initial = await n.openNote('engineering/架构决策.md');
+      expect(lib.manifest, isNull);
+      expect(lib.rootPath, isNull);
+      expect(lib.inboxDir, '归档/收件箱');
+      final path = await n.saveCapture(
+        lib,
+        title: '',
+        text: '核对版本\n- [x] 回看文档',
+        tasks: true,
+      );
+      final second = await n.saveCapture(
+        lib,
+        title: '核对版本.md',
+        text: '新内容',
+        tasks: false,
+      );
+      expect(path, '归档/收件箱/核对版本.md');
+      expect(second, '归档/收件箱/核对版本 2.md');
+      expect(
+        h.server.notesByKb[lib.id]![path]!.rawContent,
+        '- [ ] 核对版本\n- [x] 回看文档',
+      );
+      expect(h.server.notesByKb[lib.id]![second]!.rawContent, '新内容');
+      expect(h.container.read(kbProvider).activeTab?.key, initial!.key);
+      await n.selectKb('kb_docs');
+      await expectLater(
+        n.saveCapture(lib, title: '', text: '跨库禁止', tasks: false),
+        throwsStateError,
+      );
+      expect(
+        h.server.notesByKb['kb_docs']!.values.any(
+          (v) => v.rawContent == '跨库禁止',
+        ),
+        isFalse,
+      );
+    });
+
+    test('离线待办仅来自原主机缓存，断线不发送勾选', () async {
+      final h = await createConnectedHarness();
+      addTearDown(h.container.dispose);
+      final n = h.container.read(kbProvider.notifier);
+      final lib = h.container.read(kbProvider).activeKb!;
+      await n.openNote('engineering/架构决策.md');
+      await h.container.read(connectionProvider.notifier).disconnect();
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      final result = await n.queryTasks(lib, checked: false);
+      expect(result.items.single.label, contains('32 KiB'));
+      expect(result.total, 2);
+      final item = result.items.single;
+      expect(
+        kbTaskBlock(h.container.read(kbProvider).activeTab!, item),
+        item.blockIndex,
+      );
+      await expectLater(
+        n.applyTask(
+          lib,
+          KbTaskSetCheckedParams(
+            kbId: lib.id,
+            relPath: item.relPath,
+            blockIndex: item.blockIndex,
+            checked: true,
+            baseRevision: item.revision,
+            expectedSha256: item.contentSha256,
+          ),
+        ),
+        throwsStateError,
+      );
+      expect(
+        h.server.invokedMethods,
+        isNot(contains(RpcMethods.kbTaskSetChecked)),
+      );
+    });
+
+    test('不完整或摘要不符的图片不能进入离线缓存', () async {
+      final h = await createConnectedHarness();
+      addTearDown(h.container.dispose);
+      final notifier = h.container.read(kbProvider.notifier);
+      const path = 'assets/错误图片.png';
+      var calls = 0;
+      h.transport.onRequest = (req, t) {
+        if (req.method != RpcMethods.kbAssetReadChunk) {
+          h.server.handleRequest(req, t);
+          return;
+        }
+        calls++;
+        t.respondSuccess(
+          req.id,
+          KbAssetReadChunkResult(
+            asset: const KbAssetSummary(
+              byteSize: 1,
+              mimeType: 'image/png',
+              relPath: path,
+              sha256: 'not-the-digest',
+            ),
+            chunkBytes: 1,
+            dataBase64: 'AQ==',
+            hasMore: false,
+            offset: calls == 1 ? 3 : 0,
+          ).toJson(),
+        );
+      };
+      for (var i = 0; i < 2; i++) {
+        await expectLater(
+          notifier.fetchAssetBytes(kbId: 'kb_arch', relPath: path),
+          throwsStateError,
+        );
+        expect(
+          notifier.assetCache.cachedShaForPath(
+            'kb_arch',
+            path,
+            hostId: h.hostId,
+          ),
+          isNull,
+        );
+      }
+    });
+
     test(
       'a late save reply cannot delete a newer draft while switching offline',
       () async {

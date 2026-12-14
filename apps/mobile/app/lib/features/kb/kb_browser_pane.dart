@@ -9,6 +9,7 @@ import '../../core/formatters.dart';
 import '../../state/kb.dart';
 import 'kb_data_view.dart';
 import 'kb_graph_view.dart';
+import 'kb_tasks.dart';
 
 /// Reusable dialog helper to create a new folder in the active KB (initializes
 /// a blank `未命名.md` inside that folder).
@@ -168,11 +169,48 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
     });
   }
 
-  Future<void> _openPath(String relPath) async {
-    final tab = await ref.read(kbProvider.notifier).openNote(relPath);
-    if (tab != null && mounted) {
+  Future<void> _openPath(
+    String relPath, {
+    KbTaskItem? task,
+    String? search,
+  }) async {
+    final notifier = ref.read(kbProvider.notifier);
+    final tab = await notifier.openNote(relPath);
+    if (tab != null &&
+        mounted &&
+        ref.read(kbProvider).activeTabKey == tab.key) {
+      final index = task != null
+          ? kbTaskBlock(tab, task)
+          : search == null
+          ? null
+          : kbSearchBlock(tab.workingRawContent, search);
+      if (index != null) {
+        notifier.revealSourceBlock(tab, index);
+      }
+      if (index == null && task != null) {
+        notifier.reportError('原文已更新，请在最新内容中核对待办。');
+      }
       widget.onNoteOpened(tab);
     }
+  }
+
+  Future<void> _openTasks(KbSummary kb) async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => KbTasksPage(
+          library: kb,
+          onOpen: (item) async {
+            if (!mounted) {
+              return;
+            }
+            final current = ref.read(kbProvider).activeKb;
+            if (current?.hostId == kb.hostId && current?.id == kb.id) {
+              await _openPath(item.relPath, task: item);
+            }
+          },
+        ),
+      ),
+    );
   }
 
   Future<void> _createBlankInFolder(String folderPath) async {
@@ -335,6 +373,17 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
         key: const ValueKey<String>('kb-browser-scroll'),
         padding: const EdgeInsets.only(top: 6, bottom: 36),
         children: <Widget>[
+          if (kbState.activeKb case final library?) ...[
+            _buildQuietNavigationRow(
+              key: const ValueKey('kb-section-tasks'),
+              colors: colors,
+              icon: Icons.check_box_outlined,
+              label: '待办事项',
+              onTap: () => unawaited(_openTasks(library)),
+            ),
+            const PigcodeHairline(indent: 16),
+            const SizedBox(height: 6),
+          ],
           if (kbState.treeNodes.isEmpty)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 48),
@@ -1245,7 +1294,16 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
                           ),
                         ),
                       ),
-                      onTap: () => unawaited(_openPath(hit.note.relPath)),
+                      onTap: () => unawaited(
+                        _openPath(
+                          hit.note.relPath,
+                          search:
+                              hit.matchedFields.contains('body') ||
+                                  !kbState.isOnline
+                              ? kbState.searchQueryText
+                              : null,
+                        ),
+                      ),
                     );
                   },
                 ),

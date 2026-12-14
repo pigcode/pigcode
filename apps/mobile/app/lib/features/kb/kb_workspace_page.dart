@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../app/theme.dart';
 import '../../state/kb.dart';
 import 'kb_browser_pane.dart';
+import 'kb_capture.dart';
 import 'kb_editor_view.dart';
 import 'kb_sheets.dart';
 import 'kb_template_sheet.dart';
@@ -213,78 +214,91 @@ class _KbWorkspacePageState extends ConsumerState<KbWorkspacePage> {
       context: context,
       builder: (sheetCtx) => SafeArea(
         top: false,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            _QuickSheetRow(
-              key: const ValueKey<String>('kb-quick-new-note-button'),
-              icon: Icons.edit_note_outlined,
-              label: '新建笔记',
-              enabled: kbState.isOnline && kbState.activeKbId != null,
-              onTap: () async {
-                Navigator.of(sheetCtx).pop();
-                final tab = await notifier.createBlankNote();
-                if (tab != null && mounted) {
-                  await _openEditorRouteIfCompact(autofocusInlineTitle: true);
-                }
-              },
-            ),
-            const PigcodeHairline(indent: 52),
-            _QuickSheetRow(
-              key: const ValueKey<String>('kb-quick-template-button'),
-              icon: Icons.description_outlined,
-              label: '从模板新建',
-              enabled: kbState.isOnline && kbState.activeKbId != null,
-              onTap: () async {
-                Navigator.of(sheetCtx).pop();
-                final tab = await showKbTemplateCreateSheet(context, ref);
-                if (tab != null && mounted) {
-                  await _openEditorRouteIfCompact();
-                }
-              },
-            ),
-            const PigcodeHairline(indent: 52),
-            _QuickSheetRow(
-              key: const ValueKey<String>('kb-quick-daily-button'),
-              icon: Icons.today_outlined,
-              label: '今日日记',
-              enabled: kbState.isOnline && kbState.activeKbId != null,
-              onTap: () async {
-                Navigator.of(sheetCtx).pop();
-                final tab = await notifier.openDailyNote();
-                if (tab != null && mounted) {
-                  await _openEditorRouteIfCompact();
-                }
-              },
-            ),
-            const PigcodeHairline(indent: 52),
-            _QuickSheetRow(
-              key: const ValueKey<String>('kb-quick-new-folder-button'),
-              icon: Icons.create_new_folder_outlined,
-              label: '新建目录',
-              enabled: kbState.isOnline && kbState.activeKbId != null,
-              onTap: () async {
-                Navigator.of(sheetCtx).pop();
-                final tab = await showKbCreateFolderDialog(context, ref);
-                if (tab != null && mounted) {
-                  await _openEditorRouteIfCompact(autofocusInlineTitle: true);
-                }
-              },
-            ),
-            const PigcodeHairline(indent: 52),
-            _QuickSheetRow(
-              key: const ValueKey<String>('kb-refresh-button'),
-              icon: Icons.refresh_rounded,
-              label: '刷新知识库',
-              iconColor: colors.textSecondary,
-              onTap: () {
-                Navigator.of(sheetCtx).pop();
-                unawaited(notifier.refreshKbs());
-              },
-            ),
-            const SizedBox(height: 8),
-          ],
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              _QuickSheetRow(
+                key: const ValueKey('kb-quick-capture-button'),
+                icon: Icons.edit_outlined,
+                label: '快速记录',
+                enabled: kbState.activeKbId != null,
+                onTap: () async {
+                  Navigator.of(sheetCtx).pop();
+                  await showKbCapture(context, ref);
+                },
+              ),
+              const PigcodeHairline(indent: 52),
+              _QuickSheetRow(
+                key: const ValueKey<String>('kb-quick-new-note-button'),
+                icon: Icons.edit_note_outlined,
+                label: '新建笔记',
+                enabled: kbState.isOnline && kbState.activeKbId != null,
+                onTap: () async {
+                  Navigator.of(sheetCtx).pop();
+                  final tab = await notifier.createBlankNote();
+                  if (tab != null && mounted) {
+                    await _openEditorRouteIfCompact(autofocusInlineTitle: true);
+                  }
+                },
+              ),
+              const PigcodeHairline(indent: 52),
+              _QuickSheetRow(
+                key: const ValueKey<String>('kb-quick-template-button'),
+                icon: Icons.description_outlined,
+                label: '从模板新建',
+                enabled: kbState.isOnline && kbState.activeKbId != null,
+                onTap: () async {
+                  Navigator.of(sheetCtx).pop();
+                  final tab = await showKbTemplateCreateSheet(context, ref);
+                  if (tab != null && mounted) {
+                    await _openEditorRouteIfCompact();
+                  }
+                },
+              ),
+              const PigcodeHairline(indent: 52),
+              _QuickSheetRow(
+                key: const ValueKey<String>('kb-quick-daily-button'),
+                icon: Icons.today_outlined,
+                label: '今日日记',
+                enabled: kbState.isOnline && kbState.activeKbId != null,
+                onTap: () async {
+                  Navigator.of(sheetCtx).pop();
+                  final tab = await notifier.openDailyNote();
+                  if (tab != null && mounted) {
+                    await _openEditorRouteIfCompact();
+                  }
+                },
+              ),
+              const PigcodeHairline(indent: 52),
+              _QuickSheetRow(
+                key: const ValueKey<String>('kb-quick-new-folder-button'),
+                icon: Icons.create_new_folder_outlined,
+                label: '新建目录',
+                enabled: kbState.isOnline && kbState.activeKbId != null,
+                onTap: () async {
+                  Navigator.of(sheetCtx).pop();
+                  final tab = await showKbCreateFolderDialog(context, ref);
+                  if (tab != null && mounted) {
+                    await _openEditorRouteIfCompact(autofocusInlineTitle: true);
+                  }
+                },
+              ),
+              const PigcodeHairline(indent: 52),
+              _QuickSheetRow(
+                key: const ValueKey<String>('kb-refresh-button'),
+                icon: Icons.refresh_rounded,
+                label: '刷新知识库',
+                iconColor: colors.textSecondary,
+                onTap: () {
+                  Navigator.of(sheetCtx).pop();
+                  unawaited(notifier.refreshKbs());
+                },
+              ),
+              const SizedBox(height: 8),
+            ],
+          ),
         ),
       ),
     );
