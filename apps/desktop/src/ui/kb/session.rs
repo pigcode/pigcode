@@ -474,6 +474,11 @@ impl DesktopState {
             self.kb.split.zoomed = false;
             self.kb_sort_pinned(pane);
             self.kb_select_tab(pane, &id);
+            if let Some(note) = self.kb.tab_by_id_mut(&id)
+                && note.kind == KbTabKind::Note
+            {
+                note.editor.resume_typing = true;
+            }
         }
         for library in libraries {
             if self.kb.active_kb_id.as_ref() != Some(&library) {

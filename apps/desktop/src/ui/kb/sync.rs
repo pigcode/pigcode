@@ -1035,10 +1035,28 @@ impl DesktopState {
         focus_body: bool,
         tx: &mut Tx,
     ) {
+        if !self.kb_submit_inline_title(tab_id) {
+            return;
+        }
+        if focus_body {
+            let first_bid = self
+                .kb
+                .tab_by_id(tab_id)
+                .and_then(|tb| tb.editor.doc.blocks().first().map(|b| b.id));
+            if let Some(bid) = first_bid {
+                self.kb_editor_focus_block_from_doc(pane_idx, tab_id, bid, 0, 0, tx);
+            }
+        }
+    }
+
+    fn kb_submit_inline_title(&mut self, tab_id: &str) -> bool {
         let rename_dispatch = {
             let Some(tb) = self.kb.tab_by_id_mut(tab_id) else {
-                return;
+                return false;
             };
+            if tb.inline_title_edit.preedit().is_some() {
+                return false;
+            }
             let current_stem = filename_stem_from_rel_path(&tb.rel_path);
             let raw_trimmed = tb.inline_title_edit.text.trim();
             let cleaned = raw_trimmed
@@ -1087,19 +1105,12 @@ impl DesktopState {
                 }
                 Err(msg) => {
                     self.show_toast(msg);
+                    return false;
                 }
             }
         }
 
-        if focus_body {
-            let first_bid = self
-                .kb
-                .tab_by_id(tab_id)
-                .and_then(|tb| tb.editor.doc.blocks().first().map(|b| b.id));
-            if let Some(bid) = first_bid {
-                self.kb_editor_focus_block_from_doc(pane_idx, tab_id, bid, 0, 0, tx);
-            }
-        }
+        true
     }
 
     /// Reveals the YAML property editor below the Inline Title and opens the inline "+ 属性"
@@ -1604,6 +1615,14 @@ impl DesktopState {
             return;
         }
         if !self.kb.panes[p].tab_ids.iter().any(|id| id == tab_id) {
+            return;
+        }
+        if self
+            .kb
+            .tab_by_id(tab_id)
+            .is_some_and(|tab| tab.inline_title_focused)
+            && !self.kb_submit_inline_title(tab_id)
+        {
             return;
         }
         if !self.kb_commit_view_cell(tab_id) {
@@ -2383,6 +2402,13 @@ impl DesktopState {
     }
 
     fn kb_refresh_visible_views(&mut self, kb_id: &KbId) {
+        for tab in &mut self.kb.tabs {
+            if tab.kb_id == *kb_id
+                && let Some(check) = tab.link_check.as_mut()
+            {
+                check.invalidate();
+            }
+        }
         let ids: Vec<_> = (0..self.kb.panes.len())
             .filter_map(|p| self.kb.pane_active_tab(p))
             .filter(|t| &t.kb_id == kb_id && t.data_view.is_some())

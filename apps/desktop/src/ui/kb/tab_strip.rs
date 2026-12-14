@@ -246,6 +246,7 @@ fn tab_item(
     let mut item = row()
         .key(key)
         .role("tab")
+        .focus_return("kb-workspace-root")
         .checked(active)
         .label(label)
         .description(path.clone())

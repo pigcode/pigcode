@@ -72,3 +72,44 @@ fn link_check_is_read_only_groups_repeats_and_leads_back_to_the_source() {
     assert!(rt.find("kb-check-item-p0-0").is_some());
     assert!(!dir.join("缺少的附录.md").exists());
 }
+
+#[test]
+fn fixing_a_link_beside_the_report_refreshes_the_visible_results_without_extra_clicks() {
+    let root = tempfile::tempdir().unwrap();
+    let (_p, mut rt, id) = writing::live_note(root.path(), "草稿.md", "[[尚未创建]]");
+    rt.update(|s, _| {
+        s.kb.split_mode = KbSplitMode::Horizontal;
+        s.kb_open_link_check(1);
+    });
+    let pump = |rt: &mut Runtime<DesktopState>, expected| {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(6) {
+            rt.update(|s, tx| {
+                s.poll_runtime();
+                s.kb_poll_write_deadlines(tx);
+            });
+            rt.frame(0.);
+            if rt.find("kb-check-item-p1-0").is_some() == expected
+                && rt.find("kb-check-missing-p1").is_some()
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    };
+    assert!(pump(&mut rt, true));
+    rt.update(|s, tx| {
+        let b = s.kb.tab_by_id(&id).unwrap().editor.doc.blocks()[0].id;
+        s.kb_editor_focus_block_from_doc(0, &id, b, 0, "[[尚未创建]]".len(), tx);
+    });
+    render(&mut rt);
+    rt.paste("替换为普通文字");
+    render(&mut rt);
+    rt.update(|s, _| s.kb_save_tab_now(&id));
+    assert!(pump(&mut rt, false));
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("草稿.md")).unwrap(),
+        "替换为普通文字"
+    );
+}

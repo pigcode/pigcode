@@ -420,3 +420,88 @@ fn restoring_at_another_width_keeps_the_first_visible_paragraph_in_place() {
         "paragraph offset {before:?} -> {after:?}"
     );
 }
+
+#[test]
+fn reopening_after_a_split_close_returns_typing_to_the_saved_caret_not_the_other_title() {
+    let r = tempfile::tempdir().unwrap();
+    std::fs::write(r.path().join("对照.md"), "另一栏的原文").unwrap();
+    let (_profile, mut rt, id) = writing::live_note(r.path(), "正在写作.md", "第一句。");
+    rt.update(|s, _| {
+        s.kb.split_mode = KbSplitMode::Horizontal;
+    });
+    open(&mut rt, "对照.md", 1);
+    rt.update(|s, tx| {
+        s.kb_open_data_view(None, 0);
+        s.kb_select_tab(0, &id);
+        let b = s.kb.tab_by_id(&id).unwrap().editor.doc.blocks()[0].id;
+        s.kb_editor_focus_block_from_doc(0, &id, b, "第一句。".len(), "第一句。".len(), tx);
+    });
+    paint(&mut rt);
+    rt.paste("第二句。");
+    paint(&mut rt);
+    rt.key(KeyEvent {
+        key: Key::Command('w'),
+        mods: Mods {
+            cmd: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            ..Default::default()
+        },
+    });
+    paint(&mut rt);
+    assert!(poll_until(&mut rt, WAIT, |s| s.kb.tab_by_id(&id).is_none()));
+    paint(&mut rt);
+    rt.update(|_, tx| {
+        assert_ne!(
+            tx.focused(),
+            Some("kb-inline-title-p1"),
+            "closing a note should not start renaming the opposite note"
+        )
+    });
+    reopen(&mut rt);
+    assert!(poll_until(&mut rt, WAIT, |s| s
+        .kb
+        .pane_active_tab(0)
+        .is_some_and(|t| t.rel_path == "正在写作.md")));
+    paint(&mut rt);
+    rt.paste("第三句。");
+    paint(&mut rt);
+    let other = rt.state.kb.pane_active_tab(1).unwrap();
+    assert_eq!(other.inline_title_edit.text, "对照");
+    assert_eq!(other.editor.doc.to_markdown(), "另一栏的原文");
+    assert!(!other.dirty);
+    assert_eq!(
+        rt.state.kb.focused_tab().unwrap().editor.active_edit.text,
+        "第一句。第二句。第三句。"
+    );
+}
+
+#[test]
+fn closing_from_the_title_waits_for_rename_then_reopens_the_new_filename() {
+    let root = tempfile::tempdir().unwrap();
+    let (_p, mut rt, id) = writing::live_note(root.path(), "待命名.md", "我的正文");
+    rt.update(|_, tx| tx.focus("kb-inline-title-p0", false));
+    paint(&mut rt);
+    rt.update(|s, _| {
+        let t = s.kb.tab_by_id_mut(&id).unwrap();
+        assert!(t.inline_title_focused);
+        t.inline_title_edit.replace_text("工作记录");
+    });
+    paint(&mut rt);
+    rt.key(KeyEvent {
+        key: Key::Command('w'),
+        mods: Mods {
+            cmd: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            ..Default::default()
+        },
+    });
+    paint(&mut rt);
+    assert!(poll_until(&mut rt, WAIT, |s| s.kb.tab_by_id(&id).is_none()));
+    assert!(root.path().join("工作记录.md").is_file());
+    assert!(!root.path().join("待命名.md").exists());
+    reopen(&mut rt);
+    assert!(poll_until(&mut rt, WAIT, |s| s
+        .kb
+        .focused_tab()
+        .is_some_and(|t| t.rel_path == "工作记录.md")));
+}

@@ -13,6 +13,7 @@ use crate::{
 use pigcode_protocol::kb::{KbGraphGlobalParams, KbGraphResult, KbId};
 use rune::{El, ScrollSpec, TextStyle, Tx, col, el, hairline, icon, row, text};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 const PAGE_SIZE: usize = 40;
 
@@ -22,6 +23,7 @@ pub(super) struct LinkCheck {
     active: Category,
     page: usize,
     loading: bool,
+    refresh_after: Option<Instant>,
     error: Option<String>,
 }
 
@@ -144,12 +146,54 @@ impl Report {
     }
 }
 
+impl DesktopState {
+    /// Only a visible report should re-read the graph. Coalesce file watcher
+    /// bursts, including the writes generated while editing the other pane.
+    pub(super) fn kb_poll_link_checks(&mut self, tx: &mut Tx) {
+        if !self.live_mode
+            || self.nav != crate::state::PrimaryNav::KnowledgeBase
+            || self.kb.settings_open
+        {
+            return;
+        }
+        for pane in 0..=1 {
+            if self.kb.split.zoomed && pane != self.kb.active_pane {
+                continue;
+            }
+            let Some(tab) = self.kb.pane_active_tab(pane) else {
+                continue;
+            };
+            let Some(check) = tab.link_check.as_ref() else {
+                continue;
+            };
+            if check.loading {
+                continue;
+            }
+            let Some(deadline) = check.refresh_after else {
+                continue;
+            };
+            let delay = deadline.saturating_duration_since(Instant::now());
+            if delay.is_zero() {
+                let id = tab.id.clone();
+                self.kb_reload_global_graph(&id);
+            } else {
+                tx.wake_after(delay);
+            }
+        }
+    }
+}
+
 impl LinkCheck {
+    pub(super) fn invalidate(&mut self) {
+        self.refresh_after = Some(Instant::now() + Duration::from_millis(400));
+    }
+
     pub(super) fn begin(&mut self, kb_id: KbId, live: bool) -> Option<KbGraphGlobalParams> {
         if self.loading {
             return None;
         }
         self.error = None;
+        self.refresh_after = None;
         self.loading = live;
         Some(KbGraphGlobalParams {
             kb_id,
@@ -342,7 +386,7 @@ pub(super) fn build(tab: &KbTabState, pane: usize, width: f32, t: &PigcodeTheme)
             );
         } else {
             let mut list = col().w_full().key(format!("kb-check-list-p{pane}"));
-            let begin = check.page * PAGE_SIZE;
+            let begin = (check.page * PAGE_SIZE).min(items.len());
             let end = items.len().min(begin + PAGE_SIZE);
             for (idx, entry) in items[begin..end].iter().enumerate() {
                 if idx > 0 {

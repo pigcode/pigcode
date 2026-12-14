@@ -189,6 +189,7 @@ impl DesktopState {
     /// rendering loop for the last (debounced) write.
     pub(crate) fn kb_poll_write_deadlines(&mut self, tx: &mut Tx) -> bool {
         self.kb_schedule_workspace(tx);
+        self.kb_poll_link_checks(tx);
         let debounce = Duration::from_millis(KB_AUTOSAVE_DEBOUNCE_MS);
         if let Some(delay) = self
             .kb

@@ -449,6 +449,7 @@ pub struct KbNoteEditorState {
     pub pending_anchor: Option<BlockId>,
     // A block and its distance from the viewport top survive line wrapping.
     pub(super) resume_row: Option<(BlockId, f32)>,
+    pub(super) resume_typing: bool,
     pub(crate) find: super::find::NoteFind,
     pub doc: DocumentBuffer,
     pub view_mode: ViewMode,
@@ -539,6 +540,7 @@ impl KbNoteEditorState {
             find: Default::default(),
             pending_anchor: None,
             resume_row: None,
+            resume_typing: false,
             doc,
             view_mode: ViewMode::LivePreview,
             frontmatter_expanded: false,
@@ -593,6 +595,7 @@ impl KbNoteEditorState {
         self.doc = doc;
         self.pending_anchor = None;
         self.resume_row = None;
+        self.resume_typing = false;
         self.find.refresh(&self.doc);
         self.view_mode = prev_mode;
         self.frontmatter_expanded = prev_fm_expanded;

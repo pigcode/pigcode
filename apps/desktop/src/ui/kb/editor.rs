@@ -395,10 +395,24 @@ pub fn build_live_editor_body(
 
     col()
         .key(viewport.clone())
+        // A removed text field would otherwise focus the next input in
+        // traversal order, which can be the opposite note's editable title.
+        .focus_return("kb-workspace-root")
         .on_mount(move |s: &mut DesktopState, tx| {
-            let anchor =
-                s.kb.tab_by_id_mut(&resume_id)
-                    .and_then(|tab| tab.editor.resume_row.take());
+            let active = s.kb.focused_tab().is_some_and(|tab| tab.id == resume_id);
+            let Some(tab) = s.kb.tab_by_id_mut(&resume_id) else {
+                return;
+            };
+            let anchor = tab.editor.resume_row.take();
+            if std::mem::take(&mut tab.editor.resume_typing) && active {
+                if tab.editor.view_mode != ViewMode::Reading
+                    && let Some(bid) = tab.editor.active_block
+                {
+                    tx.focus(active_input_key(pane_idx, &resume_id, bid), false);
+                } else {
+                    tx.focus("kb-workspace-root", false);
+                }
+            }
             if restoring {
                 if let Some((bid, top)) = anchor {
                     tx.scroll_key_to(block_row_key(pane_idx, &resume_id, bid), top);
