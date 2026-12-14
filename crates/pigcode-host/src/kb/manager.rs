@@ -303,10 +303,10 @@ fn map_engine_error(
             let wire_detail = remote_note.map(|remote| {
                 Box::new(KbConflictDetail {
                     kb_id: kb_id.clone(),
-                    note_key: detail.note_key.clone(),
-                    rel_path: detail.rel_path.clone(),
+                    note_key: remote.summary.note_key.clone(),
+                    rel_path: remote.summary.rel_path.clone(),
                     expected_revision: detail.expected_revision.max(0) as u64,
-                    current_revision: detail.current_revision.max(0) as u64,
+                    current_revision: remote.summary.revision,
                     remote_note: remote,
                 })
             });
@@ -1693,27 +1693,6 @@ impl KnowledgeBaseManager {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-            // Optional SHA-256 precondition check.
-            if let Some(ref exp_sha) = expected_sha256 {
-                let current = guard
-                    .read_note(&clean_rel)
-                    .map_err(|err| map_engine_error(&kb_id_bg, None, err))?;
-                if !current.content_sha256.eq_ignore_ascii_case(exp_sha) {
-                    let wire_remote = note_detail_to_wire(guard.index(), current);
-                    return Err(KbManagerError::Conflict {
-                        message: format!("optimistic concurrency sha256 mismatch on `{clean_rel}`"),
-                        detail: Some(Box::new(KbConflictDetail {
-                            kb_id: kb_id_bg.clone(),
-                            note_key: wire_remote.summary.note_key.clone(),
-                            rel_path: wire_remote.summary.rel_path.clone(),
-                            expected_revision: params.base_revision,
-                            current_revision: wire_remote.summary.revision,
-                            remote_note: wire_remote,
-                        })),
-                    });
-                }
-            }
-
             let prev_latest_snap = guard
                 .list_history(&clean_rel, 1)
                 .ok()
@@ -1732,7 +1711,7 @@ impl KnowledgeBaseManager {
                 actor: actor_owned,
             };
 
-            let detail = match guard.update_note(req) {
+            let detail = match guard.update_note_if_match(req, expected_sha256.as_deref()) {
                 Ok(d) => d,
                 Err(err) => return Err(map_engine_error(&kb_id_bg, Some(&mut guard), err)),
             };

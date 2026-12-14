@@ -2,6 +2,7 @@
 //! `views/<slug>.json`, `templates/<slug>.md`) with strict zero-intrusion lazy injection.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -681,15 +682,43 @@ pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<(), Engine
 
 /// Writes raw bytes atomically via sibling temp file + rename.
 pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), EngineError> {
+    atomic_write_checked(path, bytes, || Ok(()))
+}
+
+/// Stage in the same directory, then verify the original immediately before
+/// replacing it. A rejected update must not leave a draft file in the vault.
+pub(crate) fn atomic_write_checked(
+    path: &Path,
+    bytes: &[u8],
+    verify: impl FnOnce() -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("tmp");
     let nonce = crate::ulid::generate_ulid();
     let tmp_path = path.with_file_name(format!(".{file_name}.{nonce}.tmp"));
-    fs::write(&tmp_path, bytes)?;
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+    let mut tmp = fs::File::create_new(&tmp_path)?;
+    let result = (|| {
+        #[cfg(unix)]
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.is_file()
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.set_permissions(fs::Permissions::from_mode(
+                meta.permissions().mode() & 0o777,
+            ))?;
+        }
+        tmp.write_all(bytes)?;
+        drop(tmp);
+        verify()?;
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
 }
 
 /// Checks whether a POSIX relative path matches any ignore glob pattern (supports `**`, `*`, `?`).

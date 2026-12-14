@@ -1652,3 +1652,84 @@ fn premerge_p0_p1_security_sql_like_rename_and_daily_title_regressions() {
     assert_eq!(daily.note.body, "");
     assert!(!daily.note.content.contains("# 2026-12-08"));
 }
+
+#[test]
+fn external_edit_before_watcher_keeps_revision_body_and_index_consistent() {
+    let root = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let mut engine = KbEngine::init_new(
+        root.path(),
+        data.path(),
+        &KbManifest::default_with_name("本地笔记", ""),
+    )
+    .unwrap();
+    let path = "笔记.md";
+    let original = engine
+        .create_note(CreateNoteRequest {
+            rel_path: path.into(),
+            content: "# 昨天\n\n#计划\n".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    // Same byte length. Neither timestamps nor the asynchronous watcher are
+    // authoritative while another editor is writing in this directory.
+    let external = "# 今天\n\n#完成\n";
+    fs::write(root.path().join(path), external).unwrap();
+    let fresh = engine.read_note(path).unwrap();
+    assert_eq!(fresh.content, external);
+    assert_ne!(fresh.content_sha256, original.content_sha256);
+    assert_eq!(fresh.revision, original.revision + 1);
+    assert!(fresh.tags.iter().any(|tag| tag == "完成"));
+    assert_eq!(engine.read_note(path).unwrap().revision, fresh.revision);
+    engine.reindex_file(path).unwrap();
+    assert_eq!(engine.read_note(path).unwrap().revision, fresh.revision);
+}
+
+#[test]
+fn external_edit_before_watcher_rejects_stale_update_and_delete() {
+    for delete in [false, true] {
+        let root = TempDir::new().unwrap();
+        let data = TempDir::new().unwrap();
+        let mut engine = KbEngine::init_new(
+            root.path(),
+            data.path(),
+            &KbManifest::default_with_name("本地笔记", ""),
+        )
+        .unwrap();
+        let path = "work.md";
+        let original = engine
+            .create_note(CreateNoteRequest {
+                rel_path: path.into(),
+                content: "原始版本".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        fs::write(root.path().join(path), "外部编辑").unwrap();
+        let result = if delete {
+            engine
+                .delete_note(path, Some(original.revision), "user_mobile", 30)
+                .map(|_| ())
+        } else {
+            engine
+                .update_note(UpdateNoteRequest {
+                    rel_path: path.into(),
+                    base_revision: Some(original.revision),
+                    body: Some("内部编辑".into()),
+                    ..Default::default()
+                })
+                .map(|_| ())
+        };
+        let Err(EngineError::Conflict(conflict)) = result else {
+            panic!("stale operation must conflict: delete={delete}, result={result:?}");
+        };
+        assert_eq!(conflict.current_revision, original.revision + 1);
+        assert_eq!(conflict.current_content, "外部编辑");
+        assert_ne!(conflict.current_sha256, original.content_sha256);
+        assert_eq!(
+            fs::read_to_string(root.path().join(path)).unwrap(),
+            "外部编辑"
+        );
+        assert!(engine.list_history(path, 8).unwrap().is_empty());
+        assert!(engine.list_trash().unwrap().is_empty());
+    }
+}

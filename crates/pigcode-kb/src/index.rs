@@ -450,13 +450,42 @@ impl KbIndex {
             return Ok(None);
         }
 
-        let schemas = load_schema_map(kb_root)?;
-        let meta = fs::metadata(&abs)?;
-        let mtime_ms = system_time_to_ms(meta.modified().ok());
-        let byte_size = meta.len() as i64;
         let raw = fs::read_to_string(&abs)?;
         let sha = sha256_hex(raw.as_bytes());
+        self.index_markdown(kb_root, rel_path, &abs, &raw, &sha, explicit_revision)
+    }
 
+    /// Reconcile the exact bytes already read by the editor, even when the
+    /// watcher is delayed or another program preserved size and mtime.
+    pub(crate) fn current_summary(
+        &mut self,
+        kb_root: &Path,
+        rel_path: &str,
+        abs: &Path,
+        raw: &str,
+    ) -> Result<NoteSummary, EngineError> {
+        let sha = sha256_hex(raw.as_bytes());
+        if let Some(summary) = self.get_note_summary_by_path(rel_path)?
+            && summary.content_sha256 == sha
+        {
+            return Ok(summary);
+        }
+        self.index_markdown(kb_root, rel_path, abs, raw, &sha, None)?
+            .ok_or_else(|| EngineError::NoteNotFound(rel_path.to_owned()))
+    }
+
+    fn index_markdown(
+        &mut self,
+        kb_root: &Path,
+        rel_path: &str,
+        abs: &Path,
+        raw: &str,
+        sha: &str,
+        explicit_revision: Option<i64>,
+    ) -> Result<Option<NoteSummary>, EngineError> {
+        let schemas = load_schema_map(kb_root)?;
+        let mtime_ms = system_time_to_ms(fs::metadata(abs)?.modified().ok());
+        let byte_size = raw.len() as i64;
         let tx = self.conn.unchecked_transaction()?;
         let prev: Option<(String, i64, String)> = tx
             .query_row(
@@ -469,7 +498,7 @@ impl KbIndex {
         let next_rev = match explicit_revision {
             Some(r) => r,
             None => match &prev {
-                Some((_, rev, old_sha)) if old_sha == &sha => *rev,
+                Some((_, rev, old_sha)) if old_sha == sha => *rev,
                 Some((_, rev, _)) => rev + 1,
                 None => 1,
             },
@@ -478,8 +507,8 @@ impl KbIndex {
         let new_note_key = upsert_single_note_in_tx(
             &tx,
             rel_path,
-            &raw,
-            &sha,
+            raw,
+            sha,
             mtime_ms,
             byte_size,
             next_rev,
@@ -488,7 +517,7 @@ impl KbIndex {
         )?;
 
         // Extract lowercase aliases (if any) so newly added/updated aliases resolve matching ghost links.
-        let aliases_lower: Vec<String> = YamlFrontmatter::split_markdown(&raw)
+        let aliases_lower: Vec<String> = YamlFrontmatter::split_markdown(raw)
             .0
             .map(|fm| {
                 fm.aliases()

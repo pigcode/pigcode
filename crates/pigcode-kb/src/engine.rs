@@ -23,7 +23,7 @@ use crate::index::{
 };
 use crate::meta::{
     DataViewDef, KbManifest, MetaStore, NoteTypeSchema, TemplateDef, atomic_write_bytes,
-    atomic_write_text,
+    atomic_write_checked, atomic_write_text,
 };
 use crate::model::BlockKind;
 use crate::parser::parse_body_blocks;
@@ -368,26 +368,62 @@ impl KbEngine {
     // Note Read / Section Read / Create / Update / Rename / Delete
     // -----------------------------------------------------------------------
 
+    /// The filesystem is authoritative. The watcher's index may be up to one
+    /// debounce interval behind the bytes that are about to be edited.
+    fn checked_note(
+        &mut self,
+        path: &Path,
+        rel_path: &str,
+        revision: Option<i64>,
+        expected_sha256: Option<&str>,
+    ) -> Result<(NoteSummary, String), EngineError> {
+        if !path.is_file() {
+            return Err(EngineError::NoteNotFound(rel_path.to_owned()));
+        }
+        let content = fs::read_to_string(path)?;
+        let summary = self
+            .index
+            .current_summary(&self.kb_root, rel_path, path, &content)?;
+        if revision.is_some_and(|expected| expected != summary.revision)
+            || expected_sha256
+                .is_some_and(|expected| !summary.content_sha256.eq_ignore_ascii_case(expected))
+        {
+            let (fm, _, _) = YamlFrontmatter::split_markdown(&content);
+            return Err(EngineError::Conflict(Box::new(ConflictDetail {
+                rel_path: rel_path.to_owned(),
+                note_key: summary.note_key,
+                expected_revision: revision.unwrap_or(summary.revision),
+                current_revision: summary.revision,
+                current_content: content,
+                current_frontmatter: fm.map(|f| Value::Object(f.to_json_map())),
+                current_sha256: summary.content_sha256,
+                current_updated_at: summary.updated_at,
+            })));
+        }
+        Ok((summary, content))
+    }
+
+    /// Verify again after compression and staging. A user may have edited or
+    /// replaced the file while we were preparing the snapshot.
+    fn verify_original(&mut self, summary: &NoteSummary, content: &str) -> Result<(), EngineError> {
+        let path = resolve_path_within_root(&self.kb_root, &summary.rel_path)?;
+        if fs::read(&path)? != content.as_bytes() {
+            self.checked_note(
+                &path,
+                &summary.rel_path,
+                Some(summary.revision),
+                Some(&summary.content_sha256),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Reads a note by relative path (or `note_key`/`note_id`), returning full content,
     /// parsed frontmatter, soft schema diagnostics, anchors, and revision.
     pub fn read_note(&mut self, rel_path_or_key: &str) -> Result<NoteDetail, EngineError> {
         let rel_path = self.resolve_note_rel_path(rel_path_or_key)?;
         let abs = resolve_path_within_root(&self.kb_root, &rel_path)?;
-        if !abs.is_file() {
-            return Err(EngineError::NoteNotFound(rel_path));
-        }
-
-        // Lazily index if not yet indexed (zero writes to kb_root!).
-        if self.index.get_note_summary_by_path(&rel_path)?.is_none() {
-            self.index
-                .reindex_single_file(&self.kb_root, &rel_path, None)?;
-        }
-
-        let content = fs::read_to_string(&abs)?;
-        let summary = self
-            .index
-            .get_note_summary_by_path(&rel_path)?
-            .ok_or_else(|| EngineError::NoteNotFound(rel_path.clone()))?;
+        let (summary, content) = self.checked_note(&abs, &rel_path, None, None)?;
         let (fm_opt, _sep, body) = YamlFrontmatter::split_markdown(&content);
         let diagnostics = self.index.note_diagnostics(&summary.note_key)?;
         let anchors = self.index.note_anchors(&summary.note_key)?;
@@ -533,39 +569,20 @@ impl KbEngine {
     /// patching + lazy `id: nt_<ulid>` injection when structured properties are edited,
     /// pre-write zstd snapshot, atomic disk write, and incremental reindex.
     pub fn update_note(&mut self, req: UpdateNoteRequest) -> Result<NoteDetail, EngineError> {
+        self.update_note_if_match(req, None)
+    }
+
+    /// Also guard against a different file reusing an old revision after a
+    /// delete/recreate or an index rebuild.
+    pub fn update_note_if_match(
+        &mut self,
+        req: UpdateNoteRequest,
+        expected_sha256: Option<&str>,
+    ) -> Result<NoteDetail, EngineError> {
         let rel_path = normalize_user_rel_path(&req.rel_path)?;
         let abs = resolve_path_within_root(&self.kb_root, &rel_path)?;
-        if !abs.is_file() {
-            return Err(EngineError::NoteNotFound(rel_path));
-        }
-
-        // Ensure indexed before checking base_revision.
-        if self.index.get_note_summary_by_path(&rel_path)?.is_none() {
-            self.index
-                .reindex_single_file(&self.kb_root, &rel_path, None)?;
-        }
-        let current_summary = self
-            .index
-            .get_note_summary_by_path(&rel_path)?
-            .ok_or_else(|| EngineError::NoteNotFound(rel_path.clone()))?;
-        let current_content = fs::read_to_string(&abs)?;
-
-        // Optimistic concurrency check.
-        if let Some(expected) = req.base_revision
-            && expected != current_summary.revision
-        {
-            let (fm_opt, _, _) = YamlFrontmatter::split_markdown(&current_content);
-            return Err(EngineError::Conflict(Box::new(ConflictDetail {
-                rel_path: rel_path.clone(),
-                note_key: current_summary.note_key,
-                expected_revision: expected,
-                current_revision: current_summary.revision,
-                current_content,
-                current_frontmatter: fm_opt.map(|f| Value::Object(f.to_json_map())),
-                current_sha256: current_summary.content_sha256,
-                current_updated_at: current_summary.updated_at,
-            })));
-        }
+        let (current_summary, current_content) =
+            self.checked_note(&abs, &rel_path, req.base_revision, expected_sha256)?;
 
         // Build next file content.
         let mut working = match req.content {
@@ -617,7 +634,9 @@ impl KbEngine {
             &current_content,
         )?;
 
-        atomic_write_text(&abs, &working)?;
+        atomic_write_checked(&abs, working.as_bytes(), || {
+            self.verify_original(&current_summary, &current_content)
+        })?;
         self.index.reindex_single_file(
             &self.kb_root,
             &rel_path,
@@ -664,35 +683,7 @@ impl KbEngine {
     ) -> Result<TrashItem, EngineError> {
         let clean = normalize_user_rel_path(rel_path)?;
         let abs = resolve_path_within_root(&self.kb_root, &clean)?;
-        if !abs.is_file() {
-            return Err(EngineError::NoteNotFound(clean));
-        }
-
-        if self.index.get_note_summary_by_path(&clean)?.is_none() {
-            self.index
-                .reindex_single_file(&self.kb_root, &clean, None)?;
-        }
-        let summary = self
-            .index
-            .get_note_summary_by_path(&clean)?
-            .ok_or_else(|| EngineError::NoteNotFound(clean.clone()))?;
-        let content = fs::read_to_string(&abs)?;
-
-        if let Some(expected) = base_revision
-            && expected != summary.revision
-        {
-            let (fm_opt, _, _) = YamlFrontmatter::split_markdown(&content);
-            return Err(EngineError::Conflict(Box::new(ConflictDetail {
-                rel_path: clean,
-                note_key: summary.note_key,
-                expected_revision: expected,
-                current_revision: summary.revision,
-                current_content: content,
-                current_frontmatter: fm_opt.map(|f| Value::Object(f.to_json_map())),
-                current_sha256: summary.content_sha256,
-                current_updated_at: summary.updated_at,
-            })));
-        }
+        let (summary, content) = self.checked_note(&abs, &clean, base_revision, None)?;
 
         let actor = if actor.is_empty() {
             "user_desktop"
@@ -710,6 +701,7 @@ impl KbEngine {
             &content,
         )?;
 
+        self.verify_original(&summary, &content)?;
         let trash_item = self.trash.move_to_trash(
             &self.index,
             &abs,
