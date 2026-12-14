@@ -1328,6 +1328,7 @@ final class KbNotifier extends Notifier<KbState> {
   int _searchGeneration = 0;
   int _bookmarksGeneration = 0;
   int _libraryGeneration = 0;
+  int _tagGeneration = 0;
   Future<void>? _subscriptionTail;
   final Set<String> _fileOperations = {};
   KbId? _subscribedKbId;
@@ -1806,24 +1807,49 @@ final class KbNotifier extends Notifier<KbState> {
 
   Future<void> _refreshTagsBestEffort(KbId kbId) async {
     final client = _activeClient;
-    if (client == null) {
-      return;
-    }
+    if (client == null || state.activeKbId != kbId) return;
+    final generation = ++_tagGeneration;
+    final counts = <String, int>{};
+    final paths = <String>{};
+    final cursors = <String>{};
+    String? cursor;
     try {
-      final res = await client.search(
-        KbSearchParams(kbId: kbId, query: const KbSearchQuery(limit: 200)),
-      );
-      final counts = <String, int>{};
-      for (final hit in res.hits) {
-        for (final tag in hit.note.tags) {
-          counts[tag] = (counts[tag] ?? 0) + 1;
-        }
-      }
-      if (!_disposed && state.activeKbId == kbId) {
-        state = state.copyWith(
-          tagCounts: Map<String, int>.unmodifiable(counts),
+      do {
+        final page = await client.search(
+          KbSearchParams(
+            kbId: kbId,
+            query: KbSearchQuery(limit: 200, cursor: cursor),
+          ),
         );
-      }
+        if (_disposed ||
+            !identical(client, _activeClient) ||
+            state.activeKbId != kbId ||
+            generation != _tagGeneration) {
+          return;
+        }
+        final previous = paths.length;
+        for (final hit in page.hits) {
+          if (hit.kbId != kbId || !paths.add(hit.note.relPath)) continue;
+          final prefixes = <String>{};
+          for (final tag in hit.note.tags) {
+            final parts = tag
+                .replaceFirst(RegExp('^#'), '')
+                .split('/')
+                .where((p) => p.isNotEmpty);
+            var prefix = '';
+            for (final part in parts) {
+              prefix = prefix.isEmpty ? part : '$prefix/$part';
+              prefixes.add(prefix);
+            }
+          }
+          for (final tag in prefixes) {
+            counts[tag] = (counts[tag] ?? 0) + 1;
+          }
+        }
+        cursor = page.nextCursor;
+        if (paths.length == previous) break;
+      } while (cursor != null && cursors.add(cursor));
+      state = state.copyWith(tagCounts: Map.unmodifiable(counts));
     } catch (_) {}
   }
 
@@ -3880,6 +3906,66 @@ final class KbNotifier extends Notifier<KbState> {
         );
       }
     } catch (_) {}
+  }
+
+  /// Collect bounded RPC pages for a single visible data view. Ignore late
+  /// pages on re-query, host replacement, or widget dismissal.
+  Future<KbViewQueryResult?> queryCompleteDataView({
+    required KbId kbId,
+    required KbDataView view,
+    bool Function()? current,
+  }) async {
+    final client = _activeClient;
+    if (client == null) return null;
+    final rows = <String, KbViewRow>{};
+    final groups = <String?, KbViewGroup>{};
+    final groupedRows = <String?, Map<String, KbViewRow>>{};
+    final cursors = <String>{};
+    String? cursor;
+    KbViewQueryResult? page;
+    do {
+      page = await queryDataView(
+        kbId: kbId,
+        inlineView: view,
+        limit: 200,
+        cursor: cursor,
+      );
+      if (page == null ||
+          _disposed ||
+          !identical(client, _activeClient) ||
+          current?.call() == false) {
+        return null;
+      }
+      final before = rows.length;
+      for (final row in page.rows) {
+        rows[row.note.relPath] = row;
+      }
+      for (final group in page.groups) {
+        groups[group.key] = group;
+        final bucket = groupedRows.putIfAbsent(group.key, () => {});
+        for (final row in group.rows) {
+          bucket[row.note.relPath] = row;
+        }
+      }
+      cursor = page.nextCursor;
+      if (rows.length == before && cursor != null) return null;
+    } while (cursor != null && cursors.add(cursor));
+    if (cursor != null) return null;
+    return KbViewQueryResult(
+      view: view,
+      columns: page.columns,
+      totalCount: page.totalCount,
+      rows: rows.values.toList(growable: false),
+      groups: [
+        for (final g in groups.values)
+          KbViewGroup(
+            key: g.key,
+            label: g.label,
+            totalCount: g.totalCount,
+            rows: groupedRows[g.key]!.values.toList(growable: false),
+          ),
+      ],
+    );
   }
 
   /// Runs an authoritative Data View query (`slug` or `inlineView`) on Host.

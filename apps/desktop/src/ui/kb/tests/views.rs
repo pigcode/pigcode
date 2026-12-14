@@ -1,0 +1,143 @@
+use super::writing::live_note;
+use super::*;
+use pigcode_protocol::kb::{KbDataView, KbViewLayout, KbViewQueryResult};
+
+fn view_result(s: &DesktopState) -> Option<&KbViewQueryResult> {
+    let dv = s.kb.focused_tab()?.data_view.as_ref()?;
+    if dv.loading {
+        return None;
+    }
+    dv.result.as_ref()
+}
+
+#[test]
+fn live_library_reads_past_five_hundred_notes_and_transient_filter_stays_local() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..506 {
+        std::fs::write(
+            dir.path().join(format!("笔记-{i:04}.md")),
+            format!("---\ntags: [跨页/组{i}]\n---\n正文 {i}"),
+        )
+        .unwrap();
+    }
+    let (_profile, mut rt, _) = live_note(dir.path(), "起始.md", "一");
+    let kb = rt.state.kb.active_kb_id.clone().unwrap();
+    rt.update(|s, _| s.kb_open_data_view(None, 0));
+    assert!(poll_until(&mut rt, Duration::from_secs(15), |s| {
+        view_result(s).is_some()
+    }));
+    let rows = view_result(&rt.state).unwrap();
+    assert_eq!(rows.total_count, 507);
+    assert_eq!(rows.rows.len(), 507, "all pages must be accessible");
+    assert_eq!(rows.groups.iter().map(|g| g.rows.len()).sum::<usize>(), 507);
+    assert!(poll_until(&mut rt, Duration::from_secs(8), |s| s.kb.caches
+        [&kb]
+        .note_summaries
+        .len()
+        == 507));
+    let tab = rt.state.kb.focused_tab().unwrap().id.clone();
+    rt.update(|s, _| {
+        let dv =
+            s.kb.tab_by_id_mut(&tab)
+                .unwrap()
+                .data_view
+                .as_mut()
+                .unwrap();
+        dv.filter_text.replace_text("笔记-0002");
+        s.kb_data_view_toggle_sort(&tab, "$title");
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(15), |s| {
+        view_result(s).is_some()
+    }));
+    rt.update(|s, _| {
+        let dv =
+            s.kb.tab_by_id_mut(&tab)
+                .unwrap()
+                .data_view
+                .as_mut()
+                .unwrap();
+        assert!(dv.view.filter.is_none());
+        dv.filter_text.replace_text("");
+    });
+    assert_eq!(view_result(&rt.state).unwrap().rows.len(), 507);
+}
+
+#[test]
+fn creating_a_saved_view_opens_the_actual_definition_without_waiting_for_a_list_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_profile, mut rt, _) = live_note(dir.path(), "一.md", "一");
+    rt.update(|s, _| {
+        s.kb_open_create_view_modal();
+        s.kb.view_create_draft.name.replace_text("发布追踪");
+        s.kb.view_create_draft.layout = KbViewLayout::Board;
+        s.kb.view_create_draft.group_by.replace_text("$folder");
+        s.kb_submit_create_view();
+    });
+    assert!(poll_until(&mut rt, Duration::from_secs(8), |s| {
+        view_result(s).is_some()
+    }));
+    let view: &KbDataView = &rt
+        .state
+        .kb
+        .focused_tab()
+        .unwrap()
+        .data_view
+        .as_ref()
+        .unwrap()
+        .view;
+    assert_eq!(view.name, "发布追踪");
+    assert_eq!(view.layout, KbViewLayout::Board);
+    assert_eq!(view.group_by.as_deref(), Some("$folder"));
+    assert_ne!(view.slug, "__all__");
+}
+
+#[test]
+fn deleting_a_view_is_scoped_to_the_originating_tab() {
+    let mut s = DesktopState::default();
+    s.load_kb_dataview_scene_fixture(KbViewLayout::Table);
+    let original = s.kb.focused_tab().unwrap();
+    let a = original.kb_id.clone();
+    let view = original.data_view.as_ref().unwrap().view.clone();
+    let id = original.id.clone();
+    let b = s.kb.kbs.iter().find(|kb| kb.id != a).unwrap().id.clone();
+    for kb in [&a, &b] {
+        s.kb.caches.entry(kb.clone()).or_default().views = vec![view.clone()];
+    }
+    s.kb_select_active(b.clone());
+    s.kb_delete_data_view(&view.slug, Some(&id));
+    assert!(s.kb.caches[&a].views.is_empty());
+    assert_eq!(s.kb.caches[&b].views, vec![view]);
+}
+
+#[test]
+fn narrow_board_titles_cannot_push_move_controls_outside_their_cards() {
+    let mut state = DesktopState::default();
+    state.load_kb_dataview_scene_fixture(KbViewLayout::Board);
+    let mut rt = Runtime::new(state, view, (960., 620.), Env::new(true, 1.));
+    rt.frame(0.);
+    let board = element_rect(&rt, "kb-dv-board-p0").unwrap();
+    let last = element_rect(&rt, "kb-dv-board-col-p0-2").unwrap();
+    assert!(
+        last[0] + last[2] <= board[0] + board[2] + 1.,
+        "board {board:?}, last {last:?}"
+    );
+    let elements = rt.elements();
+    let mut count = 0;
+    for item in elements.iter() {
+        let Some(path) = item
+            .key
+            .as_deref()
+            .and_then(|s| s.strip_prefix("kb-dv-board-move-p0-"))
+        else {
+            continue;
+        };
+        let card = element_rect(&rt, &format!("kb-dv-board-card-p0-{path}")).unwrap();
+        let btn = item.rect;
+        assert!(
+            btn[0] + btn[2] <= card[0] + card[2] + 1. && btn[2] >= 20.,
+            "{path} card {card:?} button {btn:?}"
+        );
+        count += 1;
+    }
+    assert!(count >= 3, "tested {count} controls");
+}

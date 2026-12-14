@@ -189,10 +189,18 @@ pub enum KbFolderPickPurpose {
 /// Purpose tag distinguishing callers of `kb.search` so results route to the right UI panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KbSearchPurpose {
-    QuickSwitcher { generation: u64 },
-    WikilinkCompletion { pane_index: usize, generation: u64 },
-    KbIndexHydrate { kb_id: KbId },
-    TagFilter { kb_id: KbId, tag: String },
+    QuickSwitcher {
+        generation: u64,
+    },
+    WikilinkCompletion {
+        pane_index: usize,
+        generation: u64,
+    },
+    KbIndexHydrate {
+        kb_id: KbId,
+        generation: u64,
+        cursor: Option<String>,
+    },
 }
 
 /// Host M3 capability status surfaced from `host.status` (APNs offline push + remote terminal).
@@ -1037,6 +1045,7 @@ pub enum BridgeCommand {
     KbViewQuery {
         host_id: HostId,
         params: KbViewQueryParams,
+        generation: u64,
         tab_id: String,
     },
     KbViewUpsert {
@@ -1860,12 +1869,14 @@ pub enum BridgeEvent {
     },
     KbViewQueried {
         tab_id: String,
+        generation: u64,
+        cursor: Option<String>,
         result: Result<Box<KbViewQueryResult>, String>,
     },
     KbViewMutated {
         kb_id: KbId,
         slug: String,
-        removed: bool,
+        view: Option<Box<KbDataView>>,
         toast: String,
     },
     KbNotePropertiesPatched {
@@ -5568,6 +5579,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
         BridgeCommand::KbViewQuery {
             host_id,
             params,
+            generation,
             tab_id,
         } => {
             let result = dispatch_typed::<_, KbViewQueryResult>(
@@ -5578,8 +5590,12 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             )
             .await
             .map(Box::new);
-            ctx.emitter
-                .send(BridgeEvent::KbViewQueried { tab_id, result });
+            ctx.emitter.send(BridgeEvent::KbViewQueried {
+                tab_id,
+                result,
+                generation,
+                cursor: params.cursor,
+            });
         }
         BridgeCommand::KbViewUpsert { host_id, params } => {
             let kb_id = params.kb_id.clone();
@@ -5593,10 +5609,10 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             )
             .await
             {
-                Ok(_) => ctx.emitter.send(BridgeEvent::KbViewMutated {
+                Ok(res) => ctx.emitter.send(BridgeEvent::KbViewMutated {
                     kb_id,
                     slug,
-                    removed: false,
+                    view: Some(Box::new(res.view)),
                     toast: format!("已保存数据视图「{name}」"),
                 }),
                 Err(err) => ctx
@@ -5618,7 +5634,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 Ok(_) => ctx.emitter.send(BridgeEvent::KbViewMutated {
                     kb_id,
                     slug: slug.clone(),
-                    removed: true,
+                    view: None,
                     toast: format!("已删除数据视图「{slug}」"),
                 }),
                 Err(err) => ctx

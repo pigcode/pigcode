@@ -122,7 +122,7 @@ fn paste_after_select_all_replaces_only_the_selected_note_and_undo_restores() {
     );
 }
 
-fn live_note(
+pub(super) fn live_note(
     root: &std::path::Path,
     file: &str,
     body: &str,

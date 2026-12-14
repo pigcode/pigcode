@@ -11,18 +11,17 @@ use pigcode_protocol::kb::{
     KB_DEFAULT_TRASH_RETENTION_DAYS, KB_SCHEMA_VERSION, KbAgentPolicy, KbAssetConfig,
     KbAssetStrategy, KbBookmarkItem, KbBookmarksSetParams, KbChangeKind, KbConfigureParams,
     KbCreateParams, KbDailyNotesConfig, KbDailyOpenParams, KbDataView, KbDiagnosticKind,
-    KbDistillCommitParams, KbDistillPreviewParams, KbFieldDef, KbFieldKind, KbFilterExpr,
-    KbFilterOp, KbGraphCluster, KbGraphEdge, KbGraphGlobalParams, KbGraphLocalParams, KbGraphNode,
-    KbGraphResult, KbHistoryRestoreParams, KbId, KbImportExternalParams, KbImportReport,
-    KbImportSourceKind, KbInboxConfig, KbLinkKind, KbLinksConfig, KbManifest, KbMountProjectParams,
-    KbNoteChangeKind, KbNoteCreateParams, KbNoteDeleteParams, KbNoteDetail, KbNoteRestoreParams,
-    KbNoteSource, KbNoteSummary, KbNoteType, KbNoteUpdateParams, KbPropertyDiagnostic,
-    KbRegisterParams, KbReindexParams, KbSearchParams, KbSearchQuery, KbSelectOption, KbSnapshotId,
-    KbSnapshotReason, KbSortDirection, KbSortRule, KbSummary, KbTemplateApplyParams,
-    KbTrashPurgeParams, KbTreeNode, KbTreeNodeKind, KbTreeParams, KbTypeDeleteParams,
-    KbTypeUpsertParams, KbUnmountProjectParams, KbUnregisterParams, KbViewDeleteParams,
-    KbViewGroup, KbViewLayout, KbViewQueryParams, KbViewQueryResult, KbViewRow, KbViewSource,
-    KbViewUpsertParams,
+    KbDistillCommitParams, KbDistillPreviewParams, KbFieldDef, KbFieldKind, KbGraphCluster,
+    KbGraphEdge, KbGraphGlobalParams, KbGraphLocalParams, KbGraphNode, KbGraphResult,
+    KbHistoryRestoreParams, KbId, KbImportExternalParams, KbImportReport, KbImportSourceKind,
+    KbInboxConfig, KbLinkKind, KbLinksConfig, KbManifest, KbMountProjectParams, KbNoteChangeKind,
+    KbNoteCreateParams, KbNoteDeleteParams, KbNoteDetail, KbNoteRestoreParams, KbNoteSource,
+    KbNoteSummary, KbNoteType, KbNoteUpdateParams, KbPropertyDiagnostic, KbRegisterParams,
+    KbReindexParams, KbSearchParams, KbSearchQuery, KbSelectOption, KbSnapshotId, KbSnapshotReason,
+    KbSortDirection, KbSortRule, KbSummary, KbTemplateApplyParams, KbTrashPurgeParams, KbTreeNode,
+    KbTreeNodeKind, KbTreeParams, KbTypeDeleteParams, KbTypeUpsertParams, KbUnmountProjectParams,
+    KbUnregisterParams, KbViewDeleteParams, KbViewGroup, KbViewLayout, KbViewQueryResult,
+    KbViewRow, KbViewSource, KbViewUpsertParams,
 };
 use pigcode_protocol::{
     ApprovalDecision as ProtoApprovalDecision, HostEvent, HostId, ProjectId, RunId, ThreadId,
@@ -115,7 +114,6 @@ impl DesktopState {
         self.kb.active_host_id = Some(summary.host_id.clone());
         self.kb.kb_switcher_open = false;
         self.kb.selected_tag = None;
-        self.kb.tag_filter_hits.clear();
         self.kb_load_settings_draft(&summary);
         self.kb_refresh_kb_contents(&kb_id);
     }
@@ -145,20 +143,7 @@ impl DesktopState {
                 include_assets: Some(true),
             },
         });
-        self.send_bridge(BridgeCommand::KbSearch {
-            host_id: host_id.clone(),
-            params: KbSearchParams {
-                kb_id: Some(kb_id.clone()),
-                kb_ids: Vec::new(),
-                query: KbSearchQuery {
-                    limit: Some(500),
-                    ..KbSearchQuery::default()
-                },
-            },
-            purpose: KbSearchPurpose::KbIndexHydrate {
-                kb_id: kb_id.clone(),
-            },
-        });
+        self.kb_refresh_index(host_id.clone(), kb_id.clone());
         self.send_bridge(BridgeCommand::KbBookmarksList {
             host_id: host_id.clone(),
             kb_id: kb_id.clone(),
@@ -1366,6 +1351,15 @@ impl DesktopState {
         self.kb.active_pane = p;
         self.kb.settings_open = false;
         self.kb.panes[p].active_tab_id = Some(tab_id.to_owned());
+        if self.live_mode
+            && self
+                .kb
+                .tab_by_id(tab_id)
+                .and_then(|t| t.data_view.as_ref())
+                .is_some_and(|dv| dv.editing_cell.is_none())
+        {
+            self.kb_data_view_requery(tab_id);
+        }
         self.kb_refresh_inspector_for_focused();
     }
 
@@ -2003,16 +1997,22 @@ impl DesktopState {
             return;
         }
 
-        let view = slug
-            .as_deref()
-            .and_then(|s| {
-                self.kb
+        let view = match slug.as_deref() {
+            Some(slug) => {
+                let Some(view) = self
+                    .kb
                     .caches
                     .get(&kb.id)
-                    .and_then(|c| c.views.iter().find(|v| v.slug == s))
+                    .and_then(|c| c.views.iter().find(|v| v.slug == slug))
                     .cloned()
-            })
-            .unwrap_or_else(|| self.kb_default_all_notes_view(&kb.id));
+                else {
+                    self.show_toast("找不到该视图，请刷新知识库后重试");
+                    return;
+                };
+                view
+            }
+            None => self.kb_default_all_notes_view(&kb.id),
+        };
 
         let tab_id = format!("kbtab-{}", self.kb.next_tab_seq);
         self.kb.next_tab_seq = self.kb.next_tab_seq.saturating_add(1);
@@ -2113,51 +2113,23 @@ impl DesktopState {
 
     /// Executes `kb.view.query` authoritatively against the Host (or re-projects offline fixture data).
     pub fn kb_data_view_requery(&mut self, tab_id: &str) {
-        let query_req = self.kb.tab_by_id_mut(tab_id).and_then(|tb| {
-            let dv = tb.data_view.as_mut()?;
-            dv.editing_cell = None;
-            dv.select_popover = None;
-            dv.board_move_menu = None;
-            let mut inline_view = dv.view.clone();
-            let q = dv.filter_text.text.trim().to_owned();
-            if !q.is_empty() {
-                let cond = KbFilterExpr::Condition {
-                    field: "$title".into(),
-                    cmp: KbFilterOp::Contains,
-                    value: Some(Value::String(q)),
-                };
-                inline_view.filter = Some(match inline_view.filter.take() {
-                    Some(existing) => KbFilterExpr::And {
-                        conditions: vec![existing, cond],
-                    },
-                    None => cond,
-                });
-            }
-            if self.live_mode {
-                dv.loading = true;
-            }
-            Some((
-                tb.host_id.clone(),
-                KbViewQueryParams {
-                    kb_id: tb.kb_id.clone(),
-                    slug: None,
-                    inline_view: Some(inline_view),
-                    limit: Some(1200),
-                    cursor: None,
-                },
-            ))
-        });
-
-        if let Some((host_id, params)) = query_req {
-            if self.live_mode {
-                self.send_bridge(BridgeCommand::KbViewQuery {
-                    host_id,
-                    params,
-                    tab_id: tab_id.to_owned(),
-                });
-            } else {
-                self.kb_data_view_recompute_offline_groups(tab_id);
-            }
+        let Some(dv) = self
+            .kb
+            .tab_by_id_mut(tab_id)
+            .and_then(|t| t.data_view.as_mut())
+        else {
+            return;
+        };
+        dv.query_generation = dv.query_generation.wrapping_add(1);
+        dv.query_error = None;
+        dv.editing_cell = None;
+        dv.select_popover = None;
+        dv.board_move_menu = None;
+        if self.live_mode {
+            dv.loading = true;
+            self.kb_request_view_page(tab_id, None);
+        } else {
+            self.kb_data_view_recompute_offline_groups(tab_id);
         }
     }
 
@@ -2429,6 +2401,15 @@ impl DesktopState {
             return;
         }
         let slug = slugify_kb_ascii_slug(&name, "view");
+        if self
+            .kb
+            .caches
+            .get(&kb.id)
+            .is_some_and(|c| c.views.iter().any(|v| v.slug == slug || v.name == name))
+        {
+            self.show_toast("已存在同名视图，请换一个名称");
+            return;
+        }
         let layout = self.kb.view_create_draft.layout;
         let note_type = self.kb.view_create_draft.note_type.clone();
         let group_by_raw = self.kb.view_create_draft.group_by.text.trim().to_owned();
@@ -2481,26 +2462,54 @@ impl DesktopState {
     }
 
     pub fn kb_delete_data_view(&mut self, slug: &str, close_tab_id: Option<&str>) {
-        let Some(kb) = self.kb.active_kb().cloned() else {
+        let owner = match close_tab_id {
+            Some(id) => self
+                .kb
+                .tab_by_id(id)
+                .filter(|t| matches!(&t.kind,KbTabKind::DataView{slug:Some(s)} if s==slug))
+                .map(|t| (t.host_id.clone(), t.kb_id.clone())),
+            None => self
+                .kb
+                .active_kb()
+                .map(|kb| (kb.host_id.clone(), kb.id.clone())),
+        };
+        let Some((host_id, kb_id)) = owner else {
             return;
         };
-        if let Some(tid) = close_tab_id {
-            let pane = self.kb.active_pane;
-            self.kb_close_tab(pane, tid);
-        }
         if self.live_mode {
             self.send_bridge(BridgeCommand::KbViewDelete {
-                host_id: kb.host_id,
+                host_id,
                 params: KbViewDeleteParams {
-                    kb_id: kb.id,
+                    kb_id,
                     slug: slug.to_owned(),
                 },
             });
         } else {
-            if let Some(cache) = self.kb.caches.get_mut(&kb.id) {
-                cache.views.retain(|v| v.slug != slug);
-            }
+            self.kb_forget_view(&kb_id, slug);
             self.show_toast(format!("已删除数据视图「{slug}」"));
+        }
+    }
+
+    fn kb_forget_view(&mut self, kb_id: &KbId, slug: &str) {
+        if let Some(cache) = self.kb.caches.get_mut(kb_id) {
+            cache.views.retain(|v| v.slug != slug);
+        }
+        let ids: Vec<_> = self
+            .kb
+            .tabs
+            .iter()
+            .filter(|t| {
+                &t.kb_id == kb_id && matches!(&t.kind, KbTabKind::DataView{slug:Some(s)} if s==slug)
+            })
+            .map(|t| t.id.clone())
+            .collect();
+        for id in ids {
+            if let Some(t) = self.kb.tab_by_id_mut(&id) {
+                t.pinned = false;
+            }
+            for pane in 0..=1 {
+                self.kb_close_tab(pane, &id);
+            }
         }
     }
 
@@ -3394,32 +3403,7 @@ impl DesktopState {
     // ------------------------------------------------------------------------
 
     pub fn kb_select_tag_filter(&mut self, tag: Option<String>) {
-        self.kb.selected_tag = tag.clone();
-        self.kb.tag_filter_hits.clear();
-        let Some(tag_str) = tag else {
-            return;
-        };
-        let Some(kb) = self.kb.active_kb().cloned() else {
-            return;
-        };
-        if self.live_mode {
-            self.send_bridge(BridgeCommand::KbSearch {
-                host_id: kb.host_id,
-                params: KbSearchParams {
-                    kb_id: Some(kb.id.clone()),
-                    kb_ids: Vec::new(),
-                    query: KbSearchQuery {
-                        tags: vec![tag_str.clone()],
-                        limit: Some(100),
-                        ..KbSearchQuery::default()
-                    },
-                },
-                purpose: KbSearchPurpose::TagFilter {
-                    kb_id: kb.id,
-                    tag: tag_str,
-                },
-            });
-        }
+        self.kb.selected_tag = tag;
     }
 
     pub fn kb_dispatch_wikilink_search(
@@ -4305,13 +4289,12 @@ impl DesktopState {
                 result,
             } => {
                 match purpose {
-                    KbSearchPurpose::KbIndexHydrate { kb_id } => {
-                        if let Ok(page) = result
-                            && let Some(cache) = self.kb.caches.get_mut(&kb_id)
-                        {
-                            cache.note_summaries = page.hits.into_iter().map(|h| h.note).collect();
-                            self.kb_rebuild_composer_kb_mentions();
-                        }
+                    KbSearchPurpose::KbIndexHydrate {
+                        kb_id,
+                        generation,
+                        cursor,
+                    } => {
+                        self.kb_receive_index_page(host_id, kb_id, generation, cursor, result);
                     }
                     KbSearchPurpose::QuickSwitcher { generation } => {
                         let qs = &mut self.kb.quick_switcher;
@@ -4368,16 +4351,6 @@ impl DesktopState {
                             && tb.editor.wiki_search_gen == generation
                         {
                             tb.editor.live_wiki_hits = result.map(|r| r.hits).unwrap_or_default();
-                        }
-                    }
-                    KbSearchPurpose::TagFilter { kb_id, tag } => {
-                        if self.kb.active_kb_id.as_ref() == Some(&kb_id)
-                            && self.kb.selected_tag.as_deref() == Some(tag.as_str())
-                        {
-                            match result {
-                                Ok(page) => self.kb.tag_filter_hits = page.hits,
-                                Err(err) => self.show_toast(format!("标签筛选失败：{err}")),
-                            }
                         }
                     }
                 }
@@ -4466,38 +4439,33 @@ impl DesktopState {
                 self.kb.caches.entry(kb_id).or_default().views = views;
                 None
             }
-            BridgeEvent::KbViewQueried { tab_id, result } => {
-                if let Some(tb) = self.kb.tab_by_id_mut(&tab_id)
-                    && let Some(dv) = tb.data_view.as_mut()
-                {
-                    let res = match result {
-                        Ok(res) => *res,
-                        Err(err) => {
-                            dv.loading = false;
-                            self.show_toast(format!("查询数据视图失败：{err}"));
-                            return None;
-                        }
-                    };
-                    if let Some(v) = &res.view {
-                        dv.view = v.clone();
-                    }
-                    dv.result = Some(res);
-                    dv.loading = false;
-                }
+            BridgeEvent::KbViewQueried {
+                tab_id,
+                result,
+                generation,
+                cursor,
+            } => {
+                self.kb_receive_view_page(&tab_id, generation, cursor, result);
                 None
             }
             BridgeEvent::KbViewMutated {
                 kb_id,
                 slug,
-                removed,
+                view,
                 toast,
             } => {
-                self.kb_refresh_kb_contents(&kb_id);
-                if !removed {
-                    self.kb.sidebar_views_open = true;
-                    let pane = self.kb.active_pane;
-                    self.kb_open_data_view(Some(slug), pane);
+                if let Some(view) = view {
+                    let cache = self.kb.caches.entry(kb_id.clone()).or_default();
+                    cache.views.retain(|v| v.slug != slug);
+                    cache.views.push(*view);
+                    if self.kb.active_kb_id.as_ref() == Some(&kb_id) {
+                        self.kb.sidebar_views_open = true;
+                        self.kb_open_data_view(Some(slug), self.kb.active_pane);
+                    }
+                } else {
+                    self.kb_forget_view(&kb_id, &slug);
                 }
+                self.kb_refresh_kb_contents(&kb_id);
                 self.show_toast(toast);
                 None
             }
@@ -5930,6 +5898,8 @@ tags:
             view.clone(),
         );
         dv_tab.data_view = Some(KbDataViewTabState {
+            query_generation: 0,
+            query_error: None,
             view,
             result: Some(result),
             loading: false,

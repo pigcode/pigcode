@@ -60,6 +60,8 @@ pub struct ViewGroup {
     pub key: String,
     pub label: String,
     pub color: Option<String>,
+    /// Full group count. Items are limited to the current page.
+    pub total_count: usize,
     pub items: Vec<ViewRow>,
 }
 
@@ -190,19 +192,14 @@ pub fn execute_data_view(
     }
 
     let total_count = matched.len();
-    let hydrate_all = view.group_by.is_some();
-    let page_end = (options.offset + limit).min(total_count);
-    let hydrate_range = if hydrate_all {
-        0..total_count
-    } else {
-        options.offset.min(total_count)..page_end
-    };
+    let page_end = options.offset.saturating_add(limit).min(total_count);
+    let hydrate_range = options.offset.min(total_count)..page_end;
 
     // Hydrate tags / link counts / frontmatter properties ONLY for rows that will be returned.
     if !hydrate_range.is_empty() {
         hydrate_view_records(
             index,
-            &mut matched[hydrate_range],
+            &mut matched[hydrate_range.clone()],
             !needs_tags_for_eval,
             !needs_backlinks_for_eval,
             !needs_outlinks_for_eval,
@@ -220,7 +217,7 @@ pub fn execute_data_view(
 
     // Build groups when `group_by` is configured (e.g. Board layout).
     let groups = if let Some(ref group_field) = view.group_by {
-        build_groups(&matched, group_field, view, schemas)
+        build_groups(&matched, group_field, view, schemas, hydrate_range)
     } else {
         Vec::new()
     };
@@ -703,10 +700,11 @@ fn build_groups(
     group_field: &str,
     view: &DataViewDef,
     schemas: &[NoteTypeSchema],
+    page: std::ops::Range<usize>,
 ) -> Vec<ViewGroup> {
     // If grouping by a `select` field on a single source NoteType, pre-seed columns in schema order.
     let mut ordered_keys: Vec<(String, String, Option<String>)> = Vec::new();
-    let mut buckets: BTreeMap<String, Vec<ViewRow>> = BTreeMap::new();
+    let mut buckets: BTreeMap<String, (usize, Vec<ViewRow>)> = BTreeMap::new();
 
     if view.source.note_types.len() == 1
         && let Some(schema) = schemas.iter().find(|s| s.slug == view.source.note_types[0])
@@ -718,30 +716,32 @@ fn build_groups(
         }
     }
 
-    for rec in records {
+    for (position, rec) in records.iter().enumerate() {
         let key = match rec.resolve_field(group_field) {
             Some(Value::String(s)) if !s.trim().is_empty() => s,
             Some(Value::Number(n)) => n.to_string(),
             Some(Value::Bool(b)) => b.to_string(),
             _ => "(uncategorized)".to_string(),
         };
-        buckets
-            .entry(key)
-            .or_default()
-            .push(rec.to_view_row(&view.columns));
+        let (count, items) = buckets.entry(key).or_default();
+        *count += 1;
+        if page.contains(&position) {
+            items.push(rec.to_view_row(&view.columns));
+        }
     }
 
     let mut groups = Vec::new();
     for (k, label, color) in ordered_keys {
-        let items = buckets.remove(&k).unwrap_or_default();
+        let (total_count, items) = buckets.remove(&k).unwrap_or_default();
         groups.push(ViewGroup {
             key: k,
             label,
             color,
+            total_count,
             items,
         });
     }
-    for (k, items) in buckets {
+    for (k, (total_count, items)) in buckets {
         let label = if k == "(uncategorized)" {
             "未分类".to_string()
         } else {
@@ -751,6 +751,7 @@ fn build_groups(
             key: k,
             label,
             color: None,
+            total_count,
             items,
         });
     }

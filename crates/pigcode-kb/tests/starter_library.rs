@@ -59,6 +59,28 @@ fn starter_library_links_search_board_templates_and_daily_note_work_together() {
     assert_eq!(board.total_count, 3);
     assert_eq!(board.groups.len(), 3);
     assert!(board.groups.iter().all(|g| g.items.len() == 1));
+    for offset in 0..3 {
+        let page = kb
+            .query_saved_view(
+                "release-board",
+                &ViewQueryOptions {
+                    offset,
+                    limit: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(page.total_count, 3);
+        assert_eq!(page.groups.iter().map(|g| g.total_count).sum::<usize>(), 3);
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(
+            page.groups
+                .iter()
+                .flat_map(|g| g.items.iter())
+                .collect::<Vec<_>>(),
+            vec![&page.rows[0]]
+        );
+    }
     let date = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
     let daily = kb
         .open_daily_note(Some(date), None, "user_desktop")

@@ -231,6 +231,8 @@ pub struct KbDataViewSelectPopover {
 pub struct KbDataViewTabState {
     pub view: KbDataView,
     pub result: Option<KbViewQueryResult>,
+    pub query_generation: u64,
+    pub query_error: Option<String>,
     pub loading: bool,
     pub filter_popover_open: bool,
     pub sort_popover_open: bool,
@@ -856,6 +858,8 @@ impl KbTabState {
             editor: KbNoteEditorState::from_markdown(""),
             graph: None,
             data_view: Some(KbDataViewTabState {
+                query_generation: 0,
+                query_error: None,
                 view,
                 result: None,
                 loading: true,
@@ -911,6 +915,8 @@ pub struct KbDataCache {
     pub total_notes: u64,
     pub expanded_folders: HashSet<String>,
     pub note_summaries: Vec<KbNoteSummary>,
+    pub index_generation: u64,
+    pub index_pages: BTreeMap<String, KbNoteSummary>,
     pub bookmarks: Vec<KbBookmarkItem>,
     pub templates: Vec<KbTemplateSummary>,
     pub note_types: Vec<KbNoteType>,
@@ -1098,7 +1104,6 @@ pub struct KbWorkspaceState {
     pub sidebar_trash_open: bool,
     pub tree_context_menu: Option<KbTreeContextMenu>,
     pub selected_tag: Option<String>,
-    pub tag_filter_hits: Vec<KbSearchHit>,
     pub inline_rename: Option<KbInlineRename>,
 
     // Instant blank-note creation -> auto-focus inline title handoff
@@ -1170,7 +1175,6 @@ impl Default for KbWorkspaceState {
             sidebar_trash_open: false,
             tree_context_menu: None,
             selected_tag: None,
-            tag_filter_hits: Vec::new(),
             inline_rename: None,
             pending_new_blank_note_rel: None,
             pending_focus_inline_title: None,

@@ -691,13 +691,20 @@ pub fn view_query_result_to_wire(
         }
     };
 
-    let rows = res.rows.into_iter().map(&convert_row).collect();
+    let rows: Vec<_> = res.rows.into_iter().map(convert_row).collect();
+    // A grouped row is already hydrated for this page. Reuse its summary,
+    // diagnostics and properties instead of querying SQLite twice per row.
+    let by_path: HashMap<_, _> = rows.iter().map(|r| (r.note.rel_path.as_str(), r)).collect();
     let groups = res
         .groups
         .into_iter()
         .map(|g: ViewGroup| {
-            let group_rows: Vec<KbViewRow> = g.items.into_iter().map(&convert_row).collect();
-            let total_count = group_rows.len() as u64;
+            let group_rows = g
+                .items
+                .iter()
+                .filter_map(|r| by_path.get(r.rel_path.as_str()).copied().cloned())
+                .collect();
+            let total_count = g.total_count as u64;
             KbViewGroup {
                 key: (!g.key.is_empty()).then_some(g.key),
                 label: g.label,

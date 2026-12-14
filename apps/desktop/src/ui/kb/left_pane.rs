@@ -1422,30 +1422,16 @@ fn build_tags_section(
                 ),
             );
 
-        let local_matches: Vec<(String, String)> = if !state.kb.tag_filter_hits.is_empty() {
-            state
-                .kb
-                .tag_filter_hits
-                .iter()
-                .map(|h| {
-                    (
-                        h.note.rel_path.clone(),
-                        filename_stem_from_rel_path(&h.note.rel_path),
-                    )
+        let prefix = format!("{sel_tag}/");
+        let local_matches = summaries
+            .iter()
+            .filter(|note| {
+                note.tags.iter().any(|tag| {
+                    let clean = tag.trim().trim_start_matches('#');
+                    clean == sel_tag || clean.starts_with(&prefix)
                 })
-                .collect()
-        } else {
-            summaries
-                .iter()
-                .filter(|n| {
-                    n.tags.iter().any(|tg| {
-                        let c = tg.trim().trim_start_matches('#');
-                        c == sel_tag || c.starts_with(&format!("{sel_tag}/"))
-                    })
-                })
-                .map(|n| (n.rel_path.clone(), filename_stem_from_rel_path(&n.rel_path)))
-                .collect()
-        };
+            })
+            .map(|n| (n.rel_path.clone(), filename_stem_from_rel_path(&n.rel_path)));
 
         for (rel_path, title) in local_matches {
             let hid = host_id.clone();

@@ -65,11 +65,15 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
   late bool _isSavedView;
   KbViewQueryResult? _result;
   bool _loading = true;
+  bool _loadFailed=false;
+  int _generation=0;
+  late final KbId? _kbId;
   String? _mutatingNotePath;
 
   @override
   void initState() {
     super.initState();
+    _kbId=ref.read(kbProvider).activeKbId;
     _view = widget.initialView;
     _isSavedView = widget.isSavedView;
     Future<void>.microtask(_runQuery);
@@ -79,16 +83,18 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
     if (!mounted) {
       return;
     }
-    setState(() => _loading = true);
-    final res = await ref
-        .read(kbProvider.notifier)
-        .queryDataView(inlineView: _view, limit: 200);
-    if (!mounted) {
-      return;
-    }
+    final generation=++_generation;
+    bool current()=>mounted && generation==_generation;
+    setState(() { _loading=true; _loadFailed=false; });
+    final kbId=_kbId;
+    final res=kbId==null ? null : await ref.read(kbProvider.notifier).queryCompleteDataView(
+      kbId:kbId,view:_view,current:current,
+    );
+    if(!current()) return;
     setState(() {
-      _result = res;
-      _loading = false;
+      _result=res;
+      _loading=false;
+      _loadFailed=res==null;
     });
   }
 
@@ -275,7 +281,7 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
   }
 
   Future<void> _openNotePath(String relPath) async {
-    final tab = await ref.read(kbProvider.notifier).openNote(relPath);
+    final tab = await ref.read(kbProvider.notifier).openNote(relPath, kbId:_kbId);
     if (tab != null && mounted) {
       await Navigator.of(context).push<void>(
         MaterialPageRoute<void>(
@@ -298,6 +304,9 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
 
   Future<void> _createMatchingNote() async {
     final notifier = ref.read(kbProvider.notifier);
+    if(_kbId==null) return;
+    if(ref.read(kbProvider).activeKbId!=_kbId) await notifier.selectKb(_kbId);
+    if(!mounted || ref.read(kbProvider).activeKbId!=_kbId) return;
     final folder = _view.source.folderPrefix;
     final noteType = _view.source.noteTypes.isNotEmpty
         ? _view.source.noteTypes.first
@@ -356,6 +365,7 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
       final nextBool = !(currentVal == true || currentVal == 'true');
       setState(() => _mutatingNotePath = row.note.relPath);
       await notifier.updateNotePropertiesByPath(
+        kbId: _kbId,
         relPath: row.note.relPath,
         baseRevision: row.note.revision,
         propertiesPatch: <String, Object?>{col: nextBool},
@@ -428,6 +438,7 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
       }
       setState(() => _mutatingNotePath = row.note.relPath);
       await notifier.updateNotePropertiesByPath(
+        kbId: _kbId,
         relPath: row.note.relPath,
         baseRevision: row.note.revision,
         propertiesPatch: <String, Object?>{
@@ -489,6 +500,7 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
     }
     setState(() => _mutatingNotePath = row.note.relPath);
     await notifier.updateNotePropertiesByPath(
+      kbId: _kbId,
       relPath: row.note.relPath,
       baseRevision: row.note.revision,
       propertiesPatch: <String, Object?>{col: parsedValue},
@@ -513,12 +525,14 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
         final nextPath = destFolder.isEmpty ? fileName : '$destFolder/$fileName';
         if (nextPath != row.note.relPath) {
           await notifier.renameNote(
+            sourceKbId: _kbId,
             fromRelPath: row.note.relPath,
             toRelPath: nextPath,
           );
         }
       } else {
         await notifier.updateNotePropertiesByPath(
+          kbId: _kbId,
           relPath: row.note.relPath,
           baseRevision: row.note.revision,
           propertiesPatch: <String, Object?>{
@@ -897,6 +911,8 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
           Expanded(
             child: _loading && result == null
                 ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+                : _loadFailed
+                ? Center(child:TextButton.icon(onPressed:_runQuery, icon:const Icon(Icons.refresh_rounded), label:const Text('加载失败，点击重试')))
                 : result == null
                 ? Center(
                     child: Text(

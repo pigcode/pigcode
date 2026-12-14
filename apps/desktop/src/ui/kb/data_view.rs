@@ -200,23 +200,65 @@ pub fn build_data_view_center(
     let toolbar = row()
         .key(format!("kb-dv-toolbar-p{pane_idx}"))
         .w_full()
-        .h(36.0)
+        .min_h(44.0)
         .px(12.0)
-        .gap(8.0)
+        .py(6.0)
+        .gaps(6.0, 8.0)
+        .flex_wrap()
         .center_y()
         .child(layout_choice)
         .child(el().grow(1.0))
         .child(
-            text(format!("{total_count} 篇"))
-                .font(t.ty_small)
-                .color(t.text_muted),
-        )
-        .child(filter_btn)
-        .child(sort_btn)
-        .child(new_note_btn);
+            row()
+                .gap(6.)
+                .center_y()
+                .child(
+                    text(if dv.loading {
+                        format!(
+                            "已载入 {} / {total_count}",
+                            dv.result.as_ref().map_or(0, |r| r.rows.len())
+                        )
+                    } else {
+                        format!("{total_count} 篇")
+                    })
+                    .font(t.ty_caption)
+                    .color(t.text_secondary),
+                )
+                .child(filter_btn)
+                .child(sort_btn)
+                .child(new_note_btn),
+        );
 
     let schema_fields = resolve_schema_fields_for_view(state, &kb_id, &dv.view);
-    let body = if dv.loading && dv.result.is_none() {
+    let body = if let Some(error) = &dv.query_error {
+        let retry = tab_id.clone();
+        col()
+            .grow(1.)
+            .w_full()
+            .px(20.)
+            .gap(10.)
+            .center()
+            .child(
+                text("未能加载数据视图")
+                    .font(t.ty_ui_medium)
+                    .color(t.text_primary),
+            )
+            .child(
+                text(error.clone())
+                    .font(t.ty_caption)
+                    .color(t.text_secondary)
+                    .wrap_anywhere()
+                    .max_lines(3),
+            )
+            .child(pill_secondary_btn(
+                format!("kb-view-retry-{pane_idx}"),
+                "重新加载",
+                None,
+                false,
+                t,
+                move |s| s.kb_data_view_requery(&retry),
+            ))
+    } else if dv.loading && dv.result.is_none() {
         col().grow(1.0).w_full().center().child(
             text("正在查询数据视图…")
                 .font(t.ty_caption)
@@ -256,7 +298,17 @@ fn build_table_layout(
     let Some(res) = dv.result.as_ref() else {
         return empty_view_placeholder("暂无匹配笔记", t);
     };
-    let filtered_rows = filter_rows_by_text(&res.rows, &dv.filter_text.text);
+    // Filter just once per frame. The key and row builders run for every
+    // visible row, so neither of them may scan the whole result set.
+    let query = dv.filter_text.text.trim().to_lowercase();
+    let filtered_rows = std::rc::Rc::new(
+        res.rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, r)| matches_text(r, &query).then_some(index))
+            .collect::<Vec<_>>(),
+    );
+    let key_indices = filtered_rows.clone();
     if filtered_rows.is_empty() {
         return empty_view_placeholder("没有符合筛选条件的笔记", t);
     }
@@ -353,9 +405,11 @@ fn build_table_layout(
             .as_ref()
             .map(|e| (&e.rel_path, &e.col_key))
             .hash(&mut h);
-        for r in filtered_rows.iter().take(64) {
-            r.note.rel_path.hash(&mut h);
-            r.note.revision.hash(&mut h);
+        dv.query_generation.hash(&mut h);
+        for index in filtered_rows.iter() {
+            let row = &res.rows[*index];
+            row.note.rel_path.hash(&mut h);
+            row.note.revision.hash(&mut h);
         }
         h.finish()
     };
@@ -382,16 +436,8 @@ fn build_table_layout(
                             s.kb.tab_by_id(&tid_rows)
                                 .and_then(|tb| tb.data_view.as_ref())
                                 .and_then(|d| d.result.as_ref())
-                                .and_then(|r| {
-                                    let q =
-                                        s.kb.tab_by_id(&tid_rows)
-                                            .and_then(|tb| tb.data_view.as_ref())
-                                            .map(|d| d.filter_text.text.as_str())
-                                            .unwrap_or("");
-                                    filter_rows_by_text(&r.rows, q)
-                                        .get(i)
-                                        .map(|row| row.note.rel_path.clone())
-                                })
+                                .and_then(|r| r.rows.get(*key_indices.get(i)?))
+                                .map(|row| row.note.rel_path.clone())
                                 .unwrap_or_else(|| i.to_string());
                         Cow::Owned(format!("kb-dv-row-p{pane_idx}-{key}"))
                     },
@@ -405,8 +451,8 @@ fn build_table_layout(
                         let Some(r) = d.result.as_ref() else {
                             return el().h(38.0).w_full();
                         };
-                        let matched = filter_rows_by_text(&r.rows, &d.filter_text.text);
-                        let Some(row_data) = matched.get(i) else {
+                        let Some(row_data) = filtered_rows.get(i).and_then(|pos| r.rows.get(*pos))
+                        else {
                             return el().h(38.0).w_full();
                         };
                         build_table_row_el(
@@ -425,15 +471,35 @@ fn build_table_layout(
         );
 
     let _ = state;
-    col()
+    let min_width = 32.
+        + 12. * columns.len().saturating_sub(1) as f32
+        + columns
+            .iter()
+            .map(|key| {
+                if key == "$title" {
+                    190.
+                } else {
+                    column_width(key, schema_fields)
+                }
+            })
+            .sum::<f32>();
+    row()
         .key(format!("kb-dv-table-p{pane_idx}"))
         .w_full()
-        .grow(1.0)
+        .grow(1.)
         .shrink()
-        .min_h(0.0)
-        .child(header)
-        .child(hairline(t.hairline).w_full().a11y_hidden())
-        .child(rows_list)
+        .min_w(0.)
+        .min_h(0.)
+        .scroll_x()
+        .child(
+            col()
+                .w_full()
+                .min_w(min_width)
+                .h_full()
+                .child(header)
+                .child(hairline(t.hairline).w_full().a11y_hidden())
+                .child(rows_list),
+        )
 }
 
 fn build_table_row_el(
@@ -1071,21 +1137,35 @@ fn build_board_layout(
         .px(16.0)
         .py(14.0)
         .gap(12.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        });
+        .scroll_x();
 
     for (col_idx, grp) in columns.iter().enumerate() {
         let matched = filter_rows_by_text(&grp.rows, &dv.filter_text.text);
+        let color_key = schema_fields
+            .get(&group_field)
+            .and_then(|field| {
+                field
+                    .options
+                    .iter()
+                    .find(|o| Some(o.value.as_str()) == grp.key.as_deref())
+            })
+            .and_then(|opt| opt.color.as_deref());
+        let color = match color_key {
+            Some("green" | "emerald" | "teal") => t.success,
+            Some("orange" | "amber" | "yellow") => t.warning,
+            Some("rose" | "red") => t.danger,
+            _ => t.text_muted,
+        };
         let col_header = row()
             .w_full()
-            .h(28.0)
+            .h(32.0)
             .px(4.0)
             .gap(6.0)
             .center_y()
+            .child(el().size(7., 7.).radius(3.5).fill(color).a11y_hidden())
             .child(
                 text(grp.label.clone())
-                    .font(t.ty_caption)
+                    .font(t.ty_ui_medium)
                     .color(t.text_primary)
                     .truncate()
                     .grow(1.0),
@@ -1122,9 +1202,9 @@ fn build_board_layout(
             let mut card = col()
                 .key(format!("kb-dv-board-card-p{pane_idx}-{rel_path}"))
                 .w_full()
-                .padding(11.0)
-                .gap(6.0)
-                .radius(8.0)
+                .padding(12.0)
+                .gap(8.0)
+                .radius(9.0)
                 .fill(t.content_bg)
                 .border(0.5, t.hairline);
 
@@ -1136,7 +1216,9 @@ fn build_board_layout(
                     el().key(format!("kb-dv-board-open-p{pane_idx}-{rel_path}"))
                         .role("button")
                         .label(format!("打开看板卡片 {title}"))
+                        .help(title.clone())
                         .cursor(cursor)
+                        .w(0.)
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0)
@@ -1152,18 +1234,20 @@ fn build_board_layout(
                         })
                         .child(
                             text(title.clone())
-                                .font(t.ty_caption)
+                                .w_full()
+                                .font(t.ty_ui)
                                 .color(t.text_primary)
-                                .truncate(),
+                                .wrap_anywhere()
+                                .max_lines(3),
                         ),
                 ))
                 .child(instant_interactive(
                     el().key(move_key)
                         .role("button")
                         .label(format!("移动 {title} 到其他分组列"))
-                        .help("移动分组")
+                        .help("移动到其他分组")
                         .cursor(cursor)
-                        .size(20.0, 20.0)
+                        .size(24.0, 24.0)
                         .radius(4.0)
                         .center()
                         .hover(t.hover)
@@ -1187,6 +1271,34 @@ fn build_board_layout(
                 ));
 
             card = card.child(top_row);
+            let details: Vec<String> = dv
+                .view
+                .columns
+                .iter()
+                .filter(|k| {
+                    !k.starts_with('$')
+                        && !matches!(k.as_str(), "tags" | "type")
+                        && *k != &group_field
+                })
+                .filter_map(|k| {
+                    row_data.values.get(k).filter(|v| !v.is_null()).map(|v| {
+                        format!(
+                            "{} {}",
+                            column_display_label(k, schema_fields),
+                            format_cell_value_with_schema(k, v, schema_fields)
+                        )
+                    })
+                })
+                .take(2)
+                .collect();
+            if !details.is_empty() {
+                card = card.child(
+                    text(details.join("   ·   "))
+                        .font(t.ty_caption)
+                        .color(t.text_secondary)
+                        .truncate(),
+                );
+            }
             if !row_data.note.tags.is_empty() {
                 let mut tags_r = row().w_full().gap(4.0).flex_wrap();
                 for tg in row_data.note.tags.iter().take(2) {
@@ -1206,8 +1318,11 @@ fn build_board_layout(
         board_row = board_row.child(
             col()
                 .key(format!("kb-dv-board-col-p{pane_idx}-{col_idx}"))
-                .w(244.0)
-                .min_w(220.0)
+                .w(264.0)
+                .grow(1.0)
+                .shrink()
+                .max_w(360.)
+                .min_w(188.0)
                 .h_full()
                 .padding(8.0)
                 .radius(8.0)
@@ -2282,21 +2397,24 @@ fn resolve_schema_fields_for_view(
     map
 }
 
+fn matches_text(row: &KbViewRow, q: &str) -> bool {
+    q.is_empty()
+        || row.note.title.to_lowercase().contains(q)
+        || row.note.rel_path.to_lowercase().contains(q)
+        || row
+            .note
+            .tags
+            .iter()
+            .any(|tag| tag.to_lowercase().contains(q))
+        || row
+            .values
+            .values()
+            .any(|value| format_cell_value(value).to_lowercase().contains(q))
+}
+
 fn filter_rows_by_text<'a>(rows: &'a [KbViewRow], raw_query: &str) -> Vec<&'a KbViewRow> {
     let q = raw_query.trim().to_lowercase();
-    if q.is_empty() {
-        return rows.iter().collect();
-    }
-    rows.iter()
-        .filter(|r| {
-            r.note.title.to_lowercase().contains(&q)
-                || r.note.rel_path.to_lowercase().contains(&q)
-                || r.note.tags.iter().any(|tg| tg.to_lowercase().contains(&q))
-                || r.values
-                    .values()
-                    .any(|v| format_cell_value(v).to_lowercase().contains(&q))
-        })
-        .collect()
+    rows.iter().filter(|r| matches_text(r, &q)).collect()
 }
 
 fn group_rows_locally(

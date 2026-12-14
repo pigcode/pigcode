@@ -1133,6 +1133,85 @@ void main() {
       },
     );
 
+    test(
+      'data views and nested tags follow every cursor and discard duplicate rows',
+      () async {
+        final h = await createConnectedHarness();
+        addTearDown(h.container.dispose);
+        final notifier = h.container.read(kbProvider.notifier);
+        final records = h.server.notesByKb['kb_arch']!.values.toList();
+        final view = h.server.viewsByKb['kb_arch']!.first;
+        final seen = <String?>[];
+        h.transport.onRequest = (req, t) {
+          if (req.method == RpcMethods.kbViewQuery) {
+            final params = KbViewQueryParams.fromJson(
+              req.params! as Map<String, Object?>,
+            );
+            seen.add(params.cursor);
+            final rows = [
+              for (final note
+                  in params.cursor == null ? records.take(1) : records)
+                KbViewRow(
+                  note: note.toSummary(),
+                  values: const <String, Object?>{},
+                ),
+            ];
+            t.respondSuccess(
+              req.id,
+              KbViewQueryResult(
+                columns: view.columns,
+                rows: rows,
+                groups: [
+                  KbViewGroup(
+                    key: 'all',
+                    label: '全部',
+                    rows: rows,
+                    totalCount: 2,
+                  ),
+                ],
+                totalCount: 2,
+                nextCursor: params.cursor == null ? 'off:1' : null,
+              ).toJson(),
+            );
+            return;
+          }
+          if (req.method == RpcMethods.kbSearch) {
+            final params = KbSearchParams.fromJson(
+              req.params! as Map<String, Object?>,
+            );
+            final first = params.query.cursor == null;
+            t.respondSuccess(
+              req.id,
+              KbSearchResult(
+                totalCount: 2,
+                nextCursor: first ? 'off:1' : null,
+                hits: [
+                  for (final note in first ? records.take(1) : records)
+                    KbSearchHit(
+                      kbId: 'kb_arch',
+                      note: note.toSummary(),
+                      score: 1,
+                    ),
+                ],
+              ).toJson(),
+            );
+            return;
+          }
+          h.server.handleRequest(req, t);
+        };
+        final all = await notifier.queryCompleteDataView(
+          kbId: 'kb_arch',
+          view: view,
+        );
+        expect(seen, [null, 'off:1']);
+        expect(all?.rows, hasLength(2));
+        expect(all?.groups.single.rows, hasLength(2));
+        await notifier.selectKb('kb_arch', forceReload: true);
+        expect(h.container.read(kbProvider).tagCounts['storage'], 2);
+        expect(h.container.read(kbProvider).tagCounts['architecture'], 1);
+      },
+    );
+
     test('bookmarks and open tabs follow rename and remote rollback', () async {
       final h = await createConnectedHarness();
       addTearDown(h.container.dispose);
