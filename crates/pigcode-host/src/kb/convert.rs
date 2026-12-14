@@ -466,7 +466,7 @@ pub fn note_type_to_wire(nt: &NoteTypeSchema) -> KbNoteType {
                     })
                     .collect(),
                 target_types: f.target_types.clone(),
-                description: None,
+                description: f.description.clone(),
             })
             .collect(),
     }
@@ -502,6 +502,7 @@ pub fn note_type_from_wire(nt: &KbNoteType) -> NoteTypeSchema {
                     .collect(),
                 multiple: f.multiple,
                 target_types: f.target_types.clone(),
+                description: f.description.clone(),
             })
             .collect(),
     }

@@ -282,6 +282,7 @@ source:
         default_template: None,
         fields: vec![
             FieldDef {
+                description: None,
                 key: "summary".into(),
                 label: "摘要".into(),
                 kind: FieldKind::Text,
@@ -292,6 +293,7 @@ source:
                 target_types: vec![],
             },
             FieldDef {
+                description: None,
                 key: "score".into(),
                 label: "评分".into(),
                 kind: FieldKind::Number,
@@ -302,6 +304,7 @@ source:
                 target_types: vec![],
             },
             FieldDef {
+                description: None,
                 key: "active".into(),
                 label: "启用".into(),
                 kind: FieldKind::Boolean,
@@ -312,6 +315,7 @@ source:
                 target_types: vec![],
             },
             FieldDef {
+                description: None,
                 key: "due".into(),
                 label: "截止日期".into(),
                 kind: FieldKind::Date,
@@ -322,6 +326,7 @@ source:
                 target_types: vec![],
             },
             FieldDef {
+                description: None,
                 key: "synced_at".into(),
                 label: "同步时间".into(),
                 kind: FieldKind::Datetime,
@@ -332,6 +337,7 @@ source:
                 target_types: vec![],
             },
             FieldDef {
+                description: None,
                 key: "status".into(),
                 label: "状态".into(),
                 kind: FieldKind::Select,
@@ -353,6 +359,7 @@ source:
                 target_types: vec![],
             },
             FieldDef {
+                description: None,
                 key: "areas".into(),
                 label: "领域".into(),
                 kind: FieldKind::MultiSelect,
@@ -374,6 +381,7 @@ source:
                 target_types: vec![],
             },
             FieldDef {
+                description: None,
                 key: "related".into(),
                 label: "关联".into(),
                 kind: FieldKind::Relation,
@@ -384,6 +392,7 @@ source:
                 target_types: vec!["adr".into()],
             },
             FieldDef {
+                description: None,
                 key: "link".into(),
                 label: "外链".into(),
                 kind: FieldKind::Url,
@@ -1656,6 +1665,7 @@ fn sample_adr_schema() -> NoteTypeSchema {
         default_template: Some("adr".into()),
         fields: vec![
             FieldDef {
+                description: None,
                 key: "status".into(),
                 label: "状态".into(),
                 kind: FieldKind::Select,
@@ -1682,6 +1692,7 @@ fn sample_adr_schema() -> NoteTypeSchema {
                 target_types: vec![],
             },
             FieldDef {
+                description: None,
                 key: "decided_on".into(),
                 label: "决策日期".into(),
                 kind: FieldKind::Date,
@@ -1692,6 +1703,7 @@ fn sample_adr_schema() -> NoteTypeSchema {
                 target_types: vec![],
             },
             FieldDef {
+                description: None,
                 key: "related".into(),
                 label: "关联笔记".into(),
                 kind: FieldKind::Relation,

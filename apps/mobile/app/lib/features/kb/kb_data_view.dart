@@ -39,6 +39,63 @@ KbDataView buildDefaultAllNotesView({
   );
 }
 
+/// Only change the fields offered by this editor. In particular, editing
+/// a type's name must not flatten its select labels or reset its template.
+KbNoteType kbEditedNoteType({
+  required KbNoteType? initial,
+  required String slug,
+  required String name,
+  required String fieldKey,
+  required KbFieldKind fieldKind,
+  required String optionsText,
+}) {
+  final fields = List<KbFieldDef>.of(initial?.fields ?? const []);
+  if (fieldKey.isNotEmpty) {
+    final old = fields.where((f) => f.key == fieldKey).firstOrNull;
+    final options = <KbSelectOption>[];
+    if (fieldKind == KbFieldKind.select ||
+        fieldKind == KbFieldKind.multiSelect) {
+      final choices = optionsText
+          .split(RegExp('[,，]'))
+          .map((s) => s.trim())
+          .where((s) => s.isNotEmpty)
+          .toSet();
+      for (final value in choices) {
+        options.add(
+          old?.options.where((o) => o.value == value).firstOrNull ??
+              KbSelectOption(label: value, value: value),
+        );
+      }
+    }
+    final next = KbFieldDef(
+      key: fieldKey,
+      kind: fieldKind,
+      label: old?.label ?? fieldKey,
+      options: options,
+      required: old?.required ?? false,
+      multiple: old?.multiple ?? (fieldKind == KbFieldKind.multiSelect),
+      description: old?.description,
+      targetTypes: old?.targetTypes ?? const [],
+      defaultValue: old?.defaultValue,
+    );
+    if (old == null) {
+      fields.add(next);
+    } else {
+      fields[fields.indexOf(old)] = next;
+    }
+  }
+  return KbNoteType(
+    slug: initial?.slug ?? slug,
+    name: name,
+    schemaVersion: initial?.schemaVersion ?? 1,
+    fields: fields,
+    icon: initial?.icon,
+    color: initial?.color,
+    defaultFolder: initial?.defaultFolder,
+    defaultTemplate: initial?.defaultTemplate,
+  );
+}
+
 /// Full-screen 3-layout Declarative Data View page (`表格` / `卡片` / `看板`)
 /// preserving Obsidian Mobile Simplicity with a single `44pt` top bar and live
 /// `kb.view.query` + `kb.note.update` persistence.
@@ -65,15 +122,15 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
   late bool _isSavedView;
   KbViewQueryResult? _result;
   bool _loading = true;
-  bool _loadFailed=false;
-  int _generation=0;
+  bool _loadFailed = false;
+  int _generation = 0;
   late final KbId? _kbId;
   String? _mutatingNotePath;
 
   @override
   void initState() {
     super.initState();
-    _kbId=ref.read(kbProvider).activeKbId;
+    _kbId = ref.read(kbProvider).activeKbId;
     _view = widget.initialView;
     _isSavedView = widget.isSavedView;
     Future<void>.microtask(_runQuery);
@@ -83,18 +140,23 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
     if (!mounted) {
       return;
     }
-    final generation=++_generation;
-    bool current()=>mounted && generation==_generation;
-    setState(() { _loading=true; _loadFailed=false; });
-    final kbId=_kbId;
-    final res=kbId==null ? null : await ref.read(kbProvider.notifier).queryCompleteDataView(
-      kbId:kbId,view:_view,current:current,
-    );
-    if(!current()) return;
+    final generation = ++_generation;
+    bool current() => mounted && generation == _generation;
     setState(() {
-      _result=res;
-      _loading=false;
-      _loadFailed=res==null;
+      _loading = true;
+      _loadFailed = false;
+    });
+    final kbId = _kbId;
+    final res = kbId == null
+        ? null
+        : await ref
+              .read(kbProvider.notifier)
+              .queryCompleteDataView(kbId: kbId, view: _view, current: current);
+    if (!current()) return;
+    setState(() {
+      _result = res;
+      _loading = false;
+      _loadFailed = res == null;
     });
   }
 
@@ -147,7 +209,10 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
         ? _view.columns
         : (_result?.columns ?? const <String>[]);
     for (final c in sourceCols) {
-      if (c != 'title' && c != r'$title' && c != 'relPath' && !cols.contains(c)) {
+      if (c != 'title' &&
+          c != r'$title' &&
+          c != 'relPath' &&
+          !cols.contains(c)) {
         cols.add(c);
       }
     }
@@ -281,7 +346,9 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
   }
 
   Future<void> _openNotePath(String relPath) async {
-    final tab = await ref.read(kbProvider.notifier).openNote(relPath, kbId:_kbId);
+    final tab = await ref
+        .read(kbProvider.notifier)
+        .openNote(relPath, kbId: _kbId);
     if (tab != null && mounted) {
       await Navigator.of(context).push<void>(
         MaterialPageRoute<void>(
@@ -304,9 +371,11 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
 
   Future<void> _createMatchingNote() async {
     final notifier = ref.read(kbProvider.notifier);
-    if(_kbId==null) return;
-    if(ref.read(kbProvider).activeKbId!=_kbId) await notifier.selectKb(_kbId);
-    if(!mounted || ref.read(kbProvider).activeKbId!=_kbId) return;
+    if (_kbId == null) return;
+    if (ref.read(kbProvider).activeKbId != _kbId) {
+      await notifier.selectKb(_kbId);
+    }
+    if (!mounted || ref.read(kbProvider).activeKbId != _kbId) return;
     final folder = _view.source.folderPrefix;
     final noteType = _view.source.noteTypes.isNotEmpty
         ? _view.source.noteTypes.first
@@ -317,11 +386,11 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
     if (noteType == null && tags.isEmpty) {
       tab = await notifier.createBlankNote(folderPrefix: folder);
     } else {
-      final baseName = '未命名-${DateTime.now().millisecondsSinceEpoch % 10000}.md';
-      final relPath =
-          (folder != null && folder.trim().isNotEmpty)
-              ? '${folder.trim().replaceAll(RegExp(r'/+$'), '')}/$baseName'
-              : baseName;
+      final baseName =
+          '未命名-${DateTime.now().millisecondsSinceEpoch % 10000}.md';
+      final relPath = (folder != null && folder.trim().isNotEmpty)
+          ? '${folder.trim().replaceAll(RegExp(r'/+$'), '')}/$baseName'
+          : baseName;
       tab = await notifier.createNote(
         relPath: relPath,
         body: '',
@@ -350,11 +419,7 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
     }
   }
 
-  Future<void> _editCell(
-    KbViewRow row,
-    String col,
-    KbFieldDef? def,
-  ) async {
+  Future<void> _editCell(KbViewRow row, String col, KbFieldDef? def) async {
     if (col.startsWith(r'$')) {
       return;
     }
@@ -422,10 +487,7 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
               ListTile(
                 key: const ValueKey<String>('kb-cell-option-clear'),
                 dense: true,
-                title: Text(
-                  '清除属性',
-                  style: TextStyle(color: colors.textMuted),
-                ),
+                title: Text('清除属性', style: TextStyle(color: colors.textMuted)),
                 onTap: () => Navigator.of(sheetCtx).pop(''),
               ),
               const SizedBox(height: 8),
@@ -441,9 +503,7 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
         kbId: _kbId,
         relPath: row.note.relPath,
         baseRevision: row.note.revision,
-        propertiesPatch: <String, Object?>{
-          col: chosen.isEmpty ? null : chosen,
-        },
+        propertiesPatch: <String, Object?>{col: chosen.isEmpty ? null : chosen},
       );
       if (mounted) {
         setState(() => _mutatingNotePath = null);
@@ -453,9 +513,7 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
     }
 
     // Generic text / number / date / url inline dialog editor.
-    final ctrl = TextEditingController(
-      text: kbPropertyText(currentVal),
-    );
+    final ctrl = TextEditingController(text: kbPropertyText(currentVal));
     final submitted = await showDialog<String?>(
       context: context,
       builder: (dlgCtx) => AlertDialog(
@@ -493,9 +551,16 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
     if (submitted == kbPropertyText(currentVal)) return;
     Object? parsedValue;
     try {
-      parsedValue=kbPropertyFromText(col,submitted,original:currentVal,field:def);
+      parsedValue = kbPropertyFromText(
+        col,
+        submitted,
+        original: currentVal,
+        field: def,
+      );
     } on FormatException catch (err) {
-      ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content:Text(err.message)));
+      ScaffoldMessenger.maybeOf(
+        context,
+      )?.showSnackBar(SnackBar(content: Text(err.message)));
       return;
     }
     setState(() => _mutatingNotePath = row.note.relPath);
@@ -521,8 +586,13 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
     try {
       if (groupField == r'$folder' || groupField == 'folder') {
         final fileName = row.note.relPath.split('/').last;
-        final destFolder = (targetKey ?? '').trim().replaceAll(RegExp(r'^/+|/+$'), '');
-        final nextPath = destFolder.isEmpty ? fileName : '$destFolder/$fileName';
+        final destFolder = (targetKey ?? '').trim().replaceAll(
+          RegExp(r'^/+|/+$'),
+          '',
+        );
+        final nextPath = destFolder.isEmpty
+            ? fileName
+            : '$destFolder/$fileName';
         if (nextPath != row.note.relPath) {
           await notifier.renameNote(
             sourceKbId: _kbId,
@@ -593,9 +663,8 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
                         color: colors.textPrimary,
                       )
                     : null,
-                onTap: () => Navigator.of(
-                  sheetCtx,
-                ).pop((picked: true, key: col.key)),
+                onTap: () =>
+                    Navigator.of(sheetCtx).pop((picked: true, key: col.key)),
               ),
               const PigcodeHairline(indent: 16),
             ],
@@ -677,7 +746,10 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
                       runSpacing: 6,
                       children: <Widget>[
                         ChoiceChip(
-                          label: const Text('全部', style: TextStyle(fontSize: 12)),
+                          label: const Text(
+                            '全部',
+                            style: TextStyle(fontSize: 12),
+                          ),
                           selected: selectedType == null,
                           onSelected: (_) =>
                               setSheetState(() => selectedType = null),
@@ -708,14 +780,20 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
                       runSpacing: 6,
                       children: <Widget>[
                         ChoiceChip(
-                          label: const Text('全部', style: TextStyle(fontSize: 12)),
+                          label: const Text(
+                            '全部',
+                            style: TextStyle(fontSize: 12),
+                          ),
                           selected: selectedFolder == null,
                           onSelected: (_) =>
                               setSheetState(() => selectedFolder = null),
                         ),
                         for (final f in kbState.folderPaths.take(10))
                           ChoiceChip(
-                            label: Text(f, style: const TextStyle(fontSize: 12)),
+                            label: Text(
+                              f,
+                              style: const TextStyle(fontSize: 12),
+                            ),
                             selected: selectedFolder == f,
                             onSelected: (sel) => setSheetState(
                               () => selectedFolder = sel ? f : null,
@@ -781,9 +859,7 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
       return;
     }
 
-    final nextSlug = _isSavedView
-        ? _view.slug
-        : _slugifyViewName(updatedName);
+    final nextSlug = _isSavedView ? _view.slug : _slugifyViewName(updatedName);
     final nextView = KbDataView(
       slug: nextSlug,
       name: updatedName,
@@ -791,7 +867,9 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
       layout: _view.layout,
       source: KbViewSource(
         folderPrefix: selectedFolder,
-        noteTypes: selectedType != null ? <String>[selectedType!] : const <String>[],
+        noteTypes: selectedType != null
+            ? <String>[selectedType!]
+            : const <String>[],
         tags: _view.source.tags,
       ),
       columns: _view.columns,
@@ -801,7 +879,9 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
     );
     setState(() => _view = nextView);
     if (action == 'save') {
-      final saved = await ref.read(kbProvider.notifier).upsertDataView(nextView);
+      final saved = await ref
+          .read(kbProvider.notifier)
+          .upsertDataView(nextView);
       if (saved != null && mounted) {
         setState(() {
           _view = saved;
@@ -912,7 +992,13 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
             child: _loading && result == null
                 ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
                 : _loadFailed
-                ? Center(child:TextButton.icon(onPressed:_runQuery, icon:const Icon(Icons.refresh_rounded), label:const Text('加载失败，点击重试')))
+                ? Center(
+                    child: TextButton.icon(
+                      onPressed: _runQuery,
+                      icon: const Icon(Icons.refresh_rounded),
+                      label: const Text('加载失败，点击重试'),
+                    ),
+                  )
                 : result == null
                 ? Center(
                     child: Text(
@@ -924,7 +1010,11 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
                     KbViewLayout.table => _buildTable(colors, kbState, result),
                     KbViewLayout.card => _buildCards(colors, kbState, result),
                     KbViewLayout.board => _buildBoard(colors, kbState, result),
-                    KbViewLayout.unknown => _buildTable(colors, kbState, result),
+                    KbViewLayout.unknown => _buildTable(
+                      colors,
+                      kbState,
+                      result,
+                    ),
                   },
           ),
         ],
@@ -936,9 +1026,7 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
     if (result.rows.isNotEmpty) {
       return result.rows;
     }
-    return <KbViewRow>[
-      for (final g in result.groups) ...g.rows,
-    ];
+    return <KbViewRow>[for (final g in result.groups) ...g.rows];
   }
 
   Widget _buildTable(
@@ -1094,8 +1182,9 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
                                       'kb-view-cell-${row.note.relPath}-$col',
                                     ),
                                     onTap: editable && !isMutating
-                                        ? () =>
-                                              unawaited(_editCell(row, col, def))
+                                        ? () => unawaited(
+                                            _editCell(row, col, def),
+                                          )
                                         : null,
                                     borderRadius: BorderRadius.circular(6),
                                     child: Padding(
@@ -1247,7 +1336,9 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
     }
     if (result.groups.isNotEmpty) {
       for (final group in result.groups) {
-        final key = (group.key == null || group.key!.isEmpty) ? null : group.key;
+        final key = (group.key == null || group.key!.isEmpty)
+            ? null
+            : group.key;
         buckets.putIfAbsent(key, () => <KbViewRow>[]).addAll(group.rows);
         labels.putIfAbsent(
           key,
@@ -1272,14 +1363,15 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
       labels[null] = '未分类';
     }
 
-    final orderedColumns = <({String? key, String label, List<KbViewRow> rows})>[
-      for (final entry in buckets.entries)
-        (
-          key: entry.key,
-          label: labels[entry.key] ?? entry.key ?? '未分类',
-          rows: entry.value,
-        ),
-    ];
+    final orderedColumns =
+        <({String? key, String label, List<KbViewRow> rows})>[
+          for (final entry in buckets.entries)
+            (
+              key: entry.key,
+              label: labels[entry.key] ?? entry.key ?? '未分类',
+              rows: entry.value,
+            ),
+        ];
     final moveTargets = <({String? key, String label})>[
       for (final col in orderedColumns) (key: col.key, label: col.label),
     ];
@@ -1304,9 +1396,7 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
           builder: (context, candidateData, rejectedData) {
             final isHovering = candidateData.isNotEmpty;
             return Container(
-              key: ValueKey<String>(
-                'kb-board-column-${col.key ?? 'none'}',
-              ),
+              key: ValueKey<String>('kb-board-column-${col.key ?? 'none'}'),
               width: 268,
               decoration: BoxDecoration(
                 color: isHovering ? colors.selected : colors.field,
@@ -1531,8 +1621,9 @@ Future<KbDataView?> showKbCreateViewSheet(
   final colors = PigcodeColors.of(context);
   final nameCtrl = TextEditingController();
   var layout = KbViewLayout.table;
-  String? noteType =
-      kbState.noteTypes.isNotEmpty ? kbState.noteTypes.first.slug : null;
+  String? noteType = kbState.noteTypes.isNotEmpty
+      ? kbState.noteTypes.first.slug
+      : null;
 
   final created = await showModalBottomSheet<KbDataView?>(
     context: context,
@@ -1575,11 +1666,14 @@ Future<KbDataView?> showKbCreateViewSheet(
               PigcodeInlineChoiceBar<KbViewLayout>(
                 selected: layout,
                 onChanged: (next) => setSheetState(() => layout = next),
-                options: const <({KbViewLayout value, String label, IconData? icon})>[
-                  (value: KbViewLayout.table, label: '表格', icon: null),
-                  (value: KbViewLayout.card, label: '卡片', icon: null),
-                  (value: KbViewLayout.board, label: '看板', icon: null),
-                ],
+                options:
+                    const <
+                      ({KbViewLayout value, String label, IconData? icon})
+                    >[
+                      (value: KbViewLayout.table, label: '表格', icon: null),
+                      (value: KbViewLayout.card, label: '卡片', icon: null),
+                      (value: KbViewLayout.board, label: '看板', icon: null),
+                    ],
               ),
               if (kbState.noteTypes.isNotEmpty) ...<Widget>[
                 const SizedBox(height: 12),
@@ -1594,7 +1688,10 @@ Future<KbDataView?> showKbCreateViewSheet(
                     ),
                     for (final t in kbState.noteTypes)
                       ChoiceChip(
-                        label: Text(t.name, style: const TextStyle(fontSize: 12)),
+                        label: Text(
+                          t.name,
+                          style: const TextStyle(fontSize: 12),
+                        ),
                         selected: noteType == t.slug,
                         onSelected: (sel) =>
                             setSheetState(() => noteType = sel ? t.slug : null),
@@ -1678,14 +1775,19 @@ class _KbNoteTypesSheet extends ConsumerWidget {
     final fieldKeyCtrl = TextEditingController(
       text: initial != null && initial.fields.isNotEmpty
           ? initial.fields.first.key
-          : 'status',
+          : initial == null
+          ? 'status'
+          : '',
     );
     final optionsCtrl = TextEditingController(
-      text: initial != null &&
+      text:
+          initial != null &&
               initial.fields.isNotEmpty &&
               initial.fields.first.options.isNotEmpty
           ? initial.fields.first.options.map((o) => o.value).join(', ')
-          : 'draft, active, done',
+          : initial == null
+          ? 'draft, active, done'
+          : '',
     );
     var fieldKind = initial != null && initial.fields.isNotEmpty
         ? initial.fields.first.kind
@@ -1722,6 +1824,7 @@ class _KbNoteTypesSheet extends ConsumerWidget {
                 TextField(
                   key: const ValueKey<String>('kb-type-field-key-input'),
                   controller: fieldKeyCtrl,
+                  enabled: initial == null || initial.fields.isEmpty,
                   decoration: const InputDecoration(
                     labelText: '主要属性字段 Key',
                     hintText: 'status',
@@ -1731,12 +1834,48 @@ class _KbNoteTypesSheet extends ConsumerWidget {
                 DropdownButtonFormField<KbFieldKind>(
                   initialValue: fieldKind,
                   decoration: const InputDecoration(labelText: '字段类型'),
-                  items: const <DropdownMenuItem<KbFieldKind>>[
-                    DropdownMenuItem(value: KbFieldKind.select, child: Text('单选 (select)')),
-                    DropdownMenuItem(value: KbFieldKind.text, child: Text('文本 (text)')),
-                    DropdownMenuItem(value: KbFieldKind.boolean, child: Text('开关 (boolean)')),
-                    DropdownMenuItem(value: KbFieldKind.number, child: Text('数值 (number)')),
-                    DropdownMenuItem(value: KbFieldKind.date, child: Text('日期 (date)')),
+                  items: <DropdownMenuItem<KbFieldKind>>[
+                    const DropdownMenuItem(
+                      value: KbFieldKind.select,
+                      child: Text('单选 (select)'),
+                    ),
+                    const DropdownMenuItem(
+                      value: KbFieldKind.text,
+                      child: Text('文本 (text)'),
+                    ),
+                    const DropdownMenuItem(
+                      value: KbFieldKind.boolean,
+                      child: Text('开关 (boolean)'),
+                    ),
+                    const DropdownMenuItem(
+                      value: KbFieldKind.number,
+                      child: Text('数值 (number)'),
+                    ),
+                    const DropdownMenuItem(
+                      value: KbFieldKind.date,
+                      child: Text('日期'),
+                    ),
+                    const DropdownMenuItem(
+                      value: KbFieldKind.datetime,
+                      child: Text('日期时间'),
+                    ),
+                    const DropdownMenuItem(
+                      value: KbFieldKind.multiSelect,
+                      child: Text('多选'),
+                    ),
+                    const DropdownMenuItem(
+                      value: KbFieldKind.relation,
+                      child: Text('关联笔记'),
+                    ),
+                    const DropdownMenuItem(
+                      value: KbFieldKind.url,
+                      child: Text('网址'),
+                    ),
+                    if (fieldKind == KbFieldKind.unknown)
+                      const DropdownMenuItem(
+                        value: KbFieldKind.unknown,
+                        child: Text('其他类型'),
+                      ),
                   ],
                   onChanged: (next) {
                     if (next != null) {
@@ -1744,7 +1883,8 @@ class _KbNoteTypesSheet extends ConsumerWidget {
                     }
                   },
                 ),
-                if (fieldKind == KbFieldKind.select) ...<Widget>[
+                if (fieldKind == KbFieldKind.select ||
+                    fieldKind == KbFieldKind.multiSelect) ...<Widget>[
                   const SizedBox(height: 8),
                   TextField(
                     key: const ValueKey<String>('kb-type-options-input'),
@@ -1774,32 +1914,14 @@ class _KbNoteTypesSheet extends ConsumerWidget {
                 if (name.isEmpty || slug.isEmpty) {
                   return;
                 }
-                final opts = fieldKind == KbFieldKind.select
-                    ? optionsCtrl.text
-                          .split(',')
-                          .map((s) => s.trim())
-                          .where((s) => s.isNotEmpty)
-                          .map((s) => KbSelectOption(label: s, value: s))
-                          .toList(growable: false)
-                    : const <KbSelectOption>[];
-                final fields = fKey.isEmpty
-                    ? (initial?.fields ?? const <KbFieldDef>[])
-                    : <KbFieldDef>[
-                        KbFieldDef(
-                          key: fKey,
-                          kind: fieldKind,
-                          label: fKey,
-                          options: opts,
-                        ),
-                        if (initial != null)
-                          ...initial.fields.where((f) => f.key != fKey),
-                      ];
                 Navigator.of(dlgCtx).pop(
-                  KbNoteType(
+                  kbEditedNoteType(
+                    initial: initial,
                     slug: slug,
                     name: name,
-                    schemaVersion: 1,
-                    fields: fields,
+                    fieldKey: fKey,
+                    fieldKind: fieldKind,
+                    optionsText: optionsCtrl.text,
                   ),
                 );
               },

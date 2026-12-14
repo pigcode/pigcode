@@ -427,3 +427,28 @@ fn property_edit_stays_on_its_tab_and_round_trips_typed_values() {
         body
     );
 }
+
+#[test]
+fn type_editor_retains_template_labels_and_hidden_field_metadata() {
+    use pigcode_protocol::kb::KbNoteType;
+    let mut state = DesktopState::default();
+    state.load_kb_workspace_scene_fixture(false);
+    let kb = state.kb.active_kb_id.clone().unwrap();
+    let mut original: KbNoteType=serde_json::from_value(serde_json::json!({
+      "slug":"task","name":"任务","schemaVersion":1,"icon":"list","color":"teal","defaultFolder":"任务","defaultTemplate":"task",
+      "fields":[
+        {"key":"status","label":"进度","kind":"select","required":true,"defaultValue":"todo","options":[{"label":"待办","value":"todo","color":"zinc"}]},
+        {"key":"project","label":"关联","kind":"relation","multiple":true,"targetTypes":["project"],"description":"请保留说明"}
+      ]
+    })).unwrap();
+    state.kb_load_type_editor_draft(&original);
+    state.kb.type_editor_draft.name.replace_text("发布任务");
+    state.kb_submit_note_type();
+    original.name = "发布任务".into();
+    let saved = state.kb.caches[&kb]
+        .note_types
+        .iter()
+        .find(|t| t.slug == "task")
+        .unwrap();
+    assert_eq!(*saved, original);
+}

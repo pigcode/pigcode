@@ -265,16 +265,6 @@ impl Default for KbViewCreateDraft {
     }
 }
 
-/// Draft field entry inside the `笔记类型` schema editor modal.
-#[derive(Debug, Clone)]
-pub struct KbTypeFieldDraft {
-    pub key: String,
-    pub label: String,
-    pub kind: KbFieldKind,
-    pub required: bool,
-    pub options_csv: String,
-}
-
 /// Form draft for creating/editing `KbNoteType` schemas (`kb.type.{upsert,delete}`).
 #[derive(Debug, Clone)]
 pub struct KbTypeEditorDraft {
@@ -282,7 +272,10 @@ pub struct KbTypeEditorDraft {
     pub slug: TextEdit,
     pub name: TextEdit,
     pub default_folder: TextEdit,
-    pub fields: Vec<KbTypeFieldDraft>,
+    pub fields: Vec<pigcode_protocol::kb::KbFieldDef>,
+    pub default_template: Option<String>,
+    pub icon: Option<String>,
+    pub color: Option<String>,
     pub new_field_key: TextEdit,
     pub new_field_label: TextEdit,
     pub new_field_kind: KbFieldKind,
@@ -297,6 +290,9 @@ impl Default for KbTypeEditorDraft {
             name: TextEdit::default(),
             default_folder: TextEdit::default(),
             fields: Vec::new(),
+            default_template: None,
+            icon: None,
+            color: None,
             new_field_key: TextEdit::default(),
             new_field_label: TextEdit::default(),
             new_field_kind: KbFieldKind::Text,

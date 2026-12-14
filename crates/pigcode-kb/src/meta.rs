@@ -219,6 +219,8 @@ pub struct FieldDef {
     pub multiple: bool,
     #[serde(default)]
     pub target_types: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 /// `.pigcode-kb/types/<slug>.json` note type schema (version 1).

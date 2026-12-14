@@ -41,8 +41,7 @@ use crate::ui::kb::state::{
     KB_AUTOSAVE_DEBOUNCE_MS, KbCachedAsset, KbDataViewTabState, KbDistillInputs,
     KbDistillModalState, KbEmbedPreview, KbGraphCanvasState, KbImportModalState, KbInlineRename,
     KbInspectorTab, KbManageModal, KbSettingsTab, KbSplitMode, KbTabKind, KbTabState,
-    KbTemplateApplyDraft, KbTypeEditorDraft, KbTypeFieldDraft, KbViewCreateDraft,
-    filename_stem_from_rel_path,
+    KbTemplateApplyDraft, KbTypeEditorDraft, KbViewCreateDraft, filename_stem_from_rel_path,
 };
 
 impl DesktopState {
@@ -2545,22 +2544,10 @@ impl DesktopState {
         d.name.replace_text(nt.name.clone());
         d.default_folder
             .replace_text(nt.default_folder.clone().unwrap_or_default());
-        d.fields = nt
-            .fields
-            .iter()
-            .map(|f| KbTypeFieldDraft {
-                key: f.key.clone(),
-                label: f.label.clone(),
-                kind: f.kind,
-                required: f.required,
-                options_csv: f
-                    .options
-                    .iter()
-                    .map(|o| o.value.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            })
-            .collect();
+        d.fields.clone_from(&nt.fields);
+        d.default_template.clone_from(&nt.default_template);
+        d.icon.clone_from(&nt.icon);
+        d.color.clone_from(&nt.color);
         self.kb.type_editor_draft = d;
     }
 
@@ -2579,15 +2566,40 @@ impl DesktopState {
                 l.to_owned()
             }
         };
-        let options_csv = d.new_field_options.text.trim().to_owned();
+        if d.fields.iter().any(|f| f.key == key)
+            || pigcode_kb::is_internal_frontmatter_key(&key)
+            || key == "type"
+        {
+            self.show_toast("此字段已存在或由系统管理，请使用其他名称");
+            return;
+        }
         let kind = d.new_field_kind;
-        d.fields.retain(|f| f.key != key);
-        d.fields.push(KbTypeFieldDraft {
+        let mut seen = HashSet::new();
+        let options = if matches!(kind, KbFieldKind::Select | KbFieldKind::MultiSelect) {
+            d.new_field_options
+                .text
+                .split([',', '，'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && seen.insert(*s))
+                .map(|v| KbSelectOption {
+                    label: v.into(),
+                    value: v.into(),
+                    color: None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        d.fields.push(KbFieldDef {
             key,
             label,
             kind,
             required: false,
-            options_csv,
+            default_value: None,
+            multiple: kind == KbFieldKind::MultiSelect,
+            options,
+            target_types: Vec::new(),
+            description: None,
         });
         d.new_field_key.replace_text(String::new());
         d.new_field_label.replace_text(String::new());
@@ -2615,47 +2627,25 @@ impl DesktopState {
             let f = d.default_folder.text.trim().trim_matches('/');
             (!f.is_empty()).then(|| f.to_owned())
         };
-        let fields: Vec<KbFieldDef> = d
-            .fields
-            .iter()
-            .map(|fd| {
-                let options: Vec<KbSelectOption> = if fd.kind == KbFieldKind::Select {
-                    fd.options_csv
-                        .split([',', '，'])
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|opt| KbSelectOption {
-                            value: opt.to_owned(),
-                            label: opt.to_owned(),
-                            color: None,
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                KbFieldDef {
-                    key: fd.key.clone(),
-                    label: fd.label.clone(),
-                    kind: fd.kind,
-                    required: fd.required,
-                    multiple: false,
-                    default_value: None,
-                    options,
-                    target_types: Vec::new(),
-                    description: None,
-                }
-            })
-            .collect();
-
+        if d.editing_slug.is_none()
+            && self
+                .kb
+                .caches
+                .get(&kb.id)
+                .is_some_and(|c| c.note_types.iter().any(|nt| nt.slug == slug))
+        {
+            self.show_toast("此类型标识已存在，请使用其他标识");
+            return;
+        }
         let note_type = KbNoteType {
             schema_version: KB_SCHEMA_VERSION,
-            slug,
+            slug: d.editing_slug.clone().unwrap_or(slug),
             name,
-            icon: None,
-            color: None,
+            icon: d.icon.clone(),
+            color: d.color.clone(),
             default_folder,
-            default_template: None,
-            fields,
+            default_template: d.default_template.clone(),
+            fields: d.fields.clone(),
         };
         self.kb.manage_modal = None;
         if self.live_mode {

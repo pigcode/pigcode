@@ -2049,6 +2049,7 @@ pub fn build_manage_types_modal_body(state: &DesktopState, t: &PigcodeTheme) -> 
                         .child(
                             text_input(&draft.slug, t.ty_caption)
                                 .key("kb-type-ed-slug")
+                                .read_only(draft.editing_slug.is_some())
                                 .label("类型标识")
                                 .placeholder("slug（如：adr）", t.text_muted)
                                 .single_line()
