@@ -17,7 +17,8 @@ use std::{
 };
 
 const MAX_CLOSED: usize = 20;
-const CHECKPOINT: Duration = Duration::from_millis(1250);
+const CHECKPOINT_SECONDS: f64 = 1.25;
+const LAYOUT_WAKE: rune::WakeKey = rune::WakeKey::new(u64::from_be_bytes(*b"kbLayout"));
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -119,7 +120,7 @@ pub(super) struct Session {
     disabled: bool,
     started: bool,
     last: Option<Workspace>,
-    checked: Option<Instant>,
+    checkpoint: Option<f64>,
     write_seq: u64,
     pending_write: Option<Instant>,
     closed: VecDeque<Closed>,
@@ -221,7 +222,6 @@ impl DesktopState {
         {
             return;
         }
-        self.kb.session.checked = Some(Instant::now());
         let workspace = Workspace::capture(&self.kb);
         if self.kb.session.last.as_ref() == Some(&workspace) {
             return;
@@ -269,15 +269,29 @@ impl DesktopState {
         false
     }
 
-    pub(super) fn kb_schedule_workspace(&self, tx: &mut rune::Tx) {
-        // The poll immediately before a press may still see the old layout.
-        // Ask for a final sample, without making an idle workspace repaint.
-        if self.live_mode
-            && self.nav == PrimaryNav::KnowledgeBase
-            && self.kb.session.enabled()
-            && self.last_user_interaction.elapsed() < CHECKPOINT
-        {
-            tx.wake_after(CHECKPOINT + Duration::from_millis(20));
+    /// A host reply or an accessibility action can change the layout without
+    /// a keyboard or pointer event. Sample it on one trailing poll. Keeping
+    /// the original deadline also bounds the delay during continuous edits.
+    pub(super) fn kb_schedule_workspace(&mut self, tx: &mut rune::Tx) {
+        let session = &mut self.kb.session;
+        if !self.live_mode || !session.started || session.disabled {
+            if session.checkpoint.take().is_some() {
+                tx.cancel_wake(LAYOUT_WAKE);
+            }
+            return;
+        }
+        match session.checkpoint {
+            Some(due) if tx.clock() >= due => {
+                session.checkpoint = None;
+                self.kb_save_workspace();
+            }
+            Some(due) => tx.wake_at_key(LAYOUT_WAKE, due),
+            None if self.nav == PrimaryNav::KnowledgeBase => {
+                let due = tx.clock() + CHECKPOINT_SECONDS;
+                session.checkpoint = Some(due);
+                tx.wake_at_key(LAYOUT_WAKE, due);
+            }
+            None => {}
         }
     }
 
@@ -293,7 +307,6 @@ impl DesktopState {
         }
         if !self.kb.session.started {
             self.kb.session.started = true;
-            self.kb.session.checked = Some(Instant::now());
             if self.kb.tabs.is_empty()
                 && let Some(workspace) = self.kb.session.last.clone()
             {
@@ -317,14 +330,6 @@ impl DesktopState {
                 self.kb_read_locations(true, workspace.split, locations);
                 return true;
             }
-        }
-        if self
-            .kb
-            .session
-            .checked
-            .is_none_or(|at| at.elapsed() >= CHECKPOINT)
-        {
-            self.kb_save_workspace();
         }
         false
     }

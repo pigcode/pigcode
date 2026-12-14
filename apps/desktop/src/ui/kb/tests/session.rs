@@ -505,3 +505,50 @@ fn closing_from_the_title_waits_for_rename_then_reopens_the_new_filename() {
         .focused_tab()
         .is_some_and(|t| t.rel_path == "工作记录.md")));
 }
+
+#[test]
+fn a_layout_change_without_pointer_activity_reaches_disk_while_the_window_stays_open() {
+    let root = tempfile::tempdir().unwrap();
+    let (profile, mut rt, _) = writing::live_note(root.path(), "阅读.md", "笔记");
+    let poll = |rt: &mut Desk| {
+        rt.update(|s, tx| {
+            s.kb_poll_write_deadlines(tx);
+        })
+    };
+    // UI automation, accessibility actions and late host replies need not
+    // produce a pointer or keyboard event.
+    rt.update(|s, _| {
+        s.last_user_interaction = Instant::now() - Duration::from_secs(60);
+        s.kb_save_workspace();
+        s.kb.inspector.open = true;
+        s.kb.inspector.tab = KbInspectorTab::Outline;
+        s.kb.split_mode = KbSplitMode::Horizontal;
+        s.kb_open_data_view(None, 1);
+    });
+    poll(&mut rt);
+    for _ in 0..18 {
+        rt.frame(0.1);
+    }
+    poll(&mut rt);
+    let snapshot = || -> Option<Value> {
+        let json: Value =
+            serde_json::from_slice(&std::fs::read(profile.path().join("settings.json")).ok()?)
+                .ok()?;
+        Some(json["desktop.kbWorkspace"]["v1"].clone())
+    };
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        if snapshot().is_some_and(|v| {
+            v["inspector"] == true
+                && v["split"] == "Horizontal"
+                && v["tabs"][1].as_array().is_some_and(|tabs| tabs.len() == 1)
+        }) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    panic!(
+        "layout missing after the last non-pointer action: {:?}",
+        snapshot()
+    );
+}
