@@ -2123,3 +2123,69 @@ fn search_respects_paths_and_tag_filters_across_lexical_and_graph_hits() {
         "graph hits must obey the same filters as text hits"
     );
 }
+
+#[test]
+fn rename_refreshes_external_backlink_edits_before_splicing_text() {
+    let root = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let mut engine = KbEngine::init_new(
+        root.path(),
+        data.path(),
+        &KbManifest::default_with_name("引用", ""),
+    )
+    .unwrap();
+    for (rel, body) in [
+        ("old.md", "原笔记"),
+        ("link.md", "[[old]]"),
+        ("no-longer.md", "[[old]]"),
+    ] {
+        engine
+            .create_note(CreateNoteRequest {
+                rel_path: rel.into(),
+                content: body.into(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    fs::write(root.path().join("link.md"), "prefix: [[old|保留别名]]").unwrap();
+    fs::write(root.path().join("no-longer.md"), "1234567").unwrap();
+    engine
+        .rename_note("old.md", "new.md", Some(true), "user_desktop")
+        .unwrap();
+    assert_eq!(
+        engine.read_note("link.md").unwrap().content,
+        "prefix: [[new|保留别名]]"
+    );
+    assert_eq!(engine.read_note("no-longer.md").unwrap().content, "1234567");
+}
+
+#[test]
+fn rename_splices_relative_links_and_self_links_in_one_pass() {
+    let root = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let mut engine = KbEngine::init_new(
+        root.path(),
+        data.path(),
+        &KbManifest::default_with_name("引用", ""),
+    )
+    .unwrap();
+    for (rel, body) in [
+        ("other.md", "另一篇"),
+        ("old.md", "[外链](other.md) + [[old]] + [本页](old.md)"),
+    ] {
+        engine
+            .create_note(CreateNoteRequest {
+                rel_path: rel.into(),
+                content: body.into(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    engine
+        .rename_note("old.md", "folder/new.md", Some(true), "user_desktop")
+        .unwrap();
+    assert_eq!(
+        engine.read_note("folder/new.md").unwrap().content,
+        "[外链](../other.md) + [[new]] + [本页](new.md)"
+    );
+}

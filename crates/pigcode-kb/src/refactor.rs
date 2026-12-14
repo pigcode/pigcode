@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::EngineError;
-use crate::index::{KbIndex, stem_of_rel_path, strip_md_ext};
-use crate::meta::{atomic_write_like, atomic_write_text};
+use crate::index::{KbIndex, NoteSummary, stem_of_rel_path, strip_md_ext};
+use crate::meta::{atomic_write_checked, atomic_write_like};
 use crate::snapshots::{SnapshotReason, SnapshotStore};
 use crate::ulid::{
     folder_of_rel_path, new_batch_group_id, normalize_user_rel_path, resolve_path_within_root,
@@ -90,11 +90,10 @@ pub fn rename_note_with_refactor(
         return Err(EngineError::AlreadyExists(new_rel));
     }
 
-    let moved_summary = index
-        .get_note_summary_by_path(&old_rel)?
-        .ok_or_else(|| EngineError::NoteNotFound(old_rel.clone()))?;
-    let moved_key = moved_summary.note_key.clone();
     let moved_content_before = fs::read_to_string(&old_abs)?;
+    let moved_summary =
+        index.current_summary(kb_root, &old_rel, &old_abs, &moved_content_before)?;
+    let moved_key = moved_summary.note_key.clone();
 
     // Build post-move note path table to compute shortest unique wikilink targets & detect stem collisions.
     let all_notes = index.list_notes(None)?;
@@ -127,14 +126,43 @@ pub fn rename_note_with_refactor(
         .collect();
 
     // Plan per-file text rewrites keyed by source `rel_path`.
-    let mut planned_rewrites: HashMap<String, (String, i64, Vec<LinkEdit>, usize)> = HashMap::new();
+    let mut planned_rewrites: HashMap<String, Vec<LinkEdit>> = HashMap::new();
+    let mut originals = HashMap::new();
     let mut planned_relation_path_updates: HashSet<String> = HashSet::new();
 
     if auto_update_links {
+        // Byte ranges must come from the exact text we will rewrite. Refresh
+        // known sources once, including edits made before the watcher fired.
+        let targets = std::iter::once(&moved_key).chain(colliding_siblings.iter().map(|s| &s.0));
+        let mut source_paths = HashSet::new();
+        {
+            let mut stmt = index.conn().prepare(
+                "SELECT DISTINCT n.rel_path FROM links l JOIN notes n ON l.source_note_key = n.note_key WHERE l.target_note_key = ?1"
+            )?;
+            for target in targets {
+                for path in stmt.query_map([target], |row| row.get::<_, String>(0))? {
+                    source_paths.insert(path?);
+                }
+            }
+        }
+        for rel in source_paths {
+            let (summary, content) = if rel == old_rel {
+                (moved_summary.clone(), moved_content_before.clone())
+            } else {
+                let abs = resolve_path_within_root(kb_root, &rel)?;
+                let content = fs::read_to_string(&abs)?;
+                (
+                    index.current_summary(kb_root, &rel, &abs, &content)?,
+                    content,
+                )
+            };
+            originals.insert(rel, (summary, content));
+        }
+
         // 1. Links pointing to the moved note.
         collect_link_rewrites_for_target(
             index,
-            kb_root,
+            &originals,
             &moved_key,
             &old_rel,
             &new_rel,
@@ -148,7 +176,7 @@ pub fn rename_note_with_refactor(
         for (sib_key, sib_rel, sib_disambig) in &colliding_siblings {
             collect_link_rewrites_for_target(
                 index,
-                kb_root,
+                &originals,
                 sib_key,
                 sib_rel,
                 sib_rel,
@@ -160,27 +188,29 @@ pub fn rename_note_with_refactor(
         }
     }
 
-    // 3. Also update moved note's own outgoing relative Markdown links if it changed folders.
+    // Self-links and outgoing links share byte offsets in the original text.
+    // Apply all of them in one descending pass before touching frontmatter.
     let old_folder = folder_of_rel_path(&old_rel);
     let new_folder = folder_of_rel_path(&new_rel);
-    let mut moved_content_after = moved_content_before.clone();
+    let mut self_edits = planned_rewrites.remove(&old_rel).unwrap_or_default();
     if auto_update_links && old_folder != new_folder {
-        moved_content_after = rewrite_moved_note_own_relative_links(
+        self_edits.extend(moved_note_relative_edits(
             index,
             &moved_key,
             &moved_content_before,
-            &old_folder,
             &new_folder,
             &old_rel,
-            &new_rel,
-        )?;
+        )?);
     }
-
-    // Apply any self-referencing wikilink edits on the moved note itself if it linked to itself.
-    let mut self_link_count = 0usize;
-    if let Some((_, _, self_edits, _)) = planned_rewrites.remove(&old_rel) {
-        self_link_count = self_edits.len();
-        moved_content_after = apply_byte_edits(&moved_content_after, self_edits);
+    let mut self_link_count = self_edits.len();
+    let mut moved_content_after = apply_byte_edits(&moved_content_before, self_edits);
+    let old_path_key = format!("path:{old_rel}");
+    let new_path_key = format!("path:{new_rel}");
+    if planned_relation_path_updates.remove(&old_rel) {
+        let (rewritten, count) =
+            rewrite_path_fallback_relations(&moved_content_after, &old_path_key, &new_path_key);
+        moved_content_after = rewritten;
+        self_link_count += count;
     }
 
     let batch_group_id = new_batch_group_id();
@@ -212,12 +242,9 @@ pub fn rename_note_with_refactor(
         .collect();
     ref_paths_sorted.sort();
 
-    let mut ref_originals: HashMap<String, (String, i64, String)> = HashMap::new();
     for ref_rel in &ref_paths_sorted {
-        let abs = resolve_path_within_root(kb_root, ref_rel)?;
-        let content = fs::read_to_string(&abs)?;
-        let summary = index
-            .get_note_summary_by_path(ref_rel)?
+        let (summary, content) = originals
+            .get(ref_rel)
             .ok_or_else(|| EngineError::NoteNotFound(ref_rel.clone()))?;
         snapshots.capture(
             index,
@@ -227,12 +254,18 @@ pub fn rename_note_with_refactor(
             SnapshotReason::RenameRefactor,
             actor,
             Some(&batch_group_id),
-            &content,
+            content,
         )?;
-        ref_originals.insert(
-            ref_rel.clone(),
-            (summary.note_key, summary.revision, content),
-        );
+    }
+
+    // Compression may take time. Refuse stale offsets before moving any files.
+    verify_rename_source(&old_abs, &old_rel, &moved_content_before)?;
+    for rel in &ref_paths_sorted {
+        let abs = resolve_path_within_root(kb_root, rel)?;
+        verify_rename_source(&abs, rel, &originals[rel].1)?;
+    }
+    if new_abs.try_exists()? {
+        return Err(EngineError::AlreadyExists(new_rel.clone()));
     }
 
     // Step 2: Move the renamed note on disk (writing updated self-links if needed).
@@ -246,8 +279,9 @@ pub fn rename_note_with_refactor(
             if new_abs.try_exists()? {
                 return Err(EngineError::AlreadyExists(new_rel.clone()));
             }
-            Ok(())
+            verify_rename_source(&old_abs, &old_rel, &moved_content_before)
         })?;
+        verify_rename_source(&old_abs, &old_rel, &moved_content_before)?;
         fs::remove_file(&old_abs)?;
     }
 
@@ -260,17 +294,12 @@ pub fn rename_note_with_refactor(
     // Step 3: Rewrite referencing notes on disk and incrementally reindex each.
     let mut updated_files = Vec::new();
     let mut total_updated_links = self_link_count;
-    let old_path_key = format!("path:{old_rel}");
-    let new_path_key = format!("path:{new_rel}");
-
     for ref_rel in &ref_paths_sorted {
-        let Some((_, prev_rev, orig_content)) = ref_originals.get(ref_rel) else {
-            continue;
-        };
+        let (previous, orig_content) = &originals[ref_rel];
         let mut updated_text = orig_content.clone();
         let mut count = 0usize;
 
-        if let Some((_, _, edits, _)) = planned_rewrites.remove(ref_rel) {
+        if let Some(edits) = planned_rewrites.remove(ref_rel) {
             count += edits.len();
             updated_text = apply_byte_edits(&updated_text, edits);
         }
@@ -284,9 +313,11 @@ pub fn rename_note_with_refactor(
 
         if updated_text != *orig_content {
             let abs = resolve_path_within_root(kb_root, ref_rel)?;
-            atomic_write_text(&abs, &updated_text)?;
+            atomic_write_checked(&abs, updated_text.as_bytes(), || {
+                verify_rename_source(&abs, ref_rel, orig_content)
+            })?;
             let updated_summary = index
-                .reindex_single_file(kb_root, ref_rel, Some(prev_rev + 1))?
+                .reindex_single_file(kb_root, ref_rel, Some(previous.revision + 1))?
                 .ok_or_else(|| EngineError::NoteNotFound(ref_rel.clone()))?;
             total_updated_links += count;
             updated_files.push(RefactoredFile {
@@ -313,46 +344,51 @@ pub fn rename_note_with_refactor(
     })
 }
 
+fn verify_rename_source(path: &Path, rel: &str, expected: &str) -> Result<(), EngineError> {
+    if fs::read(path)? != expected.as_bytes() {
+        return Err(EngineError::InvalidQuery(format!(
+            "重命名期间笔记「{rel}」已在外部修改，请核对内容后重试"
+        )));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_link_rewrites_for_target(
     index: &KbIndex,
-    kb_root: &Path,
+    originals: &HashMap<String, (NoteSummary, String)>,
     target_note_key: &str,
     old_target_rel: &str,
     new_target_rel: &str,
     new_wikilink_target: &str,
     only_bare_stem: bool,
-    planned: &mut HashMap<String, (String, i64, Vec<LinkEdit>, usize)>,
+    planned: &mut HashMap<String, Vec<LinkEdit>>,
     relation_path_updates: &mut HashSet<String>,
 ) -> Result<(), EngineError> {
     let mut stmt = index.conn().prepare(
-        "SELECT l.source_note_key, n.rel_path, n.revision, l.raw_target, l.subpath,
+        "SELECT n.rel_path, l.raw_target, l.subpath,
                 l.alias, l.kind, l.byte_start, l.byte_end
          FROM links l
          JOIN notes n ON n.note_key = l.source_note_key
          WHERE l.target_note_key = ?1",
     )?;
     let rows = stmt.query_map(params![target_note_key], |r| {
-        let bs: Option<i64> = r.get(7)?;
-        let be: Option<i64> = r.get(8)?;
+        let bs: Option<i64> = r.get(5)?;
+        let be: Option<i64> = r.get(6)?;
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, Option<String>>(4)?,
-            r.get::<_, Option<String>>(5)?,
-            r.get::<_, String>(6)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, String>(4)?,
             bs.map(|v| v.max(0) as usize),
             be.map(|v| v.max(0) as usize),
         ))
     })?;
 
-    let mut file_cache: HashMap<String, String> = HashMap::new();
     let old_path_key = format!("path:{old_target_rel}");
-
     for r in rows {
-        let (src_key, src_rel, src_rev, raw_target, subpath, alias, kind, bs_opt, be_opt) = r?;
+        let (src_rel, raw_target, subpath, alias, kind, bs_opt, be_opt) = r?;
 
         if kind == "relation" {
             // `nt_<ulid>` relations stay intact! Only update `path:<old>` fallback relations.
@@ -370,12 +406,9 @@ fn collect_link_rewrites_for_target(
             continue;
         };
 
-        let content = file_cache.entry(src_rel.clone()).or_insert_with(|| {
-            resolve_path_within_root(kb_root, &src_rel)
-                .ok()
-                .and_then(|p| fs::read_to_string(p).ok())
-                .unwrap_or_default()
-        });
+        let (_, content) = originals
+            .get(&src_rel)
+            .ok_or_else(|| EngineError::NoteNotFound(src_rel.clone()))?;
 
         if bs >= be
             || be > content.len()
@@ -409,7 +442,11 @@ fn collect_link_rewrites_for_target(
                 }
             }
             "markdown_link" => {
-                let src_folder = folder_of_rel_path(&src_rel);
+                let src_folder = folder_of_rel_path(if src_rel == old_target_rel {
+                    new_target_rel
+                } else {
+                    &src_rel
+                });
                 let rel_url = relative_posix_path(&src_folder, new_target_rel);
                 rewrite_markdown_link_url(orig_slice, &rel_url, subpath.as_deref())
             }
@@ -417,30 +454,24 @@ fn collect_link_rewrites_for_target(
         };
 
         if replacement != orig_slice {
-            let entry = planned
-                .entry(src_rel)
-                .or_insert_with(|| (src_key, src_rev, Vec::new(), 0));
-            entry.2.push(LinkEdit {
+            planned.entry(src_rel).or_default().push(LinkEdit {
                 byte_start: bs,
                 byte_end: be,
                 replacement,
             });
-            entry.3 += 1;
         }
     }
 
     Ok(())
 }
 
-fn rewrite_moved_note_own_relative_links(
+fn moved_note_relative_edits(
     index: &KbIndex,
     moved_key: &str,
     content: &str,
-    old_folder: &str,
     new_folder: &str,
     old_rel: &str,
-    new_rel: &str,
-) -> Result<String, EngineError> {
+) -> Result<Vec<LinkEdit>, EngineError> {
     let mut stmt = index.conn().prepare(
         "SELECT l.target_note_key, n.rel_path, l.subpath, l.byte_start, l.byte_end
          FROM links l
@@ -465,7 +496,7 @@ fn rewrite_moved_note_own_relative_links(
         let (Some(target_rel), Some(bs), Some(be)) = (target_rel_opt, bs_opt, be_opt) else {
             continue;
         };
-        if target_rel == old_rel || old_folder == new_folder {
+        if target_rel == old_rel {
             continue;
         }
         if bs >= be
@@ -476,12 +507,7 @@ fn rewrite_moved_note_own_relative_links(
             continue;
         }
         let orig = &content[bs..be];
-        let dest = if target_rel == old_rel {
-            new_rel
-        } else {
-            target_rel.as_str()
-        };
-        let new_url = relative_posix_path(new_folder, dest);
+        let new_url = relative_posix_path(new_folder, &target_rel);
         let replacement = rewrite_markdown_link_url(orig, &new_url, subpath.as_deref());
         if replacement != orig {
             edits.push(LinkEdit {
@@ -492,7 +518,7 @@ fn rewrite_moved_note_own_relative_links(
         }
     }
 
-    Ok(apply_byte_edits(content, edits))
+    Ok(edits)
 }
 
 fn rewrite_markdown_link_url(orig_link: &str, new_rel_url: &str, subpath: Option<&str>) -> String {
