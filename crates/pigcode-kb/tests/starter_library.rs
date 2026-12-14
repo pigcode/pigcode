@@ -3,7 +3,9 @@
 use std::{fs, path::Path};
 
 use chrono::NaiveDate;
-use pigcode_kb::{KbEngine, SearchQuery, TemplateVars, ViewLayout, ViewQueryOptions};
+use pigcode_kb::{
+    KbEngine, SearchQuery, TaskEdit, TaskQuery, TemplateVars, ViewLayout, ViewQueryOptions,
+};
 
 fn copy_library(source: &Path, destination: &Path) {
     fs::create_dir_all(destination).unwrap();
@@ -29,6 +31,25 @@ fn starter_library_links_search_board_templates_and_daily_note_work_together() {
     let report = kb.reindex_all(true).unwrap();
     assert_eq!(report.indexed_notes, 6);
     assert_eq!(report.ghost_links, 0);
+    let all = kb.tasks(&TaskQuery::default()).unwrap();
+    assert_eq!((all.total, all.remaining), (6, 5));
+    let target = TaskQuery {
+        query: "验收条件".into(),
+        ..Default::default()
+    };
+    let matches = kb.tasks(&target).unwrap();
+    assert_eq!(matches.total, 1);
+    let item = &matches.items[0];
+    let file = root.join(&item.rel_path);
+    let before = fs::read(&file).unwrap();
+    kb.set_task_checked(TaskEdit::for_item(item, true, "desktop"))
+        .unwrap();
+    let modified = kb.tasks(&target).unwrap();
+    assert_eq!(modified.remaining, 0);
+    kb.set_task_checked(TaskEdit::for_item(&modified.items[0], false, "desktop"))
+        .unwrap();
+    assert_eq!(fs::read(file).unwrap(), before);
+
     for note in kb.index().list_notes(None).unwrap() {
         let detail = kb.read_note(&note.rel_path).unwrap();
         assert!(
