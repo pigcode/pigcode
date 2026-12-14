@@ -716,7 +716,7 @@ pub(crate) fn atomic_write_checked(
         Ok(())
     })();
     if result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+        drop(fs::remove_file(&tmp_path));
     }
     result
 }

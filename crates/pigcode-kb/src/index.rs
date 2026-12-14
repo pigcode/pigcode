@@ -888,10 +888,9 @@ impl KbIndex {
             )?;
             let rows = stmt.query_map([trimmed_q], |r| r.get::<_, String>(0))?;
             for row in rows {
-                let key = row?;
-                if !matched.contains_key(&key) {
-                    let tags = self.note_tags(&key)?.join(" ");
-                    matched.insert(key, (String::new(), tags, String::new()));
+                if let std::collections::hash_map::Entry::Vacant(entry) = matched.entry(row?) {
+                    let tags = self.note_tags(entry.key())?.join(" ");
+                    entry.insert((String::new(), tags, String::new()));
                 }
             }
             if matched.is_empty() {
