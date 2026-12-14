@@ -514,7 +514,6 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
           await notifier.renameNote(
             fromRelPath: row.note.relPath,
             toRelPath: nextPath,
-            updateLinks: true,
           );
         }
       } else {

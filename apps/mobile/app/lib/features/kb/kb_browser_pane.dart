@@ -30,18 +30,25 @@ Future<KbOpenTab?> showKbCreateFolderDialog(
 Future<bool> showKbRenameNoteDialog(
   BuildContext context,
   WidgetRef ref,
-  String fromRelPath,
-) async {
-  final submitted = await showDialog<({String to, bool updateLinks})?>(
+  String fromRelPath, {
+  KbId? kbId,
+}) async {
+  final before = ref.read(kbProvider);
+  final source = kbId ?? before.activeKbId;
+  if (source == null) return false;
+  final submitted = await showDialog<({String to, bool? updateLinks})?>(
     context: context,
     builder: (_) => _RenameNoteDialog(fromRelPath: fromRelPath),
   );
-  if (submitted == null) {
+  if (submitted == null ||
+      !context.mounted ||
+      ref.read(kbProvider).hostId != before.hostId) {
     return false;
   }
   final res = await ref
       .read(kbProvider.notifier)
       .renameNote(
+        sourceKbId: source,
         fromRelPath: fromRelPath,
         toRelPath: submitted.to,
         updateLinks: submitted.updateLinks,
@@ -53,8 +60,12 @@ Future<bool> showKbRenameNoteDialog(
 Future<bool> confirmKbDeleteNoteDialog(
   BuildContext context,
   WidgetRef ref,
-  String relPath,
-) async {
+  String relPath, {
+  KbId? kbId,
+}) async {
+  final before = ref.read(kbProvider);
+  final source = kbId ?? before.activeKbId;
+  if (source == null) return false;
   final ok = await showDialog<bool>(
     context: context,
     builder: (ctx) => AlertDialog(
@@ -73,8 +84,21 @@ Future<bool> confirmKbDeleteNoteDialog(
       ],
     ),
   );
-  if (ok == true) {
-    return ref.read(kbProvider.notifier).deleteNote(relPath);
+  if (ok == true &&
+      context.mounted &&
+      ref.read(kbProvider).hostId == before.hostId) {
+    final deleted = await ref
+        .read(kbProvider.notifier)
+        .deleteNote(relPath, sourceKbId: source);
+    if (!deleted && context.mounted) {
+      final message = ref.read(kbProvider).errorMessage;
+      if (message != null) {
+        ScaffoldMessenger.maybeOf(
+          context,
+        )?.showSnackBar(SnackBar(content: Text(message)));
+      }
+    }
+    return deleted;
   }
   return false;
 }
@@ -1386,7 +1410,7 @@ class _RenameNoteDialog extends StatefulWidget {
 
 class _RenameNoteDialogState extends State<_RenameNoteDialog> {
   late final TextEditingController _ctrl;
-  bool _updateLinks = true;
+  bool? _updateLinks;
 
   @override
   void initState() {
@@ -1416,11 +1440,16 @@ class _RenameNoteDialogState extends State<_RenameNoteDialog> {
               decoration: const InputDecoration(labelText: '新相对路径'),
             ),
             const SizedBox(height: 8),
-            SwitchListTile.adaptive(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('自动重构反向双链引用', style: TextStyle(fontSize: 13)),
-              value: _updateLinks,
-              onChanged: (v) => setState(() => _updateLinks = v),
+            DropdownButtonFormField<int>(
+              initialValue: 0,
+              decoration: const InputDecoration(labelText: '更新双链'),
+              items: const [
+                DropdownMenuItem(value: 0, child: Text('跟随知识库设置')),
+                DropdownMenuItem(value: 1, child: Text('本次更新')),
+                DropdownMenuItem(value: 2, child: Text('本次不更新')),
+              ],
+              onChanged: (value) =>
+                  _updateLinks = value == 0 ? null : value == 1,
             ),
           ],
         ),

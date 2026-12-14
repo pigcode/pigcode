@@ -1089,7 +1089,14 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
                 enabled: kbState.isOnline,
                 onTap: () {
                   Navigator.of(sheetCtx).pop();
-                  unawaited(showKbRenameNoteDialog(context, ref, tab.relPath));
+                  unawaited(
+                    showKbRenameNoteDialog(
+                      context,
+                      ref,
+                      tab.relPath,
+                      kbId: tab.kbId,
+                    ),
+                  );
                 },
               ),
               const PigcodeHairline(indent: 52),
@@ -1106,6 +1113,7 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
                     context,
                     ref,
                     tab.relPath,
+                    kbId: tab.kbId,
                   );
                   if (deleted &&
                       mounted &&

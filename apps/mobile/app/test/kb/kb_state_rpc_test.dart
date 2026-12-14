@@ -1037,6 +1037,102 @@ void main() {
       },
     );
 
+    test(
+      'tab file operations target their own library after switching',
+      () async {
+        final h = await createConnectedHarness();
+        addTearDown(h.container.dispose);
+        final notifier = h.container.read(kbProvider.notifier);
+        final first = (await notifier.createNote(
+          relPath: 'overview.md',
+          body: '原库内容',
+        ))!;
+        await notifier.selectKb('kb_docs');
+        final second = (await notifier.openNote('overview.md'))!;
+        notifier.activateTab(first.key);
+        final renamed = await notifier.renameTabInlineTitle(first.key, '原库笔记');
+        expect(renamed?.note.body, '原库内容');
+        expect(
+          h.server.notesByKb['kb_docs']!['overview.md']!.rawContent,
+          second.workingRawContent,
+        );
+        expect(h.container.read(kbProvider).activeKbId, 'kb_arch');
+        await notifier.closeTab('kb_arch::原库笔记.md');
+        expect(h.container.read(kbProvider).activeKbId, 'kb_docs');
+        expect(h.container.read(kbProvider).activeTab?.key, second.key);
+      },
+    );
+
+    test('delete rejects a dirty note before any request is sent', () async {
+      final h = await createConnectedHarness(
+        debounce: const Duration(minutes: 1),
+      );
+      addTearDown(h.container.dispose);
+      final notifier = h.container.read(kbProvider.notifier);
+      final tab = (await notifier.openNote('engineering/架构决策.md'))!;
+      notifier.editTabContent(tab.key, '未提交改动');
+      expect(await notifier.deleteNote(tab.relPath), isFalse);
+      expect(h.server.invokedMethods, isNot(contains(RpcMethods.kbNoteDelete)));
+      expect(
+        h.container.read(kbProvider).activeTab?.workingRawContent,
+        '未提交改动',
+      );
+    });
+
+    test('delete acknowledgement never drops input typed during RPC', () async {
+      final h = await createConnectedHarness(
+        debounce: const Duration(minutes: 1),
+      );
+      addTearDown(h.container.dispose);
+      final notifier = h.container.read(kbProvider.notifier);
+      final tab = (await notifier.openNote('engineering/架构决策.md'))!;
+      final started = Completer<void>();
+      final release = Completer<void>();
+      h.transport.onRequest = (req, t) async {
+        if (req.method == RpcMethods.kbNoteDelete) {
+          started.complete();
+          await release.future;
+        }
+        h.server.handleRequest(req, t);
+      };
+      final result = notifier.deleteNote(tab.relPath);
+      await started.future;
+      notifier.editTabContent(tab.key, '刚输入的新段落');
+      release.complete();
+      await result;
+      final app = h.container.read(kbProvider);
+      expect(app.activeTab?.workingRawContent, '刚输入的新段落');
+      expect(app.activeTab?.isDirty, isTrue);
+      expect(app.pendingDrafts[tab.key]?.rawContent, '刚输入的新段落');
+    });
+
+    test(
+      'rename flushes pending text and inherits the host link preference',
+      () async {
+        final h = await createConnectedHarness(
+          debounce: const Duration(minutes: 1),
+        );
+        addTearDown(h.container.dispose);
+        final notifier = h.container.read(kbProvider.notifier);
+        final tab = (await notifier.openNote('engineering/架构决策.md'))!;
+        KbNoteRenameParams? seen;
+        h.transport.onRequest = (req, t) {
+          if (req.method == RpcMethods.kbNoteRename) {
+            seen = KbNoteRenameParams.fromJson(
+              req.params! as Map<String, Object?>,
+            );
+          }
+          h.server.handleRequest(req, t);
+        };
+        notifier.editTabContent(tab.key, '写完改名');
+        final result = await notifier.renameTabInlineTitle(tab.key, '架构方案');
+        expect(result?.note.body, '写完改名');
+        expect(seen?.baseRevision, 2);
+        expect(seen?.updateLinks, isNull);
+        expect(h.container.read(kbProvider).activeTab?.isDirty, isFalse);
+      },
+    );
+
     test('bookmarks and open tabs follow rename and remote rollback', () async {
       final h = await createConnectedHarness();
       addTearDown(h.container.dispose);
@@ -1141,6 +1237,11 @@ void main() {
             .toList();
         expect(openMatching.length, equals(1));
         expect(openMatching.single.baseRevision, equals(2));
+        final copy = h.container.read(kbProvider).conflictCopyNotices.last;
+        expect(
+          h.server.notesByKb['kb_arch']![copy.conflictCopyRelPath]!.rawContent,
+          'v3 unsaved local edit',
+        );
 
         // 3. Immediately start typing on line 1 while host echoes own rename:
         //    must NOT falsely trigger `hasPendingRemoteUpdate`.
