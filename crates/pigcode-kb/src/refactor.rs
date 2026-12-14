@@ -15,7 +15,7 @@ use crate::index::{KbIndex, NoteSummary, stem_of_rel_path, strip_md_ext};
 use crate::meta::{StagedWrite, atomic_write_checked, atomic_write_like};
 use crate::snapshots::{SnapshotReason, SnapshotStore};
 use crate::ulid::{
-    folder_of_rel_path, new_batch_group_id, normalize_user_rel_path, resolve_path_within_root,
+    folder_of_rel_path, new_batch_group_id, normalize_note_path, resolve_path_within_root,
 };
 use crate::yaml_fm::YamlFrontmatter;
 
@@ -320,8 +320,8 @@ pub(crate) fn plan_rename(
     new_rel_path: &str,
     auto_update_links: bool,
 ) -> Result<RenamePlan, EngineError> {
-    let old_rel = normalize_user_rel_path(old_rel_path)?;
-    let new_rel = normalize_user_rel_path(new_rel_path)?;
+    let old_rel = normalize_note_path(old_rel_path)?;
+    let new_rel = normalize_note_path(new_rel_path)?;
     let old_abs = resolve_path_within_root(kb_root, &old_rel)?;
     if !old_abs.is_file() {
         return Err(EngineError::NoteNotFound(old_rel));

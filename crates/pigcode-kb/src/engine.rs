@@ -23,8 +23,8 @@ use crate::index::{
     SearchHit, SearchProvider, SearchQuery, guess_mime_type, sha256_hex,
 };
 use crate::meta::{
-    DataViewDef, KbManifest, MetaStore, NoteTypeSchema, TemplateDef, atomic_write_bytes,
-    atomic_write_checked, atomic_write_like,
+    DataViewDef, KbManifest, MetaStore, NoteTypeSchema, TemplateDef, atomic_write_checked,
+    atomic_write_like,
 };
 use crate::model::BlockKind;
 use crate::parser::parse_body_blocks;
@@ -396,6 +396,7 @@ impl KbEngine {
         revision: Option<i64>,
         expected_sha256: Option<&str>,
     ) -> Result<(NoteSummary, String), EngineError> {
+        crate::ulid::normalize_note_path(rel_path)?;
         if !path.is_file() {
             return Err(EngineError::NoteNotFound(rel_path.to_owned()));
         }
@@ -590,12 +591,7 @@ impl KbEngine {
         } else {
             final_content
         };
-        atomic_write_checked(&abs, final_content.as_bytes(), || {
-            if abs.try_exists()? {
-                return Err(EngineError::AlreadyExists(rel_path.clone()));
-            }
-            Ok(())
-        })?;
+        crate::meta::atomic_create(&abs, final_content.as_bytes(), &rel_path)?;
         self.index
             .reindex_single_file(&self.kb_root, &rel_path, Some(1))?;
         self.read_note(&rel_path)
@@ -908,6 +904,7 @@ impl KbEngine {
     fn plan_restore(&mut self, id: &str) -> Result<RestorePlan, EngineError> {
         let (snapshot, content) = self.snapshots.read_content(&self.index, id)?;
         let target = &snapshot.rel_path;
+        crate::ulid::normalize_note_path(target)?;
         let target_abs = resolve_path_within_root(&self.kb_root, target)?;
         let mut source = None;
         if let Some(group) = &snapshot.batch_group_id {
@@ -1234,9 +1231,9 @@ impl KbEngine {
         let pattern_rel = render_template(&manifest.daily_notes.filename_pattern, &vars);
         let dir = normalize_folder_prefix(&manifest.daily_notes.dir)?;
         let rel_path = if dir.is_empty() {
-            normalize_user_rel_path(&pattern_rel)?
+            crate::ulid::normalize_note_path(&pattern_rel)?
         } else {
-            normalize_user_rel_path(&format!("{dir}/{pattern_rel}"))?
+            crate::ulid::normalize_note_path(&format!("{dir}/{pattern_rel}"))?
         };
 
         let abs = resolve_path_within_root(&self.kb_root, &rel_path)?;
@@ -1285,8 +1282,20 @@ impl KbEngine {
         bytes: &[u8],
     ) -> Result<AssetRecord, EngineError> {
         let clean = normalize_user_rel_path(rel_path)?;
+        if clean.to_ascii_lowercase().ends_with(".md") {
+            return Err(EngineError::InvalidPath {
+                path: clean,
+                reason: "附件不能覆盖 Markdown 笔记".into(),
+            });
+        }
         let abs = resolve_path_within_root(&self.kb_root, &clean)?;
-        atomic_write_bytes(&abs, bytes)?;
+        if abs.try_exists()? {
+            if fs::read(&abs)? != bytes {
+                return Err(EngineError::AlreadyExists(clean));
+            }
+        } else {
+            crate::meta::atomic_create(&abs, bytes, &clean)?;
+        }
         let sha = sha256_hex(bytes);
         let mime = guess_mime_type(&clean).to_string();
         let meta = fs::metadata(&abs)?;

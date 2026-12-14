@@ -737,6 +737,25 @@ pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), Engine
     atomic_write_checked(path, bytes, || Ok(()))
 }
 
+/// Publish a new file without a check-then-replace race with external programs.
+/// The temporary file lives on the same volume as the destination.
+pub(crate) fn atomic_create(path: &Path, bytes: &[u8], rel: &str) -> Result<(), EngineError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = tempfile::Builder::new()
+        .prefix(".pigcode-kb-tmp-")
+        .tempfile_in(path.parent().unwrap_or_else(|| Path::new(".")))?;
+    file.write_all(bytes)?;
+    file.as_file().sync_data()?;
+    file.persist_noclobber(path)
+        .map_err(|err| match err.error.kind() {
+            std::io::ErrorKind::AlreadyExists => EngineError::AlreadyExists(rel.to_owned()),
+            _ => EngineError::Io(err.error),
+        })?;
+    Ok(())
+}
+
 /// Stage in the same directory, then verify the original immediately before
 /// replacing it. A rejected update must not leave a draft file in the vault.
 pub fn atomic_write_checked(

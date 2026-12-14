@@ -145,3 +145,40 @@ fn note_create_and_trash_restore_only_use_markdown_targets() {
     );
     assert!(!r.path().join("文档.pdf").exists());
 }
+
+#[test]
+fn the_note_editor_cannot_import_or_edit_an_attachment_by_mistake() {
+    use pigcode_kb::{MetaStore, UpdateNoteRequest};
+    let (r, _d, mut kb) = library();
+    let path = r.path().join("报价.csv");
+    let content = "项目,预算\n书籍,100\n";
+    fs::write(&path, content).unwrap();
+    assert!(kb.read_note("报价.csv").is_err());
+    assert!(
+        kb.update_note(UpdateNoteRequest {
+            rel_path: "报价.csv".into(),
+            content: Some("不应写入".into()),
+            ..Default::default()
+        })
+        .is_err()
+    );
+    assert!(kb.delete_note("报价.csv", None, "desktop", 30).is_err());
+    assert!(
+        kb.rename_note("报价.csv", "笔记.md", None, "desktop")
+            .is_err()
+    );
+    write(&mut kb, "草稿.md", "原稿");
+    assert!(
+        kb.rename_note("草稿.md", "正文.txt", None, "desktop")
+            .is_err()
+    );
+    assert!(kb.write_asset_bytes("草稿.md", b"asset").is_err());
+    let mut m = kb.manifest().unwrap();
+    m.daily_notes.dir = String::new();
+    m.daily_notes.filename_pattern = "报价.csv".into();
+    MetaStore::write_manifest(r.path(), &m).unwrap();
+    assert!(kb.open_daily_note(None, None, "desktop").is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), content);
+    assert_eq!(kb.read_note("草稿.md").unwrap().content, "原稿");
+    assert_eq!(kb.index().note_count().unwrap(), 1);
+}

@@ -2,11 +2,12 @@
 //! (`KB_ASSET_MAX_CHUNK_BYTES = 32 KiB` raw payload per chunk, `sha256` integrity verification,
 //! and `ifNoneMatchSha256` client LRU cache short-circuit).
 
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -16,7 +17,6 @@ use pigcode_protocol::kb::{
     KbAssetUploadChunkResult,
 };
 use thiserror::Error;
-use uuid::Uuid;
 
 use super::path::{
     KbPathError, is_reserved_internal_rel_path, normalize_kb_rel_path,
@@ -79,7 +79,7 @@ struct ActiveUpload {
     mime_type: String,
     total_bytes: u64,
     written_bytes: u64,
-    staging_path: PathBuf,
+    staging_path: tempfile::TempPath,
 }
 
 /// Stateful staged chunked asset store isolating in-flight uploads inside
@@ -87,9 +87,70 @@ struct ActiveUpload {
 #[derive(Debug, Default)]
 pub struct KbAssetStore {
     uploads: Mutex<HashMap<String, ActiveUpload>>,
+    reads: Mutex<HashMap<PathBuf, (FileStamp, Arc<str>)>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FileStamp {
+    bytes: u64,
+    changed: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileStamp {
+    fn new(meta: &fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            bytes: meta.len(),
+            changed: meta.modified().ok()?,
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        })
+    }
 }
 
 impl KbAssetStore {
+    /// Always hash at offset zero. Later chunks share a digest only while
+    /// the file identity and modification stamp match the initial read.
+    fn digest(
+        &self,
+        path: &Path,
+        file: &mut File,
+        offset: u64,
+        stamp: Option<&FileStamp>,
+    ) -> Result<String, KbAssetError> {
+        if offset > 0
+            && let Some(expected) = stamp
+            && let Some((_, digest)) = self
+                .reads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(path)
+                .filter(|(saved, _)| saved == expected)
+        {
+            return Ok(digest.to_string());
+        }
+        let mut hash = Sha256::new();
+        std::io::copy(file, &mut hash)?;
+        let value = format!("{:x}", hash.finalize());
+        let after = FileStamp::new(&file.metadata()?);
+        if stamp != after.as_ref() {
+            return Err(KbAssetError::Conflict("读取期间图片已修改，请重试".into()));
+        }
+        if let Some(current) = after {
+            let mut reads = self
+                .reads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if reads.len() >= 64 {
+                reads.clear();
+            }
+            reads.insert(path.into(), (current, Arc::from(value.as_str())));
+        }
+        Ok(value)
+    }
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -101,14 +162,7 @@ impl KbAssetStore {
             .uploads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.retain(|_, upload| {
-            if upload.kb_id == kb_id {
-                let _removed = fs::remove_file(&upload.staging_path);
-                false
-            } else {
-                true
-            }
-        });
+        guard.retain(|_, upload| upload.kb_id != kb_id);
     }
 
     /// Resolves a client-supplied `file_name` (either a bare filename placed into `assets_dir` or
@@ -134,6 +188,11 @@ impl KbAssetStore {
             return Err(KbAssetError::ReservedPath {
                 path: normalized_rel,
             });
+        }
+        if normalized_rel.to_ascii_lowercase().ends_with(".md") {
+            return Err(KbAssetError::InvalidParams(
+                "请使用新建笔记或导入功能添加 Markdown 文件".into(),
+            ));
         }
         Ok((normalized_rel, target_abs))
     }
@@ -212,8 +271,11 @@ impl KbAssetStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         if input.offset == 0 && !guard.contains_key(&upload_id) {
-            let staging_path = staging_dir.join(format!("{upload_id}.part"));
-            let _ = File::create(&staging_path)?;
+            let staging_path = tempfile::Builder::new()
+                .prefix("upload-")
+                .suffix(".part")
+                .tempfile_in(&staging_dir)?
+                .into_temp_path();
             guard.insert(
                 upload_id.clone(),
                 ActiveUpload {
@@ -256,6 +318,7 @@ impl KbAssetStore {
         let mut file = OpenOptions::new().append(true).open(&active.staging_path)?;
         file.write_all(&raw_bytes)?;
         file.flush()?;
+        drop(file);
         active.written_bytes = end_offset;
 
         if !input.is_final {
@@ -275,9 +338,7 @@ impl KbAssetStore {
         if active.written_bytes != active.total_bytes {
             let written = active.written_bytes;
             let expected = active.total_bytes;
-            if let Some(aborted) = guard.remove(&upload_id) {
-                let _removed = fs::remove_file(&aborted.staging_path);
-            }
+            guard.remove(&upload_id);
             return Err(KbAssetError::Conflict(format!(
                 "upload `{upload_id}` marked final at {written} bytes, expected {expected} bytes"
             )));
@@ -289,7 +350,6 @@ impl KbAssetStore {
         let actual_sha256 = hash_file_sha256(&completed.staging_path)?;
         let expected_sha = input.sha256.trim();
         if !expected_sha.is_empty() && !actual_sha256.eq_ignore_ascii_case(expected_sha) {
-            let _removed = fs::remove_file(&completed.staging_path);
             return Err(KbAssetError::Conflict(format!(
                 "asset sha256 mismatch: expected {expected_sha}, got {actual_sha256}"
             )));
@@ -298,8 +358,8 @@ impl KbAssetStore {
         if let Some(parent) = target_abs.parent() {
             fs::create_dir_all(parent)?;
         }
-        let (_, verified_target) = resolve_confined_path(&input.kb_root, &normalized_rel)?;
-        commit_staged_file(&completed.staging_path, &verified_target)?;
+        let normalized_rel =
+            commit_staged_file(&input.kb_root, &normalized_rel, &completed, &actual_sha256)?;
 
         let summary = KbAssetSummary {
             rel_path: normalized_rel,
@@ -325,6 +385,17 @@ impl KbAssetStore {
         max_bytes: Option<u32>,
         if_none_match_sha256: Option<&str>,
     ) -> Result<KbAssetReadChunkResult, KbAssetError> {
+        Self::new().read_cached_chunk(kb_root, rel_path, offset, max_bytes, if_none_match_sha256)
+    }
+
+    pub(super) fn read_cached_chunk(
+        &self,
+        kb_root: &Path,
+        rel_path: &str,
+        offset: u64,
+        max_bytes: Option<u32>,
+        if_none_match_sha256: Option<&str>,
+    ) -> Result<KbAssetReadChunkResult, KbAssetError> {
         let normalized_check = normalize_kb_rel_path(rel_path)?;
         if is_reserved_internal_rel_path(&normalized_check) {
             return Err(KbAssetError::ReservedPath {
@@ -341,7 +412,8 @@ impl KbAssetStore {
             Err(err) => return Err(KbAssetError::Path(err)),
         };
 
-        let meta = fs::metadata(&target_abs)?;
+        let mut file = File::open(&target_abs)?;
+        let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(KbAssetError::InvalidParams(format!(
                 "asset `{normalized_rel}` is not a regular file"
@@ -349,7 +421,8 @@ impl KbAssetStore {
         }
 
         let total_size = meta.len();
-        let sha256 = hash_file_sha256(&target_abs)?;
+        let stamp = FileStamp::new(&meta);
+        let sha256 = self.digest(&target_abs, &mut file, offset, stamp.as_ref())?;
         let asset = KbAssetSummary {
             rel_path: normalized_rel.clone(),
             mime_type: infer_asset_mime(&normalized_rel),
@@ -388,9 +461,11 @@ impl KbAssetStore {
 
         let mut buf = vec![0u8; to_read];
         if to_read > 0 {
-            let mut file = File::open(&target_abs)?;
             file.seek(SeekFrom::Start(offset))?;
             file.read_exact(&mut buf)?;
+            if stamp != FileStamp::new(&file.metadata()?) {
+                return Err(KbAssetError::Conflict("读取期间图片已修改，请重试".into()));
+            }
         }
 
         let next_off = offset.saturating_add(to_read as u64);
@@ -409,18 +484,64 @@ impl KbAssetStore {
     }
 }
 
-fn commit_staged_file(staging_path: &Path, target_path: &Path) -> Result<(), std::io::Error> {
-    let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp_name = format!(".pigcode-kb-tmp-{}", Uuid::new_v4().simple());
-    let sibling_tmp = parent.join(tmp_name);
-
-    fs::copy(staging_path, &sibling_tmp)?;
-    if let Err(err) = fs::rename(&sibling_tmp, target_path) {
-        let _removed = fs::remove_file(&sibling_tmp);
-        return Err(err);
+/// Uploading a new attachment must never silently replace bytes referenced by
+/// existing notes. Reuse an identical file or claim a free sibling name.
+fn commit_staged_file(
+    root: &Path,
+    rel: &str,
+    upload: &ActiveUpload,
+    digest: &str,
+) -> Result<String, KbAssetError> {
+    let source = Path::new(rel);
+    let stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| KbAssetError::InvalidParams("附件文件名为空".into()))?;
+    let ext = source
+        .extension()
+        .and_then(|s| s.to_str())
+        .map_or_else(String::new, |s| format!(".{s}"));
+    let prefix = rel
+        .rsplit_once('/')
+        .map_or("", |(dir, _)| &rel[..=dir.len()]);
+    let mut staged = None;
+    for number in 1u32.. {
+        let name = if number == 1 {
+            rel.to_owned()
+        } else {
+            format!("{prefix}{stem} {number}{ext}")
+        };
+        let (normalized, target) = resolve_confined_path(root, &name)?;
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.is_file()
+                && meta.len() == upload.total_bytes
+                && hash_file_sha256(&target)? == digest
+            {
+                return Ok(normalized);
+            }
+            continue;
+        }
+        let temp = match staged.take() {
+            Some(temp) => temp,
+            None => {
+                let parent = target.parent().unwrap_or(root);
+                let mut temp = tempfile::Builder::new()
+                    .prefix(".pigcode-kb-tmp-")
+                    .tempfile_in(parent)?;
+                std::io::copy(&mut File::open(&upload.staging_path)?, &mut temp)?;
+                temp.as_file().sync_data()?;
+                temp
+            }
+        };
+        match temp.persist_noclobber(&target) {
+            Ok(_) => return Ok(normalized),
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                staged = Some(err.file)
+            }
+            Err(err) => return Err(err.error.into()),
+        }
     }
-    let _removed = fs::remove_file(staging_path);
-    Ok(())
+    Err(KbAssetError::Conflict("找不到可用的附件文件名".into()))
 }
 
 /// Infers a canonical MIME type from a relative asset path extension.
@@ -454,6 +575,83 @@ mod tests {
     use super::*;
     use crate::kb::watcher::sha256_hex;
     use tempfile::TempDir;
+
+    #[test]
+    fn asset_uploads_never_overwrite_a_note_or_another_assets_bytes() {
+        let root = TempDir::new().unwrap();
+        let data = TempDir::new().unwrap();
+        let store = KbAssetStore::new();
+        fs::create_dir(root.path().join("图片")).unwrap();
+        fs::write(root.path().join("图片/说明.md"), "不可丢失").unwrap();
+        let upload = |file: &str, payload: &[u8]| {
+            store.upload_chunk(AssetUploadChunkInput {
+                kb_id: "test".into(),
+                kb_root: root.path().into(),
+                kb_data_dir: data.path().into(),
+                assets_dir: "图片".into(),
+                upload_id: "reuse".into(),
+                file_name: file.into(),
+                mime_type: "image/png".into(),
+                total_bytes: payload.len() as u64,
+                offset: 0,
+                data_base64: BASE64_STANDARD.encode(payload),
+                sha256: sha256_hex(payload),
+                is_final: true,
+            })
+        };
+        assert!(upload("说明.md", b"test").is_err());
+        assert!(upload("图片/NEW.MD", b"test").is_err());
+        let file = |data: &[u8]| upload("插图.png", data).unwrap().asset.unwrap().rel_path;
+        assert_eq!(file(b"1"), "图片/插图.png");
+        assert_eq!(file(b"2"), "图片/插图 2.png");
+        assert_eq!(file(b"2"), "图片/插图 2.png");
+        assert_eq!(fs::read(root.path().join("图片/插图.png")).unwrap(), b"1");
+        assert_eq!(fs::read(root.path().join("图片/插图 2.png")).unwrap(), b"2");
+        assert_eq!(
+            fs::read_to_string(root.path().join("图片/说明.md")).unwrap(),
+            "不可丢失"
+        );
+        assert_eq!(fs::read_dir(root.path().join("图片")).unwrap().count(), 3);
+        assert_eq!(
+            fs::read_dir(data.path().join("asset-staging"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn sequential_chunks_share_one_digest_until_the_file_changes() {
+        let root = TempDir::new().unwrap();
+        let store = KbAssetStore::new();
+        let path = root.path().join("preview.png");
+        let old = vec![1; 80_000];
+        fs::write(&path, &old).unwrap();
+        let read = |off| {
+            store
+                .read_cached_chunk(root.path(), "preview.png", off, None, None)
+                .unwrap()
+        };
+        let digest = || {
+            store
+                .reads
+                .lock()
+                .unwrap()
+                .values()
+                .next()
+                .unwrap()
+                .1
+                .clone()
+        };
+        assert_eq!(read(0).asset.sha256, sha256_hex(&old));
+        let before = digest();
+        assert_eq!(read(32_768).asset.sha256, before.as_ref());
+        assert!(Arc::ptr_eq(&digest(), &before));
+        let new = vec![2; 80_001];
+        fs::write(&path, &new).unwrap();
+        assert_eq!(read(65_536).asset.sha256, sha256_hex(&new));
+        assert!(!Arc::ptr_eq(&digest(), &before));
+    }
 
     #[test]
     fn chunked_asset_upload_read_and_etag_skip_roundtrips_over_64kib() {

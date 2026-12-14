@@ -32,6 +32,7 @@ pub mod index;
 pub mod meta;
 pub mod model;
 pub mod parser;
+pub mod preview;
 pub mod projection;
 pub mod refactor;
 pub mod snapshots;

@@ -3263,9 +3263,9 @@ impl KnowledgeBaseManager {
         let offset = params.offset;
         let max_bytes = params.max_bytes;
         let if_none_match = params.if_none_match_sha256;
-
+        let assets = Arc::clone(&self.inner.assets);
         let res = tokio::task::spawn_blocking(move || {
-            KbAssetStore::read_chunk(
+            assets.read_cached_chunk(
                 &kb_root,
                 &rel_path,
                 offset,

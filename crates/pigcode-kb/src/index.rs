@@ -1078,7 +1078,7 @@ impl KbIndex {
                 if score <= 0.0 {
                     continue;
                 }
-                let snippet = build_context_snippet(body, &title, &expanded_tokens);
+                let snippet = crate::preview::search(body, &title, &expanded_tokens);
                 let tags = if tags_str.is_empty() {
                     Vec::new()
                 } else {
@@ -1113,7 +1113,7 @@ impl KbIndex {
             for row in rows {
                 let (note_key, rel_path, title, note_type, updated_at, _aliases, tags_str, body) =
                     row?;
-                let snippet = build_context_snippet(&body, &title, &expanded_tokens);
+                let snippet = crate::preview::search(&body, &title, &expanded_tokens);
                 let tags = if tags_str.is_empty() {
                     Vec::new()
                 } else {
@@ -2569,38 +2569,6 @@ fn score_candidate(
     }
 
     score
-}
-
-fn build_context_snippet(body: &str, title: &str, terms_lower: &[String]) -> String {
-    if body.trim().is_empty() {
-        return title.to_string();
-    }
-    let body_lower = body.to_lowercase();
-    let match_pos = terms_lower
-        .iter()
-        .filter_map(|t| body_lower.find(t.as_str()))
-        .min();
-
-    let center = match match_pos {
-        Some(p) => {
-            // Note: lowercasing CJK/ASCII preserves UTF-8 lengths in almost all cases; clamp safely.
-            crate::model::clamp_to_char_boundary(body, p)
-        }
-        None => 0,
-    };
-
-    let start = crate::model::clamp_to_char_boundary(body, center.saturating_sub(60));
-    let end = crate::model::clamp_to_char_boundary(body, (center + 140).min(body.len()));
-    let slice = body[start..end].replace('\n', " ").trim().to_string();
-    let mut out = String::new();
-    if start > 0 {
-        out.push('…');
-    }
-    out.push_str(&slice);
-    if end < body.len() {
-        out.push('…');
-    }
-    out
 }
 
 pub(crate) fn escape_like(s: &str) -> String {
