@@ -409,6 +409,7 @@ pub struct KbActiveTableCell {
 
 /// Per-note Strategy D-1 Live Preview editor state (cleanly isolated per tab & pane).
 pub struct KbNoteEditorState {
+    pub pending_anchor: Option<BlockId>,
     pub(crate) find: super::find::NoteFind,
     pub doc: DocumentBuffer,
     pub view_mode: ViewMode,
@@ -486,6 +487,7 @@ impl KbNoteEditorState {
             .collect();
         Self {
             find: Default::default(),
+            pending_anchor: None,
             doc,
             view_mode: ViewMode::LivePreview,
             frontmatter_expanded: false,
@@ -538,6 +540,7 @@ impl KbNoteEditorState {
             }
         }
         self.doc = doc;
+        self.pending_anchor = None;
         self.find.refresh(&self.doc);
         self.view_mode = prev_mode;
         self.frontmatter_expanded = prev_fm_expanded;
@@ -913,6 +916,7 @@ pub struct KbDataCache {
     pub views: Vec<KbDataView>,
     pub trash: Vec<KbTrashItem>,
     pub subscribed: bool,
+    pub resubscribe: bool,
 }
 
 /// Cached in-memory binary asset decoded into a Rune `Image`.
@@ -1051,6 +1055,7 @@ pub struct KbInspectorState {
     pub width: f32,
     pub tab: KbInspectorTab,
     pub loaded_for_note_key: Option<String>,
+    pub loaded_for_kb_id: Option<KbId>,
     pub backlinks: Vec<KbBacklinkItem>,
     pub outlinks: Vec<KbOutlinkItem>,
     pub history: Vec<KbSnapshotSummary>,

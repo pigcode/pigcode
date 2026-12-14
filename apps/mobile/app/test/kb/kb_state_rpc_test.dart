@@ -421,6 +421,32 @@ void main() {
     );
 
     test(
+      'ambiguous wikilinks never open an arbitrary note and paths keep their aliases',
+      () async {
+        final h = await createConnectedHarness();
+        addTearDown(h.container.dispose);
+        final notifier = h.container.read(kbProvider.notifier);
+        final records = h.server.notesByKb['kb_arch']!;
+        for (final path in ['adr/指南.md', 'manuals/指南.md']) {
+          records[path] = FakeKbNoteRecord(
+            kbId: 'kb_arch',
+            relPath: path,
+            title: '指南',
+            rawContent: '## 说明\n$path',
+          );
+        }
+        await notifier.refreshTree();
+        final start = await notifier.openNote('engineering/架构决策.md');
+        expect(await notifier.openWikilinkTarget('指南'), isNull);
+        expect(h.container.read(kbProvider).activeTabKey, start!.key);
+        expect(h.container.read(kbProvider).errorMessage, contains('同名'));
+        final exact = await notifier.openWikilinkTarget('manuals/指南#说明|使用说明');
+        expect(exact!.relPath, 'manuals/指南.md');
+        expect((await notifier.openWikilinkTarget('#说明'))?.key, exact.key);
+      },
+    );
+
+    test(
       'debounced autosave carries baseRevision and CONFLICT opens resolution without silent overwrite',
       () async {
         final h = await createConnectedHarness(

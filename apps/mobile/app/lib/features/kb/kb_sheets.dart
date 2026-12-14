@@ -476,11 +476,9 @@ class _KbInspectorSheetState extends ConsumerState<KbInspectorSheet> {
                 ),
           onTap: () {
             Navigator.of(context).pop();
-            if (item.targetRelPath != null) {
-              widget.onOpenNotePath(item.targetRelPath!);
-            } else {
-              ref.read(kbProvider.notifier).openWikilinkTarget(item.rawTarget);
-            }
+            final path = item.targetRelPath ?? item.rawTarget;
+            final anchor = item.subpath?.replaceFirst(RegExp(r'^#'), '');
+            widget.onOpenNotePath(anchor == null || anchor.isEmpty ? path : '$path#$anchor');
           },
         );
       },

@@ -22,8 +22,37 @@ import 'kb_frontmatter_editor.dart';
 import 'kb_sheets.dart';
 import 'kb_template_sheet.dart';
 
+/// Match a complete heading or explicit paragraph id, never a partial title.
+int? kbAnchorBlockIndex(List<BlockNode> blocks, String anchor) {
+  final needle = anchor.trim().replaceFirst(RegExp(r'^#'), '').trim();
+  if (needle.isEmpty) return null;
+  final heading = RegExp(r'^\s*#{1,6}\s+');
+  final blockId = RegExp(r'\s+\^\S+$');
+  for (var i = 0; i < blocks.length; i++) {
+    final block = blocks[i];
+    if (needle.startsWith('^')) {
+      if (block.kind != BlockKind.codeFence &&
+          block.kind != BlockKind.mermaidBlock &&
+          block.source.trimRight().split(RegExp(r'\s+')).last == needle) {
+        return i;
+      }
+    } else if (block.kind == BlockKind.heading) {
+      final title = block.source
+          .replaceFirst(heading, '')
+          .replaceFirst(blockId, '')
+          .trim()
+          .toLowerCase();
+      if (title == needle.toLowerCase() ||
+          title.replaceAll(' ', '-') == needle.toLowerCase()) {
+        return i;
+      }
+    }
+  }
+  return null;
+}
+
 /// Dedicated full-screen immersive note editor route pushed on compact/phone
-/// screens so the top KB switcher header and bottom 3-tab app navigation bar
+/// screens so the top KB switcher header and bottom navigation bar
 /// stay completely out of the reading & writing canvas.
 class KbNoteEditorPage extends ConsumerWidget {
   const KbNoteEditorPage({
@@ -331,8 +360,101 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
     ref.read(kbProvider.notifier).editTabContent(key, fullMarkdown);
   }
 
-  void _handleNavigateLink(String target) {
-    unawaited(ref.read(kbProvider.notifier).openWikilinkTarget(target));
+  void _handleNavigateLink(String target) => unawaited(_followLink(target));
+
+  Future<void> _followLink(String target) async {
+    final notifier = ref.read(kbProvider.notifier);
+    final source = ref.read(kbProvider).activeTab;
+    if (source == null || _controller.isComposing) return;
+    final choices = notifier.wikilinkCandidates(target);
+    KbOpenTab? opened;
+    if (choices.length > 1) {
+      final path = await showModalBottomSheet<String>(
+        context: context,
+        builder: (ctx) => SafeArea(
+          child: ListView.builder(
+            shrinkWrap: true,
+            itemCount: choices.length + 1,
+            itemBuilder: (_, i) {
+              if (i == 0) {
+                return const ListTile(title: Text('有多篇同名笔记，请选择路径'));
+              }
+              return ListTile(
+                title: Text(choices[i - 1]),
+                onTap: () => Navigator.of(ctx).pop(choices[i - 1]),
+              );
+            },
+          ),
+        ),
+      );
+      if (path == null ||
+          !mounted ||
+          ref.read(kbProvider).activeTabKey != source.key) {
+        return;
+      }
+      opened = await notifier.openNote(path, kbId: source.kbId);
+    } else {
+      opened = await notifier.openWikilinkTarget(target);
+    }
+    if (!mounted || opened == null) return;
+    final link = target.split('|').first;
+    final hash = link.indexOf('#');
+    if (hash < 0 || hash + 1 == link.length) return;
+    final key = opened.key;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || key != _loadedTabKey || _controller.isComposing) return;
+      final index = kbAnchorBlockIndex(
+        _controller.blocks,
+        link.substring(hash + 1),
+      );
+      if (index == null) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('未找到对应的标题或段落。')));
+      } else {
+        _jumpToBlock(index);
+      }
+    });
+    WidgetsBinding.instance.scheduleFrame();
+  }
+
+  void _jumpToBlock(int index) {
+    if (index < 0 || index >= _controller.blockCount) return;
+    final key = _loadedTabKey;
+    final id = _controller.blocks[index].id;
+    _controller.jumpToBlockIndex(index);
+    if (!_scrollController.hasClients) return;
+    // Estimate a jump for an unmounted SliverList child. Once laid out,
+    // reveal its actual bounds rather than relying on uniform row heights.
+    void reveal(int attempts) {
+      if (!mounted ||
+          key != _loadedTabKey ||
+          !_scrollController.hasClients ||
+          index >= _controller.blockCount ||
+          _controller.blocks[index].id != id) {
+        return;
+      }
+      final handle = _registry.handleFor(id);
+      final target = handle?.blockBoxKey.currentContext;
+      if (target != null) {
+        unawaited(
+          Scrollable.ensureVisible(
+            target,
+            alignment: 0.15,
+            duration: const Duration(milliseconds: 160),
+          ),
+        );
+      } else if (attempts > 0) {
+        final max = _scrollController.position.maxScrollExtent;
+        final fraction = index / _controller.blockCount;
+        _scrollController.jumpTo((max * fraction).clamp(0.0, max));
+        WidgetsBinding.instance.addPostFrameCallback(
+          (_) => reveal(attempts - 1),
+        );
+      }
+    }
+
+    reveal(2);
   }
 
   void _handleSyncPlatformInput() {
@@ -591,24 +713,8 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
       builder: (_) => KbInspectorSheet(
         tab: tab,
         initialTab: initialTab,
-        onOpenNotePath: (relPath) =>
-            unawaited(ref.read(kbProvider.notifier).openNote(relPath)),
-        onJumpToHeadingBlock: (blockIndex) {
-          _controller.jumpToBlockIndex(blockIndex);
-          if (_scrollController.hasClients && _controller.blockCount > 0) {
-            final frac = blockIndex / _controller.blockCount;
-            final maxScroll = _scrollController.position.maxScrollExtent;
-            if (maxScroll > 0) {
-              unawaited(
-                _scrollController.animateTo(
-                  (maxScroll * frac).clamp(0.0, maxScroll),
-                  duration: const Duration(milliseconds: 220),
-                  curve: Curves.easeOut,
-                ),
-              );
-            }
-          }
-        },
+        onOpenNotePath: _handleNavigateLink,
+        onJumpToHeadingBlock: _jumpToBlock,
       ),
     );
   }
@@ -1650,11 +1756,7 @@ class _KbEditorViewState extends ConsumerState<KbEditorView> {
                                   kbId: tab.kbId,
                                   relPath: target,
                                 ),
-                            onOpenEmbedNote: (target) => unawaited(
-                              ref
-                                  .read(kbProvider.notifier)
-                                  .openWikilinkTarget(target),
-                            ),
+                            onOpenEmbedNote: _handleNavigateLink,
                           );
                         },
                       ),

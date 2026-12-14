@@ -237,7 +237,8 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
             }
         })
         .build(&t.kit)
-        .key("kb_quick_switcher_input");
+        .key("kb_quick_switcher_input")
+        .on_mount(|_: &mut DesktopState, tx| tx.focus("kb_quick_switcher_input", false));
 
     let search_row = row()
         .w_full()

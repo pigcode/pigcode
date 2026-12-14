@@ -3284,3 +3284,51 @@ fn kb_mention_scope_follows_destination_and_preserves_a_stale_draft() {
     assert_eq!(s.composer.pending_kb_mentions.len(), 1);
     assert_eq!(s.composer.edit.text, "保留我输入的内容");
 }
+
+#[test]
+fn kb_same_name_link_asks_to_disambiguate_instead_of_creating_a_third_note() {
+    let mut s = DesktopState::default();
+    s.load_kb_workspace_scene_fixture(false);
+    let kb = s.kb.active_kb_id.clone().unwrap();
+    let cache = s.kb.caches.get_mut(&kb).unwrap();
+    let mut a = cache.tree[0].children[0].clone();
+    a.name = "指南.md".into();
+    a.title = Some("指南".into());
+    a.rel_path = "adr/指南.md".into();
+    let mut b = a.clone();
+    b.rel_path = "guides/指南.md".into();
+    b.note_key = Some("path:guides/指南.md".into());
+    cache.tree[0].children.push(a);
+    cache.tree[1].children.push(b);
+    // Both notes are outside the first cached search page.
+    cache.note_summaries.clear();
+    s.kb_navigate_wikilink(&kb, "指南|指导", 0, false);
+    assert!(s.kb.quick_switcher.open);
+    assert_eq!(s.kb.quick_switcher.query.text, "指南");
+    assert!(!s.kb.quick_switcher.scope_all_kbs);
+}
+
+#[test]
+fn kb_reconnect_replaces_only_the_disconnected_hosts_subscriptions() {
+    use crate::host_bridge::BridgeEvent;
+    let mut s = DesktopState::default();
+    s.load_kb_workspace_scene_fixture(false);
+    let first = s.kb.kbs[0].clone();
+    let second = s.kb.kbs[1].clone();
+    for id in [&first.id, &second.id] {
+        s.kb.caches.entry(id.clone()).or_default().subscribed = true;
+    }
+    s.live_mode = true;
+    s.apply_bridge_event(BridgeEvent::HostDisconnected {
+        host_id: second.host_id.clone(),
+        reason: "断开连接".into(),
+    });
+    assert!(s.kb.caches[&first.id].subscribed);
+    assert!(!s.kb.caches[&second.id].subscribed);
+    s.apply_bridge_event(BridgeEvent::KbListLoaded {
+        host_id: second.host_id.clone(),
+        kbs: vec![second.clone()],
+    });
+    assert!(s.kb.caches[&second.id].subscribed);
+    assert!(s.kb.caches[&first.id].subscribed);
+}

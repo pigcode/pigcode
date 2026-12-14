@@ -129,6 +129,7 @@ impl DesktopState {
             return;
         };
         let entry = self.kb.caches.entry(kb_id.clone()).or_default();
+        entry.resubscribe = false;
         if !entry.subscribed {
             entry.subscribed = true;
             self.send_bridge(BridgeCommand::KbSubscribe {
@@ -780,6 +781,9 @@ impl DesktopState {
                 .cloned()
         {
             self.kb.panes[pane_idx].active_tab_id = Some(existing_tid.clone());
+            if let Some(anchor) = focus_anchor {
+                self.kb_reveal_anchor(pane_idx, &anchor);
+            }
             self.kb_refresh_inspector_for_focused();
             return;
         }
@@ -1220,7 +1224,16 @@ impl DesktopState {
         });
     }
 
-    /// Resolves a wikilink target in `kb_id`: opens existing note OR creates ghost note on click!
+    /// Queue a scroll once the virtualized rows for this note are mounted.
+    fn kb_reveal_anchor(&mut self, pane: usize, anchor: &str) {
+        if let Some(tab) = self.kb.pane_active_tab_mut(pane) {
+            tab.editor.pending_anchor = super::links::anchor_block(&tab.editor.doc, anchor);
+            if tab.editor.pending_anchor.is_none() {
+                self.show_toast(format!("找不到对应的标题或段落「{anchor}」"));
+            }
+        }
+    }
+
     pub fn kb_navigate_wikilink(
         &mut self,
         kb_id: &KbId,
@@ -1244,35 +1257,52 @@ impl DesktopState {
             None => (without_alias, None),
         };
         if path_part.is_empty() {
+            if let Some(anchor) = anchor_opt {
+                self.kb_reveal_anchor(pane_idx, &anchor);
+            }
             return;
         }
-        let target_no_md = strip_md_ext(path_part);
-        let lower = target_no_md.to_lowercase();
 
-        // Search existing note summaries in `kb_id` by exact path > unique filename > title/alias.
-        let found_rel: Option<String> = self.kb.caches.get(kb_id).and_then(|cache| {
-            cache
-                .note_summaries
+        use super::links::{Target, resolve};
+        let from_inspector = self.kb.pane_active_tab(pane_idx).and_then(|tab| {
+            let inspector = &self.kb.inspector;
+            if inspector.loaded_for_kb_id.as_ref() != Some(kb_id)
+                || inspector.loaded_for_note_key.as_ref() != Some(&tab.note_key)
+            {
+                return None;
+            }
+            inspector
+                .outlinks
                 .iter()
-                .find(|n| strip_md_ext(&n.rel_path).eq_ignore_ascii_case(target_no_md))
-                .or_else(|| {
-                    cache.note_summaries.iter().find(|n| {
-                        strip_md_ext(&n.rel_path)
-                            .rsplit('/')
-                            .next()
-                            .is_some_and(|leaf| leaf.eq_ignore_ascii_case(target_no_md))
-                    })
-                })
-                .or_else(|| {
-                    cache.note_summaries.iter().find(|n| {
-                        n.title.to_lowercase() == lower
-                            || n.aliases.iter().any(|a| a.to_lowercase() == lower)
-                    })
-                })
-                .map(|n| n.rel_path.clone())
+                .find(|link| link.raw_target == path_part)
+                .and_then(|link| link.target_rel_path.clone())
+                .map(Target::Unique)
         });
-
-        if let Some(rel_path) = found_rel {
+        let target = from_inspector.or_else(|| {
+            self.kb
+                .caches
+                .get(kb_id)
+                .map(|cache| resolve(cache, path_part))
+        });
+        let Some(target) = target else {
+            self.show_toast("正在加载目录，请稍后再打开双链");
+            return;
+        };
+        if target == Target::Ambiguous {
+            if self.kb.active_kb_id.as_ref() != Some(kb_id) {
+                self.kb_select_active(kb_id.clone());
+            }
+            self.kb.quick_switcher.open = true;
+            self.kb.quick_switcher.scope_all_kbs = false;
+            self.kb
+                .quick_switcher
+                .query
+                .replace_text(strip_md_ext(path_part));
+            self.kb_trigger_quick_switcher_search();
+            self.show_toast("有多篇同名笔记，请按路径选择");
+            return;
+        }
+        if let Target::Unique(rel_path) = target {
             self.kb_open_note(
                 host_id,
                 kb_id.clone(),
@@ -1741,7 +1771,17 @@ impl DesktopState {
         else {
             return;
         };
-        self.kb.inspector.loaded_for_note_key = Some(note_key.clone());
+        if self.kb.inspector.loaded_for_kb_id.as_ref() != Some(&kb_id)
+            || self.kb.inspector.loaded_for_note_key.as_ref() != Some(&note_key)
+        {
+            self.kb.inspector.backlinks.clear();
+            self.kb.inspector.outlinks.clear();
+            self.kb.inspector.history.clear();
+            self.kb.inspector.selected_snapshot_diff = None;
+            self.kb.inspector.local_graph.result = None;
+            self.kb.inspector.loaded_for_kb_id = Some(kb_id.clone());
+            self.kb.inspector.loaded_for_note_key = Some(note_key.clone());
+        }
         self.kb.inspector.history_loading = true;
         self.send_bridge(BridgeCommand::KbLinksRefresh {
             host_id: host_id.clone(),
@@ -3574,6 +3614,16 @@ impl DesktopState {
     pub fn kb_apply_bridge_event(&mut self, event: BridgeEvent) -> Option<BridgeEvent> {
         match event {
             BridgeEvent::KbListLoaded { host_id, kbs } => {
+                let resubscribe: Vec<_> = kbs
+                    .iter()
+                    .filter(|kb| {
+                        self.kb
+                            .caches
+                            .get(&kb.id)
+                            .is_some_and(|cache| cache.resubscribe)
+                    })
+                    .map(|kb| kb.id.clone())
+                    .collect();
                 self.store.set_host_kbs(&host_id, kbs.clone());
                 self.kb.kbs.retain(|k| k.host_id != host_id);
                 self.kb.kbs.extend(kbs);
@@ -3594,6 +3644,29 @@ impl DesktopState {
                     && self.kb.draft.loaded_kb_id.as_ref() != Some(&active_id)
                 {
                     self.kb_load_settings_draft(&active_kb);
+                }
+                for kb_id in resubscribe {
+                    self.kb_refresh_kb_contents(&kb_id);
+                    for tab in &self.kb.tabs {
+                        if tab.host_id == host_id
+                            && tab.kb_id == kb_id
+                            && tab.kind == KbTabKind::Note
+                            && !tab.dirty
+                            && tab.save_in_flight_seq.is_none()
+                        {
+                            self.send_bridge(BridgeCommand::KbNoteRead {
+                                host_id: host_id.clone(),
+                                kb_id: kb_id.clone(),
+                                rel_path: Some(tab.rel_path.clone()),
+                                note_key: None,
+                                target_pane: 0,
+                                open_in_new_tab: false,
+                                focus_anchor: None,
+                                is_hot_reload: true,
+                                is_embed_preview: false,
+                            });
+                        }
+                    }
                 }
                 self.kb_rebuild_composer_kb_mentions();
                 None
@@ -3829,16 +3902,8 @@ impl DesktopState {
                 }
 
                 self.kb_mount_note_in_pane(host_id, kb_id, detail, target_pane, open_in_new_tab);
-                if let Some(anchor) = focus_anchor
-                    && let Some(tb) = self.kb.pane_active_tab_mut(target_pane)
-                {
-                    let needle = anchor.trim().trim_start_matches('#').to_lowercase();
-                    if let Some(block) = tb.editor.doc.blocks().iter().find(|b| {
-                        matches!(b.kind, BlockKind::Heading { .. })
-                            && b.raw.to_lowercase().contains(&needle)
-                    }) {
-                        tb.editor.active_block = Some(block.id);
-                    }
+                if let Some(anchor) = focus_anchor {
+                    self.kb_reveal_anchor(self.kb.active_pane, &anchor);
                 }
                 None
             }
@@ -3884,13 +3949,10 @@ impl DesktopState {
                 sent_raw,
                 note,
             } => {
-                let Some(tab) = self
+                let tab = self
                     .kb
                     .tab_by_id_mut(&tab_id)
-                    .filter(|tab| tab.save_in_flight_seq == Some(request_seq))
-                else {
-                    return None;
-                };
+                    .filter(|tab| tab.save_in_flight_seq == Some(request_seq))?;
                 tab.save_in_flight_seq = None;
                 let host = tab.host_id.clone();
                 let kb_id = tab.kb_id.clone();
@@ -3924,13 +3986,10 @@ impl DesktopState {
                 sent_properties,
                 request_seq,
             } => {
-                let Some(tb) = self
+                let tb = self
                     .kb
                     .tab_by_id_mut(&tab_id)
-                    .filter(|t| t.kb_id == kb_id && t.save_in_flight_seq == Some(request_seq))
-                else {
-                    return None;
-                };
+                    .filter(|t| t.kb_id == kb_id && t.save_in_flight_seq == Some(request_seq))?;
                 tb.save_in_flight_seq = None;
                 if let Some(sent) = sent_properties {
                     tb.pending_properties
@@ -3964,13 +4023,10 @@ impl DesktopState {
                 conflict,
                 request_seq,
             } => {
-                let Some(tb) = self
+                let tb = self
                     .kb
                     .tab_by_id_mut(&tab_id)
-                    .filter(|t| t.save_in_flight_seq == Some(request_seq))
-                else {
-                    return None;
-                };
+                    .filter(|t| t.save_in_flight_seq == Some(request_seq))?;
                 tb.save_in_flight_seq = None;
                 tb.save_after_ack = false;
                 tb.close_after_ack = None;
@@ -3997,13 +4053,10 @@ impl DesktopState {
                 request_seq,
                 error,
             } => {
-                let Some(tb) = self
+                let tb = self
                     .kb
                     .tab_by_id_mut(&tab_id)
-                    .filter(|t| t.save_in_flight_seq == Some(request_seq))
-                else {
-                    return None;
-                };
+                    .filter(|t| t.save_in_flight_seq == Some(request_seq))?;
                 tb.save_in_flight_seq = None;
                 tb.close_after_ack = None;
                 tb.save_after_ack = false;
@@ -4127,13 +4180,30 @@ impl DesktopState {
                 self.show_toast(format!("已永久清理 {purged_count} 项回收站条目"));
                 None
             }
-            BridgeEvent::KbHistoryLoaded { snapshots } => {
-                self.kb.inspector.history = snapshots;
-                self.kb.inspector.history_loading = false;
+            BridgeEvent::KbHistoryLoaded {
+                kb_id,
+                note_key,
+                snapshots,
+            } => {
+                if self.kb.focused_tab().is_some_and(|tab| {
+                    tab.kb_id == kb_id && note_key.as_ref() == Some(&tab.note_key)
+                }) {
+                    self.kb.inspector.history = snapshots;
+                    self.kb.inspector.history_loading = false;
+                }
                 None
             }
-            BridgeEvent::KbHistoryDiffLoaded { diff } => {
-                self.kb.inspector.selected_snapshot_diff = Some(*diff);
+            BridgeEvent::KbHistoryDiffLoaded { kb_id, diff } => {
+                if self.kb.focused_tab().is_some_and(|tab| tab.kb_id == kb_id)
+                    && self
+                        .kb
+                        .inspector
+                        .history
+                        .iter()
+                        .any(|snap| snap.id == diff.snapshot.id)
+                {
+                    self.kb.inspector.selected_snapshot_diff = Some(*diff);
+                }
                 None
             }
             BridgeEvent::KbHistoryRestored {
@@ -4248,10 +4318,19 @@ impl DesktopState {
                 None
             }
             BridgeEvent::KbLinksLoaded {
+                kb_id,
                 note_key,
                 backlinks,
                 outlinks,
             } => {
+                if !self
+                    .kb
+                    .focused_tab()
+                    .is_some_and(|tab| tab.kb_id == kb_id && tab.note_key == note_key)
+                {
+                    return None;
+                }
+                self.kb.inspector.loaded_for_kb_id = Some(kb_id);
                 self.kb.inspector.loaded_for_note_key = Some(note_key);
                 self.kb.inspector.backlinks = backlinks;
                 self.kb.inspector.outlinks = outlinks;
@@ -4513,6 +4592,7 @@ impl DesktopState {
                         self.kb_load_settings_draft(summary);
                     }
                 }
+                self.kb_rebuild_composer_kb_mentions();
                 if *kind == KbChangeKind::ReindexCompleted
                     && self.kb.active_kb_id.as_ref() == Some(kb_id)
                 {

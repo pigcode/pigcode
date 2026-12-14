@@ -571,6 +571,12 @@ impl DesktopState {
                 }
             }
             BridgeEvent::HostDisconnected { host_id, reason } => {
+                for kb in self.kb.kbs.iter().filter(|kb| kb.host_id == host_id) {
+                    if let Some(cache) = self.kb.caches.get_mut(&kb.id) {
+                        cache.resubscribe |= cache.subscribed;
+                        cache.subscribed = false;
+                    }
+                }
                 self.forget_remote_terminals(&host_id);
                 let detail_floor = self.alloc_bot_update_gen();
                 self.bots

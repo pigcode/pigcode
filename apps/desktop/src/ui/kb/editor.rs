@@ -392,6 +392,23 @@ pub fn build_live_editor_body(
             s.kb.active_pane = pane_idx;
             let _ = &tid_click_bg;
         })
+        .children(ed.pending_anchor.map(|bid| {
+            let id = tab_id.clone();
+            el().key(format!("kb-reveal-{pane_idx}-{id}-{}", bid.0))
+                .size(0.0, 0.0)
+                .a11y_hidden()
+                .on_mount(move |s: &mut DesktopState, tx| {
+                    if let Some(tab) = s.kb.tab_by_id_mut(&id)
+                        && tab.editor.pending_anchor == Some(bid)
+                    {
+                        tab.editor.pending_anchor = None;
+                        tx.scroll_center_in_instant(
+                            format!("kb-p{pane_idx}-{id}-viewport"),
+                            block_row_key(pane_idx, &id, bid),
+                        );
+                    }
+                })
+        }))
         .child(page)
 }
 

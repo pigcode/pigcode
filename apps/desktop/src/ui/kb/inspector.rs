@@ -266,7 +266,14 @@ fn build_outlinks_view(state: &DesktopState, t: &PigcodeTheme) -> El {
             .unwrap_or(&ol.raw_target)
             .to_owned();
         let kid = kb_id.clone();
-        let raw_target = ol.raw_target.clone();
+        let mut raw_target = ol
+            .target_rel_path
+            .clone()
+            .unwrap_or_else(|| ol.raw_target.clone());
+        if let Some(anchor) = &ol.subpath {
+            raw_target.push('#');
+            raw_target.push_str(anchor.trim_start_matches('#'));
+        }
         let is_ghost = ol.is_ghost;
 
         list = list.child(instant_interactive(

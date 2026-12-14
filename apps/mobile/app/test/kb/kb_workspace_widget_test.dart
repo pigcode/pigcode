@@ -4,7 +4,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pigcode_mobile/app/app_shell.dart';
 import 'package:pigcode_mobile/app/theme.dart';
 import 'package:pigcode_mobile/core/image_attachment_picker.dart';
+import 'package:pigcode_mobile/features/kb/kb_editor_view.dart';
 import 'package:pigcode_mobile/features/kb/kb_workspace_page.dart';
+import 'package:pigcode_mobile/features/kb_poc/document_model.dart';
 import 'package:pigcode_mobile/state/providers.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
@@ -13,6 +15,20 @@ import '../helpers/test_fixtures.dart';
 import 'kb_fake_host.dart';
 
 void main() {
+  test('knowledge links select exact headings and explicit paragraph ids', () {
+    final doc = DocumentBuffer.fromMarkdown(
+      '# 保存设置\n\n## 保存\n\n段落 ^item\n\n### 新 标题',
+    );
+    String? locate(String anchor) {
+      final index = kbAnchorBlockIndex(doc.blocks, anchor);
+      return index == null ? null : doc.blocks[index].source;
+    }
+    expect(locate('#保存'), '## 保存');
+    expect(locate('#^item'), '段落 ^item');
+    expect(locate('新-标题'), '### 新 标题');
+    expect(locate('#缺失'), isNull);
+  });
+
   group('Mobile Knowledge Base Workspace Widget Flows', () {
     Future<
       ({

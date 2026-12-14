@@ -1808,9 +1808,12 @@ pub enum BridgeEvent {
         purged_count: u64,
     },
     KbHistoryLoaded {
+        kb_id: KbId,
+        note_key: Option<String>,
         snapshots: Vec<KbSnapshotSummary>,
     },
     KbHistoryDiffLoaded {
+        kb_id: KbId,
         diff: Box<KbHistoryDiffResult>,
     },
     KbHistoryRestored {
@@ -1824,6 +1827,7 @@ pub enum BridgeEvent {
         result: Result<KbSearchResult, String>,
     },
     KbLinksLoaded {
+        kb_id: KbId,
         note_key: String,
         backlinks: Vec<KbBacklinkItem>,
         outlinks: Vec<KbOutlinkItem>,
@@ -5324,18 +5328,18 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 batch_group_id: None,
                 limit: Some(50),
             };
-            if let Ok(res) = dispatch_typed::<_, KbHistoryListResult>(
+            let history = dispatch_typed::<_, KbHistoryListResult>(
                 ctx,
                 &host_id,
                 shared::KB_HISTORY_LIST,
                 Some(&params),
             )
-            .await
-            {
-                ctx.emitter.send(BridgeEvent::KbHistoryLoaded {
-                    snapshots: res.snapshots,
-                });
-            }
+            .await;
+            ctx.emitter.send(BridgeEvent::KbHistoryLoaded {
+                kb_id,
+                note_key: params.note_key,
+                snapshots: history.map(|res| res.snapshots).unwrap_or_default(),
+            });
         }
         BridgeCommand::KbHistoryDiff {
             host_id,
@@ -5356,6 +5360,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             .await
             {
                 Ok(res) => ctx.emitter.send(BridgeEvent::KbHistoryDiffLoaded {
+                    kb_id,
                     diff: Box::new(res),
                 }),
                 Err(err) => ctx
@@ -5440,6 +5445,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 .or(note_key)
                 .unwrap_or_default();
             ctx.emitter.send(BridgeEvent::KbLinksLoaded {
+                kb_id: back_params.kb_id,
                 note_key: resolved_key,
                 backlinks: back.map(|r| r.backlinks).unwrap_or_default(),
                 outlinks: out.map(|r| r.outlinks).unwrap_or_default(),

@@ -1890,57 +1890,65 @@ final class KbNotifier extends Notifier<KbState> {
     return nextTab;
   }
 
-  /// Resolves a wikilink target (e.g. `adr/0002`, `架构决策#存储层`, `笔记`) and opens it.
-  Future<KbOpenTab?> openWikilinkTarget(String rawTarget) async {
-    final kbId = state.activeKbId;
-    if (kbId == null) {
-      return null;
+  /// Prefer the host resolution, then a complete path, then a unique stem.
+  /// Keep all ambiguous candidates so the editor can ask which path to open.
+  List<String> wikilinkCandidates(String rawTarget) {
+    final tab = state.activeTab;
+    final kbId = tab?.kbId ?? state.activeKbId;
+    final target = rawTarget.split('|').first.split('#').first.trim();
+    if (kbId == null || target.isEmpty) return const [];
+    for (final link in state.outlinks) {
+      if (link.rawTarget == target && link.targetRelPath != null) {
+        return [link.targetRelPath!];
+      }
     }
-    var target = rawTarget.trim();
-    final hashIdx = target.indexOf('#');
-    if (hashIdx >= 0) {
-      target = target.substring(0, hashIdx).trim();
-    }
-    if (target.isEmpty) {
-      return state.activeTab;
-    }
-    final normalized = target.endsWith('.md') ? target : '$target.md';
-    final matchedPath = _resolveRelPathFromTree(target, normalized);
-    if (matchedPath != null) {
-      return openNote(matchedPath, kbId: kbId);
-    }
-    return openNote(normalized, kbId: kbId);
-  }
-
-  String? _resolveRelPathFromTree(String stem, String withMd) {
-    final lowerStem = stem.toLowerCase();
-    final lowerWithMd = withMd.toLowerCase();
-    String? exactMatch;
-    String? basenameMatch;
-    String? titleMatch;
-
+    final stem = target
+        .replaceFirst(RegExp(r'^\./'), '')
+        .replaceFirst(RegExp(r'\.md$', caseSensitive: false), '');
+    final lower = stem.toLowerCase();
+    final exact = <String>{};
+    final byName = <String>{};
     void walk(List<KbTreeNode> nodes) {
       for (final node in nodes) {
         if (node.kind == KbTreeNodeKind.note) {
-          final relLower = node.relPath.toLowerCase();
-          final relStem = relLower.replaceAll(RegExp(r'\.md$'), '');
-          final base = relStem.split('/').last;
-          if (relLower == lowerWithMd || relStem == lowerStem) {
-            exactMatch ??= node.relPath;
-          } else if (base == lowerStem) {
-            basenameMatch ??= node.relPath;
-          } else if ((node.title ?? '').toLowerCase() == lowerStem) {
-            titleMatch ??= node.relPath;
+          final path = node.relPath.toLowerCase().replaceFirst(
+            RegExp(r'\.md$'),
+            '',
+          );
+          if (path == lower || node.noteKey == target) {
+            exact.add(node.relPath);
+          } else if (!lower.contains('/') &&
+              (path.split('/').last == lower ||
+                  node.title?.toLowerCase() == lower)) {
+            byName.add(node.relPath);
           }
         }
-        if (node.children.isNotEmpty) {
-          walk(node.children);
-        }
+        if (node.children.isNotEmpty) walk(node.children);
       }
     }
 
-    walk(state.treeNodes);
-    return exactMatch ?? basenameMatch ?? titleMatch;
+    walk(
+      kbId == state.activeKbId
+          ? state.treeNodes
+          : offlineCache.readCachedTreeForKb(kbId),
+    );
+    return (exact.isEmpty ? byName : exact).toList()..sort();
+  }
+
+  Future<KbOpenTab?> openWikilinkTarget(String rawTarget) async {
+    final kbId = state.activeTab?.kbId ?? state.activeKbId;
+    if (kbId == null) return null;
+    final target = rawTarget.split('|').first.split('#').first.trim();
+    if (target.isEmpty) return state.activeTab;
+    final choices = wikilinkCandidates(rawTarget);
+    if (choices.length > 1) {
+      state = state.copyWith(errorMessage: '有多篇同名笔记，请按路径选择。');
+      return null;
+    }
+    final path = choices.isEmpty
+        ? (target.toLowerCase().endsWith('.md') ? target : '$target.md')
+        : choices.single;
+    return openNote(path, kbId: kbId);
   }
 
   /// Switches the focused tab without reloading clean state.
