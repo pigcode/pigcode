@@ -947,6 +947,7 @@ impl KbTabState {
 pub struct KbPaneState {
     pub tab_ids: Vec<String>,
     pub active_tab_id: Option<String>,
+    pub(super) trail: super::navigation::Trail,
 }
 
 /// Per-KB cached tree, note index, bookmarks, templates, types, and trash.

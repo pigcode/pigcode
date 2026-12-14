@@ -132,3 +132,76 @@ fn opening_a_link_beside_resolves_the_heading_from_the_source_even_with_the_tree
     assert_eq!(rt.state.kb.panes[0].active_tab_id.as_ref(), Some(&id));
     assert!(!rt.state.kb.tab_by_id(&id).unwrap().dirty);
 }
+#[test]
+fn back_and_forward_are_pane_local_and_a_new_destination_discards_only_forward() {
+    let mut s = DesktopState::default();
+    s.load_kb_dataview_scene_fixture(pigcode_protocol::kb::KbViewLayout::Table);
+    s.kb_set_split_mode(KbSplitMode::Horizontal);
+    let mut rt = Runtime::new(s, view, (1600., 860.), Env::new(false, 1.));
+    settle(&mut rt);
+    rt.update(|s, _| s.kb_open_global_graph(1));
+    settle(&mut rt);
+    let graph = rt.state.kb.focused_tab().unwrap().id.clone();
+    let get = |r: &Desk| r.state.kb.focused_tab().unwrap().id.clone();
+    assert!(rt.find("kb-nav-back-p1").is_some());
+    rt.click("kb-nav-back-p1");
+    settle(&mut rt);
+    assert_eq!(get(&rt), "kbtab-1");
+    assert_eq!(rt.state.kb.pane_active_tab(0).unwrap().id, "kbtab-dataview");
+    key(&mut rt, Key::Command(']'), false);
+    assert_eq!(get(&rt), graph);
+    key(&mut rt, Key::Command('['), false);
+    assert_eq!(get(&rt), "kbtab-1");
+    rt.update(|s, _| s.kb_open_data_view(None, 1));
+    settle(&mut rt);
+    let last = get(&rt);
+    key(&mut rt, Key::Command(']'), false);
+    assert_eq!(get(&rt), last);
+    key(&mut rt, Key::Command('['), false);
+    assert_eq!(get(&rt), "kbtab-1");
+    rt.click("kb-nav-forward-p1");
+    settle(&mut rt);
+    assert_eq!(get(&rt), last);
+}
+
+#[test]
+fn history_returns_to_the_reading_position_and_does_not_revive_a_closed_tab() {
+    let root = tempfile::tempdir().unwrap();
+    let body = (0..160)
+        .map(|n| format!("## 章节 {n}\n\n校对文字 {n}\n\n"))
+        .collect::<String>();
+    let (_profile, mut rt, id) = writing::live_note(root.path(), "长文.md", &body);
+    let focused_y = |rt: &Desk| {
+        rt.state
+            .kb
+            .focused_tab()
+            .unwrap()
+            .editor
+            .scroll_y_cell
+            .get()
+    };
+    settle(&mut rt);
+    rt.update(|_, tx| tx.scroll_to_instant(format!("kb-p0-{id}-viewport"), 0., 920.));
+    settle(&mut rt);
+    assert!(
+        (focused_y(&rt) - 920.).abs() < 2.,
+        "setup y {}",
+        focused_y(&rt)
+    );
+    rt.update(|s, tx| {
+        s.kb_open_global_graph(0);
+        tx.focus("kb-workspace-root", false);
+    });
+    settle(&mut rt);
+    key(&mut rt, Key::Command('['), false);
+    assert_eq!(rt.state.kb.focused_tab().unwrap().id, id);
+    assert!(
+        (focused_y(&rt) - 920.).abs() < 2.,
+        "returned y {}",
+        focused_y(&rt)
+    );
+    key(&mut rt, Key::Command(']'), false);
+    key(&mut rt, Key::Command('w'), false);
+    assert_eq!(rt.state.kb.focused_tab().unwrap().id, id);
+    assert!(rt.find("kb-nav-forward-p0").is_none());
+}

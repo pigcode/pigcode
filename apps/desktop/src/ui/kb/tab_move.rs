@@ -9,9 +9,11 @@ impl KbPaneState {
     pub(super) fn detach(&mut self, id: &str) {
         if let Some(index) = self.tab_ids.iter().position(|item| item == id) {
             self.tab_ids.remove(index);
+            self.trail.forget(id);
             if self.active_tab_id.as_deref() == Some(id) {
                 let next = index.min(self.tab_ids.len().saturating_sub(1));
                 self.active_tab_id = self.tab_ids.get(next).cloned();
+                self.trail.coalesce(self.active_tab_id.as_deref());
             }
         }
     }

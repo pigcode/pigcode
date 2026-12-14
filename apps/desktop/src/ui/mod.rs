@@ -1266,6 +1266,26 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
     };
 
     if let Some(ch) = cmd_char {
+        if state.nav == PrimaryNav::KnowledgeBase
+            && !state.kb.settings_open
+            && !state.palette.open
+            && !state.kb.quick_switcher.open
+            && !state.kb.distill.open
+            && state.kb.inline_rename.is_none()
+            && !state
+                .kb
+                .focused_tab()
+                .is_some_and(|tab| tab.editor.active_edit.preedit().is_some())
+            && !ev.mods.alt
+        {
+            match (ch, ev.mods.shift) {
+                ('[' | ']', false) => {
+                    state.kb_navigate_history(state.kb.active_pane, ch == ']', tx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match (ch, ev.mods.shift) {
             ('k', false) => {
                 if state.palette.open {

@@ -218,6 +218,11 @@ fn build_pane_tab_bar(
 ) -> El {
     let active_tab = state.kb.pane_active_tab(pane_idx);
     let zoomed = state.kb.split.zoomed;
+    let compact_nav = pane_width < 400.;
+    let arrows = (!compact_nav)
+        .then(|| super::navigation::controls(state, pane_idx, t))
+        .flatten();
+    // Keep the tab picker breakpoint stable when the history controls appear.
     let tabs_row = super::tab_strip::build(state, pane_idx, pane_width, t, layer);
     let mut actions = row().gap(2.0).center_y();
 
@@ -393,7 +398,15 @@ fn build_pane_tab_bar(
     }
 
     if more_open {
-        mount_pane_more_popover(state, pane_idx, &more_trigger_key, active_tab, t, layer);
+        mount_pane_more_popover(
+            state,
+            pane_idx,
+            &more_trigger_key,
+            active_tab,
+            compact_nav,
+            t,
+            layer,
+        );
     }
 
     row()
@@ -403,6 +416,7 @@ fn build_pane_tab_bar(
         .px(8.)
         .gap(8.)
         .center_y()
+        .children(arrows)
         .child(tabs_row)
         .child(actions)
         .children(
@@ -441,6 +455,7 @@ fn mount_pane_more_popover(
     pane_idx: usize,
     trigger_key: &str,
     active_tab: Option<&KbTabState>,
+    compact_nav: bool,
     t: &PigcodeTheme,
     layer: &mut Vec<El>,
 ) {
@@ -468,6 +483,29 @@ fn mount_pane_more_popover(
         .w(222.)
         .padding(6.)
         .gap(2.);
+    if compact_nav {
+        for (forward, key, label, glyph, mac, other) in [
+            (false, "back", "后退", &icons::CHEVRON_LEFT, "⌘[", "Ctrl+["),
+            (
+                true,
+                "forward",
+                "前进",
+                &icons::CHEVRON_RIGHT,
+                "⌘]",
+                "Ctrl+]",
+            ),
+        ] {
+            if state.kb.can_navigate(pane_idx, forward) {
+                menu_col = menu_col.child(
+                    item(key, label, glyph)
+                        .child(shortcut(mac, other))
+                        .on_press_tx(move |s: &mut DesktopState, tx| {
+                            s.kb_navigate_history(pane_idx, forward, tx)
+                        }),
+                );
+            }
+        }
+    }
     let note = active_tab.filter(|tab| tab.kind == KbTabKind::Note);
     if let Some(tab) = note {
         let is_source = tab.editor.view_mode == ViewMode::Source;

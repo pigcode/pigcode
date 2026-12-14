@@ -845,10 +845,11 @@ impl DesktopState {
                 })
                 .cloned()
         {
-            self.kb.panes[pane_idx].active_tab_id = Some(existing_tid.clone());
+            let same = self.kb.panes[pane_idx].active_tab_id.as_ref() == Some(&existing_tid);
+            self.kb.activate(pane_idx, &existing_tid);
             self.kb_reveal_note_in_tree(&kb_id, &rel_path);
             if let Some(anchor) = focus_anchor {
-                self.kb_reveal_anchor(pane_idx, &anchor);
+                self.kb_reveal_anchor(pane_idx, &anchor, same);
             }
             self.kb_refresh_inspector_for_focused();
             return;
@@ -1314,12 +1315,15 @@ impl DesktopState {
     }
 
     /// Queue a scroll once the virtualized rows for this note are mounted.
-    fn kb_reveal_anchor(&mut self, pane: usize, anchor: &str) {
-        if let Some(tab) = self.kb.pane_active_tab_mut(pane) {
-            tab.editor.pending_anchor = super::links::anchor_block(&tab.editor.doc, anchor);
-            if tab.editor.pending_anchor.is_none() {
-                self.show_toast(format!("找不到对应的标题或段落「{anchor}」"));
-            }
+    fn kb_reveal_anchor(&mut self, pane: usize, anchor: &str, same_tab: bool) {
+        let Some(tab) = self.kb.pane_active_tab_mut(pane) else {
+            return;
+        };
+        tab.editor.pending_anchor = super::links::anchor_block(&tab.editor.doc, anchor);
+        if tab.editor.pending_anchor.is_none() {
+            self.show_toast(format!("找不到对应的标题或段落「{anchor}」"));
+        } else if same_tab {
+            self.kb.remember_position(pane);
         }
     }
 
@@ -1397,7 +1401,7 @@ impl DesktopState {
                 let target = self.kb_other_pane(pane_idx);
                 self.kb_open_note(host_id, kb_id.clone(), path, target, false, anchor_opt);
             } else if let Some(anchor) = anchor_opt {
-                self.kb_reveal_anchor(pane_idx, &anchor);
+                self.kb_reveal_anchor(pane_idx, &anchor, true);
             }
             return true;
         }
@@ -1522,7 +1526,7 @@ impl DesktopState {
         }
         self.kb.active_pane = p;
         self.kb.settings_open = false;
-        self.kb.panes[p].active_tab_id = Some(tab_id.to_owned());
+        self.kb.activate(p, tab_id);
         if let Some(tab) = self.kb.tab_by_id(tab_id) {
             let kb = tab.kb_id.clone();
             let path = (tab.kind == KbTabKind::Note).then(|| tab.rel_path.clone());
@@ -1642,6 +1646,10 @@ impl DesktopState {
             let focused = self.kb.panes[self.kb.active_pane].active_tab_id.clone();
             let moved = std::mem::take(&mut self.kb.panes[1].tab_ids);
             self.kb.panes[1].active_tab_id = None;
+            let secondary = std::mem::take(&mut self.kb.panes[1].trail);
+            if self.kb.active_pane == 1 {
+                self.kb.panes[0].trail = secondary;
+            }
             for tid in moved {
                 if !self.kb.panes[0].tab_ids.contains(&tid) {
                     self.kb.panes[0].tab_ids.push(tid);
@@ -1664,6 +1672,7 @@ impl DesktopState {
                     .position(|id| Some(id.as_str()) != active0.as_deref())
                 {
                     let tid = self.kb.panes[0].tab_ids.remove(other_idx);
+                    self.kb.panes[0].trail.forget(&tid);
                     self.kb.panes[1].tab_ids.push(tid.clone());
                     self.kb.panes[1].active_tab_id = Some(tid);
                     self.kb.remap_pane_targets();
@@ -2092,7 +2101,7 @@ impl DesktopState {
             })
             .cloned()
         {
-            self.kb.panes[pane_idx].active_tab_id = Some(existing_tid.clone());
+            self.kb.activate(pane_idx, &existing_tid);
             self.kb_reload_global_graph(&existing_tid);
             return;
         }
@@ -2102,7 +2111,7 @@ impl DesktopState {
         let tab = KbTabState::new_global_graph(tab_id.clone(), kb.host_id, kb.id, &kb.name);
         self.kb.tabs.push(tab);
         self.kb.panes[pane_idx].tab_ids.push(tab_id.clone());
-        self.kb.panes[pane_idx].active_tab_id = Some(tab_id.clone());
+        self.kb.activate(pane_idx, &tab_id);
         self.kb_reload_global_graph(&tab_id);
     }
 
@@ -2202,7 +2211,7 @@ impl DesktopState {
             })
             .cloned()
         {
-            self.kb.panes[pane_idx].active_tab_id = Some(existing_tid.clone());
+            self.kb.activate(pane_idx, &existing_tid);
             self.kb_data_view_requery(&existing_tid);
             return;
         }
@@ -2229,7 +2238,7 @@ impl DesktopState {
         let tab = KbTabState::new_data_view(tab_id.clone(), kb.host_id, kb.id, slug, view);
         self.kb.tabs.push(tab);
         self.kb.panes[pane_idx].tab_ids.push(tab_id.clone());
-        self.kb.panes[pane_idx].active_tab_id = Some(tab_id.clone());
+        self.kb.activate(pane_idx, &tab_id);
         self.kb_data_view_requery(&tab_id);
     }
 
@@ -4114,7 +4123,7 @@ impl DesktopState {
                 }
                 self.kb_mount_note_in_pane(host_id, kb_id, detail, target_pane, open_in_new_tab);
                 if let Some(anchor) = focus_anchor {
-                    self.kb_reveal_anchor(self.kb.active_pane, &anchor);
+                    self.kb_reveal_anchor(self.kb.active_pane, &anchor, false);
                 }
                 None
             }
@@ -5007,7 +5016,7 @@ impl DesktopState {
             {
                 tb.apply_saved_detail(detail, true);
             }
-            self.kb.panes[pane_idx].active_tab_id = Some(existing_tid.clone());
+            self.kb.activate(pane_idx, &existing_tid);
             self.kb.active_pane = pane_idx;
             self.kb_ensure_tab_embeds_loaded(&existing_tid);
             self.kb_refresh_inspector_for_focused();
@@ -5024,7 +5033,7 @@ impl DesktopState {
         }
         self.kb.tabs.push(tab);
         self.kb.panes[pane_idx].tab_ids.push(tab_id.clone());
-        self.kb.panes[pane_idx].active_tab_id = Some(tab_id.clone());
+        self.kb.activate(pane_idx, &tab_id);
         self.kb.active_pane = pane_idx;
         self.kb.settings_open = false;
         self.kb_ensure_tab_embeds_loaded(&tab_id);

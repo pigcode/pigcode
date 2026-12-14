@@ -353,9 +353,17 @@ pub fn build_live_editor_body(
     let tid_layout = tab_id.clone();
     let tid_move = tab_id.clone();
     let tid_click_bg = tab_id.clone();
+    let viewport = format!("kb-p{pane_idx}-{tab_id}-viewport");
+    let restore_y = ed.scroll_y_cell.get();
+    let restoring = ed.pending_anchor.is_none() && restore_y > 0.;
 
     col()
-        .key(format!("kb-p{pane_idx}-{tab_id}-viewport"))
+        .key(viewport.clone())
+        .on_mount(move |_: &mut DesktopState, tx| {
+            if restoring {
+                tx.scroll_to_instant(viewport.clone(), 0., restore_y);
+            }
+        })
         .w_full()
         .grow(1.0)
         .shrink()
