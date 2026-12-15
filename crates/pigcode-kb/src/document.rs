@@ -2,7 +2,9 @@
 //! serialization, cross-block editing, and unified Undo/Redo command stack.
 
 mod lookup;
+mod move_section;
 use lookup::{CHUNK, Lookup};
+use std::collections::VecDeque;
 use unicode_width::UnicodeWidthStr;
 
 use crate::model::{
@@ -45,7 +47,7 @@ pub struct UndoEntry {
 /// Unified cross-block Undo/Redo command stack with optional batch transactions.
 #[derive(Debug, Clone, Default)]
 pub struct UndoStack {
-    undo: Vec<UndoEntry>,
+    undo: VecDeque<UndoEntry>,
     redo: Vec<UndoEntry>,
     active_tx: Option<UndoEntry>,
     max_entries: usize,
@@ -54,7 +56,7 @@ pub struct UndoStack {
 impl UndoStack {
     pub fn new(max_entries: usize) -> Self {
         Self {
-            undo: Vec::new(),
+            undo: VecDeque::new(),
             redo: Vec::new(),
             active_tx: None,
             max_entries: max_entries.max(1),
@@ -131,11 +133,14 @@ impl UndoStack {
 
     fn push_completed(&mut self, entry: UndoEntry) {
         self.redo.clear();
-        self.undo.push(entry);
-        if self.undo.len() > self.max_entries {
-            let excess = self.undo.len() - self.max_entries;
-            self.undo.drain(0..excess);
+        // A full history should not shift thousands of entries per key.
+        if self.max_entries == 0 {
+            return;
         }
+        if self.undo.len() == self.max_entries {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(entry);
     }
 }
 
@@ -761,7 +766,7 @@ impl DocumentBuffer {
         if self.undo_stack.in_transaction() {
             self.undo_stack.commit_transaction();
         }
-        let entry = self.undo_stack.undo.pop()?;
+        let entry = self.undo_stack.undo.pop_back()?;
         for splice in entry.splices.iter().rev() {
             let inverse = TextSplice {
                 body_start: splice.body_start,
@@ -792,7 +797,7 @@ impl DocumentBuffer {
                 self.body_offset_to_doc_pos(f),
             )
         });
-        self.undo_stack.undo.push(entry);
+        self.undo_stack.undo.push_back(entry);
         restored
     }
 
@@ -901,6 +906,17 @@ impl DocumentBuffer {
 
     fn apply_splice(&mut self, splice: &TextSplice) {
         let (start_idx, start_off) = self.body_offset_to_block_loc(splice.body_start);
+        if splice.deleted.is_empty()
+            && self.lookup.append_prose(
+                start_idx,
+                &mut self.blocks[start_idx],
+                start_off,
+                &splice.inserted,
+            )
+        {
+            self.version += 1;
+            return;
+        }
         let (end_idx, end_off) =
             self.body_offset_to_block_loc(splice.body_start + splice.deleted.len());
 
@@ -1085,6 +1101,11 @@ fn block_is_local_multiline_neighbor(block: &BlockNode) -> bool {
 
 /// Computes `(prefix_bytes, old_mid_end, new_mid_end)` on valid UTF-8 char boundaries.
 fn diff_utf8_bounds(old: &str, new: &str) -> (usize, usize, usize) {
+    // An entire UTF-8 string is already a valid boundary. Appending
+    // and backspacing at the end need no scalar-by-scalar walk.
+    if new.starts_with(old) || old.starts_with(new) {
+        return (old.len().min(new.len()), old.len(), new.len());
+    }
     let mut prefix = 0usize;
     for (oc, nc) in old.chars().zip(new.chars()) {
         if oc == nc {

@@ -669,3 +669,115 @@ fn block_splice_reports_only_adjacent_edits_and_survives_history() {
     doc.replace_block_raw(block, "## 改成标题", None).unwrap();
     assert!(doc.single_block_splice_since(v).is_none());
 }
+
+#[test]
+fn long_paragraph_appends_preserve_offsets_and_fall_back_for_markdown() {
+    let lead = format!("---\nteam: offline\n---\n{}", "前一行\n".repeat(129));
+    let tail = format!("\n{}# 末章\n", "下一行\n".repeat(266));
+    let source = format!("{lead}开始{tail}");
+    let mut doc = DocumentBuffer::from_markdown(&source);
+    let id = doc.blocks()[129].id;
+    let mut raw = "开始".to_owned();
+    for addition in [
+        "继续",
+        "记录 A-2",
+        "🚆",
+        " ",
+        "#",
+        "验收/复核",
+        " [[地铁",
+        "|回归]]",
+        " **很长**",
+        "  ",
+    ] {
+        let prev = doc.version();
+        let length = raw.len();
+        raw.push_str(addition);
+        let pos = doc.replace_block_raw(id, &raw, Some(raw.len())).unwrap();
+        assert_eq!(pos, DocPos::new(id, raw.len()));
+        let edit = doc.single_block_splice_since(prev).unwrap();
+        assert_eq!(
+            (edit.index, edit.start, edit.removed, edit.inserted),
+            (129, length, 0, addition.len())
+        );
+        assert_eq!(doc.to_markdown(), format!("{lead}{raw}{tail}"));
+        assert_incremental_matches_full_reparse(&doc);
+        let last = doc.blocks().last().unwrap().id;
+        let end = DocPos::new(last, 0);
+        assert_eq!(
+            doc.doc_pos_to_body_offset(end),
+            Some(doc.body_markdown().len())
+        );
+        assert_eq!(doc.body_offset_to_doc_pos(doc.body_markdown().len()), end);
+        assert_eq!(
+            doc.source_line(end),
+            Some(doc.to_markdown().lines().count() + 1)
+        );
+    }
+    let final_text = doc.to_markdown();
+    while doc.can_undo() {
+        doc.undo();
+    }
+    assert_eq!(doc.to_markdown(), source);
+    while doc.can_redo() {
+        doc.redo();
+    }
+    assert_eq!(doc.to_markdown(), final_text);
+    assert_incremental_matches_full_reparse(&doc);
+}
+
+#[test]
+fn plain_typing_never_hides_a_new_markdown_boundary_or_a_tag() {
+    for (prefix, tail) in [
+        ("", "# 标题"),
+        ("#", " 标题"),
+        ("# 标题", "末尾"),
+        ("项目 #", "发布"),
+        ("项目 #123", "标签"),
+        ("http:/", "/localhost"),
+        ("1.", " 任务"),
+        ("[显示](", "链接)"),
+        ("路径 \\", "*"),
+        ("[[目标|说明", "]]"),
+        ("~~~\n原文", "\n~~~"),
+        ("plain", " *斜体*"),
+        ("行首", "\n# 这一节"),
+        ("| 表头", " |"),
+        ("明细", " #标签"),
+        ("开场", " ^anchor"),
+        ("ABC", "::"),
+    ] {
+        let mut doc = DocumentBuffer::from_markdown(prefix);
+        let mut raw = prefix.to_owned();
+        for ch in tail.chars() {
+            raw.push(ch);
+            let last = doc.blocks().last().unwrap();
+            doc.replace_block_raw(last.id, &format!("{}{ch}", last.raw), None)
+                .unwrap();
+            assert_eq!(doc.to_markdown(), raw);
+            assert_incremental_matches_full_reparse(&doc);
+        }
+    }
+}
+
+#[test]
+fn a_full_history_evicts_only_the_oldest_step_after_long_typing() {
+    let mut doc = DocumentBuffer::from_markdown("前言");
+    let first = doc.blocks()[0].id;
+    let mut raw = "前言".to_owned();
+    for _ in 0..2150 {
+        raw.push('a');
+        doc.replace_block_raw(first, &raw, None).unwrap();
+    }
+    assert_eq!(doc.undo_len(), 2048);
+    for _ in 0..2048 {
+        assert!(doc.undo().is_some());
+    }
+    assert!(!doc.can_undo());
+    assert_eq!(doc.to_markdown(), format!("前言{}", "a".repeat(102)));
+    for _ in 0..2048 {
+        assert!(doc.redo().is_some());
+    }
+    assert_eq!(doc.to_markdown(), raw);
+    assert_eq!(doc.undo_len(), 2048);
+}

@@ -17,6 +17,7 @@ pub(super) struct Lookup {
     pub embeds: Vec<usize>,
     pub len: usize,
     pub edited: Option<usize>,
+    plain_tip: Option<usize>,
     pub splice: Option<super::BlockSplice>,
 }
 impl Lookup {
@@ -54,14 +55,65 @@ impl Lookup {
         {
             return false;
         }
-        let delta = new.raw.len() as isize - old.raw.len() as isize;
+        self.plain_tip = None;
+        self.update_sizes(
+            index,
+            new.raw.len() as isize - old.raw.len() as isize,
+            block_lines(&new.raw) as isize - block_lines(&old.raw) as isize,
+        );
+        true
+    }
+
+    /// Continue a proven single-line paragraph without reparsing its
+    /// entire prefix. The first character rules out lists and block
+    /// markers. No pipes, escapes, links, tags or delimiters can span the
+    /// edit. Any other edit goes through the parser and invalidates the tip
+    /// in update_one or a rebuilt Lookup.
+    pub fn append_prose(
+        &mut self,
+        index: usize,
+        block: &mut BlockNode,
+        offset: usize,
+        extra: &str,
+    ) -> bool {
+        let plain = |text: &str| {
+            text.bytes().all(|b| {
+                !b.is_ascii()
+                    || b.is_ascii_alphanumeric()
+                    || matches!(b, b' ' | b',' | b'.' | b'?' | b'!' | b'-')
+            })
+        };
+        if offset != block.raw.len() || extra.is_empty() || !plain(extra) {
+            return false;
+        }
+        if self.plain_tip != Some(index)
+            && (!matches!(block.kind, BlockKind::Paragraph)
+                || !block.inline.is_empty()
+                || !block.raw.starts_with(char::is_alphabetic)
+                || !plain(&block.raw))
+        {
+            return false;
+        }
+        block.raw.push_str(extra);
+        block.revision += 1;
+        self.plain_tip = Some(index);
+        self.update_sizes(index, extra.len() as isize, 0);
+        self.splice = Some(super::BlockSplice {
+            index,
+            start: offset,
+            removed: 0,
+            inserted: extra.len(),
+        });
+        true
+    }
+
+    fn update_sizes(&mut self, index: usize, delta: isize, line_delta: isize) {
         if delta != 0 {
             self.len = self.len.saturating_add_signed(delta);
             for pos in &mut self.starts[index / CHUNK + 1..] {
                 *pos = pos.saturating_add_signed(delta);
             }
         }
-        let line_delta = block_lines(&new.raw) as isize - block_lines(&old.raw) as isize;
         if line_delta != 0 {
             for line in &mut self.lines[index + 1..] {
                 *line = line.saturating_add_signed(line_delta);
@@ -70,7 +122,6 @@ impl Lookup {
         }
         self.change = Some((index, 1, 1));
         self.edited = Some(index);
-        true
     }
 }
 
