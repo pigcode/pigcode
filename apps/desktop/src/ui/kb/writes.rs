@@ -79,6 +79,12 @@ impl KbTabState {
 }
 
 impl DesktopState {
+    pub(super) fn kb_record_input(&self) {
+        if let Some(bridge) = &self.host_bridge {
+            bridge.note_kb_input();
+        }
+    }
+
     /// Inline title, file tree and board moves all honour the same library
     /// preference. A stale editor must never overwrite a refactored file.
     pub(super) fn kb_request_rename(

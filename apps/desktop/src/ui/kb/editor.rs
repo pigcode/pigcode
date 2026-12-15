@@ -2171,6 +2171,7 @@ impl DesktopState {
             if ed.doc.single_block_edit_since(previous).is_some() {
                 return;
             }
+        self.kb_record_input();
         }
         self.kb_ensure_tab_embeds_loaded(tab_id);
     }
@@ -2539,6 +2540,7 @@ impl DesktopState {
             .kb
             .tab_by_id(tab_id)
             .and_then(|tb| tb.editor.active_block);
+            self.kb_record_input();
         if next_block != prev_block
             && let Some(new_bid) = next_block
         {

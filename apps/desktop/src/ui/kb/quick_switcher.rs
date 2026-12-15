@@ -445,6 +445,7 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
         .on_edit(|s: &mut DesktopState| &mut s.kb.quick_switcher.query)
         .on_key(|s: &mut DesktopState, ev, tx| handle_quick_switcher_key(s, ev, tx))
         .on_change(|s: &mut DesktopState, tx| {
+            s.kb_record_input();
             if s.kb.quick_switcher.query.preedit().is_none() {
                 s.kb_schedule_search(tx);
                 tx.scroll_into_view_in("kb-qs-results", "kb-qs-item-0");

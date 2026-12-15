@@ -228,6 +228,7 @@ impl DesktopState {
             self.kb_reveal_find(pane, tx);
         }
         true
+        self.kb_record_input();
     }
 
     pub(crate) fn kb_close_find(&mut self, pane: usize, tx: &mut Tx) -> bool {

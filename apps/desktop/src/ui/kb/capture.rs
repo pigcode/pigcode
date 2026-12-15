@@ -237,6 +237,7 @@ impl DesktopState {
         self.kb_capture_changed();
     }
     fn kb_capture_changed(&mut self) {
+        self.kb_record_input();
         let d = &mut self.kb.capture;
         if d.busy || d.body.preedit().is_some() || d.title.preedit().is_some() {
             return;

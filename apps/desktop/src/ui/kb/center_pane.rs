@@ -995,6 +995,7 @@ fn build_inline_title_header(
                     tb.inline_title_focused = true;
                 }
             } else {
+            s.kb_record_input();
                 if let Some(tb) = s.kb.tab_by_id_mut(&tid_focus) {
                     tb.inline_title_focused = false;
                 }

@@ -2054,6 +2054,7 @@ pub enum BridgeEvent {
 
 /// Non-blocking handle owned by `DesktopState` to communicate with the embedded Host runtime.
 pub struct HostBridge {
+    recent_input: usage_warmup::RecentInput,
     cmd_tx: tokio_mpsc::UnboundedSender<BridgeCommand>,
     event_rx: mpsc::Receiver<BridgeEvent>,
     worker: Option<JoinHandle<()>>,
@@ -2069,6 +2070,7 @@ impl HostBridge {
         let (_event_tx, event_rx) = mpsc::channel();
         (
             Self {
+                recent_input: Default::default(),
                 cmd_tx,
                 event_rx,
                 worker: None,
@@ -2116,6 +2118,8 @@ impl HostBridge {
             wake: wake_cb,
         };
 
+        let recent_input = usage_warmup::RecentInput::default();
+        let activity = recent_input.clone();
         let worker = std::thread::Builder::new()
             .name("pigcode-host-bridge".into())
             .stack_size(8 * 1024 * 1024)
@@ -2133,15 +2137,22 @@ impl HostBridge {
                         return;
                     }
                 };
-                rt.block_on(Box::pin(run_bridge_actor(options, cmd_rx, emitter)));
+                rt.block_on(Box::pin(run_bridge_actor(
+                    options, cmd_rx, emitter, activity,
+                )));
             })
             .ok();
 
         Self {
+            recent_input,
             cmd_tx,
             event_rx,
             worker,
         }
+    }
+
+    pub(crate) fn note_kb_input(&self) {
+        self.recent_input.record(std::time::Instant::now());
     }
 
     /// Sends a non-blocking command to the async Host runtime thread.
@@ -2216,6 +2227,7 @@ async fn run_bridge_actor(
     options: HostStartOptions,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<BridgeCommand>,
     emitter: UiEmitter,
+    recent_input: usage_warmup::RecentInput,
 ) {
     let profile_dir = options.config.profile_dir.clone();
     let allow_insecure_loopback = options.relay_connect_options.allow_insecure_loopback;
@@ -2373,7 +2385,7 @@ async fn run_bridge_actor(
     // Poll the low-priority warm-up after commands and connection events.
     // Explicit requests always go through immediately. Shutdown drops
     // the timer, so it cannot start a probe after the window has closed.
-    let capacity = usage_warmup::wait_for_capacity();
+    let capacity = usage_warmup::wait_for_capacity(&recent_input);
     tokio::pin!(capacity);
     loop {
         tokio::select! {
