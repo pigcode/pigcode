@@ -36,12 +36,14 @@ pub(super) fn build_kb_center_workspace(
     layer: &mut Vec<El>,
     size: &super::WorkspaceLayout,
 ) -> El {
-    let mut pane = |index, width| build_editor_pane(state, index, t, kb_t, layer, width);
+    let height = state.content_height;
+    let mut pane =
+        |index, width, height| build_editor_pane(state, index, t, kb_t, layer, (width, height));
     if size.split == KbSplitMode::Single {
-        return pane(0, size.center);
+        return pane(0, size.center, height);
     }
     if state.kb.split.zoomed {
-        return pane(state.kb.active_pane, size.center);
+        return pane(state.kb.active_pane, size.center, height);
     }
     let track = super::split::Track::new(state, size);
     let (first, second) = track.sizes(&state.kb.split);
@@ -49,15 +51,15 @@ pub(super) fn build_kb_center_workspace(
     let pair = if size.split == KbSplitMode::Horizontal {
         row()
             .key("kb-split-horizontal")
-            .child(pane(0, first).grow(first))
+            .child(pane(0, first, height).grow(first))
             .child(divider)
-            .child(pane(1, second).grow(second))
+            .child(pane(1, second, height).grow(second))
     } else {
         col()
             .key("kb-split-vertical")
-            .child(pane(0, size.center).w_full().grow(first))
+            .child(pane(0, size.center, first).w_full().grow(first))
             .child(divider)
-            .child(pane(1, size.center).w_full().grow(second))
+            .child(pane(1, size.center, second).w_full().grow(second))
     };
     pair.grow(1.)
         .shrink()
@@ -73,7 +75,7 @@ fn build_editor_pane(
     t: &PigcodeTheme,
     kb_t: &KbTheme,
     layer: &mut Vec<El>,
-    pane_width: f32,
+    (pane_width, pane_height): (f32, f32),
 ) -> El {
     let tab_bar = build_pane_tab_bar(state, pane_idx, t, layer, pane_width);
     let active_tab = state.kb.pane_active_tab(pane_idx);
@@ -115,7 +117,12 @@ fn build_editor_pane(
                 let mut pane_col = col().grow(1.0).shrink().min_w(0.0).min_h(0.0).w_full();
                 pane_col = pane_col.children(super::images::status(tab, pane_idx, t));
                 if tab.editor.find.open {
-                    pane_col = pane_col.child(super::find::bar(pane_idx, tab, pane_width, t));
+                    pane_col = pane_col.child(super::find::bar(
+                        pane_idx,
+                        tab,
+                        (pane_width, pane_height),
+                        t,
+                    ));
                 }
                 if let Some(banner) = conflict_banner {
                     pane_col = pane_col
@@ -129,7 +136,11 @@ fn build_editor_pane(
                 {
                     pane_col = pane_col.child(save_failure(tab, pane_width, t));
                 }
-                pane_col.child(editor)
+                pane_col.child(if tab.editor.find.open {
+                    editor.min_h(40.)
+                } else {
+                    editor
+                })
             }
         }
     } else {
@@ -322,25 +333,24 @@ fn build_pane_tab_bar(
                     .mr(7.),
             );
         }
-        if pane_width >= 380. {
-            actions = actions.child(
-                toolbar_button(
-                    format!("kb-btn-find-p{pane_idx}"),
-                    "在笔记内查找",
-                    &icons::SEARCH,
-                    tab.editor.find.open,
-                    t,
-                )
-                .help(if cfg!(target_os = "macos") {
-                    "在笔记内查找 (⌘F)"
-                } else {
-                    "在笔记内查找 (Ctrl+F)"
-                })
-                .on_press_tx(move |s: &mut DesktopState, tx| {
-                    s.kb_open_find(pane_idx, tx);
-                }),
-            );
-        }
+        // Search stays one click away at the minimum split width, too.
+        actions = actions.child(
+            toolbar_button(
+                format!("kb-btn-find-p{pane_idx}"),
+                "在笔记内查找",
+                &icons::SEARCH,
+                tab.editor.find.open,
+                t,
+            )
+            .help(if cfg!(target_os = "macos") {
+                "在笔记内查找 (⌘F)"
+            } else {
+                "在笔记内查找 (Ctrl+F)"
+            })
+            .on_press_tx(move |s: &mut DesktopState, tx| {
+                s.kb_open_find(pane_idx, tx);
+            }),
+        );
         let reading = tab.editor.view_mode == ViewMode::Reading;
         let tid = tab.id.clone();
         let (label, glyph) = if reading {

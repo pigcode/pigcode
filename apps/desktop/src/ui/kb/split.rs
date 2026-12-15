@@ -136,6 +136,7 @@ struct Resize {
 pub(super) struct Track {
     horizontal: bool,
     span: f32,
+    minimum: [f32; 2],
 }
 
 impl Track {
@@ -146,9 +147,27 @@ impl Track {
         } else {
             state.content_height
         };
+        let span = (full - LINE).max(1.);
+        // A narrow search has a second line of actions. Limit only the
+        // pane using it and leave the stored divider ratio untouched.
+        let minimum = [0, 1].map(|pane| {
+            let min = if horizontal {
+                MIN_WIDTH
+            } else if state
+                .kb
+                .pane_active_tab(pane)
+                .is_some_and(|tab| tab.editor.find.open)
+            {
+                MIN_HEIGHT + super::find::extra_toolbar_height(size.center)
+            } else {
+                MIN_HEIGHT
+            };
+            min.min(span * 0.5)
+        });
         Self {
             horizontal,
-            span: (full - LINE).max(1.),
+            span,
+            minimum,
         }
     }
 
@@ -157,13 +176,7 @@ impl Track {
     }
 
     fn limit(self, first: f32) -> f32 {
-        let min = if self.horizontal {
-            MIN_WIDTH
-        } else {
-            MIN_HEIGHT
-        }
-        .min(self.span * 0.5);
-        first.clamp(min, self.span - min)
+        first.clamp(self.minimum[0], self.span - self.minimum[1])
     }
 
     pub(super) fn sizes(self, state: &SplitState) -> (f32, f32) {

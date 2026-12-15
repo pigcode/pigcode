@@ -7,8 +7,14 @@ use pigcode_kb::{DocPos, DocSelection, ViewMode};
 pub(super) struct Replacement {
     pub(super) input: TextEdit,
     pub(super) confirm: Option<Preview>,
-    undo: Option<(u64, usize)>,
+    undo: Option<Undo>,
     status: String,
+}
+
+struct Undo {
+    version: u64,
+    ordinal: usize,
+    origin: Option<writing::SavedOrigin>,
 }
 
 pub(super) struct Preview {
@@ -137,15 +143,21 @@ impl DesktopState {
             return;
         }
         if op == Operation::Undo {
-            let Some((original, ordinal)) = r.undo.take() else {
+            let Some(undo) = r.undo.take() else {
                 return;
             };
-            if version != original {
+            if version != undo.version {
                 return;
             }
             self.kb_editor_undo(pane, &id, tx);
-            let f = &mut self.kb.tab_by_id_mut(&id).unwrap().editor.find;
-            f.active = ordinal.min(f.matches.len().saturating_sub(1));
+            let ed = &mut self.kb.tab_by_id_mut(&id).unwrap().editor;
+            if let Some(origin) = undo.origin {
+                origin.restore(ed);
+            }
+            // The replacement field owns keyboard focus until explicitly
+            // dismissed. A model-focused paragraph would override that.
+            ed.active_edit.focused = false;
+            ed.find.active = undo.ordinal.min(ed.find.matches.len().saturating_sub(1));
             self.kb_reveal_find(pane, tx);
             tx.focus_when_shown(input(pane), false);
             return;
@@ -219,9 +231,11 @@ impl DesktopState {
             self.kb_reveal_find(pane, tx);
             return;
         }
+        let origin = writing::SavedOrigin::capture(ed);
         let Ok(next) = ed.doc.replace_found_range(edit.selection, &edit.text) else {
             return;
         };
+        ed.find.origin = Some(writing::Origin::at(next));
         ed.active_block = None;
         ed.active_edit = Default::default();
         ed.active_table_cell = None;
@@ -242,7 +256,11 @@ impl DesktopState {
         };
         if let Some(r) = f.replacement.as_mut() {
             r.confirm = None;
-            r.undo = Some((ed.doc.version(), ordinal));
+            r.undo = Some(Undo {
+                version: ed.doc.version(),
+                ordinal,
+                origin,
+            });
             r.status = format!("已替换 {} 处", edit.count);
         }
         self.kb_reveal_find(pane, tx);
@@ -282,10 +300,14 @@ pub(super) fn bar(
         .gap(4.)
         .center_y();
     if let Some(c) = &r.confirm {
-        let scope = if f.headings_only {
-            "标题中"
-        } else {
-            "本篇中"
+        let scope = match (
+            f.section.as_ref().and_then(|s| s.title(&tab.editor.doc)),
+            f.headings_only,
+        ) {
+            (Some(name), true) => format!("「{name}」的标题中"),
+            (Some(name), false) => format!("「{name}」中"),
+            (None, true) => "标题中".into(),
+            (None, false) => "本篇中".into(),
         };
         let prompt = if c.to.is_empty() {
             format!("删除{scope} {} 处「{}」？", c.count, f.query.text)

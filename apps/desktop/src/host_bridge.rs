@@ -6135,13 +6135,30 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             )
             .await
             {
-                Ok(res) => ctx.emitter.send(BridgeEvent::KbBookmarksLoaded {
-                    kb_id,
-                    items: res.items,
-                }),
+                Ok(res) => {
+                    // The host merges note changes with the current bookmark
+                    // list. Report the confirmed state, not the request.
+                    let added = params.changed_note.as_deref().map(|target| {
+                        res.items
+                            .iter()
+                            .any(|b| b.kind == "note" && b.target == target)
+                    });
+                    ctx.emitter.send(BridgeEvent::KbBookmarksLoaded {
+                        kb_id,
+                        items: res.items,
+                    });
+                    if let Some(added) = added {
+                        let message = if added {
+                            "已添加书签"
+                        } else {
+                            "已取消书签"
+                        };
+                        ctx.emitter.send(BridgeEvent::Toast(message.into()));
+                    }
+                }
                 Err(err) => ctx
                     .emitter
-                    .send(BridgeEvent::Error(format!("更新书签失败: {err}"))),
+                    .send(BridgeEvent::Error(format!("更新书签失败，{err}"))),
             }
         }
         BridgeCommand::KbInsertImages {

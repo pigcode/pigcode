@@ -163,3 +163,30 @@ fn a_previous_library_read_cannot_displace_the_new_library_home() {
     assert_eq!(rt.state.kb.focused_tab().unwrap().kb_id, fresh);
     assert!(rt.state.kb.tab_by_id(&old).is_some());
 }
+
+#[test]
+fn bookmark_feedback_follows_host_confirmation_even_with_a_collapsed_section() {
+    let folder = tempfile::tempdir().unwrap();
+    let (_profile, mut rt, _) = writing::live_note(folder.path(), "核对.md", "不改正文。");
+    let kb = rt.state.kb.active_kb_id.clone().unwrap();
+    for (added, message) in [(true, "已添加书签"), (false, "已取消书签")] {
+        rt.update(|s, _| {
+            s.kb.sidebar_bookmarks_open = false;
+            s.toast_message = None;
+            s.kb_toggle_bookmark(kb.clone(), "核对.md".into(), "核对".into());
+            assert!(s.toast_message.is_none());
+        });
+        assert!(poll_until(&mut rt, Duration::from_secs(6), |s| {
+            let present = s.kb.caches[&kb]
+                .bookmarks
+                .iter()
+                .any(|b| b.kind == "note" && b.target == "核对.md");
+            present == added && s.toast_message.as_deref() == Some(message)
+        }));
+        assert!(!rt.state.kb.sidebar_bookmarks_open);
+    }
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("核对.md")).unwrap(),
+        "不改正文。"
+    );
+}

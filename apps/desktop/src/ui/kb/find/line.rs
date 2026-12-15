@@ -1,7 +1,7 @@
 //! One-based Markdown lines. Opening and previewing a location never moves
 //! the editor or overwrites a find query in progress.
 use super::*;
-use pigcode_kb::{BlockKind, DocPos, ViewMode};
+use pigcode_kb::DocPos;
 
 #[derive(Default)]
 pub(super) struct LineQuery {
@@ -15,6 +15,8 @@ fn field(pane: usize) -> String {
 pub(super) fn here(tab: &KbTabState) -> usize {
     let ed = &tab.editor;
     if ed.find.open
+        && !ed.active_edit.focused
+        && !ed.find.pending_reveal
         && let Some((index, range)) = ed.find.matches.get(ed.find.active)
         && let Some(block) = ed.doc.block_by_index(*index)
         && let Some(line) = ed.doc.source_line(DocPos::new(block.id, range.start))
@@ -108,10 +110,7 @@ impl DesktopState {
         };
         let id = tab.id.clone();
         let block = ed.doc.block(pos.block_id).unwrap();
-        let editable = ed.view_mode != ViewMode::Reading
-            && (!matches!(block.kind, BlockKind::Table { .. })
-                || ed.source_override_blocks.contains(&pos.block_id)
-                || ed.view_mode == ViewMode::Source);
+        let editable = replace::allowed(tab) && ed.accepts_input(pos.block_id);
         let multiline = block.raw.contains('\n');
         let end = pos.utf8_offset
             + block.raw[pos.utf8_offset..]

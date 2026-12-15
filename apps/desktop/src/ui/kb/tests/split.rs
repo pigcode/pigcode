@@ -824,3 +824,143 @@ fn find_and_replace_remain_in_their_own_split_pane_after_resizing() {
     assert!(rt.find("kb-replace-input-1").is_some());
     assert!(rt.find("kb-replace-input-0").is_none());
 }
+
+#[test]
+fn search_actions_do_not_shift_the_text_or_overlap_in_a_minimal_split() {
+    let mut rt = split(KbSplitMode::Horizontal);
+    let id = rt.state.kb.panes[1].active_tab_id.clone().unwrap();
+    let raw = format!(
+        "# 写作\n{}\n收尾命中\n{}",
+        "记录与命中\n".repeat(4967),
+        "后续命中\n".repeat(5030)
+    );
+    rt.update(|s, tx| {
+        let tab = s.kb.tab_by_id_mut(&id).unwrap();
+        tab.editor.reload_markdown(&raw);
+        let bid = tab.editor.doc.blocks()[4969].id;
+        s.kb_editor_focus_block_from_doc(1, &id, bid, 0, 0, tx);
+        tx.scroll_key_to(crate::ui::kb::editor::block_row_key(1, &id, bid), 60.);
+    });
+    settle(&mut rt);
+    move_divider(&mut rt, 500., 0.);
+    let bounds = pane(&rt, 1);
+    assert!(bounds[2] < 350., "{bounds:?}");
+    rt.click("kb-btn-find-p1");
+    settle(&mut rt);
+    let bar = |rt: &Desk| element_rect(rt, "kb-find-bar-1").unwrap();
+    let height = bar(&rt)[3];
+    rt.paste("命中");
+    settle(&mut rt);
+    rt.click("kb-find-next-1");
+    settle(&mut rt);
+    assert_eq!(height, bar(&rt)[3]);
+    let mut boxes = Vec::new();
+    for action in [
+        "field",
+        "previous",
+        "next",
+        "clear",
+        "close",
+        "heading",
+        "section",
+        "replace",
+        "line-jump",
+        "resume",
+        "edit",
+        "list",
+        "counter",
+    ] {
+        let key = format!("kb-find-{action}-1");
+        let rect = element_rect(&rt, &key).unwrap_or_else(|| panic!("missing {key}"));
+        assert!(
+            rect[0] >= bounds[0] - 0.5 && rect[0] + rect[2] <= bounds[0] + bounds[2] + 0.5,
+            "{key} outside {bounds:?}, {rect:?}"
+        );
+        if action == "field" {
+            assert!(rect[2] >= 75., "input is too narrow: {rect:?} / {bounds:?}");
+        }
+        if action == "counter" {
+            assert!(rect[2] >= 58., "result count too short: {rect:?}");
+        }
+        for (prev, r) in &boxes {
+            let r: &[f32; 4] = r;
+            assert!(
+                r[0] + r[2] <= rect[0] + 0.5
+                    || r[1] + r[3] <= rect[1] + 0.5
+                    || rect[0] + rect[2] <= r[0] + 0.5
+                    || rect[1] + rect[3] <= r[1] + 0.5,
+                "{key} {rect:?} overlaps {prev} {r:?}"
+            );
+        }
+        boxes.push((key, rect));
+    }
+    rt.click("kb-find-edit-1");
+    settle(&mut rt);
+    rt.ime(rune::Ime::Commit("确认".into()));
+    settle(&mut rt);
+    assert_eq!(
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .current_raw_markdown(),
+        raw.replacen("后续命中", "后续命中确认", 1)
+    );
+}
+
+#[test]
+fn finding_in_a_short_vertical_split_keeps_the_current_line_in_view() {
+    let mut rt = split(KbSplitMode::Vertical);
+    let id = rt.state.kb.panes[1].active_tab_id.clone().unwrap();
+    let raw = "# 修订\n这段请审阅\n".repeat(100);
+    rt.update(|s, tx| {
+        let tab = s.kb.tab_by_id_mut(&id).unwrap();
+        tab.editor.reload_markdown(&raw);
+        let bid = tab.editor.doc.blocks()[1].id;
+        s.kb_editor_focus_block_from_doc(1, &id, bid, 0, 0, tx);
+    });
+    settle(&mut rt);
+    move_divider(&mut rt, 0., 700.);
+    let bottom = pane(&rt, 1);
+    assert!(bottom[3] < 210., "{bottom:?}");
+    rt.click("kb-btn-find-p1");
+    settle(&mut rt);
+    rt.paste("审阅");
+    settle(&mut rt);
+    rt.click("kb-find-list-1");
+    settle(&mut rt);
+    let viewport = format!("kb-p1-{id}-viewport");
+    let usable = |rt: &Desk| {
+        let v = element_rect(rt, &viewport).unwrap();
+        let inner = pane(rt, 1);
+        assert!(
+            v[3] >= 32. && v[1] + v[3] <= inner[1] + inner[3] + 1.,
+            "no room for the article: {v:?} in {inner:?}"
+        );
+    };
+    usable(&rt);
+    assert!(rt.find("kb-find-hit-1-0").is_some());
+    rt.click("kb-find-replace-1");
+    settle(&mut rt);
+    usable(&rt);
+    rt.paste("复核");
+    settle(&mut rt);
+    rt.click("kb-replace-all-1");
+    settle(&mut rt);
+    assert!(rt.find("kb-replace-confirm-1").is_some());
+    usable(&rt);
+    rt.click("kb-replace-cancel-1");
+    settle(&mut rt);
+    move_divider(&mut rt, 0., -300.);
+    assert!(element_rect(&rt, "kb-find-results-1").is_some_and(|r| r[3] >= 126.));
+    assert_eq!(
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .current_raw_markdown(),
+        raw
+    );
+}

@@ -17,6 +17,8 @@ pub mod center_pane;
 mod chrome;
 pub mod data_view;
 pub mod distill_modal;
+#[cfg(target_os = "macos")]
+mod edit_frames;
 pub mod editor;
 mod find;
 pub mod graph_view;
@@ -232,6 +234,15 @@ pub fn build_kb_workspace(
         .fill(t.content_bg)
         .on_key_preview(|s: &mut DesktopState, ev, tx| s.kb_handle_document_key(ev, tx))
         .on_key(|s: &mut DesktopState, ev, tx| s.kb_handle_document_key(ev, tx));
+
+    #[cfg(target_os = "macos")]
+    {
+        // A dedicated knowledge-base window can mount without a rail click.
+        panes = panes.on_mount(|s: &mut DesktopState, tx| {
+            s.kb.edit_frames.prime();
+            tx.live_only();
+        });
+    }
 
     if show_left {
         panes = panes

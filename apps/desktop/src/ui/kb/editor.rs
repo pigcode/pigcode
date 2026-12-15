@@ -235,6 +235,10 @@ pub fn build_live_editor_body(
     let tab_id = tab.id.clone();
     let ed = &tab.editor;
     let block_count = ed.doc.block_count();
+    #[cfg(target_os = "macos")]
+    if state.kb.active_pane == pane_idx {
+        state.kb.edit_frames.built();
+    }
     let scroll_y_cell = ed.scroll_y_cell.clone();
 
     let mut page = col()
@@ -815,6 +819,7 @@ fn build_textual_block(
         let tid_copy = tab_id.clone();
 
         let mut inp = text_input(&ed.active_edit, dec.base_style)
+            .wrap_anywhere()
             .key(active_input_key(pane_idx, &tab_id, bid))
             .label(block_a11y_label(&block.kind))
             .w_full()
@@ -936,7 +941,7 @@ fn build_textual_block(
     })
     .key(block_text_key(pane_idx, &tab_id, bid))
     .w_full()
-    .wrap()
+    .wrap_anywhere()
     .font(dec.base_style)
     .color(dec.base_color)
     .spans(dec.spans)
@@ -1238,7 +1243,7 @@ fn build_callout_card(
                     .font(t.ty_body)
                     .color(t.text_body)
                     .w_full()
-                    .wrap(),
+                    .wrap_anywhere(),
                 ),
         );
     }
@@ -1413,6 +1418,7 @@ fn build_table_cell(
             .fill(t.surface_active)
             .child(
                 text_input(&ac.edit, ty)
+                    .wrap_anywhere()
                     .key(key)
                     .label("编辑表格单元格")
                     .w_full()
@@ -1488,7 +1494,7 @@ fn build_table_cell(
             t.text_body
         })
         .w_full()
-        .wrap(),
+        .wrap_anywhere(),
     )
 }
 
@@ -1758,7 +1764,7 @@ fn build_live_note_embed(
                 .font(t.ty_caption)
                 .color(t.text_secondary)
                 .w_full()
-                .wrap(),
+                .wrap_anywhere(),
         )
 }
 
@@ -2072,7 +2078,7 @@ fn build_live_link_hover_card(
                 .font(t.ty_caption)
                 .color(t.text_secondary)
                 .w_full()
-                .wrap(),
+                .wrap_anywhere(),
         )
         .child(
             text(hint)
@@ -2103,6 +2109,29 @@ fn block_a11y_label(kind: &BlockKind) -> &'static str {
 // Document Coordinator Operations on DesktopState
 // ============================================================================
 
+impl KbNoteEditorState {
+    // The rich table delegates to cell inputs. Its raw row exists only
+    // when its source has been explicitly requested.
+    pub(super) fn accepts_input(&self, id: BlockId) -> bool {
+        self.view_mode != ViewMode::Reading
+            && self.doc.block(id).is_some_and(|b| {
+                !matches!(b.kind, BlockKind::Table { .. })
+                    || self.view_mode == ViewMode::Source
+                    || self.source_override_blocks.contains(&id)
+            })
+    }
+
+    pub(super) fn visible_input(&self) -> Option<BlockId> {
+        let id = self.active_block?;
+        let index = self.doc.block_index(id)?;
+        (self.visible_block_range.contains(&index)
+            && self.accepts_input(id)
+            && !self.is_cross_block_selection()
+            && self.active_table_cell.is_none())
+        .then_some(id)
+    }
+}
+
 impl DesktopState {
     /// Marks `tab_id` dirty after a user edit, updating `dirty_since` for 500ms autosave
     /// and ensuring any newly added image/note embeds start loading.
@@ -2116,13 +2145,9 @@ impl DesktopState {
             let ed = &mut tb.editor;
             let previous = ed.derived_version;
             ed.derived_version = ed.doc.version();
-            if let Some((old, new)) = ed.doc.changed_blocks_since(previous) {
-                ed.find.update_rows(&ed.doc, old, new);
-                if ed.doc.single_block_edit_since(previous).is_some() {
-                    return;
-                }
-            } else {
-                ed.find.refresh(&ed.doc);
+            ed.find.update(&ed.doc, previous);
+            if ed.doc.single_block_edit_since(previous).is_some() {
+                return;
             }
         }
         self.kb_ensure_tab_embeds_loaded(tab_id);
@@ -2476,6 +2501,8 @@ impl DesktopState {
         if is_preedit {
             return;
         }
+        #[cfg(target_os = "macos")]
+        self.kb.edit_frames.pace_burst(tx.input_time());
         let prev_block = self
             .kb
             .tab_by_id(tab_id)
@@ -2509,10 +2536,17 @@ impl DesktopState {
         if let Some(tb) = self.kb.tab_by_id_mut(tab_id)
             && let Some(bid) = tb.editor.active_block
         {
-            tb.editor.selection = Some(DocSelection::new(
+            let selection = DocSelection::new(
                 DocPos::new(bid, tb.editor.active_edit.anchor),
                 DocPos::new(bid, tb.editor.active_edit.focus),
-            ));
+            );
+            // Rune reports a caret move immediately after the text change.
+            // The preceding handler already synchronized this selection,
+            // projection and completion menu. Standalone moves still run.
+            if tb.editor.selection == Some(selection) {
+                return;
+            }
+            tb.editor.selection = Some(selection);
             if tb.editor.active_edit.preedit().is_none() {
                 tb.editor.refresh_frozen_projection();
                 should_sync_popup = true;
@@ -3025,6 +3059,28 @@ impl DesktopState {
             ed.bump_structure();
             self.kb_mark_tab_dirty(tab_id);
             self.kb_editor_set_doc_selection(pane_idx, tab_id, sel, tx);
+            // Undo can restore a paragraph thousands of rows from the current
+            // viewport. Mount it before handing back focus. A missing input
+            // otherwise falls through to the editable filename.
+            if let Some(tab) = self.kb.tab_by_id(tab_id) {
+                let ed = &tab.editor;
+                let bid = sel.focus.block_id;
+                if ed
+                    .doc
+                    .block_index(bid)
+                    .is_some_and(|row| !ed.visible_block_range.contains(&row))
+                {
+                    tx.scroll_center_in_instant(
+                        format!("kb-p{pane_idx}-{tab_id}-viewport"),
+                        block_row_key(pane_idx, tab_id, bid),
+                    );
+                }
+                if ed.active_block == Some(bid) && ed.accepts_input(bid) {
+                    tx.focus_when_shown(active_input_key(pane_idx, tab_id, bid), false);
+                } else {
+                    tx.focus("kb-workspace-root", false);
+                }
+            }
             tx.instant();
         }
     }

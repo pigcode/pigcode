@@ -671,7 +671,7 @@ impl KbNoteEditorState {
         self.reveal_mark = None;
         self.resume_row = None;
         self.resume_typing = false;
-        self.find.refresh(&self.doc);
+        self.find.reload(&self.doc);
         self.view_mode = prev_mode;
         self.frontmatter_expanded = prev_fm_expanded;
         self.active_block = None;
@@ -1344,6 +1344,8 @@ pub const KB_ASSET_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Root state for the entire Desktop Knowledge Base (`PrimaryNav::KnowledgeBase`) workspace.
 pub struct KbWorkspaceState {
+    #[cfg(target_os = "macos")]
+    pub(super) edit_frames: super::edit_frames::EditFrames,
     /// All known Knowledge Bases across local + connected remote hosts.
     pub kbs: Vec<KbSummary>,
     /// Do not offer to create a library until the first local response arrives.
@@ -1432,6 +1434,8 @@ pub struct KbWorkspaceState {
 impl Default for KbWorkspaceState {
     fn default() -> Self {
         Self {
+            #[cfg(target_os = "macos")]
+            edit_frames: Default::default(),
             kbs: Vec::new(),
             registry_loaded: false,
             registry_error: None,

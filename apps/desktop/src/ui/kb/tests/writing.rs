@@ -629,7 +629,8 @@ fn templates_use_the_entered_title_as_filename_and_keep_slash_commands_out_of_th
 }
 
 #[test]
-fn closing_find_after_a_long_jump_keeps_the_hit_visible_and_the_filename_safe() {
+fn closing_find_after_a_long_jump_distinguishes_staying_from_resuming_and_keeps_the_filename_safe()
+{
     let body = format!("起点\n\n{}最后一行 星河归档", "普通正文\n\n".repeat(4998));
     for by_button in [false, true] {
         let (mut rt, id) = writing_scene(&body);
@@ -669,6 +670,18 @@ fn closing_find_after_a_long_jump_keeps_the_hit_visible_and_the_filename_safe() 
         rt.frame(0.);
         rt.settle_all();
         rt.frame(0.);
+        if !by_button {
+            assert!(!at_end(&rt));
+            rt.ime(rune::Ime::Commit("续写".into()));
+            rt.frame(0.);
+            let tab = rt.state.kb.tab_by_id(&id).unwrap();
+            assert_eq!(tab.inline_title_edit.text, original);
+            assert_eq!(
+                tab.editor.current_raw_markdown(),
+                body.replacen("起点", "起点续写", 1)
+            );
+            continue;
+        }
         assert_eq!(rt.presented_focus_key(), Some("kb-workspace-root"));
         assert!(at_end(&rt));
         rt.ime(rune::Ime::Commit("意外输入".into()));
