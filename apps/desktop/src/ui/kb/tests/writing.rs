@@ -986,3 +986,29 @@ fn blank_line_accepts_an_edit_and_undo_in_normal_and_source_views() {
         rt.frame(0.);
     }
 }
+
+#[test]
+fn a_long_edit_skips_unused_row_hints_and_restores_them_at_the_threshold() {
+    use crate::ui::kb::state::KbNoteEditorState;
+    let limit = KbNoteEditorState::HEIGHT_HINT_LIMIT;
+    let mut ed = KbNoteEditorState::from_markdown(&format!("{}尾声", "段落\n".repeat(limit)));
+    let id = ed.doc.blocks()[0].id;
+    let last = ed.doc.blocks().last().unwrap().id;
+    let old = ed.row_heights_cache[0];
+    let mut raw = "段落".to_owned();
+    for _ in 0..320 {
+        raw.push('续');
+        ed.doc.replace_block_raw(id, &raw, None).unwrap();
+        ed.update_row_height_for_block(id);
+    }
+    let exact = pigcode_kb::DocumentBuffer::estimate_block_height_px(
+        &ed.doc.blocks()[0],
+        ed.row_heights_width,
+    );
+    assert!(exact > old);
+    assert_eq!(ed.row_heights_cache[0], old);
+    ed.doc.merge_with_previous(last).unwrap();
+    ed.bump_structure();
+    assert_eq!(ed.row_heights_cache.len(), limit);
+    assert_eq!(ed.row_heights_cache[0], exact);
+}

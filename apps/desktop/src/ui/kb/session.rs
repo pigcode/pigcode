@@ -1,5 +1,6 @@
 //! Per-profile workspace memory. Reopen and restart share the same read-only
 //! path. No Markdown, draft, query text or unsaved cell is serialized here.
+mod compare;
 mod page;
 
 use self::page::SavedTab;
@@ -33,6 +34,8 @@ pub(crate) struct Workspace {
     library: Option<(HostId, KbId)>,
     left: bool,
     left_width: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tools_height: Option<u16>,
     inspector: bool,
     right_width: u16,
     inspector_tab: KbInspectorTab,
@@ -59,6 +62,7 @@ impl Workspace {
             library: kb.active_kb().map(|k| (k.host_id.clone(), k.id.clone())),
             left: kb.left_open,
             left_width: kb.left_width.round() as u16,
+            tools_height: kb.library_split.preferred,
             inspector: kb.inspector.open,
             right_width: kb.inspector.width.round() as u16,
             inspector_tab: kb.inspector.tab,
@@ -86,6 +90,7 @@ impl Workspace {
 
     fn apply_panels(&self, kb: &mut KbWorkspaceState) {
         kb.left_open = self.left;
+        kb.library_split.preferred = self.tools_height;
         kb.left_width = f32::from(self.left_width).clamp(KB_LEFT_MIN_W, KB_LEFT_MAX_W);
         kb.inspector.open = self.inspector;
         kb.inspector.width = f32::from(self.right_width).clamp(KB_RIGHT_MIN_W, KB_RIGHT_MAX_W);
@@ -124,6 +129,7 @@ pub(super) struct Session {
     pending_write: Option<Instant>,
     closed: VecDeque<Closed>,
     next_ticket: u64,
+    comparison: Option<compare::Comparison>,
     load: Option<Load>,
 }
 
@@ -139,6 +145,15 @@ struct Load {
 }
 
 impl Session {
+    #[cfg(test)]
+    pub(super) fn comparing(&self) -> bool {
+        self.comparison.is_some()
+    }
+    fn ticket(&mut self) -> u64 {
+        self.next_ticket = self.next_ticket.wrapping_add(1);
+        self.next_ticket
+    }
+
     pub(super) fn load(&mut self, prefs: WorkspacePrefs) {
         if self.started {
             return;
@@ -217,6 +232,7 @@ impl DesktopState {
             || self.kb.session.load.is_some()
             || self.kb.registry_error.is_some()
             || self.kb.active_splitter.is_some()
+            || self.kb.library_split.drag_start.is_some()
             || self.kb.split.tab_drag.is_some()
         {
             return;
@@ -376,8 +392,7 @@ impl DesktopState {
                     load.missing += 1;
                     continue;
                 }
-                self.kb.session.next_ticket += 1;
-                let ticket = self.kb.session.next_ticket;
+                let ticket = self.kb.session.ticket();
                 self.send_bridge(BridgeCommand::KbReadPage {
                     ticket,
                     host_id: location.tab.host.clone(),
@@ -397,6 +412,16 @@ impl DesktopState {
     }
 
     pub(super) fn kb_page_loaded(&mut self, ticket: u64, content: Option<KbPageContent>) {
+        if self
+            .kb
+            .session
+            .comparison
+            .as_ref()
+            .is_some_and(|r| r.receives(ticket))
+        {
+            self.kb_chapter_loaded(content);
+            return;
+        }
         let Some(load) = self.kb.session.load.as_mut() else {
             return;
         };

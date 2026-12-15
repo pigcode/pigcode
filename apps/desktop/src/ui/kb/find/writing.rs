@@ -150,13 +150,17 @@ impl NoteFind {
     }
 
     pub(in crate::ui::kb) fn reload(&mut self, doc: &DocumentBuffer) {
+        self.reset_targets();
+        self.refresh(doc);
+    }
+
+    pub(in crate::ui::kb) fn reset_targets(&mut self) {
         self.origin = None;
         self.remembered = false;
         self.pending_reveal = false;
         if let Some(section) = &mut self.section {
             section.invalidate();
         }
-        self.refresh(doc);
     }
 }
 

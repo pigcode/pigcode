@@ -244,7 +244,9 @@ fn tab_item(
     } else {
         format!("kb-tab-p{pane}-{id}")
     };
-    let label = if single && note {
+    let label = if tab.chapter_preview.is_some() {
+        format!("章节对照 {title}")
+    } else if single && note {
         format!("当前笔记 {title}")
     } else {
         format!("标签页 {title}")
@@ -329,6 +331,19 @@ fn tab_item(
         leading
     };
     item = item.child(leading);
+    if tab.chapter_preview.is_some() {
+        item = item.child(
+            text("对照")
+                .key(format!("kb-preview-label-{id}"))
+                .font(t.ty_small)
+                .color(t.text_secondary)
+                .help("关闭分屏回到原稿，钉选或编辑可保留此页")
+                .px(5.)
+                .py(2.)
+                .radius(4.)
+                .fill(t.hover),
+        );
+    }
     if let Some(kb) = kb.filter(|_| different && (width > 420. || !single)) {
         item = item
             .child(

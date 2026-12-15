@@ -233,7 +233,7 @@ fn outline_is_read_only_while_reading_and_jumps_are_part_of_the_pane_history() {
             .get()
     };
     assert!(rt.find("kb-outline-up-1").is_none());
-    rt.update(|s, _| s.kb_reorder_heading(1, true));
+    rt.update(|s, tx| s.kb_reorder_heading(1, true, tx));
     assert!(!rt.state.kb.focused_tab().unwrap().dirty);
     rt.click("kb-outline-jump-7");
     settle(&mut rt);
@@ -251,6 +251,10 @@ fn outline_is_read_only_while_reading_and_jumps_are_part_of_the_pane_history() {
     settle(&mut rt);
     assert!((y(&rt) - second).abs() < 24.);
     rt.update(|s, tx| s.kb_editor_set_view_mode(0, &id, ViewMode::LivePreview, tx));
+    settle(&mut rt);
+    // Move controls are mounted on hover or keyboard focus.
+    let (x, y) = rt.find("kb-outline-jump-1").unwrap();
+    rt.pointer_move(x, y);
     settle(&mut rt);
     assert!(rt.find("kb-outline-up-1").is_some());
 }

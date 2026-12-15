@@ -20,6 +20,24 @@ use crate::ui::settings::instant_interactive;
 use crate::ui::theme::PigcodeTheme;
 
 pub fn build_kb_right_inspector(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let build = || inspector(state, t);
+    if state.kb.inspector.tab == KbInspectorTab::Outline
+        && let Some(tab) = state
+            .kb
+            .focused_tab()
+            .filter(|tab| tab.kind == KbTabKind::Note)
+        && let Some(version) = outline::steady_key(tab)
+    {
+        return rune::memo(
+            "kb-right-inspector",
+            (super::chrome::navigation_style(t), version),
+            build,
+        );
+    }
+    build()
+}
+
+fn inspector(state: &DesktopState, t: &PigcodeTheme) -> El {
     let mut tab_bar = row()
         .key("kb-inspector-tabs")
         .role("tablist")
@@ -166,7 +184,14 @@ pub fn build_kb_right_inspector(state: &DesktopState, t: &PigcodeTheme) -> El {
                         .key("kb-inspector-count")
                         .font(t.ty_caption)
                         .color(t.text_secondary)
-                })),
+                }))
+                .children(
+                    note.filter(|tab| {
+                        inspector.tab == KbInspectorTab::Outline
+                            && !tab.editor.doc.heading_indices().is_empty()
+                    })
+                    .map(|tab| outline::tools(tab, t)),
+                ),
         )
         .child(body)
 }

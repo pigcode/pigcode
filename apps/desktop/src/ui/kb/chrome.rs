@@ -137,3 +137,34 @@ pub(super) fn menu(content: El, t: &PigcodeTheme) -> El {
 }
 
 pub(super) use pigcode_kb::preview::excerpt;
+
+/// Both navigation panes can keep their controls while editing the body.
+/// Include application theme choices in addition to Rune's environment key.
+pub(super) fn navigation_style(t: &PigcodeTheme) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut paint = DefaultHasher::new();
+    (
+        t.dark,
+        t.pointer_cursor,
+        t.ty_ui,
+        t.ty_ui_medium,
+        t.ty_caption,
+        t.ty_small,
+    )
+        .hash(&mut paint);
+    (
+        t.text_primary,
+        t.text_body,
+        t.text_secondary,
+        t.text_muted,
+        t.surface_active,
+        t.hover,
+        t.selected,
+        t.hairline,
+        t.field_bg,
+        t.content_bg,
+        t.focus_border,
+    )
+        .hash(&mut paint);
+    paint.finish()
+}

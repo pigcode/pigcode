@@ -19,6 +19,8 @@ enum Page {
         key: String,
         path: String,
         mode: ViewMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview: Option<usize>,
         y: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         row: Option<ReadingRow>,
@@ -81,6 +83,7 @@ impl SavedTab {
                 key: tab.note_key.clone(),
                 path: tab.rel_path.clone(),
                 mode: ed.view_mode,
+                preview: tab.chapter_preview,
                 y: ed.scroll_y_cell.get().round() as u32,
                 row: ReadingRow::capture(tab),
                 expanded: ed.frontmatter_expanded,
@@ -152,6 +155,7 @@ impl SavedTab {
                     key,
                     path,
                     mode,
+                    preview,
                     y,
                     row,
                     expanded,
@@ -166,6 +170,7 @@ impl SavedTab {
                     return None;
                 }
                 let mut tab = KbTabState::from_detail(id, self.host, self.library, *detail);
+                tab.chapter_preview = preview.filter(|_| mode == ViewMode::Reading && !self.pinned);
                 let ed = &mut tab.editor;
                 ed.view_mode = mode;
                 ed.frontmatter_expanded = expanded;

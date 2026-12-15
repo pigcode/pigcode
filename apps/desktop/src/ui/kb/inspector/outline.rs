@@ -3,76 +3,13 @@ use super::*;
 use crate::ui::kb::state::KbTabState;
 use rune::{Key, el};
 use rune_kit::TextInput;
-use std::{borrow::Cow, rc::Rc};
+use std::borrow::Cow;
+#[cfg(test)]
+use std::rc::Rc;
 
-/// The visible heading ordinals and sibling relationships do not change on
-/// ordinary edits to body text. Keep them per document, including a query
-/// that is still open while the author continues typing.
-#[derive(Default)]
-pub(in crate::ui::kb) struct OutlineCache(std::cell::RefCell<Option<(u64, Rc<OutlineRows>)>>);
-
-struct OutlineRows {
-    query: String,
-    indices: Vec<usize>,
-    level: u8,
-    moves: Vec<(bool, bool)>,
-    keys: u64,
-}
-
-impl OutlineCache {
-    fn rows(&self, tab: &KbTabState) -> Rc<OutlineRows> {
-        let doc = &tab.editor.doc;
-        let query = &tab.editor.outline_query.text;
-        let mut cache = self.0.borrow_mut();
-        if let Some((version, rows)) = cache.as_mut()
-            && rows.query == *query
-            && (*version == doc.version()
-                || doc.single_block_edit_since(*version).is_some_and(|i| {
-                    !matches!(doc.blocks()[i].kind, pigcode_kb::BlockKind::Heading { .. })
-                }))
-        {
-            *version = doc.version();
-            return rows.clone();
-        }
-        let indices = filtered(tab);
-        let mut moves = vec![(false, false); doc.heading_indices().len()];
-        let mut stack = Vec::<(u8, usize)>::new();
-        let mut level = 6;
-        for &ord in &indices {
-            let pigcode_kb::BlockKind::Heading { level: depth, .. } =
-                doc.blocks()[doc.heading_indices()[ord]].kind
-            else {
-                continue;
-            };
-            level = level.min(depth);
-            // The nearest peer after popping subheadings is exactly the
-            // section that can be swapped, even when levels are skipped.
-            while stack.last().is_some_and(|(prev, _)| *prev > depth) {
-                stack.pop();
-            }
-            if let Some(&(prev, peer)) = stack.last()
-                && prev == depth
-            {
-                moves[ord].0 = true;
-                moves[peer].1 = true;
-                stack.pop();
-            }
-            stack.push((depth, ord));
-        }
-        use std::hash::{Hash, Hasher};
-        let mut keys = std::collections::hash_map::DefaultHasher::new();
-        indices.hash(&mut keys);
-        let rows = Rc::new(OutlineRows {
-            query: query.clone(),
-            indices,
-            level,
-            moves,
-            keys: keys.finish(),
-        });
-        *cache = Some((doc.version(), rows.clone()));
-        rows
-    }
-}
+mod index;
+pub(in crate::ui::kb) use index::OutlineCache;
+use index::OutlineRows;
 
 fn entry(tab: &KbTabState, ord: usize) -> (u8, &str) {
     let doc = &tab.editor.doc;
@@ -102,20 +39,6 @@ fn entry(tab: &KbTabState, ord: usize) -> (u8, &str) {
         },
     )
 }
-fn filtered(tab: &KbTabState) -> Vec<usize> {
-    let query = tab.editor.outline_query.text.to_lowercase();
-    let terms = query.split_whitespace().collect::<Vec<_>>();
-    (0..tab.editor.doc.heading_indices().len())
-        .filter(|&ord| {
-            if terms.is_empty() {
-                return true;
-            }
-            let title = entry(tab, ord).1.to_lowercase();
-            terms.iter().all(|word| title.contains(word))
-        })
-        .collect()
-}
-
 fn selection(tab: &KbTabState, visible: &[usize]) -> usize {
     let editor = &tab.editor;
     let default = || {
@@ -172,7 +95,7 @@ impl DesktopState {
         }
         tx.instant();
     }
-    fn kb_outline_key(&mut self, key: &Key, tx: &mut Tx) -> bool {
+    fn kb_outline_key(&mut self, key: &Key, beside: bool, tx: &mut Tx) -> bool {
         let pane = self.kb.active_pane;
         let Some(tab) = self.kb.pane_active_tab(pane) else {
             return false;
@@ -184,7 +107,7 @@ impl DesktopState {
             Key::Escape => {
                 if tab.editor.outline_query.text.is_empty() {
                     self.kb_reset_outline(false, tx);
-                    tx.focus("kb-workspace-root", false);
+                    self.kb_refocus_writer(tx);
                 } else {
                     self.kb_reset_outline(true, tx);
                 }
@@ -197,8 +120,7 @@ impl DesktopState {
                 }
                 let current = selection(tab, rows);
                 if *key == Key::Enter {
-                    self.kb_reset_outline(false, tx);
-                    self.kb_jump_to_heading(rows[current], tx);
+                    self.kb_outline_choose(rows[current], beside, tx);
                 } else {
                     let next =
                         (current + if *key == Key::Up { rows.len() - 1 } else { 1 }) % rows.len();
@@ -235,6 +157,7 @@ fn search(tab: &KbTabState, results: usize, t: &PigcodeTheme) -> El {
             }
         })
         .on_change(|s: &mut DesktopState, tx| {
+            s.kb_record_input();
             if let Some(t) = s.kb.pane_active_tab_mut(s.kb.active_pane) {
                 if t.editor.outline_query.preedit().is_some() {
                     return;
@@ -243,7 +166,9 @@ fn search(tab: &KbTabState, results: usize, t: &PigcodeTheme) -> El {
             }
             tx.scroll_to_instant("kb-inspector-outline", 0., 0.);
         })
-        .on_key(|s: &mut DesktopState, ev, tx| s.kb_outline_key(&ev.key, tx))
+        .on_key(|s: &mut DesktopState, ev, tx| {
+            s.kb_outline_key(&ev.key, ev.mods.cmd || ev.mods.ctrl, tx)
+        })
         .build(&t.kit)
         .key("kb-outline-filter");
     let active = !tab.editor.outline_query.text.is_empty();
@@ -279,6 +204,32 @@ fn search(tab: &KbTabState, results: usize, t: &PigcodeTheme) -> El {
                         .on_press_tx(|s: &mut DesktopState, tx| s.kb_reset_outline(true, tx))
                 })),
         )
+}
+
+/// A body edit can alter line numbers in a filtered outline, so only
+/// reuse the unfiltered view. Heading edits, folds, hover and keyboard
+/// focus remain live even while the same paragraph is active.
+pub(super) fn steady_key(tab: &KbTabState) -> Option<impl std::hash::Hash + '_> {
+    let ed = &tab.editor;
+    if !ed.outline_query.text.is_empty()
+        || ed.outline_query.focused
+        || ed.outline_query.preedit().is_some()
+        || ed.doc.heading_indices().is_empty()
+    {
+        return None;
+    }
+    let rows = ed.outline_cache.rows(tab);
+    Some((
+        &tab.id,
+        ed.structure_version,
+        ed.view_mode,
+        rows.built_at,
+        rows.keys,
+        selection(tab, &rows.indices),
+        ed.outline_cache.hovered,
+        ed.outline_cache.focused,
+        ed.find.reflow_target(tab).is_some(),
+    ))
 }
 
 pub(super) fn view(state: &DesktopState, t: &PigcodeTheme) -> El {
@@ -326,6 +277,7 @@ pub(super) fn view(state: &DesktopState, t: &PigcodeTheme) -> El {
     let keys = data.keys;
     let count = visible.len();
     let theme = t.clone();
+    let height = if data.filtering() { 47. } else { 28. };
     let focus_key = current.map(|i| format!("kb-outline-item-{i}"));
     let list = col()
         .w_full()
@@ -333,7 +285,7 @@ pub(super) fn view(state: &DesktopState, t: &PigcodeTheme) -> El {
         .growth(rune::GrowthSpec::default())
         .virtual_rows(
             count,
-            28.,
+            height,
             move |_: &DesktopState, i| Cow::Owned(format!("kb-outline-item-{}", index.indices[i])),
             move |s: &DesktopState, i| {
                 let Some(tab) = s.kb.focused_tab() else {
@@ -351,7 +303,7 @@ pub(super) fn view(state: &DesktopState, t: &PigcodeTheme) -> El {
         .virtual_rows_version((tab.id.clone(), keys))
         .virtual_selected_row(focus_key.as_deref())
         .reveal_selected(true)
-        .virtual_overscan(0.25, 0.12);
+        .virtual_overscan(0.12, 0.06);
     // The selected ordinal can stay unchanged while the inspector
     // shrinks below it. Keep the chapter of a visible search result
     // in view without following the body during normal outline scrolls.
@@ -367,157 +319,404 @@ pub(super) fn view(state: &DesktopState, t: &PigcodeTheme) -> El {
         rows
     };
     layout = layout.child(rows.child(list));
+    if !tab.editor.outline_query.text.trim().is_empty() && tab.editor.outline_query.focused {
+        let help = if cfg!(target_os = "macos") {
+            "↑↓ 选择 · ↵ 跳转 · ⌘↵ 对照"
+        } else {
+            "↑↓ 选择 · Enter 跳转 · Ctrl+Enter 对照"
+        };
+        layout = layout.child(
+            row()
+                .key("kb-outline-shortcuts")
+                .w_full()
+                .px(15.)
+                .py(9.)
+                .child(text(help).font(t.ty_small).color(t.text_muted).wrap()),
+        );
+    }
     layout
 }
 
+impl DesktopState {
+    fn kb_outline_choose(&mut self, ord: usize, beside: bool, tx: &mut Tx) {
+        let Some(tab) = self.kb.pane_active_tab_mut(self.kb.active_pane) else {
+            return;
+        };
+        if tab.editor.outline_query.preedit().is_some() {
+            return;
+        }
+        if beside {
+            let filtering = !tab.editor.outline_query.text.is_empty();
+            if self.kb_compare_chapter(ord) {
+                self.kb_reset_outline(false, tx);
+                self.kb_refocus_writer(tx);
+            } else if filtering {
+                tx.focus("kb-outline-filter", false);
+            }
+            return;
+        }
+        let data = tab.editor.outline_cache.rows(tab);
+        tab.editor.outline_cache.expose(&tab.editor.doc, &data, ord);
+        self.kb_reset_outline(false, tx);
+        self.kb_jump_to_heading(ord, tx);
+    }
+
+    fn kb_outline_locate(&mut self, tx: &mut Tx) {
+        let Some(tab) = self.kb.pane_active_tab_mut(self.kb.active_pane) else {
+            return;
+        };
+        if tab.editor.outline_query.preedit().is_some() {
+            return;
+        }
+        let data = tab.editor.outline_cache.rows(tab);
+        let ed = &mut tab.editor;
+        let top = ed.outline_position();
+        let ord = ed
+            .doc
+            .heading_indices()
+            .partition_point(|&i| i <= top)
+            .saturating_sub(1);
+        ed.outline_cache.expose(&ed.doc, &data, ord);
+        self.kb_reset_outline(false, tx);
+        tx.scroll_center_unless_visible_in_instant(
+            "kb-inspector-outline",
+            format!("kb-outline-item-{ord}"),
+        );
+        self.kb_refocus_writer(tx);
+    }
+
+    fn kb_outline_fold(&mut self, ord: Option<usize>, tx: &mut Tx) {
+        let Some(tab) = self.kb.pane_active_tab_mut(self.kb.active_pane) else {
+            return;
+        };
+        if tab.editor.outline_query.preedit().is_some()
+            || !tab.editor.outline_query.text.trim().is_empty()
+        {
+            return;
+        }
+        let data = tab.editor.outline_cache.rows(tab);
+        let ed = &mut tab.editor;
+        ed.outline_choice = None;
+        if let Some(ord) = ord {
+            if !data.has_children.get(ord).copied().unwrap_or(false) {
+                return;
+            }
+            let bid = ed.doc.blocks()[ed.doc.heading_indices()[ord]].id;
+            ed.outline_cache.toggle(bid);
+        } else {
+            ed.outline_cache.fold_all(
+                &ed.doc,
+                &data,
+                data.indices.len() == ed.doc.heading_indices().len(),
+            );
+        }
+        tx.instant();
+    }
+}
+
+static COLLAPSE: rune::Icon = rune::Icon {
+    name: "kb-fold-headings",
+    view: 24.,
+    body: r#"<path d="M6 4l6 6 6-6M6 20l6-6 6 6" stroke="currentColor" stroke-width="1.75" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+static EXPAND: rune::Icon = rune::Icon {
+    name: "kb-unfold-headings",
+    view: 24.,
+    body: r#"<path d="M6 9l6-6 6 6M6 15l6 6 6-6" stroke="currentColor" stroke-width="1.75" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub(super) fn tools(tab: &KbTabState, t: &PigcodeTheme) -> El {
+    let rows = tab.editor.outline_cache.rows(tab);
+    let fold = rows.indices.len() == tab.editor.doc.heading_indices().len();
+    row()
+        .grow(1.)
+        .justify_end()
+        .center_y()
+        .gap(2.)
+        .children((rows.filtering() && !rows.indices.is_empty()).then(|| {
+            let ord = rows.indices[selection(tab, &rows.indices)];
+            let label = if cfg!(target_os = "macos") {
+                "在另一侧查看选中章节 (⌘Enter)"
+            } else {
+                "在另一侧查看选中章节 (Ctrl+Enter)"
+            };
+            toolbar_button(
+                "kb-outline-beside",
+                label,
+                &crate::ui::kb::ICON_SPLIT_H,
+                false,
+                t,
+            )
+            .on_press_tx(move |s: &mut DesktopState, tx| s.kb_outline_choose(ord, true, tx))
+        }))
+        .children((!rows.filtering() && rows.nested).then(|| {
+            let (key, title, glyph) = if fold {
+                ("kb-outline-collapse-all", "折叠全部子章节", &COLLAPSE)
+            } else {
+                ("kb-outline-expand-all", "展开全部子章节", &EXPAND)
+            };
+            toolbar_button(key, title, glyph, false, t)
+                .on_press_tx(|s: &mut DesktopState, tx| s.kb_outline_fold(None, tx))
+        }))
+        .child(
+            toolbar_button(
+                "kb-outline-locate",
+                "在大纲中定位当前章节",
+                &icons::TARGET,
+                false,
+                t,
+            )
+            .on_press_tx(DesktopState::kb_outline_locate),
+        )
+}
 fn item(tab: &KbTabState, ord: usize, rows: &OutlineRows, selected: bool, t: &PigcodeTheme) -> El {
-    let cursor = t.interactive_cursor();
-    let (level, label) = entry(tab, ord);
-    let indent = 7. + f32::from(level.saturating_sub(rows.level)) * 12.;
-    let editable =
-        tab.editor.view_mode != pigcode_kb::ViewMode::Reading && rows.query.trim().is_empty();
-    let (can_up, can_down) = if editable {
-        rows.moves[ord]
-    } else {
-        (false, false)
-    };
+    let ed = &tab.editor;
+    let id = ed.doc.blocks()[ed.doc.heading_indices()[ord]].id;
+    let label = entry(tab, ord).1;
     let palette = (
         t.ty_ui,
+        t.ty_ui_medium,
+        t.ty_small,
         t.pointer_cursor,
         t.hover,
         t.selected,
+        t.surface_active,
         t.text_primary,
         t.text_secondary,
         t.text_muted,
     );
+    let key = format!("kb-outline-item-{ord}");
+    if rows.filtering() {
+        let line = ed
+            .doc
+            .source_line(pigcode_kb::DocPos::new(id, 0))
+            .unwrap_or(1);
+        let parent = rows.path(tab, ord);
+        return rune::memo(
+            key,
+            (&tab.id, label, &parent, line, selected, palette),
+            || {
+                let number = format!("第 {line} 行");
+                let title = if parent.is_empty() {
+                    format!("{label}，{number}")
+                } else {
+                    format!("{label}，{parent}，{number}")
+                };
+                let mut hit = col()
+                    .w_full()
+                    .px(9.)
+                    .pt(if parent.is_empty() { 14. } else { 5. })
+                    .gap(2.)
+                    .h(47.)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(5.)
+                            .child(
+                                text(label.to_owned())
+                                    .font(t.ty_ui)
+                                    .color(t.text_primary)
+                                    .grow(1.)
+                                    .shrink()
+                                    .min_w(0.)
+                                    .truncate(),
+                            )
+                            .child(text(number).font(t.ty_small).color(t.text_secondary)),
+                    );
+                if !parent.is_empty() {
+                    hit = hit.child(
+                        text(parent.clone())
+                            .font(t.ty_small)
+                            .color(t.text_secondary)
+                            .w_full()
+                            .truncate(),
+                    );
+                }
+                let action = super::super::chrome::control(
+                    hit.key(format!("kb-outline-jump-{ord}"))
+                        .role("button")
+                        .label(&title)
+                        .help(title)
+                        .checked(selected)
+                        .on_press_tx(move |s: &mut DesktopState, tx| {
+                            s.kb_outline_choose(ord, tx.mods().cmd || tx.mods().ctrl, tx)
+                        }),
+                    selected,
+                    t,
+                );
+                col()
+                    .w_full()
+                    .child(action)
+                    .children(current_marker(tab, ord, selected))
+            },
+        );
+    }
+    let tree = rows.nested;
+    let branch = rows.has_children[ord];
+    let collapsed = branch && ed.outline_cache.is_folded(id);
+    let indent = f32::from(rows.levels[ord]) * 12.;
+    let (up, down) = if ed.view_mode != pigcode_kb::ViewMode::Reading {
+        rows.moves[ord]
+    } else {
+        (false, false)
+    };
+    let active = ed.outline_cache.hovered == Some(id) || ed.outline_cache.focused == Some(id);
     rune::memo(
-        format!("kb-outline-item-{ord}"),
+        key,
         (
             &tab.id,
+            id,
             label,
             indent.to_bits(),
+            tree,
+            branch,
+            collapsed,
             selected,
-            can_up,
-            can_down,
+            active,
+            up,
+            down,
             palette,
         ),
         || {
-            row()
-                .hover_group()
-                .hover_motion_within(rune::Anim::INSTANT, rune::Anim::INSTANT)
+            let start =
+                if tree { 3. } else { 8. } + indent + if tree && !branch { 20. } else { 0. };
+            let mut line = row()
+                .w_full()
+                .h(28.)
+                .pl(start)
+                .pr(4.)
+                .center_y()
+                .radius(6.)
                 .fill(if selected {
                     t.selected
                 } else {
                     Color::TRANSPARENT
-                })
-                .w_full()
-                .h(28.0)
-                .pl(indent)
-                .pr(4.0)
-                .gap(4.0)
-                .center_y()
-                .radius(6.0)
-                .child(instant_interactive(
-                    row()
-                        .key(format!("kb-outline-jump-{ord}"))
+                });
+            if up || down {
+                let hover_id = tab.id.clone();
+                let focus_id = tab.id.clone();
+                line = line
+                    .on_hover_change(move |s: &mut DesktopState, inside, tx| {
+                        if let Some(tab) = s.kb.tab_by_id_mut(&hover_id) {
+                            let slot = &mut tab.editor.outline_cache.hovered;
+                            if inside || *slot == Some(id) {
+                                *slot = inside.then_some(id);
+                                tx.instant();
+                                return;
+                            }
+                        }
+                        tx.live_only();
+                    })
+                    .on_focus_within_change(move |s: &mut DesktopState, inside, tx| {
+                        if let Some(tab) = s.kb.tab_by_id_mut(&focus_id) {
+                            let slot = &mut tab.editor.outline_cache.focused;
+                            if inside || *slot == Some(id) {
+                                *slot = inside.then_some(id);
+                                tx.instant();
+                                return;
+                            }
+                        }
+                        tx.live_only();
+                    });
+            }
+            if branch {
+                let (verb, glyph) = if collapsed {
+                    ("展开", &icons::CHEVRON_RIGHT)
+                } else {
+                    ("折叠", &icons::CHEVRON_DOWN)
+                };
+                line = line.child(instant_interactive(
+                    el().key(format!("kb-outline-fold-{ord}"))
                         .role("button")
-                        .label(format!("跳转到标题 {label}"))
-                        .checked(selected)
-                        .cursor(cursor)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .h_full()
-                        .gap(5.0)
-                        .center_y()
-                        .radius(5.0)
-                        .hover(if selected {
-                            Color::TRANSPARENT
-                        } else {
-                            t.hover
+                        .label(format!("{verb}章节 {label}"))
+                        .help(format!("{verb}子章节"))
+                        .cursor(t.interactive_cursor())
+                        .center()
+                        .radius(5.)
+                        .size(20., 22.)
+                        .hover(t.hover)
+                        .on_press_tx(move |s: &mut DesktopState, tx| {
+                            s.kb_outline_fold(Some(ord), tx)
                         })
-                        .press(if selected {
-                            Color::TRANSPARENT
-                        } else {
-                            t.selected
-                        })
-                        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
-                            s.kb_reset_outline(false, tx);
-                            s.kb_jump_to_heading(ord, tx);
-                        })
-                        .children(selected.then(|| {
-                            el().key(format!("kb-outline-current-{}-{ord}", tab.id))
-                                .absolute(0., 0.)
-                                .size(0., 0.)
-                                .a11y_hidden()
-                                .on_mount(move |_: &mut DesktopState, tx| {
-                                    tx.scroll_into_view_in(
-                                        "kb-inspector-outline",
-                                        format!("kb-outline-item-{ord}"),
-                                    );
+                        .child(icon(glyph, 13.).a11y_hidden().color(t.text_secondary)),
+                ));
+            }
+            let title = if branch { t.ty_ui_medium } else { t.ty_ui };
+            line = line.child(instant_interactive(
+                text(label.to_owned())
+                    .font(title.lh(28.))
+                    .color(if selected || branch {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .key(format!("kb-outline-jump-{ord}"))
+                    .role("button")
+                    .label(format!("跳转到标题 {label}"))
+                    .checked(selected)
+                    .cursor(t.interactive_cursor())
+                    .focusable(true)
+                    .help_when_truncated(label.to_owned())
+                    .truncate()
+                    .grow(1.)
+                    .shrink()
+                    .min_w(0.)
+                    .h(28.)
+                    .radius(5.)
+                    .hover(if selected {
+                        Color::TRANSPARENT
+                    } else {
+                        t.hover
+                    })
+                    .press(if selected {
+                        Color::TRANSPARENT
+                    } else {
+                        t.selected
+                    })
+                    .on_press_tx(move |s: &mut DesktopState, tx| {
+                        s.kb_outline_choose(ord, tx.mods().cmd || tx.mods().ctrl, tx)
+                    }),
+            ));
+            if active {
+                for (enabled, ascending, name, action, glyph) in [
+                    (up, true, "up", "上移章节", &icons::ARROW_UP),
+                    (down, false, "down", "下移章节", &icons::ARROW_DOWN),
+                ] {
+                    if enabled {
+                        line = line.child(instant_interactive(
+                            el().key(format!("kb-outline-{name}-{ord}"))
+                                .role("button")
+                                .label(format!("{action} {label}"))
+                                .help(action)
+                                .cursor(t.interactive_cursor())
+                                .size(22., 22.)
+                                .radius(4.)
+                                .center()
+                                .hover(t.hover)
+                                .on_press_tx(move |s: &mut DesktopState, tx| {
+                                    s.kb_reorder_heading(ord, ascending, tx)
                                 })
-                        }))
-                        .child(
-                            text(label.to_owned())
-                                .help_when_truncated(label.to_owned())
-                                .font(t.ty_ui)
-                                .color(if selected {
-                                    t.text_primary
-                                } else {
-                                    t.text_secondary
-                                })
-                                .truncate()
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0),
-                        ),
-                ))
-                .children(can_up.then(|| {
-                    instant_interactive(
-                        el().key(format!("kb-outline-up-{ord}"))
-                            .group_opacity(0., 1.)
-                            .role("button")
-                            .label(format!("上移章节 {label}"))
-                            .help("上移章节")
-                            .cursor(cursor)
-                            .size(20.0, 20.0)
-                            .radius(4.0)
-                            .center()
-                            .hover(t.hover)
-                            .on_press(move |s: &mut DesktopState| {
-                                s.kb_reorder_heading(ord, true);
-                            })
-                            .child(
-                                icon(&icons::ARROW_UP, 11.0)
-                                    .color(t.text_muted)
-                                    .a11y_hidden(),
-                            ),
-                    )
-                }))
-                .children(can_down.then(|| {
-                    instant_interactive(
-                        el().key(format!("kb-outline-down-{ord}"))
-                            .group_opacity(0., 1.)
-                            .role("button")
-                            .label(format!("下移章节 {label}"))
-                            .help("下移章节")
-                            .cursor(cursor)
-                            .size(20.0, 20.0)
-                            .radius(4.0)
-                            .center()
-                            .hover(t.hover)
-                            .on_press(move |s: &mut DesktopState| {
-                                s.kb_reorder_heading(ord, false);
-                            })
-                            .child(
-                                icon(&icons::ARROW_DOWN, 11.0)
-                                    .color(t.text_muted)
-                                    .a11y_hidden(),
-                            ),
-                    )
-                }))
+                                .child(icon(glyph, 12.).color(t.text_secondary).a11y_hidden()),
+                        ));
+                    }
+                }
+            }
+            line.children(current_marker(tab, ord, selected))
         },
     )
+}
+
+fn current_marker(tab: &KbTabState, ord: usize, selected: bool) -> Option<El> {
+    selected.then(|| {
+        el().key(format!("kb-outline-current-{}-{ord}", tab.id))
+            .absolute(0., 0.)
+            .size(0., 0.)
+            .a11y_hidden()
+            .on_mount(move |_: &mut DesktopState, tx| {
+                tx.scroll_into_view_in("kb-inspector-outline", format!("kb-outline-item-{ord}"))
+            })
+    })
 }
 
 #[cfg(test)]

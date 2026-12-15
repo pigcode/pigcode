@@ -8,6 +8,19 @@ use rune::{El, Tx, row};
 use std::collections::VecDeque;
 
 impl DesktopState {
+    /// Return keyboard input only to a mounted, editable paragraph. The
+    /// document editor retains its anchor and focus while a panel is open.
+    pub(super) fn kb_refocus_writer(&self, tx: &mut Tx) {
+        let pane = self.kb.active_pane;
+        if let Some(tab) = self.kb.focused_tab()
+            && let Some(bid) = tab.editor.visible_input()
+        {
+            tx.focus(active_input_key(pane, &tab.id, bid), false);
+        } else {
+            tx.focus("kb-workspace-root", false);
+        }
+    }
+
     /// Opening a known target must not use the generic split toggle: that
     /// would move an unrelated tab or issue a racing read for an arbitrary note.
     pub(super) fn kb_other_pane(&mut self, source: usize) -> usize {

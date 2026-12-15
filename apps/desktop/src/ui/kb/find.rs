@@ -71,14 +71,7 @@ impl NoteFind {
         {
             return None;
         }
-        let index = self.selected_block()?;
-        if !ed.visible_block_range.contains(&index) {
-            return None;
-        }
-        let id = ed.doc.block_by_index(index)?.id;
-        let rect = ed.block_rects.get(&id)?;
-        let y = rect[1] - ed.viewport_rect[1];
-        (y + rect[3] > 0. && y < ed.viewport_rect[3]).then_some(id)
+        ed.visible_row(self.selected_block()?)
     }
 
     pub(super) fn cancel_confirmation(&mut self) {
@@ -228,7 +221,6 @@ impl DesktopState {
             self.kb_reveal_find(pane, tx);
         }
         true
-        self.kb_record_input();
     }
 
     pub(crate) fn kb_close_find(&mut self, pane: usize, tx: &mut Tx) -> bool {
@@ -236,6 +228,7 @@ impl DesktopState {
     }
 
     pub(super) fn kb_change_find(&mut self, pane: usize, tx: &mut Tx) {
+        self.kb_record_input();
         let Some(tab) = self.kb.pane_active_tab_mut(pane) else {
             return;
         };

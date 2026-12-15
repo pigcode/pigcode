@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use pigcode_kb::{BlockKind, DocSelection, EmbedKind, ViewMode};
+use pigcode_kb::{BlockKind, EmbedKind, ViewMode};
 use pigcode_protocol::kb::{
     KB_DEFAULT_TRASH_RETENTION_DAYS, KB_SCHEMA_VERSION, KbAgentPolicy, KbAssetConfig,
     KbAssetStrategy, KbBookmarkItem, KbBookmarksSetParams, KbChangeKind, KbConfigureParams,
@@ -116,6 +116,7 @@ impl DesktopState {
         self.kb.kb_switcher_open = false;
         self.kb.selected_tag = None;
         self.kb.tag_query = Default::default();
+        self.kb.tag_nav = Default::default();
         self.kb_load_settings_draft(&summary);
         self.kb_refresh_kb_contents(&kb_id);
     }
@@ -1692,6 +1693,7 @@ impl DesktopState {
     pub fn kb_toggle_pin_tab(&mut self, pane_idx: usize, tab_id: &str) {
         if let Some(tb) = self.kb.tab_by_id_mut(tab_id) {
             tb.pinned = !tb.pinned;
+            tb.chapter_preview = None;
         }
         self.kb_sort_pinned(pane_idx.min(1));
     }
@@ -1778,6 +1780,14 @@ impl DesktopState {
                 return;
             }
         }
+        // A one-tab reference pane has no independent edit history.
+        // Use the same cleanup and caret restoration as the split button.
+        if self.kb.panes[p].tab_ids.len() == 1
+            && self.kb.preview_pair().is_some_and(|(read, _)| read == p)
+        {
+            self.kb_set_split_mode(KbSplitMode::Single);
+            return;
+        }
         self.kb.remember_closed(p, tab_id);
         self.kb.panes[p].detach(tab_id);
         // Remove tab struct if no pane references it anymore.
@@ -1805,6 +1815,9 @@ impl DesktopState {
     pub fn kb_set_split_mode(&mut self, mode: KbSplitMode) {
         self.kb.settings_open = false;
         self.kb.tab_picker = None;
+        if mode == KbSplitMode::Single && self.kb.split_mode != mode {
+            self.kb.finish_comparison();
+        }
         self.kb.split_mode = mode;
         self.kb.split.zoomed = false;
         self.kb.split.tab_drag = None;
@@ -3739,12 +3752,12 @@ impl DesktopState {
     /// Jumps the active editor viewport directly to the `heading_ordinal`-th heading block.
     pub fn kb_jump_to_heading(&mut self, heading_ordinal: usize, tx: &mut Tx) {
         let pane_idx = self.kb.active_pane;
-        let target = self.kb.focused_tab().and_then(|tb| {
-            let index = *tb.editor.doc.heading_indices().get(heading_ordinal)?;
-            let block = tb.editor.doc.block_by_index(index)?;
-            Some((tb.id.clone(), block.id))
-        });
-        if let Some((tab_id, bid)) = target {
+        let target = self
+            .kb
+            .focused_tab()
+            .and_then(|tb| Some((tb.id.clone(), tb.editor.doc.heading_caret(heading_ordinal)?)));
+        if let Some((tab_id, pos)) = target {
+            let bid = pos.block_id;
             self.kb.remember_position(pane_idx);
             tx.scroll_key_to(block_row_key(pane_idx, &tab_id, bid), 16.0);
             if self
@@ -3754,122 +3767,73 @@ impl DesktopState {
             {
                 tx.focus("kb-workspace-root", false);
             } else {
-                self.kb_editor_activate_block_at(pane_idx, &tab_id, bid, 0, tx);
+                self.kb_editor_activate_block_at(pane_idx, &tab_id, bid, pos.utf8_offset, tx);
+                tx.focus_when_shown(
+                    super::editor::active_input_key(pane_idx, &tab_id, bid),
+                    false,
+                );
             }
         }
     }
 
-    /// Moves heading section `heading_ordinal` (all blocks from that heading up to the next heading
-    /// of equal or higher level) up or down by one sibling heading section cleanly as an Undoable edit!
-    pub fn kb_reorder_heading(&mut self, heading_ordinal: usize, move_up: bool) {
-        let Some(tab_id) = self
-            .kb
-            .focused_tab()
-            .filter(|tab| {
-                tab.editor.view_mode != ViewMode::Reading
-                    && tab.editor.active_edit.preedit().is_none()
-            })
-            .map(|tb| tb.id.clone())
-        else {
+    /// Keep the destination visible and make undo a single local operation.
+    pub fn kb_reorder_heading(&mut self, ordinal: usize, up: bool, tx: &mut Tx) {
+        let pane = self.kb.active_pane;
+        let Some(tab) = self.kb.focused_tab().filter(|tab| {
+            tab.editor.view_mode != ViewMode::Reading
+                && tab.editor.outline_query.text.trim().is_empty()
+                && tab.editor.active_edit.preedit().is_none()
+                && tab
+                    .editor
+                    .active_table_cell
+                    .as_ref()
+                    .is_none_or(|c| c.edit.preedit().is_none())
+        }) else {
             return;
         };
-        let _ = self.kb_editor_sync_active_to_doc(&tab_id);
-        let reordered = self.kb.tab_by_id(&tab_id).and_then(|tb| {
-            let blocks = tb.editor.doc.blocks();
-            let headings: Vec<(usize, u8)> = blocks
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, b)| match b.kind {
-                    BlockKind::Heading { level, .. } => Some((idx, level)),
-                    _ => None,
-                })
-                .collect();
-            let &(start_idx, level) = headings.get(heading_ordinal)?;
-            let end_idx = headings
-                .iter()
-                .skip(heading_ordinal + 1)
-                .find(|&&(_, lv)| lv <= level)
-                .map_or(blocks.len(), |&(idx, _)| idx);
-
-            let (first_start, second_start, second_end) = if move_up {
-                // Only swap with an earlier sibling at the SAME heading level; stop at any
-                // higher-level parent heading (`lv < level`) so a child never jumps above its parent!
-                let mut prev_sibling_start = None;
-                for &(h_idx, lv) in headings[..heading_ordinal].iter().rev() {
-                    if lv < level {
-                        break;
-                    }
-                    if lv == level {
-                        prev_sibling_start = Some(h_idx);
-                        break;
-                    }
-                }
-                let prev_start = prev_sibling_start?;
-                (prev_start, start_idx, end_idx)
-            } else {
-                // Only swap with the immediately following sibling at the SAME heading level;
-                // stop if `end_idx` is EOF or a higher-level heading (`next_level < level`).
-                if end_idx >= blocks.len() {
-                    return None;
-                }
-                let next_h_pos = headings.iter().position(|&(idx, _)| idx == end_idx)?;
-                let next_level = headings[next_h_pos].1;
-                if next_level != level {
-                    return None;
-                }
-                let next_end = headings
-                    .iter()
-                    .skip(next_h_pos + 1)
-                    .find(|&&(_, lv)| lv <= next_level)
-                    .map_or(blocks.len(), |&(idx, _)| idx);
-                (start_idx, end_idx, next_end)
-            };
-
-            let mut raws: Vec<String> = blocks.iter().map(|b| b.raw.clone()).collect();
-            let first_slice: Vec<String> = raws[first_start..second_start].to_vec();
-            let second_slice: Vec<String> = raws[second_start..second_end].to_vec();
-            let sep_len = first_slice
-                .iter()
-                .rev()
-                .take_while(|line| line.is_empty())
-                .count();
-            let tail_len = second_slice
-                .iter()
-                .rev()
-                .take_while(|line| line.is_empty())
-                .count();
-            let first_core_end = first_slice.len().saturating_sub(sep_len);
-            let second_core_end = second_slice.len().saturating_sub(tail_len);
-
-            let mut swapped = Vec::with_capacity(second_end - first_start);
-            swapped.extend_from_slice(&second_slice[..second_core_end]);
-            swapped.extend_from_slice(&first_slice[first_core_end..]);
-            swapped.extend_from_slice(&first_slice[..first_core_end]);
-            swapped.extend_from_slice(&second_slice[second_core_end..]);
-            raws.splice(first_start..second_end, swapped);
-
-            // `DocumentBuffer` stores blank lines as empty `Paragraph` blocks and joins by `\n`.
-            Some(raws.join("\n"))
-        });
-
-        if let Some(new_body) = reordered {
-            if let Some(tb) = self.kb.tab_by_id_mut(&tab_id) {
-                let all: DocSelection = tb.editor.doc.select_all();
-                drop(tb.editor.doc.replace_selection(all, &new_body));
-                tb.editor.active_block = None;
-                tb.editor.bump_structure();
-            }
-            self.kb_mark_tab_dirty(&tab_id);
+        let Some(&index) = tab.editor.doc.heading_indices().get(ordinal) else {
+            return;
+        };
+        let origin = tab.editor.doc.blocks()[index].id;
+        let id = tab.id.clone();
+        self.kb_editor_flush_table_cell(&id);
+        if self.kb_editor_sync_active_to_doc(&id) {
+            self.kb_mark_tab_dirty(&id);
         }
+        let Some(tab) = self.kb.tab_by_id_mut(&id) else {
+            return;
+        };
+        let ed = &mut tab.editor;
+        if ed
+            .doc
+            .heading_indices()
+            .get(ordinal)
+            .is_none_or(|&i| ed.doc.blocks()[i].id != origin)
+        {
+            return;
+        }
+        let Some(pos) = ed.doc.move_heading_section(ordinal, up) else {
+            self.show_toast("无法移动，请检查同级章节和代码块的结束标记");
+            return;
+        };
+        // A reparse may reuse the first block ID. Do not silently retarget
+        // a scoped replacement. Dirty tracking trims affected folds.
+        ed.outline_choice = None;
+        ed.bump_structure();
+        ed.load_active_block_internal(pos.block_id, pos.utf8_offset, pos.utf8_offset);
+        ed.find.reset_targets();
+        self.kb_mark_tab_dirty(&id);
+        tx.scroll_key_to(block_row_key(pane, &id, pos.block_id), 16.);
+        tx.focus_when_shown(
+            super::editor::active_input_key(pane, &id, pos.block_id),
+            false,
+        );
+        tx.instant();
     }
 
     // ------------------------------------------------------------------------
     // Search, Tag Filtering, Asset Chunk Loading & `⌘O` Quick Switcher
     // ------------------------------------------------------------------------
-
-    pub fn kb_select_tag_filter(&mut self, tag: Option<String>) {
-        self.kb.selected_tag = tag;
-    }
 
     pub fn kb_dispatch_wikilink_search(
         &mut self,
@@ -4765,6 +4729,7 @@ impl DesktopState {
                 } else if let Some(pane) = closing {
                     self.kb_close_tab(pane, &tab_id);
                 }
+                self.kb_chapter_save_finished(&tab_id, request_seq, true);
                 self.kb_refresh_inspector_for_focused();
                 None
             }
@@ -4779,6 +4744,7 @@ impl DesktopState {
                     .filter(|t| t.save_in_flight_seq == Some(request_seq))?;
                 tb.save_in_flight_seq = None;
                 tb.keep_conflict(*conflict);
+                self.kb_chapter_save_finished(&tab_id, request_seq, false);
                 self.show_toast("笔记有新版本，已保留本地修改");
                 None
             }
@@ -4798,6 +4764,7 @@ impl DesktopState {
                 tb.dirty_since = None;
                 tb.save_error = Some(error.clone());
                 tb.cancel_pending_rename();
+                self.kb_chapter_save_finished(&tab_id, request_seq, false);
                 self.show_toast(format!("笔记未保存：{error}"));
                 None
             }
@@ -4948,9 +4915,15 @@ impl DesktopState {
                 self.kb_sync_focused_library();
                 self.kb_refresh_inspector_for_focused();
                 let cache = self.kb.caches.entry(kb_id.clone()).or_default();
+                // Tag postings are offsets, so a deletion also changes
+                // the meaning of every later index, even before refresh.
+                let before = cache.note_summaries.len();
                 cache
                     .note_summaries
                     .retain(|note| note.rel_path != rel_path);
+                if cache.note_summaries.len() != before {
+                    cache.tag_counts = super::left_pane::count_tags(&cache.note_summaries);
+                }
                 if !cache.trash.iter().any(|entry| entry.id == trash_item.id) {
                     cache.trash.insert(0, trash_item.clone());
                 }

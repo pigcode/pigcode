@@ -8,6 +8,8 @@ use std::{cell::RefCell, rc::Rc};
 #[derive(Debug, Clone, Default)]
 pub(in crate::ui::kb) struct TagCatalog {
     entries: Vec<(String, Vec<usize>)>,
+    pub(super) signature: u64,
+    notes: RefCell<Option<NoteMatches>>,
     visible: RefCell<Option<(String, Rc<Vec<usize>>)>>,
 }
 
@@ -34,9 +36,18 @@ pub(in crate::ui::kb) fn count_tags(notes: &[pigcode_protocol::kb::KbNoteSummary
             }
         }
     }
+    // Only unfiltered tag labels and their counts can be reused as a
+    // group. Paths and filtered results are read from the current index.
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut paint = DefaultHasher::new();
+    for (label, items) in &rows {
+        (label, items.len()).hash(&mut paint);
+    }
     TagCatalog {
         entries: rows.into_iter().collect(),
+        signature: paint.finish(),
         visible: RefCell::default(),
+        notes: RefCell::default(),
     }
 }
 
@@ -74,64 +85,274 @@ impl TagCatalog {
     }
 }
 
-fn search(state: &DesktopState, t: &PigcodeTheme) -> El {
-    let query = &state.kb.tag_query;
-    let field = TextInput::new(query)
-        .plain()
-        .width(None)
-        .label("筛选标签")
-        .placeholder("筛选标签")
-        .on_edit(|s: &mut DesktopState| &mut s.kb.tag_query)
-        .on_change(|_: &mut DesktopState, tx| tx.scroll_to_instant("kb-tag-list", 0., 0.))
-        .on_key(|s: &mut DesktopState, e, tx| {
-            if s.kb.tag_query.preedit().is_some() {
-                return false;
+#[derive(Default)]
+pub(in crate::ui::kb) struct TagNavigation {
+    pub(in crate::ui::kb) note_query: rune::TextEdit,
+    tag_choice: usize,
+    note_choice: usize,
+}
+
+#[derive(Clone, Debug)]
+struct NoteMatches {
+    tag: String,
+    query: String,
+    rows: Rc<Vec<usize>>,
+}
+
+impl KbDataCache {
+    fn tag_rows(&self, state: &DesktopState) -> Rc<Vec<usize>> {
+        let Some(tag) = state.kb.selected_tag.as_deref() else {
+            return self.tag_counts.matching(&state.kb.tag_query.text);
+        };
+        let query = &state.kb.tag_nav.note_query.text;
+        if let Some(old) = &*self.tag_counts.notes.borrow()
+            && old.tag == tag
+            && old.query == *query
+        {
+            return old.rows.clone();
+        }
+        let needle = query.to_lowercase();
+        let terms = needle.split_whitespace().collect::<Vec<_>>();
+        let rows = Rc::new(
+            self.tag_counts
+                .items(tag)
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    let Some(note) = self.note_summaries.get(i) else {
+                        return false;
+                    };
+                    if terms.is_empty() {
+                        return true;
+                    }
+                    let path = note.rel_path.to_lowercase();
+                    terms.iter().all(|word| path.contains(word))
+                })
+                .collect::<Vec<_>>(),
+        );
+        *self.tag_counts.notes.borrow_mut() = Some(NoteMatches {
+            tag: tag.to_owned(),
+            query: query.clone(),
+            rows: rows.clone(),
+        });
+        rows
+    }
+}
+
+#[derive(Clone, Copy)]
+enum List {
+    Tags,
+    Notes,
+}
+impl List {
+    fn active(state: &DesktopState) -> Self {
+        if state.kb.selected_tag.is_some() {
+            Self::Notes
+        } else {
+            Self::Tags
+        }
+    }
+    fn input(self) -> &'static str {
+        match self {
+            Self::Tags => "kb-tag-query",
+            Self::Notes => "kb-tag-note-query",
+        }
+    }
+    fn viewport(self) -> &'static str {
+        match self {
+            Self::Tags => "kb-tag-list",
+            Self::Notes => "kb-tag-notes",
+        }
+    }
+    fn query(self, s: &DesktopState) -> &rune::TextEdit {
+        match self {
+            Self::Tags => &s.kb.tag_query,
+            Self::Notes => &s.kb.tag_nav.note_query,
+        }
+    }
+    fn query_mut(self, s: &mut DesktopState) -> &mut rune::TextEdit {
+        match self {
+            Self::Tags => &mut s.kb.tag_query,
+            Self::Notes => &mut s.kb.tag_nav.note_query,
+        }
+    }
+    fn choice(self, s: &DesktopState, len: usize) -> usize {
+        let i = match self {
+            Self::Tags => s.kb.tag_nav.tag_choice,
+            Self::Notes => s.kb.tag_nav.note_choice,
+        };
+        i.min(len.saturating_sub(1))
+    }
+    fn select(self, s: &mut DesktopState, i: usize) {
+        match self {
+            Self::Tags => s.kb.tag_nav.tag_choice = i,
+            Self::Notes => s.kb.tag_nav.note_choice = i,
+        }
+    }
+    fn reset(self, s: &mut DesktopState, tx: &mut Tx) {
+        self.query_mut(s).replace_text("");
+        self.select(s, 0);
+        tx.scroll_to_instant(self.viewport(), 0., 0.);
+        tx.focus(self.input(), false);
+    }
+    fn reveal(self, s: &DesktopState, tx: &mut Tx) {
+        tx.scroll_into_view_in("kb-sections-scroll", "kb-section-tags-wrap");
+        if let Some(c) =
+            s.kb.active_kb_id
+                .as_ref()
+                .and_then(|kb| s.kb.caches.get(kb))
+        {
+            let n = c.tag_rows(s).len();
+            if n > 0 {
+                let i = self.choice(s, n);
+                let pane = self.viewport();
+                tx.scroll_center_unless_visible_in_instant(pane, format!("{pane}-slot-{i}"));
             }
-            match e.key {
-                Key::Escape if !s.kb.tag_query.text.is_empty() => {
-                    s.kb.tag_query.replace_text("");
-                    tx.scroll_to_instant("kb-tag-list", 0., 0.);
-                    true
+        }
+    }
+
+    fn control(self, s: &mut DesktopState, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+        if self.query(s).preedit().is_some() {
+            return false;
+        }
+        match ev.key {
+            Key::Escape => {
+                if !self.query(s).text.is_empty() {
+                    self.reset(s, tx);
+                } else if matches!(self, Self::Notes) {
+                    s.kb_tag_back(tx);
+                } else {
+                    s.kb_refocus_writer(tx);
                 }
-                Key::Enter => {
-                    if let Some(c) =
-                        s.kb.active_kb_id
-                            .as_ref()
-                            .and_then(|id| s.kb.caches.get(id))
-                    {
-                        let tags = &c.tag_counts;
-                        let hits = tags.matching(&s.kb.tag_query.text);
-                        if hits.len() == 1 {
-                            s.kb_select_tag_filter(Some(tags.entries[hits[0]].0.clone()));
+            }
+            Key::Up | Key::Down | Key::Enter => {
+                let Some(lib) = s.kb.active_kb() else {
+                    return false;
+                };
+                let Some(c) = s.kb.caches.get(&lib.id) else {
+                    return false;
+                };
+                let hits = c.tag_rows(s);
+                if hits.is_empty() {
+                    return true;
+                }
+                let i = self.choice(s, hits.len());
+                if ev.key != Key::Enter {
+                    let next =
+                        (i + if ev.key == Key::Up { hits.len() - 1 } else { 1 }) % hits.len();
+                    self.select(s, next);
+                    self.reveal(s, tx);
+                } else {
+                    match self {
+                        Self::Tags => {
+                            let name = c.tag_counts.entries[hits[i]].0.clone();
+                            s.kb_tag_choose(name, i, tx);
+                        }
+                        Self::Notes => {
+                            let Some(n) = c.note_summaries.get(hits[i]) else {
+                                return true;
+                            };
+                            let (host, id, path) =
+                                (lib.host_id.clone(), lib.id.clone(), n.rel_path.clone());
+                            let pane =
+                                s.kb_destination(s.kb.active_pane, ev.mods.cmd || ev.mods.ctrl);
+                            s.kb_open_note(host, id, path, pane, false, None);
                             tx.focus("kb-workspace-root", false);
                         }
                     }
-                    true
                 }
-                _ => false,
+            }
+            _ => return false,
+        }
+        tx.instant();
+        true
+    }
+}
+
+impl DesktopState {
+    fn kb_tag_choose(&mut self, tag: String, i: usize, tx: &mut Tx) {
+        self.kb.tag_nav.tag_choice = i;
+        self.kb.selected_tag = Some(tag);
+        self.kb.tag_nav.note_query = Default::default();
+        self.kb.tag_nav.note_choice = 0;
+        tx.focus_when_shown(List::Notes.input(), false);
+        tx.instant();
+    }
+    fn kb_tag_back(&mut self, tx: &mut Tx) {
+        self.kb.selected_tag = None;
+        self.kb.tag_nav.note_query = Default::default();
+        tx.focus_when_shown(List::Tags.input(), false);
+        tx.instant();
+    }
+}
+
+fn search(state: &DesktopState, count: usize, t: &PigcodeTheme) -> El {
+    let list = List::active(state);
+    let query = list.query(state);
+    let (label, help) = match list {
+        List::Tags => ("筛选标签", "输入标签名，上下键选择，回车查看所属笔记"),
+        List::Notes => (
+            "筛选笔记或路径",
+            if cfg!(target_os = "macos") {
+                "上下键选择，回车打开，⌘Enter 在另一侧打开"
+            } else {
+                "上下键选择，回车打开，Ctrl+Enter 在另一侧打开"
+            },
+        ),
+    };
+    let field = TextInput::new(query)
+        .plain()
+        .width(None)
+        .label(label)
+        .placeholder(label)
+        .on_edit(move |s: &mut DesktopState| list.query_mut(s))
+        .on_change(move |s: &mut DesktopState, tx| {
+            s.kb_record_input();
+            if list.query(s).preedit().is_none() {
+                list.select(s, 0);
+                tx.scroll_to_instant(list.viewport(), 0., 0.);
+                tx.scroll_into_view_in("kb-sections-scroll", "kb-section-tags-wrap");
             }
         })
+        .on_key(move |s: &mut DesktopState, e, tx| list.control(s, e, tx))
         .build(&t.kit)
-        .key("kb-tag-query")
+        .key(list.input())
+        .on_focus_within_change(move |s: &mut DesktopState, active, tx| {
+            if active {
+                list.reveal(s, tx);
+            }
+            tx.instant();
+        })
         .focus_return("kb-workspace-root");
-    row().key("kb-tag-search").w_full().px(8.).py(3.).child(
+    let clear = if matches!(list, List::Tags) {
+        "清除标签筛选"
+    } else {
+        "清除笔记筛选"
+    };
+    row().key("kb-tag-search").w_full().px(6.).py(3.).child(
         row()
             .w_full()
-            .h(28.)
-            .px(6.)
+            .h(29.)
+            .px(7.)
             .gap(5.)
             .center_y()
             .radius(7.)
             .fill(t.field_bg)
+            .help(help)
             .child(icon(&icons::SEARCH, 12.).color(t.text_muted).a11y_hidden())
             .child(el().grow(1.).min_w(0.).child(field))
+            .children(
+                (!query.text.is_empty() || matches!(list, List::Notes)).then(|| {
+                    text(format!("{count} 项"))
+                        .key("kb-tag-match-count")
+                        .font(t.ty_small)
+                        .color(t.text_secondary)
+                }),
+            )
             .children((!query.text.is_empty()).then(|| {
-                chrome::toolbar_button("kb-tag-clear", "清除标签筛选", &icons::CLOSE, false, t)
-                    .on_press_tx(|s: &mut DesktopState, tx| {
-                        s.kb.tag_query.replace_text("");
-                        tx.scroll_to_instant("kb-tag-list", 0., 0.);
-                        tx.focus("kb-tag-query", false);
-                    })
+                chrome::toolbar_button("kb-tag-clear", clear, &icons::CLOSE, false, t)
+                    .size(20., 20.)
+                    .on_press_tx(move |s: &mut DesktopState, tx| list.reset(s, tx))
             })),
     )
 }
@@ -158,8 +379,7 @@ fn back(kb_id: &KbId, label: &str, t: &PigcodeTheme) -> El {
                 .gap(6.)
                 .center_y()
                 .on_press_tx(|s: &mut DesktopState, tx| {
-                    s.kb_select_tag_filter(None);
-                    tx.instant();
+                    s.kb_tag_back(tx);
                 })
                 .child(
                     icon(&icons::CHEVRON_LEFT, 12.)
@@ -197,7 +417,14 @@ fn back(kb_id: &KbId, label: &str, t: &PigcodeTheme) -> El {
         )
 }
 
-fn tag_item(tag: &str, count: usize, filtering: bool, t: &PigcodeTheme) -> El {
+fn tag_item(
+    tag: &str,
+    count: usize,
+    filtering: bool,
+    index: usize,
+    selected: bool,
+    t: &PigcodeTheme,
+) -> El {
     let name = tag.to_owned();
     let indent = if filtering {
         0.
@@ -211,7 +438,7 @@ fn tag_item(tag: &str, count: usize, filtering: bool, t: &PigcodeTheme) -> El {
     };
     chrome::control(
         row()
-            .key(format!("kb-tag-item-{tag}"))
+            .checked(selected)
             .role("button")
             .label(format!("按标签 #{tag} 筛选，{count} 篇"))
             .help(format!("#{tag}"))
@@ -222,8 +449,7 @@ fn tag_item(tag: &str, count: usize, filtering: bool, t: &PigcodeTheme) -> El {
             .gap(6.)
             .center_y()
             .on_press_tx(move |s: &mut DesktopState, tx| {
-                s.kb_select_tag_filter(Some(name.clone()));
-                tx.instant();
+                s.kb_tag_choose(name.clone(), index, tx);
             })
             .child(icon(&ICON_TAG, 12.).color(t.text_muted).a11y_hidden())
             .child(
@@ -236,12 +462,18 @@ fn tag_item(tag: &str, count: usize, filtering: bool, t: &PigcodeTheme) -> El {
                     .min_w(0.),
             )
             .child(text(count.to_string()).font(t.ty_small).color(t.text_muted)),
-        false,
+        selected,
         t,
     )
 }
 
-fn note(host_id: &pigcode_protocol::HostId, kb_id: &KbId, path: &str, t: &PigcodeTheme) -> El {
+fn note(
+    host_id: &pigcode_protocol::HostId,
+    kb_id: &KbId,
+    path: &str,
+    selected: bool,
+    t: &PigcodeTheme,
+) -> El {
     let host = host_id.clone();
     let library = kb_id.clone();
     let rel = path.to_owned();
@@ -249,7 +481,7 @@ fn note(host_id: &pigcode_protocol::HostId, kb_id: &KbId, path: &str, t: &Pigcod
     let folder = path.rsplit_once('/').map(|(parent, _)| parent);
     chrome::control(
         row()
-            .key(format!("kb-tag-hit-{path}"))
+            .checked(selected)
             .role("button")
             .label(format!("打开标签筛选结果 {path}"))
             .help(path.to_owned())
@@ -292,7 +524,7 @@ fn note(host_id: &pigcode_protocol::HostId, kb_id: &KbId, path: &str, t: &Pigcod
                     .max_w(72.)
                     .truncate()
             })),
-        false,
+        selected,
         t,
     )
 }
@@ -325,85 +557,95 @@ pub(super) fn build_tags_section(
     let Some(cache) = cache else {
         return section;
     };
+    let list = List::active(state);
+    let indices = cache.tag_rows(state);
+    let count = indices.len();
+    let filtering = !list.query(state).text.trim().is_empty();
     let selected = state.kb.selected_tag.as_deref();
-    let filtering = !state.kb.tag_query.text.trim().is_empty();
-    let indices = if let Some(tag) = selected {
+    if let Some(tag) = selected {
         section = section.child(back(kb_id, tag, t));
-        None
-    } else {
-        if total > 8 || filtering {
-            section = section.child(search(state, t));
-        }
-        Some(cache.tag_counts.matching(&state.kb.tag_query.text))
-    };
-    let count = if let Some(tag) = selected {
-        cache.tag_counts.items(tag).len()
-    } else {
-        indices.as_ref().map_or(0, |v| v.len())
-    };
+    }
+    if total > 0 || filtering || selected.is_some() {
+        section = section.child(search(state, count, t));
+    }
     if count == 0 {
-        let message = if selected.is_some() {
-            "该标签下暂无笔记"
-        } else if filtering {
-            "没有匹配的标签"
-        } else {
-            "暂无标签"
+        let msg = match (list, filtering) {
+            (List::Tags, false) => "暂无标签",
+            (List::Tags, true) => "没有匹配的标签",
+            (List::Notes, false) => "该标签下暂无笔记",
+            (List::Notes, true) => "没有匹配的笔记",
         };
         return section.child(
             el().w_full()
                 .pl(22.)
                 .py(6.)
-                .child(text(message).font(t.ty_small).color(t.text_muted)),
+                .child(text(msg).font(t.ty_small).color(t.text_muted)),
         );
     }
-    let id = kb_id.clone();
     let host = host_id.clone();
+    let id = kb_id.clone();
+    let pane = list.viewport();
     let theme = t.clone();
-    let for_notes = selected.is_some();
-    let pane = if for_notes {
-        "kb-tag-notes"
-    } else {
-        "kb-tag-list"
-    };
+    let style = navigation_style(t);
+    let chosen = list.query(state).focused.then(|| list.choice(state, count));
     let build = move |s: &DesktopState, i: usize| {
         let Some(cache) = s.kb.caches.get(&id) else {
             return el();
         };
-        if let Some(rows) = &indices {
-            let Some((name, notes)) = rows
-                .get(i)
-                .and_then(|&idx| cache.tag_counts.entries.get(idx))
-            else {
-                return el();
-            };
-            tag_item(name, notes.len(), filtering, &theme)
-        } else {
-            let Some(tag) = s.kb.selected_tag.as_deref() else {
-                return el();
-            };
-            let Some(hit) = cache
-                .tag_counts
-                .items(tag)
-                .get(i)
-                .and_then(|&n| cache.note_summaries.get(n))
-            else {
-                return el();
-            };
-            note(&host, &id, &hit.rel_path, &theme)
+        let Some(&index) = indices.get(i) else {
+            return el();
+        };
+        let current = chosen == Some(i);
+        match list {
+            List::Tags => {
+                let Some((name, notes)) = cache.tag_counts.entries.get(index) else {
+                    return el();
+                };
+                memo(
+                    format!("kb-tag-item-{name}"),
+                    (style, i, filtering, current, notes.len()),
+                    || tag_item(name, notes.len(), filtering, i, current, &theme),
+                )
+            }
+            List::Notes => {
+                let Some(n) = cache.note_summaries.get(index) else {
+                    return el();
+                };
+                memo(
+                    format!("kb-tag-hit-{}", n.rel_path),
+                    (style, &id, &host, current),
+                    || note(&host, &id, &n.rel_path, current, &theme),
+                )
+            }
         }
     };
-    if count <= 6 {
+    // Keep both the filter and keyboard selection visible when the
+    // library tools share their own scroll viewport on short windows.
+    // Six headers (30 + 1 gap), filter and outer padding. When the
+    // user deliberately shrinks the tools, let the outer list scroll.
+    let reserve = 6. * 31. + 35. + 13. + if selected.is_some() { 30. } else { 0. };
+    let limit = section_limit(state);
+    let min_rows = if selected.is_some() && limit < 155. {
+        1.
+    } else {
+        2.
+    };
+    let max_rows = ((limit - reserve) / 28.).floor().max(min_rows) as usize;
+    let list_box = col()
+        .key(pane)
+        .w_full()
+        .on_layout_tx(|_: &mut DesktopState, _, tx| {
+            tx.scroll_into_view_in("kb-sections-scroll", "kb-section-tags-wrap");
+            tx.live_only();
+        });
+    if count <= max_rows {
         return section.child(
-            col()
-                .key(pane)
-                .on_mount(move |_: &mut DesktopState, tx| {
-                    tx.scroll_into_view_in("kb-sections-scroll", pane)
-                })
-                .w_full()
+            list_box
                 .gap(1.)
                 .children((0..count).map(|i| build(state, i))),
         );
     }
+    let focus = chosen.map(|i| format!("{pane}-slot-{i}"));
     let items = col()
         .w_full()
         .gap(1.)
@@ -416,15 +658,12 @@ pub(super) fn build_tags_section(
         )
         .virtual_rows_version(pane)
         .virtual_rows_append_only()
-        .virtual_overscan(0.5, 0.25);
+        .virtual_selected_row(focus.as_deref())
+        .reveal_selected(true)
+        .virtual_overscan(0.2, 0.1);
     section.child(
-        col()
-            .key(pane)
-            .on_mount(move |_: &mut DesktopState, tx| {
-                tx.scroll_into_view_in("kb-sections-scroll", pane)
-            })
-            .h(167.)
-            .w_full()
+        list_box
+            .h((max_rows * 28 - 1) as f32)
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })

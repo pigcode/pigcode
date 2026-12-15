@@ -96,8 +96,22 @@ fn build_editor_pane(
                     .map(|_| super::conflict::banner(tab, pane_idx, pane_width, t));
                 let prop_bar =
                     build_frontmatter_property_bar(state, pane_idx, pane_width, tab, t, layer);
+                let has_props = prop_bar.is_some();
+                let title_state = (
+                    &tab.id,
+                    &tab.rel_path,
+                    &tab.inline_title_edit,
+                    tab.editor.view_mode,
+                    has_props,
+                    kb_t.ty_inline_title,
+                    t.text_primary,
+                    t.text_muted,
+                    t.selection_bg,
+                );
                 let inline_title =
-                    build_inline_title_header(pane_idx, tab, kb_t, t, prop_bar.is_some());
+                    rune::memo(format!("kb-title-field-p{pane_idx}"), title_state, || {
+                        build_inline_title_header(pane_idx, tab, kb_t, t, has_props)
+                    });
                 let mut doc_header = col().key(format!("kb-doc-header-p{pane_idx}")).w_full();
                 doc_header = doc_header.child(inline_title);
                 if let Some(pb) = prop_bar {
@@ -981,6 +995,7 @@ fn build_inline_title_header(
             }
         }))
         .on_input_change(move |s: &mut DesktopState, _tx: &mut Tx| {
+            s.kb_record_input();
             if let Some(tb) = s.kb.tab_by_id_mut(&tid_change)
                 && tb.inline_title_edit.text.contains(['\r', '\n'])
             {
@@ -995,7 +1010,6 @@ fn build_inline_title_header(
                     tb.inline_title_focused = true;
                 }
             } else {
-            s.kb_record_input();
                 if let Some(tb) = s.kb.tab_by_id_mut(&tid_focus) {
                     tb.inline_title_focused = false;
                 }
@@ -1104,6 +1118,136 @@ fn build_frontmatter_property_bar(
     let collapsed_type = tab.note_type.as_ref().map(|_| note_type_label.clone());
 
     let tid_toggle = tab_id.clone();
+    if !expanded {
+        // Show only explicitly authored metadata, never body tags. The
+        // disclosure remains the one entry point for editing all properties.
+        let tags = display_props
+            .iter()
+            .find(|(key, _, _)| key.as_str() == "tags")
+            .and_then(|(_, value, _)| value.as_array());
+        let visible_tags = if pane_width >= 570. {
+            2
+        } else if pane_width >= 420. {
+            1
+        } else {
+            0
+        };
+        let mut listed_tags = std::collections::HashSet::new();
+        let previews = tags
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|tag| tag.trim().trim_start_matches('#').trim_start())
+            .filter(|tag| !tag.is_empty() && listed_tags.insert(*tag))
+            .take(visible_tags)
+            .map(|tag| {
+                let kb_id = tab.kb_id.clone();
+                let label = format!("#{tag}");
+                let tag = tag.to_owned();
+                super::chrome::control(
+                    el().key(format!("kb-prop-tag-p{pane_idx}-{tag}"))
+                        .role("button")
+                        .label(format!("搜索标签 {label}"))
+                        .h(23.)
+                        .px(6.)
+                        .max_w(148.)
+                        .min_w(0.)
+                        .shrink()
+                        .center()
+                        .on_press_tx(move |s: &mut DesktopState, tx| {
+                            tx.instant();
+                            s.kb.active_pane = pane_idx;
+                            s.kb_follow_note_link(
+                                &kb_id,
+                                &tag,
+                                pane_idx,
+                                pigcode_kb::LinkKind::Tag,
+                                super::links::Action::Preview,
+                            );
+                        })
+                        .child(
+                            text(label.clone())
+                                .help_when_truncated(label)
+                                .font(t.ty_caption)
+                                .color(t.text_secondary)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.),
+                        ),
+                    false,
+                    t,
+                )
+            });
+        let trigger_text = if let Some(name) = collapsed_type {
+            format!("{name} · {} 项属性", display_props.len())
+        } else if display_props.is_empty()
+            || (display_props.len() == 1 && visible_tags > 0 && tags.is_some_and(|v| !v.is_empty()))
+        {
+            "属性".to_owned()
+        } else {
+            format!("属性 · {}", display_props.len())
+        };
+        return Some(
+            row()
+                .key(format!("kb-prop-bar-p{pane_idx}"))
+                .role("region")
+                .label("YAML Frontmatter 属性折叠栏")
+                .w_full()
+                .mb(10.)
+                .center_y()
+                .child(instant_interactive(
+                    row()
+                        .key(format!("kb-prop-toggle-p{pane_idx}"))
+                        .role("button")
+                        .label(if diag_count > 0 {
+                            format!("展开笔记属性栏（{diag_count} 项校验提示）")
+                        } else {
+                            "展开笔记属性栏".to_owned()
+                        })
+                        .help(if diag_count > 0 {
+                            "展开笔记属性（有校验提示）"
+                        } else {
+                            "展开笔记属性"
+                        })
+                        .cursor(cursor)
+                        .h(24.)
+                        .shrink()
+                        .min_w(0.)
+                        .pr(7.)
+                        .gap(5.)
+                        .radius(6.0)
+                        .center_y()
+                        .hover(t.hover)
+                        .on_press_tx(move |s: &mut DesktopState, tx| {
+                            tx.instant();
+                            if let Some(tb) = s.kb.tab_by_id_mut(&tid_toggle) {
+                                tb.editor.frontmatter_expanded = true;
+                            }
+                        })
+                        .child(
+                            icon(&icons::CHEVRON_RIGHT, 10.5)
+                                .color(t.text_muted)
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text(trigger_text)
+                                .font(t.ty_caption)
+                                .color(t.text_secondary)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.),
+                        )
+                        .children((diag_count > 0).then(|| {
+                            el().size(5.5, 5.5)
+                                .radius(3.0)
+                                .fill(t.warning)
+                                .a11y_hidden()
+                        })),
+                ))
+                .children(previews),
+        );
+    }
+
     let type_trigger_key = format!("kb-prop-type-trigger-p{pane_idx}");
     let type_menu_open =
         state.kb.type_menu_for.as_ref() == Some(&tab_id) && state.kb.active_pane == pane_idx;
@@ -1243,136 +1387,6 @@ fn build_frontmatter_property_bar(
             Placement::BottomEnd,
             4.0,
         ));
-    }
-
-    if !expanded {
-        // Show only explicitly authored metadata, never body tags. The
-        // disclosure remains the one entry point for editing all properties.
-        let tags = display_props
-            .iter()
-            .find(|(key, _, _)| key.as_str() == "tags")
-            .and_then(|(_, value, _)| value.as_array());
-        let visible_tags = if pane_width >= 570. {
-            2
-        } else if pane_width >= 420. {
-            1
-        } else {
-            0
-        };
-        let mut listed_tags = std::collections::HashSet::new();
-        let previews = tags
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(|tag| tag.trim().trim_start_matches('#').trim_start())
-            .filter(|tag| !tag.is_empty() && listed_tags.insert(*tag))
-            .take(visible_tags)
-            .map(|tag| {
-                let kb_id = tab.kb_id.clone();
-                let label = format!("#{tag}");
-                let tag = tag.to_owned();
-                super::chrome::control(
-                    el().key(format!("kb-prop-tag-p{pane_idx}-{tag}"))
-                        .role("button")
-                        .label(format!("搜索标签 {label}"))
-                        .h(23.)
-                        .px(6.)
-                        .max_w(148.)
-                        .min_w(0.)
-                        .shrink()
-                        .center()
-                        .on_press_tx(move |s: &mut DesktopState, tx| {
-                            tx.instant();
-                            s.kb.active_pane = pane_idx;
-                            s.kb_follow_note_link(
-                                &kb_id,
-                                &tag,
-                                pane_idx,
-                                pigcode_kb::LinkKind::Tag,
-                                super::links::Action::Preview,
-                            );
-                        })
-                        .child(
-                            text(label.clone())
-                                .help_when_truncated(label)
-                                .font(t.ty_caption)
-                                .color(t.text_secondary)
-                                .truncate()
-                                .shrink()
-                                .min_w(0.),
-                        ),
-                    false,
-                    t,
-                )
-            });
-        let trigger_text = if let Some(name) = collapsed_type {
-            format!("{name} · {} 项属性", display_props.len())
-        } else if display_props.is_empty()
-            || (display_props.len() == 1 && visible_tags > 0 && tags.is_some_and(|v| !v.is_empty()))
-        {
-            "属性".to_owned()
-        } else {
-            format!("属性 · {}", display_props.len())
-        };
-        return Some(
-            row()
-                .key(format!("kb-prop-bar-p{pane_idx}"))
-                .role("region")
-                .label("YAML Frontmatter 属性折叠栏")
-                .w_full()
-                .mb(10.)
-                .center_y()
-                .child(instant_interactive(
-                    row()
-                        .key(format!("kb-prop-toggle-p{pane_idx}"))
-                        .role("button")
-                        .label(if diag_count > 0 {
-                            format!("展开笔记属性栏（{diag_count} 项校验提示）")
-                        } else {
-                            "展开笔记属性栏".to_owned()
-                        })
-                        .help(if diag_count > 0 {
-                            "展开笔记属性（有校验提示）"
-                        } else {
-                            "展开笔记属性"
-                        })
-                        .cursor(cursor)
-                        .h(24.)
-                        .shrink()
-                        .min_w(0.)
-                        .pr(7.)
-                        .gap(5.)
-                        .radius(6.0)
-                        .center_y()
-                        .hover(t.hover)
-                        .on_press_tx(move |s: &mut DesktopState, tx| {
-                            tx.instant();
-                            if let Some(tb) = s.kb.tab_by_id_mut(&tid_toggle) {
-                                tb.editor.frontmatter_expanded = true;
-                            }
-                        })
-                        .child(
-                            icon(&icons::CHEVRON_RIGHT, 10.5)
-                                .color(t.text_muted)
-                                .a11y_hidden(),
-                        )
-                        .child(
-                            text(trigger_text)
-                                .font(t.ty_caption)
-                                .color(t.text_secondary)
-                                .truncate()
-                                .shrink()
-                                .min_w(0.),
-                        )
-                        .children((diag_count > 0).then(|| {
-                            el().size(5.5, 5.5)
-                                .radius(3.0)
-                                .fill(t.warning)
-                                .a11y_hidden()
-                        })),
-                ))
-                .children(previews),
-        );
     }
 
     let header = row()

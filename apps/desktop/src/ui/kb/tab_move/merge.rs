@@ -92,3 +92,51 @@ impl KbWorkspaceState {
         });
     }
 }
+
+// A temporary reader is created by the outline, never inferred from
+// matching file names or modes. A normal split still keeps both editors.
+impl KbWorkspaceState {
+    pub(in crate::ui::kb) fn preview_pair(&self) -> Option<(usize, usize)> {
+        (0..2).find_map(|reader| {
+            let tab = self.pane_active_tab(reader)?;
+            if tab.chapter_preview.is_none()
+                || tab.pinned
+                || tab.editor.view_mode != ViewMode::Reading
+                || replaceable(tab).is_none()
+            {
+                return None;
+            }
+            let writer = 1 - reader;
+            let source = self.pane_active_tab(writer)?;
+            (source.kind == KbTabKind::Note
+                && source.chapter_preview.is_none()
+                && source.id != tab.id
+                && source.host_id == tab.host_id
+                && source.kb_id == tab.kb_id
+                && source.note_key == tab.note_key
+                && source.rel_path == tab.rel_path
+                && !source.source_missing
+                && source.conflict.is_none())
+            .then_some((reader, writer))
+        })
+    }
+
+    pub(in crate::ui::kb) fn finish_comparison(&mut self) {
+        if let Some((reader, writer)) = self.preview_pair()
+            && let Some(id) = self.panes[reader].active_tab_id.clone()
+        {
+            self.panes[reader].detach(&id);
+            self.tabs.retain(|t| t.id != id);
+            self.active_pane = writer;
+            if let Some(source) = self.pane_active_tab_mut(writer) {
+                let ed = &mut source.editor;
+                ed.resume_typing = ed.visible_input().is_some();
+            }
+        }
+        // Keep inactive references and independent tabs when the user
+        // has already moved on. They now belong to the merged group.
+        for tab in &mut self.tabs {
+            tab.chapter_preview = None;
+        }
+    }
+}

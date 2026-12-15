@@ -945,3 +945,53 @@ fn narrowing_a_window_keeps_the_live_result_on_screen_without_chasing_it_after_m
             .contains(&14)
     );
 }
+
+#[test]
+fn reordering_siblings_cancels_an_armed_section_replacement() {
+    let raw = "# 一季度\n账目一\n# 二季度\n账目二";
+    let (mut rt, id) = scene(raw);
+    press(&mut rt, Key::Command('f'));
+    fill(&mut rt, "账目");
+    click(&mut rt, "kb-find-section-0");
+    click(&mut rt, "kb-find-replace-0");
+    rt.paste("已核对");
+    settle(&mut rt);
+    click(&mut rt, "kb-replace-all-0");
+    assert!(rt.find("kb-replace-confirm-0").is_some());
+    rt.update(|s, tx| s.kb_reorder_heading(0, false, tx));
+    settle(&mut rt);
+    let moved = "# 二季度\n账目二\n# 一季度\n账目一";
+    assert_eq!(
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .current_raw_markdown(),
+        moved
+    );
+    assert!(rt.find("kb-replace-confirm-0").is_none());
+    assert!(rt.accessibility_json().to_string().contains("范围失效"));
+    assert!(
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .find
+            .selected_block()
+            .is_none()
+    );
+    rt.update(|s, tx| s.kb_editor_undo(0, &id, tx));
+    settle(&mut rt);
+    assert_eq!(
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .current_raw_markdown(),
+        raw
+    );
+    assert!(rt.find("kb-replace-confirm-0").is_none());
+}

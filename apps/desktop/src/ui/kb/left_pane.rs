@@ -3,7 +3,6 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
 
 use pigcode_protocol::kb::{KbAgentPolicy, KbId, KbSummary, KbTreeNode, KbTreeNodeKind};
 use rune::{
@@ -12,7 +11,7 @@ use rune::{
 };
 use rune_kit::{Menu, MenuItem, Placement, popover, scrim};
 
-use super::chrome::{BAR_HEIGHT, control, toolbar_button};
+use super::chrome::{BAR_HEIGHT, control, navigation_style, toolbar_button};
 use crate::host_bridge::format_relative_timestamp;
 use crate::state::DesktopState;
 use crate::ui::icons;
@@ -22,34 +21,6 @@ use crate::ui::kb::state::{
 use crate::ui::kb::{ICON_GRAPH, ICON_MORE_HORIZONTAL, ICON_TABLE, ICON_TAG, ICON_TRASH};
 use crate::ui::settings::instant_interactive;
 use crate::ui::theme::{HostDotColor, PigcodeTheme};
-
-// Navigation is visible on every keystroke. Share a paint key for its
-// static controls. A menu, reminder, draft, search or expanded list
-// reads additional state and must build normally while visible.
-fn navigation_style(t: &PigcodeTheme) -> u64 {
-    let mut paint = DefaultHasher::new();
-    (
-        t.dark,
-        t.pointer_cursor,
-        t.ty_ui,
-        t.ty_ui_medium,
-        t.ty_caption,
-        t.ty_small,
-    )
-        .hash(&mut paint);
-    (
-        t.text_primary,
-        t.text_body,
-        t.text_secondary,
-        t.text_muted,
-        t.surface_active,
-        t.hover,
-        t.selected,
-        t.hairline,
-    )
-        .hash(&mut paint);
-    paint.finish()
-}
 
 pub fn build_kb_left_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let style = navigation_style(t);
@@ -672,6 +643,16 @@ fn switcher_action_row(
 // Unified Obsidian Scroll List: Pure Flat File Tree + Quiet Collapsible Sections
 // ============================================================================
 
+mod resize;
+pub(super) use resize::LibrarySplit;
+
+fn section_limit(state: &DesktopState) -> f32 {
+    state
+        .kb
+        .library_split
+        .limit(state.window_size[1], state.kb.sidebar_tags_open)
+}
+
 fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme, style: u64) -> El {
     let Some(kb) = state.kb.active_kb() else {
         if state.live_mode && !state.kb.registry_loaded {
@@ -690,6 +671,18 @@ fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme, style: u64
 
     let mut list = col()
         .key("kb-tree-scroll")
+        // The file may still be selected when opening a tag list
+        // reduces the tree height. Recheck on viewport changes only.
+        .on_layout_tx(|s: &mut DesktopState, _, tx| {
+            if s.kb.inline_rename.is_none()
+                && let Some(tab) = s.kb.focused_tab()
+                && tab.kind == KbTabKind::Note
+                && s.kb.active_kb_id.as_ref() == Some(&tab.kb_id)
+            {
+                tx.scroll_into_view_in("kb-tree-scroll", format!("kb-tree-note-{}", tab.rel_path));
+            }
+            tx.live_only();
+        })
         .w_full()
         .grow(1.0)
         .shrink()
@@ -745,10 +738,17 @@ fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme, style: u64
 
     // Keep the tree as the sole growth stack in its viewport. All library
     // tools stay reachable even when thousands of notes are expanded.
-    let limit = ((state.window_size[1] - 185.) * 0.47).clamp(114., 355.);
+    let limit = section_limit(state);
+    let fixed = state.kb.library_split.preferred.is_some();
     let sections = || {
-        col()
+        let panel = col()
             .key("kb-sections-scroll")
+            .on_layout_tx(|s: &mut DesktopState, r, tx| {
+                s.kb.library_split.measured = r[3];
+                tx.live_only();
+            });
+        let panel = if fixed { panel.h(limit) } else { panel };
+        panel
             .w_full()
             .px(6.)
             .pt(5.)
@@ -770,8 +770,12 @@ fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme, style: u64
     };
     let tools = if state.kb.sidebar_bookmarks_open
         || state.kb.sidebar_views_open
-        || state.kb.sidebar_tags_open
         || state.kb.sidebar_trash_open
+        || (state.kb.sidebar_tags_open
+            && (state.kb.selected_tag.is_some()
+                || state.kb.tag_query.focused
+                || !state.kb.tag_query.text.is_empty()
+                || state.kb.tag_query.preedit().is_some()))
         || !state.kb.local.searches().is_empty()
     {
         sections()
@@ -789,9 +793,18 @@ fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme, style: u64
             .focused_tab()
             .filter(|tab| tab.kb_id == kb_id)
             .map(|tab| &tab.kind);
+        // The catalog is immutable between index publications. Include its
+        // contents, not just the number of tags: deleting or renaming a tag
+        // may leave the count unchanged. Active filters always build live.
         let version = (
             style,
+            (&host_id, &kb_id),
+            state
+                .kb
+                .sidebar_tags_open
+                .then(|| cache.map(|c| c.tag_counts.signature)),
             limit.to_bits(),
+            fixed,
             counts,
             active == Some(&KbTabKind::GlobalGraph),
             active == Some(&KbTabKind::LinkCheck),
@@ -804,13 +817,17 @@ fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme, style: u64
         .grow(1.)
         .shrink()
         .min_h(0.)
+        .on_layout_tx(|s: &mut DesktopState, r, tx| {
+            let before = section_limit(s);
+            s.kb.library_split.space = r[3];
+            if (before - section_limit(s)).abs() < 0.5 {
+                tx.live_only();
+            } else {
+                tx.instant();
+            }
+        })
         .child(list)
-        .child(
-            el().key("kb-sections-divider")
-                .w_full()
-                .px(12.)
-                .child(hairline(t.hairline).w_full().a11y_hidden()),
-        )
+        .child(resize::grip(state, t))
         .child(tools)
 }
 
@@ -1753,7 +1770,7 @@ fn build_analysis_row(state: &DesktopState, kb_id: &KbId, kind: KbTabKind, t: &P
 
 mod tags;
 use tags::build_tags_section;
-pub(super) use tags::{TagCatalog, count_tags};
+pub(super) use tags::{TagCatalog, TagNavigation, count_tags};
 
 fn build_trash_section(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) -> El {
     let items = state

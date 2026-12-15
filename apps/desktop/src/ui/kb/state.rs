@@ -546,6 +546,18 @@ impl KbNoteEditorState {
         clipped
     }
 
+    /// Overscan includes offscreen blocks. Only follow a navigation
+    /// target on resize if its ink was actually inside the old viewport.
+    pub(super) fn visible_row(&self, index: usize) -> Option<BlockId> {
+        if !self.visible_block_range.contains(&index) {
+            return None;
+        }
+        let id = self.doc.block_by_index(index)?.id;
+        let rect = self.block_rects.get(&id)?;
+        let y = rect[1] - self.viewport_rect[1];
+        (y + rect[3] > 0. && y < self.viewport_rect[3]).then_some(id)
+    }
+
     pub(super) fn outline_position(&self) -> usize {
         // Find centers its match, so the first row on screen can belong to
         // the preceding chapter. Keep the outline tied to the visible hit.
@@ -720,6 +732,10 @@ impl KbNoteEditorState {
         self.typical_height
     }
 
+    // Above this size Rune measures visible rows directly and consumes
+    // one steady document estimate instead of individual height hints.
+    pub(super) const HEIGHT_HINT_LIMIT: usize = 512;
+
     fn sync_row_heights(&mut self) -> bool {
         let Some((old, new)) = self.doc.changed_blocks_since(self.heights_version) else {
             return false;
@@ -728,6 +744,21 @@ impl KbNoteEditorState {
             || self.row_heights_cache.len() - old.len() + new.len() != self.doc.block_count()
         {
             return false;
+        }
+        let count = self.doc.block_count();
+        if self.row_heights_cache.len() > Self::HEIGHT_HINT_LIMIT {
+            if count <= Self::HEIGHT_HINT_LIMIT || old.len().max(new.len()) > count / 4 {
+                // Re-enable exact hints or refresh the document estimate.
+                return false;
+            }
+            if self
+                .doc
+                .single_block_edit_since(self.heights_version)
+                .is_some()
+            {
+                self.heights_version = self.doc.version();
+                return true;
+            }
         }
         self.heights_version = self.doc.version();
         let width = self.row_heights_width;
@@ -900,6 +931,9 @@ pub struct KbTabState {
     /// Guards against duplicate `kb.note.rename` dispatch when `Enter` immediately blurs the title.
     pub(super) pending_rename: Option<super::writes::PendingRename>,
     pub pinned: bool,
+    /// Only a fresh chapter comparison can be dismissed on pane merge.
+    /// Explicit pinning or editing promotes it to an ordinary tab.
+    pub(super) chapter_preview: Option<usize>,
     pub revision: u64,
     pub content_sha256: String,
     pub note_type: Option<String>,
@@ -931,6 +965,14 @@ pub struct KbTabState {
 }
 
 impl KbTabState {
+    pub(super) fn preview_target(&self) -> Option<BlockId> {
+        let ed = &self.editor;
+        if ed.find.open || ed.pending_anchor.is_some() || ed.view_mode != ViewMode::Reading {
+            return None;
+        }
+        ed.visible_row(*ed.doc.heading_indices().get(self.chapter_preview?)?)
+    }
+
     /// Builds a note tab from a live `KbNoteDetail` returned by the Host.
     #[must_use]
     pub fn from_detail(id: String, host_id: HostId, kb_id: KbId, detail: KbNoteDetail) -> Self {
@@ -950,6 +992,7 @@ impl KbTabState {
             inline_title_focused: false,
             pending_rename: None,
             pinned: false,
+            chapter_preview: None,
             revision: detail.summary.revision,
             content_sha256: detail.content_sha256,
             note_type: detail.summary.note_type,
@@ -998,6 +1041,7 @@ impl KbTabState {
             inline_title_focused: false,
             pending_rename: None,
             pinned: false,
+            chapter_preview: None,
             revision: 0,
             content_sha256: String::new(),
             note_type: None,
@@ -1360,6 +1404,7 @@ pub struct KbWorkspaceState {
     // Left pane state
     pub left_open: bool,
     pub left_width: f32,
+    pub(super) library_split: super::left_pane::LibrarySplit,
     pub kb_switcher_open: bool,
     pub left_more_menu_open: bool,
     /// Quiet collapsible sections below the file tree (all collapsed by default).
@@ -1371,6 +1416,7 @@ pub struct KbWorkspaceState {
     pub(super) link_menu: Option<super::links::LinkMenu>,
     pub selected_tag: Option<String>,
     pub(super) tag_query: TextEdit,
+    pub(super) tag_nav: super::left_pane::TagNavigation,
     pub inline_rename: Option<KbInlineRename>,
 
     // Instant blank-note creation -> auto-focus inline title handoff
@@ -1444,6 +1490,7 @@ impl Default for KbWorkspaceState {
             caches: HashMap::new(),
             left_open: true,
             left_width: KB_LEFT_DEFAULT_W,
+            library_split: Default::default(),
             kb_switcher_open: false,
             left_more_menu_open: false,
             sidebar_bookmarks_open: false,
@@ -1454,6 +1501,7 @@ impl Default for KbWorkspaceState {
             link_menu: None,
             selected_tag: None,
             tag_query: TextEdit::default(),
+            tag_nav: Default::default(),
             inline_rename: None,
             pending_new_blank_note_rel: None,
             pending_focus_inline_title: None,

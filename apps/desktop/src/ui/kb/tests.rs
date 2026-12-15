@@ -726,7 +726,7 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
 ## 第二节
 
 详细说明。";
-    rt.update(|s, _| {
+    rt.update(|s, tx| {
         s.kb_select_tab(0, &alpha_tab_id);
         if let Some(tb) = s.kb.tab_by_id_mut(&alpha_tab_id) {
             let all = tb.editor.doc.select_all();
@@ -737,7 +737,7 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
             tb.editor.bump_structure();
         }
         // Attempting to move child `## 第一节` (ordinal 1) above parent `# 标题` (ordinal 0) must be a no-op!
-        s.kb_reorder_heading(1, true);
+        s.kb_reorder_heading(1, true, tx);
     });
     assert_eq!(
         rt.state
@@ -752,8 +752,8 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
     );
 
     // Move sibling `## 第二节` (ordinal 2) up above `## 第一节` (ordinal 1) -> lossless, zero blank-line doubling!
-    rt.update(|s, _| {
-        s.kb_reorder_heading(2, true);
+    rt.update(|s, tx| {
+        s.kb_reorder_heading(2, true, tx);
     });
     let reordered_body = rt
         .state
@@ -785,7 +785,7 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
 
     // Move `## 第二节` (now ordinal 1) back down -> exact byte-for-byte round-trip!
     rt.update(|s, tx| {
-        s.kb_reorder_heading(1, false);
+        s.kb_reorder_heading(1, false, tx);
         s.kb_editor_set_view_mode(0, &alpha_tab_id, ViewMode::Source, tx);
         s.kb_editor_set_view_mode(0, &alpha_tab_id, ViewMode::Reading, tx);
         s.kb_editor_set_view_mode(0, &alpha_tab_id, ViewMode::LivePreview, tx);
@@ -3417,6 +3417,7 @@ mod input_bench;
 mod input_panels;
 mod link_check;
 mod navigation;
+mod panels;
 mod recovery;
 mod safety;
 mod session;

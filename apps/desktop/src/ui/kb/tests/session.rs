@@ -552,3 +552,84 @@ fn a_layout_change_without_pointer_activity_reaches_disk_while_the_window_stays_
         snapshot()
     );
 }
+
+#[test]
+fn restart_remembers_manual_library_height_but_not_tag_fields() {
+    let root = tempfile::tempdir().unwrap();
+    let (profile, mut rt, id) = writing::live_note(
+        root.path(),
+        "值班表.md",
+        "---\ntags: [发布/夜班]\n---\n\n# 交接",
+    );
+    rt.update(|s, tx| {
+        s.kb.sidebar_tags_open = true;
+        tx.focus("kb-splitter-tools", false);
+    });
+    paint(&mut rt);
+    for _ in 0..5 {
+        rt.key(KeyEvent {
+            key: Key::Up,
+            mods: Mods::default(),
+        });
+        paint(&mut rt);
+    }
+    let height = rt.state.kb.library_split.preferred.unwrap();
+    rt.update(|s, _| {
+        s.kb.tag_query.replace_text("临时查找内容");
+        s.kb.tag_nav.note_query.replace_text("仅当次筛选");
+        assert!(!s.kb.tab_by_id(&id).unwrap().dirty);
+    });
+    exit(&mut rt);
+    drop(rt);
+    let config = std::fs::read_to_string(profile.path().join("settings.json")).unwrap();
+    assert!(config.contains("toolsHeight"));
+    assert!(!config.contains("临时查找内容") && !config.contains("仅当次筛选"));
+    let mut rt = desktop(profile.path());
+    assert!(poll_until(&mut rt, WAIT, |s| s.kb.focused_tab().is_some()));
+    assert_eq!(rt.state.kb.library_split.preferred, Some(height));
+    assert!(
+        rt.state.kb.tag_query.text.is_empty() && rt.state.kb.tag_nav.note_query.text.is_empty()
+    );
+    rt.set_viewport((890., 510.), 1.);
+    paint(&mut rt);
+    let tree = element_rect(&rt, "kb-tree-scroll").unwrap();
+    assert!(tree[3] >= 80., "tree {tree:?}");
+    rt.set_viewport((1360., 860.), 1.);
+    paint(&mut rt);
+    assert!((element_rect(&rt, "kb-sections-scroll").unwrap()[3] - f32::from(height)).abs() < 2.);
+}
+
+#[test]
+fn restarting_a_chapter_comparison_can_still_return_to_one_writer() {
+    let root = tempfile::tempdir().unwrap();
+    let (profile, mut rt, _) = writing::live_note(
+        root.path(),
+        "对照.md",
+        "开场。\n## 小节\n临时内容不存入会话配置",
+    );
+    rt.update(|s, _| assert!(s.kb_compare_chapter(0)));
+    assert!(poll_until(&mut rt, WAIT, |s| s
+        .kb
+        .pane_active_tab(1)
+        .is_some()));
+    paint(&mut rt);
+    exit(&mut rt);
+    drop(rt);
+    let mut rt = desktop(profile.path());
+    assert!(poll_until(&mut rt, WAIT, |s| s
+        .kb
+        .pane_active_tab(1)
+        .is_some()));
+    paint(&mut rt);
+    assert_eq!(
+        rt.state.kb.pane_active_tab(1).unwrap().chapter_preview,
+        Some(0)
+    );
+    rt.click("kb-btn-close-split-pane");
+    paint(&mut rt);
+    assert_eq!(rt.state.kb.panes[0].tab_ids.len(), 1);
+    assert_eq!(
+        rt.state.kb.focused_tab().unwrap().editor.view_mode,
+        ViewMode::LivePreview
+    );
+}

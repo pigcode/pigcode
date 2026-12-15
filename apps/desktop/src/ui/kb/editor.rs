@@ -332,12 +332,12 @@ pub fn build_live_editor_body(
     // the virtualizer refine it as it measures each visible row.
     // Keep the same small offscreen margin while finding, typing and
     // saving. Changing the margin on focus moves the virtual scroll anchor.
-    let (overscan, edge) = if block_count > 512 {
+    let (overscan, edge) = if block_count > KbNoteEditorState::HEIGHT_HINT_LIMIT {
         (0.18, 0.08)
     } else {
         (1., 0.5)
     };
-    let blocks_list = if block_count > 512 {
+    let blocks_list = if block_count > KbNoteEditorState::HEIGHT_HINT_LIMIT {
         blocks_list
     } else {
         blocks_list.virtual_row_heights(move |s: &DesktopState, i| {
@@ -439,6 +439,7 @@ pub fn build_live_editor_body(
     let restoring = ed.pending_anchor.is_none() && restore_y > 0.;
     let place = ed.reading_anchor();
     let hit = ed.find.reflow_target(tab);
+    let preview = tab.preview_target();
 
     col()
         .key(viewport.clone())
@@ -460,7 +461,12 @@ pub fn build_live_editor_body(
                     tx.focus("kb-workspace-root", false);
                 }
             }
-            if restoring {
+            if let Some(bid) = preview {
+                tx.scroll_center_in_instant(
+                    viewport.clone(),
+                    block_row_key(pane_idx, &resume_id, bid),
+                );
+            } else if restoring {
                 if let Some((bid, top)) = anchor {
                     tx.scroll_key_to(block_row_key(pane_idx, &resume_id, bid), top);
                 } else {
@@ -504,6 +510,13 @@ pub fn build_live_editor_body(
                         format!("kb-p{pane_idx}-{tid_layout}-viewport"),
                         block_row_key(pane_idx, &tid_layout, id),
                         super::find::ACTIVE_HIT,
+                    );
+                } else if let Some(id) = preview
+                    && (rewrap || rect[3] < tb.editor.viewport_rect[3] - 0.5)
+                {
+                    tx.scroll_center_unless_visible_in_instant(
+                        format!("kb-p{pane_idx}-{tid_layout}-viewport"),
+                        block_row_key(pane_idx, &tid_layout, id),
                     );
                 } else if rewrap
                     && let Some((id, top)) = place
@@ -2158,9 +2171,11 @@ impl DesktopState {
     /// Marks `tab_id` dirty after a user edit, updating `dirty_since` for 500ms autosave
     /// and ensuring any newly added image/note embeds start loading.
     pub fn kb_mark_tab_dirty(&mut self, tab_id: &str) {
+        self.kb_record_input();
         self.kb.pending_exit = None;
         if let Some(tb) = self.kb.tab_by_id_mut(tab_id) {
             tb.dirty = true;
+            tb.chapter_preview = None;
             tb.close_after_ack = None;
             tb.dirty_since = Some(std::time::Instant::now());
             tb.save_error = None;
@@ -2171,7 +2186,9 @@ impl DesktopState {
             if ed.doc.single_block_edit_since(previous).is_some() {
                 return;
             }
-        self.kb_record_input();
+            if ed.derived_version != previous {
+                ed.outline_cache.structure_changed(&ed.doc, previous);
+            }
         }
         self.kb_ensure_tab_embeds_loaded(tab_id);
     }
@@ -2199,9 +2216,11 @@ impl DesktopState {
             return false;
         }
         let prev_count = ed.doc.block_count();
-        let new_raw = ed.active_edit.text.clone();
         let caret = ed.active_edit.focus;
-        if let Ok(new_pos) = ed.doc.replace_block_raw(bid, &new_raw, Some(caret)) {
+        if let Ok(new_pos) = ed
+            .doc
+            .replace_block_raw(bid, &ed.active_edit.text, Some(caret))
+        {
             if ed.doc.block_count() != prev_count {
                 ed.bump_structure();
             } else {
@@ -2521,6 +2540,7 @@ impl DesktopState {
             return;
         };
         if tab.editor.active_edit.preedit().is_some() {
+            self.kb_record_input();
             return;
         }
         let prev_block = tab.editor.active_block;
@@ -2540,7 +2560,6 @@ impl DesktopState {
             .kb
             .tab_by_id(tab_id)
             .and_then(|tb| tb.editor.active_block);
-            self.kb_record_input();
         if next_block != prev_block
             && let Some(new_bid) = next_block
         {
@@ -2733,6 +2752,7 @@ impl DesktopState {
             .get(&anchor_block_id)
             .map_or(0.0, |r| (r[1] - ed.viewport_rect[1]).clamp(-200.0, 200.0));
 
+        tb.chapter_preview = None;
         ed.view_mode = next;
         ed.hovered_link = None;
         ed.bump_structure();
