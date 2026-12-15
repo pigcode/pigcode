@@ -879,3 +879,69 @@ fn undoing_a_scoped_batch_preserves_the_origin_even_when_rows_are_reparsed() {
     );
     assert_eq!(tab.inline_title_edit.text, tab.title);
 }
+
+#[test]
+fn narrowing_a_window_keeps_the_live_result_on_screen_without_chasing_it_after_manual_scrolling() {
+    let raw = (0..10_000)
+        .map(|i| match i {
+            4967 => "核对位置：林间渡口".into(),
+            _ if i % 50 == 0 => format!("## 第 {} 节", i / 50 + 1),
+            _ => "核对文档更新和发布时间，按下回车继续到下一处。".to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (mut rt, id) = scene(&raw);
+    rt.update(|s, _| {
+        s.kb.inspector.open = true;
+        s.kb.inspector.tab = KbInspectorTab::Outline;
+    });
+    settle(&mut rt);
+    jump_input(&mut rt, &id, 4968, "核对位置");
+    press(&mut rt, Key::Command('f'));
+    fill(&mut rt, "核对");
+    click(&mut rt, "kb-find-list-0");
+    let bid = rt.state.kb.tab_by_id(&id).unwrap().editor.doc.blocks()[4967].id;
+    let key = crate::ui::kb::editor::block_row_key(0, &id, bid);
+    rt.update(|_, tx| tx.scroll_key_to(key.clone(), 322.));
+    settle(&mut rt);
+    let visible = |rt: &Desk| {
+        let ed = &rt.state.kb.tab_by_id(&id).unwrap().editor;
+        assert_eq!(ed.find.selected_block(), Some(4967));
+        assert!(
+            ed.visible_block_range.contains(&4967),
+            "lost hit, now showing {:?}",
+            ed.visible_block_range
+        );
+        let row = ed.block_rects[&bid];
+        let v = ed.viewport_rect;
+        assert!(
+            row[1] >= v[1] - 1. && row[1] + row[3] <= v[1] + v[3] + 1.,
+            "{row:?} outside {v:?}"
+        );
+    };
+    visible(&rt);
+    rt.set_viewport((926., 555.), 1.);
+    settle(&mut rt);
+    visible(&rt);
+    let toc = element_rect(&rt, "kb-inspector-outline").unwrap();
+    let item = element_rect(&rt, "kb-outline-item-99")
+        .expect("outline should keep the selected chapter mounted");
+    assert!(
+        item[1] >= toc[1] - 1. && item[1] + item[3] <= toc[1] + toc[3] + 1.,
+        "{item:?} outside {toc:?}"
+    );
+    let first = rt.state.kb.tab_by_id(&id).unwrap().editor.doc.blocks()[14].id;
+    rt.update(|_, tx| tx.scroll_key_to(crate::ui::kb::editor::block_row_key(0, &id, first), 40.));
+    settle(&mut rt);
+    rt.set_viewport((1090., 585.), 1.);
+    settle(&mut rt);
+    assert!(
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .visible_block_range
+            .contains(&14)
+    );
+}

@@ -19,7 +19,7 @@ use crate::ui::icons;
 use crate::ui::settings::instant_interactive;
 use crate::ui::theme::PigcodeTheme;
 
-const ACTIVE_HIT: &str = "kb-find-active-hit";
+pub(super) const ACTIVE_HIT: &str = "kb-find-active-hit";
 
 #[derive(Default)]
 pub(crate) struct NoteFind {
@@ -57,6 +57,28 @@ impl NoteFind {
     }
     pub(super) fn selected_block(&self) -> Option<usize> {
         self.matches.get(self.active).map(|(i, _)| *i)
+    }
+
+    /// A width change can wrap text above the active hit. Keep only a
+    /// result the user was actually looking at; never chase a result
+    /// they manually scrolled away from, or a remembered query.
+    pub(super) fn reflow_target(&self, tab: &KbTabState) -> Option<pigcode_kb::BlockId> {
+        let ed = &tab.editor;
+        if !self.is_live()
+            || self.pending_reveal
+            || ed.active_edit.focused
+            || ed.pending_anchor.is_some()
+        {
+            return None;
+        }
+        let index = self.selected_block()?;
+        if !ed.visible_block_range.contains(&index) {
+            return None;
+        }
+        let id = ed.doc.block_by_index(index)?.id;
+        let rect = ed.block_rects.get(&id)?;
+        let y = rect[1] - ed.viewport_rect[1];
+        (y + rect[3] > 0. && y < ed.viewport_rect[3]).then_some(id)
     }
 
     pub(super) fn cancel_confirmation(&mut self) {

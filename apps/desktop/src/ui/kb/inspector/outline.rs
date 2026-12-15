@@ -352,6 +352,20 @@ pub(super) fn view(state: &DesktopState, t: &PigcodeTheme) -> El {
         .virtual_selected_row(focus_key.as_deref())
         .reveal_selected(true)
         .virtual_overscan(0.25, 0.12);
+    // The selected ordinal can stay unchanged while the inspector
+    // shrinks below it. Keep the chapter of a visible search result
+    // in view without following the body during normal outline scrolls.
+    let rows = if let Some(target) = focus_key
+        && tab.editor.find.reflow_target(tab).is_some()
+        && tab.editor.outline_query.text.is_empty()
+    {
+        rows.on_layout_tx(move |_: &mut DesktopState, _, tx| {
+            tx.scroll_into_view_in("kb-inspector-outline", target.clone());
+            tx.live_only();
+        })
+    } else {
+        rows
+    };
     layout = layout.child(rows.child(list));
     layout
 }

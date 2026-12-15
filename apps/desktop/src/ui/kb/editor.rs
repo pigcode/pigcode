@@ -438,6 +438,7 @@ pub fn build_live_editor_body(
     let restore_y = ed.scroll_y_cell.get();
     let restoring = ed.pending_anchor.is_none() && restore_y > 0.;
     let place = ed.reading_anchor();
+    let hit = ed.find.reflow_target(tab);
 
     col()
         .key(viewport.clone())
@@ -495,7 +496,16 @@ pub fn build_live_editor_body(
                     || (tb.editor.viewport_rect[2] - rect[2]).abs() > 0.5
                     || (tb.editor.viewport_rect[3] - rect[3]).abs() > 0.5)
             {
-                if (tb.editor.viewport_rect[2] - rect[2]).abs() > 0.5
+                let rewrap = (tb.editor.viewport_rect[2] - rect[2]).abs() > 0.5;
+                if (rewrap || rect[3] < tb.editor.viewport_rect[3] - 0.5)
+                    && let Some(id) = hit
+                {
+                    tx.scroll_center_highlight_unless_visible_in_instant(
+                        format!("kb-p{pane_idx}-{tid_layout}-viewport"),
+                        block_row_key(pane_idx, &tid_layout, id),
+                        super::find::ACTIVE_HIT,
+                    );
+                } else if rewrap
                     && let Some((id, top)) = place
                     && tb.editor.pending_anchor.is_none()
                 {
