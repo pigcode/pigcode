@@ -106,7 +106,9 @@ pub fn build_kb_right_inspector(state: &DesktopState, t: &PigcodeTheme) -> El {
             KbInspectorTab::Outline => note.map(|tab| tab.editor.doc.heading_indices().len()),
             KbInspectorTab::Backlinks => Some(backlinks.len()),
             KbInspectorTab::Outlinks => Some(outbound.len()),
-            KbInspectorTab::History if !inspector.history_loading => Some(inspector.history.len()),
+            KbInspectorTab::History if !inspector.history_loading && !inspector.history_failed => {
+                Some(inspector.history.len())
+            }
             _ => None,
         })
         .filter(|n| *n > 0);

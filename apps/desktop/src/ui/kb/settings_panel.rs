@@ -870,6 +870,9 @@ pub fn mount_kb_manage_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut
         KbManageModal::ManageTypes => build_manage_types_modal_body(state, t),
         KbManageModal::ApplyTemplate => build_apply_template_modal_body(state, t),
         KbManageModal::RestoreHistory(request) => super::inspector::restore_prompt(*request, t),
+        KbManageModal::ResolveConflict(request) => {
+            super::conflict::dialog(*request, state.window_size[1], t)
+        }
     };
 
     let card = col()

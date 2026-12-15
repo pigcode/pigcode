@@ -25,7 +25,7 @@ use crate::ui::kb::state::{
     is_internal_kb_property,
 };
 use crate::ui::kb::{ICON_MORE_HORIZONTAL, ICON_SPLIT_H, ICON_SPLIT_V, ICON_TRASH};
-use crate::ui::settings::{instant_interactive, pill_primary_btn, pill_secondary_btn};
+use crate::ui::settings::{instant_interactive, pill_secondary_btn};
 use crate::ui::theme::PigcodeTheme;
 
 pub(super) fn build_kb_center_workspace(
@@ -93,7 +93,7 @@ fn build_editor_pane(
                 let conflict_banner = tab
                     .conflict
                     .as_ref()
-                    .map(|c| build_conflict_resolution_banner(&tab.id, c, t));
+                    .map(|_| super::conflict::banner(tab, pane_idx, pane_width, t));
                 let prop_bar =
                     build_frontmatter_property_bar(state, pane_idx, pane_width, tab, t, layer);
                 let inline_title =
@@ -931,87 +931,6 @@ fn mount_pane_more_popover(
         },
         4.0,
     ));
-}
-
-// ============================================================================
-// Inline Optimistic Concurrency Conflict Resolution Banner
-// ============================================================================
-
-fn build_conflict_resolution_banner(
-    tab_id: &str,
-    conflict: &crate::ui::kb::state::KbConflictState,
-    t: &PigcodeTheme,
-) -> El {
-    let tid_keep = tab_id.to_owned();
-    let tid_remote = tab_id.to_owned();
-    let tid_copy = tab_id.to_owned();
-
-    col()
-        .key(format!("kb-conflict-banner-{tab_id}"))
-        .role("alert")
-        .label("笔记版本冲突")
-        .w_full()
-        .px(16.0)
-        .py(12.0)
-        .gap(8.0)
-        .fill(t.danger.alpha(if t.dark { 0.14 } else { 0.08 }))
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    icon(&icons::ALERT_CIRCLE, 15.0)
-                        .color(t.danger)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(format!(
-                        "远端已更新到版本 {}，本地修改基于版本 {}。请选择要保留的内容。",
-                        conflict.detail.current_revision, conflict.detail.expected_revision
-                    ))
-                    .font(t.ty_ui_medium)
-                    .color(t.text_primary)
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .wrap(),
-                ),
-        )
-        .child(super::diff::preview(
-            format!("kb-diff-conflict-{tab_id}"),
-            &conflict.unified_diff,
-            t,
-        ))
-        .child(
-            row()
-                .w_full()
-                .flex_wrap()
-                .gap(8.0)
-                .center_y()
-                .child(pill_primary_btn(
-                    format!("kb-conflict-keep-local-{tab_id}"),
-                    "保留本地",
-                    t,
-                    move |s| s.kb_resolve_conflict_keep_local(&tid_keep),
-                ))
-                .child(pill_secondary_btn(
-                    format!("kb-conflict-use-remote-{tab_id}"),
-                    "采用远端",
-                    None,
-                    false,
-                    t,
-                    move |s| s.kb_resolve_conflict_use_remote(&tid_remote),
-                ))
-                .child(pill_secondary_btn(
-                    format!("kb-conflict-save-copy-{tab_id}"),
-                    "另存副本",
-                    None,
-                    false,
-                    t,
-                    move |s| s.kb_save_copy(&tid_copy),
-                )),
-        )
 }
 
 // ============================================================================

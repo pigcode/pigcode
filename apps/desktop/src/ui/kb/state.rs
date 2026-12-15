@@ -144,6 +144,7 @@ pub enum KbManageModal {
     ManageTypes,
     ApplyTemplate,
     RestoreHistory(Box<HistoryRestore>),
+    ResolveConflict(Box<super::conflict::Review>),
 }
 
 /// Keep both versions in the prompt. Another device may change this tab
@@ -881,7 +882,7 @@ impl KbNoteEditorState {
 #[derive(Debug, Clone)]
 pub struct KbConflictState {
     pub detail: KbConflictDetail,
-    pub unified_diff: String,
+    pub(super) notified_revision: u64,
 }
 
 /// One open tab in the KB workspace (Note editor, Global Graph, or 3-Layout Data View).

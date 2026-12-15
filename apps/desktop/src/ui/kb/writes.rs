@@ -65,19 +65,12 @@ impl KbTabState {
     }
 
     pub(super) fn keep_conflict(&mut self, detail: KbConflictDetail) {
-        let (unified_diff, _, _) = pigcode_kb::unified_diff(
-            &format!("远端 rev.{}", detail.current_revision),
-            &detail.remote_note.raw_content,
-            &format!("本地修改 (基于 rev.{})", detail.expected_revision),
-            &self.editor.current_raw_markdown(),
-            3,
-        );
         self.cancel_pending_rename();
         self.close_after_ack = None;
         self.save_after_ack = false;
         self.conflict = Some(KbConflictState {
+            notified_revision: detail.current_revision,
             detail,
-            unified_diff,
         });
         self.save_error = None;
         self.dirty = true;

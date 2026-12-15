@@ -282,3 +282,201 @@ fn template_previews_a_unique_filename_and_keeps_the_form_until_success() {
             .contains("## 周报")
     );
 }
+
+fn conflicting_note(root: &std::path::Path) -> (tempfile::TempDir, Desk, String) {
+    let (p, mut rt, id) = writing::live_note(root, "评审.md", "原文");
+    rt.paste("（未保存）");
+    paint(&mut rt);
+    rt.update(|s, _| {
+        let tab = s.kb.tab_by_id_mut(&id).unwrap();
+        tab.content_sha256 = "0".repeat(64);
+        tab.revision = tab.revision.saturating_sub(1);
+        s.kb_save_tab_now(&id);
+    });
+    assert!(poll_until(&mut rt, WAIT, |s| s
+        .kb
+        .tab_by_id(&id)
+        .unwrap()
+        .conflict
+        .is_some()));
+    paint(&mut rt);
+    (p, rt, id)
+}
+
+#[test]
+fn compact_conflict_keeps_the_text_in_view_and_never_discards_on_first_click() {
+    let folder = tempfile::tempdir().unwrap();
+    let (_p, mut rt, id) = conflicting_note(folder.path());
+    let path = folder.path().join("评审.md");
+    let open = format!("kb-conflict-review-{id}");
+    let raw = "原文（未保存）";
+    rt.set_viewport((1000., 560.), 1.);
+    rt.update(|s, _| s.kb_set_split_mode(KbSplitMode::Vertical));
+    paint(&mut rt);
+    let viewport = element_rect(&rt, &format!("kb-p0-{id}-viewport")).unwrap();
+    assert!(viewport[3] >= 40., "{viewport:?}");
+    assert!(rt.find(&open).is_some());
+    rt.click(&open);
+    paint(&mut rt);
+    assert_eq!(rt.presented_focus_key(), Some("kb-conflict-cancel"));
+    let apply = "kb-conflict-apply";
+    let choice = "kb-conflict-remote";
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(apply) && e.label.as_deref() == Some("另存副本"))
+    );
+    rt.click(choice);
+    paint(&mut rt);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(apply) && e.label.as_deref() == Some("放弃本地修改"))
+    );
+    assert_eq!(
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .current_raw_markdown(),
+        raw
+    );
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    paint(&mut rt);
+    assert!(rt.find(apply).is_none());
+    assert!(rt.state.kb.tab_by_id(&id).unwrap().conflict.is_some());
+    assert_eq!(
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .current_raw_markdown(),
+        raw
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "原文");
+    rt.click(&open);
+    paint(&mut rt);
+    rt.click(choice);
+    paint(&mut rt);
+    rt.click(apply);
+    paint(&mut rt);
+    let tab = rt.state.kb.tab_by_id(&id).unwrap();
+    assert!(tab.conflict.is_none() && !tab.dirty);
+    assert_eq!(tab.editor.current_raw_markdown(), "原文");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "原文");
+}
+
+#[test]
+fn conflict_rechecks_both_sides_and_previews_edits_made_after_the_first_failure() {
+    let folder = tempfile::tempdir().unwrap();
+    let (_p, mut rt, id) = conflicting_note(folder.path());
+    let path = folder.path().join("评审.md");
+    let open = format!("kb-conflict-review-{id}");
+    let edit = |rt: &mut Desk| {
+        rt.update(|s, _| {
+            let tab = s.kb.tab_by_id_mut(&id).unwrap();
+            tab.editor.reload_markdown("冲突之后的新输入");
+            s.kb_mark_tab_dirty(&id);
+        });
+        paint(rt);
+    };
+    assert!(rt.find(&open).is_some());
+    rt.click(&open);
+    paint(&mut rt);
+    rt.click("kb-conflict-remote");
+    paint(&mut rt);
+    edit(&mut rt);
+    if rt.find("kb-conflict-apply").is_some() {
+        rt.click("kb-conflict-apply");
+        paint(&mut rt);
+    }
+    assert_eq!(
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .current_raw_markdown(),
+        "冲突之后的新输入"
+    );
+    if rt.find("kb-conflict-cancel").is_some() {
+        rt.click("kb-conflict-cancel");
+        paint(&mut rt);
+    }
+    rt.click(&open);
+    paint(&mut rt);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("+冲突之后的新输入"))
+    );
+    rt.click("kb-conflict-local");
+    paint(&mut rt);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "原文");
+    rt.click("kb-conflict-apply");
+    assert!(poll_until(&mut rt, WAIT, |s| s
+        .kb
+        .tab_by_id(&id)
+        .is_some_and(|t| t.conflict.is_none() && !t.dirty)));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "冲突之后的新输入");
+}
+
+#[test]
+fn a_new_remote_write_invalidates_the_choice_and_the_default_copy_preserves_both_notes() {
+    let folder = tempfile::tempdir().unwrap();
+    let (_p, mut rt, id) = conflicting_note(folder.path());
+    let path = folder.path().join("评审.md");
+    let open = format!("kb-conflict-review-{id}");
+    let apply = "kb-conflict-apply";
+    let original = "原文（未保存）";
+    let remote = "来自另一台设备的最新内容";
+    rt.click(&open);
+    paint(&mut rt);
+    rt.click("kb-conflict-remote");
+    paint(&mut rt);
+    std::fs::write(&path, remote).unwrap();
+    assert!(poll_until(&mut rt, Duration::from_secs(12), |s| s
+        .kb
+        .tab_by_id(&id)
+        .and_then(|t| t.conflict.as_ref())
+        .is_some_and(|c| c.detail.remote_note.raw_content == remote)));
+    rt.click(apply);
+    paint(&mut rt);
+    assert!(rt.find(apply).is_none());
+    let tab = rt.state.kb.tab_by_id(&id).unwrap();
+    assert!(tab.dirty && tab.conflict.is_some());
+    assert_eq!(tab.editor.current_raw_markdown(), original);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), remote);
+    rt.click(&open);
+    paint(&mut rt);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("-来自另一台设备的最新内容"))
+    );
+    rt.click(apply);
+    assert!(poll_until(&mut rt, WAIT, |s| s
+        .kb
+        .tab_by_id(&id)
+        .is_some_and(|t| t.editor.current_raw_markdown() == remote
+            && t.conflict.is_none()
+            && !t.dirty)
+        && s.kb.tabs.iter().any(|t| t.rel_path.contains("(冲突"))));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), remote);
+    let copy = rt
+        .state
+        .kb
+        .tabs
+        .iter()
+        .find(|t| t.rel_path.contains("(冲突"))
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join(&copy.rel_path)).unwrap(),
+        original
+    );
+}

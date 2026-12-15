@@ -2032,6 +2032,7 @@ impl DesktopState {
         };
         tb.pending_properties.clear();
         tb.apply_saved_detail(conflict.detail.remote_note, true);
+        self.kb_refresh_inspector_for_focused();
         self.show_toast("已采用远端版本");
     }
 
@@ -4510,6 +4511,21 @@ impl DesktopState {
                 }
 
                 if is_hot_reload {
+                    // A dirty tab keeps its local buffer. Refresh only the
+                    // remote side of an unresolved comparison.
+                    for tab in &mut self.kb.tabs {
+                        if tab.host_id == host_id
+                            && tab.kb_id == kb_id
+                            && tab.rel_path == detail.summary.rel_path
+                            && let Some(conflict) = &mut tab.conflict
+                            && detail.summary.revision >= conflict.notified_revision
+                            && detail.summary.revision > conflict.detail.current_revision
+                        {
+                            conflict.detail.remote_note = detail.clone();
+                            conflict.detail.current_revision = detail.summary.revision;
+                            conflict.notified_revision = detail.summary.revision;
+                        }
+                    }
                     let matching_ids: Vec<String> = self
                         .kb
                         .tabs
@@ -4659,6 +4675,11 @@ impl DesktopState {
                     && tab.editor.active_table_cell.is_none()
                     && copied_props
                     && !tab.has_property_draft();
+                if tab.source_missing || tab.conflict.as_ref().is_some_and(|c| !c.current()) {
+                    // The original moved or changed again. Never replace
+                    // the editor with an outdated copy of the remote file.
+                    tab.conflict = None;
+                }
                 if tab.conflict.is_none() {
                     // Rebind the failing tab only after the new file exists. A
                     // keystroke while creating the copy must update the copy.
@@ -5508,9 +5529,14 @@ impl DesktopState {
                         } else if moved {
                             tb.source_missing = true;
                             tb.save_error = Some("原文件已改名，另存副本可保留当前修改".into());
+                        } else if let Some(c) = &mut tb.conflict {
+                            if *revision > c.notified_revision {
+                                c.notified_revision = *revision;
+                                need_hot_reload = true;
+                            }
                         } else {
                             tb.save_error =
-                                Some(format!("远端已更新至 rev.{revision}（保存时将提示合并）"));
+                                Some(format!("远端已更新到版本 {revision}，保存时可以查看差异"));
                         }
                     }
                 }

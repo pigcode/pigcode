@@ -15,6 +15,7 @@ mod board_drag;
 pub(crate) mod capture;
 pub mod center_pane;
 mod chrome;
+mod conflict;
 pub mod data_view;
 mod diff;
 pub mod distill_modal;
