@@ -400,7 +400,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     mount_automation_pip_capsule(state, &t, &mut layer);
 
     if let Some(msg) = &state.toast_message {
-        // Only the close button handles clicks so the workspace controls stay usable.
+        // Only explicit actions handle clicks so workspace controls stay usable.
         let close = settings::instant_interactive(
             t.kit.focus_ring(
                 el().key("desktop-toast-close")
@@ -464,6 +464,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
                             .shrink()
                             .a11y_hidden(),
                     )
+                    .children(kb::trash::undo_button(state, &t))
                     .child(close),
             );
         layer.push(toast);

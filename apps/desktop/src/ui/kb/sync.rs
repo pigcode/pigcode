@@ -4892,26 +4892,7 @@ impl DesktopState {
                     .quick_switcher
                     .recent
                     .retain(|(_, kid, path, _)| *kid != kb_id || *path != rel_path);
-                let dead_tabs: HashSet<String> = self
-                    .kb
-                    .tabs
-                    .iter()
-                    .filter(|t| {
-                        t.kb_id == kb_id && t.rel_path == rel_path && !t.has_pending_changes()
-                    })
-                    .map(|t| t.id.clone())
-                    .collect();
-                self.kb.tabs.retain(|t| !dead_tabs.contains(&t.id));
-                for pane in &mut self.kb.panes {
-                    pane.tab_ids.retain(|id| !dead_tabs.contains(id));
-                    if pane
-                        .active_tab_id
-                        .as_ref()
-                        .is_some_and(|id| dead_tabs.contains(id))
-                    {
-                        pane.active_tab_id = pane.tab_ids.first().cloned();
-                    }
-                }
+                self.kb.detach_deleted(&kb_id, &rel_path);
                 self.kb_sync_focused_library();
                 self.kb_refresh_inspector_for_focused();
                 let cache = self.kb.caches.entry(kb_id.clone()).or_default();
@@ -4928,7 +4909,7 @@ impl DesktopState {
                     cache.trash.insert(0, trash_item.clone());
                 }
                 self.kb_refresh_kb_contents(&kb_id);
-                self.show_toast(format!("已移入回收站「{}」", trash_item.title));
+                self.kb_deleted_notice(kb_id, &trash_item);
                 None
             }
             BridgeEvent::KbNoteRestored {

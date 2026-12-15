@@ -285,3 +285,98 @@ fn the_last_line_of_a_long_diff_is_reachable_and_the_user_can_collapse_it() {
     assert!(rt.state.kb.inspector.selected_snapshot_diff.is_none());
     assert!(rt.find(&scroll).is_none());
 }
+
+#[test]
+fn deleting_across_libraries_keeps_context_and_offers_a_scoped_undo() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let (name, data) = ("同名.md", "只恢复这个库的内容。");
+    let original = "不能切回的另一个库。";
+    std::fs::write(b.path().join(name), data).unwrap();
+    std::fs::write(b.path().join("参考.md"), "待阅读").unwrap();
+    let (_profile, mut rt, first_id) = writing::live_note(a.path(), name, original);
+    let first = rt.state.kb.active_kb().unwrap().clone();
+    rt.update(|s, _| {
+        s.send_bridge(BridgeCommand::KbRegister {
+            host_id: first.host_id.clone(),
+            params: KbRegisterParams {
+                root_path: b.path().to_string_lossy().into_owned(),
+                name: Some("交接".into()),
+                description: None,
+                global_enabled: Some(false),
+                default_agent_policy: Some(KbAgentPolicy::ReadOnly),
+                trash_retention_days: None,
+            },
+        })
+    });
+    let wait = Duration::from_secs(10);
+    assert!(poll_until(&mut rt, wait, |s| s.kb.kbs.len() == 2));
+    let second = rt
+        .state
+        .kb
+        .kbs
+        .iter()
+        .find(|k| k.id != first.id)
+        .unwrap()
+        .clone();
+    let kb = &second.id;
+    rt.update(|s, _| s.kb_switch_library(kb.clone()));
+    for path in ["参考.md", name] {
+        rt.update(|s, _| {
+            s.kb_open_note(
+                second.host_id.clone(),
+                kb.clone(),
+                path.into(),
+                0,
+                true,
+                None,
+            )
+        });
+        assert!(poll_until(&mut rt, wait, |s| s
+            .kb
+            .focused_tab()
+            .is_some_and(|t| &t.kb_id == kb && t.rel_path == path)));
+    }
+    rt.update(|s, _| s.kb_delete_note(kb.clone(), name.into()));
+    assert!(poll_until(&mut rt, wait, |s| !s.kb.caches[kb]
+        .trash
+        .is_empty()));
+    assert_eq!(rt.state.kb.active_kb_id.as_ref(), Some(kb));
+    assert_eq!(rt.state.kb.focused_tab().unwrap().rel_path, "参考.md");
+    let action = "kb-toast-undo-trash";
+    rt.frame(0.);
+    assert!(rt.find(action).is_some());
+    assert!(!b.path().join(name).exists());
+    rt.click(action);
+    assert!(poll_until(&mut rt, wait, |s| s.kb.caches[kb]
+        .trash
+        .is_empty()
+        && s.kb
+            .focused_tab()
+            .is_some_and(|t| &t.kb_id == kb && t.rel_path == name)));
+    assert_eq!(std::fs::read_to_string(b.path().join(name)).unwrap(), data);
+    rt.frame(0.);
+    assert!(rt.find(action).is_none());
+    let other = rt.state.kb.find_tab_for_note(kb, "参考.md").unwrap().1;
+    rt.update(|s, _| s.kb_close_tab(0, &other));
+    rt.update(|s, _| s.kb_delete_note(kb.clone(), name.into()));
+    assert!(poll_until(&mut rt, wait, |s| !s.kb.caches[kb]
+        .trash
+        .is_empty()));
+    assert_eq!(rt.state.kb.active_kb_id.as_ref(), Some(kb));
+    assert!(
+        rt.state.kb.focused_tab().is_none(),
+        "show this library's home"
+    );
+    assert!(rt.state.kb.tab_by_id(&first_id).is_some());
+    assert_eq!(
+        std::fs::read_to_string(a.path().join(name)).unwrap(),
+        original
+    );
+    rt.update(|s, _| s.show_toast("新的无关消息"));
+    rt.frame(0.);
+    assert!(
+        rt.find(action).is_none(),
+        "a different toast must not undo a delete"
+    );
+}

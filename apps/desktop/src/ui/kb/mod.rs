@@ -49,6 +49,7 @@ pub(crate) use tasks::TaskAction;
 mod view_edits;
 mod writes;
 pub(crate) use writes::ExitIntent;
+pub(super) mod trash;
 
 #[cfg(test)]
 mod tests;
