@@ -1012,3 +1012,185 @@ fn a_long_edit_skips_unused_row_hints_and_restores_them_at_the_threshold() {
     assert_eq!(ed.row_heights_cache.len(), limit);
     assert_eq!(ed.row_heights_cache[0], exact);
 }
+
+fn queue_text(rt: &mut Runtime<DesktopState>, text: &str) {
+    for ch in text.chars() {
+        rt.key(KeyEvent {
+            key: Key::Text(ch.into()),
+            mods: Mods::default(),
+        });
+    }
+}
+
+#[test]
+fn a_burst_updates_the_document_per_key_but_lays_out_only_the_last_visible_text() {
+    let source = "核对原文。";
+    let (mut rt, id) = writing_scene(source);
+    rt.poll = Some(|s, _, tx| s.kb_poll_write_deadlines(tx));
+    rt.frame(0.);
+    let focus = rt.presented_focus_key().unwrap().to_owned();
+    let before = rt.stats.commits;
+    let added = "a1234文本6789z";
+    queue_text(&mut rt, added);
+    rt.frame(0.016);
+    let ed = &rt.state.kb.tab_by_id(&id).unwrap().editor;
+    let expected = format!("{source}{added}");
+    assert_eq!(ed.current_raw_markdown(), expected);
+    assert_eq!(ed.active_edit.focus, expected.len());
+    assert_eq!(ed.doc.undo_len(), added.chars().count());
+    assert_eq!(rt.presented_focus_key(), Some(focus.as_str()));
+    assert!(rt.accessibility_json().to_string().contains(&expected));
+    let count = rt.stats.commits - before;
+    assert!(count <= 3, "{count} commits for one keyboard burst");
+    cmd(&mut rt, 'z', false);
+    assert_eq!(
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .current_raw_markdown(),
+        expected.trim_end_matches('z')
+    );
+    cmd(&mut rt, 'z', true);
+    assert_eq!(
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .current_raw_markdown(),
+        expected
+    );
+}
+
+#[test]
+fn burst_boundaries_preserve_caret_markdown_and_ime_order() {
+    let (mut rt, id) = writing_scene("开头");
+    rt.poll = Some(|s, _, tx| s.kb_poll_write_deadlines(tx));
+    let key = |key| KeyEvent {
+        key,
+        mods: Mods::default(),
+    };
+    queue_text(&mut rt, "abc");
+    rt.key(key(Key::Left));
+    queue_text(&mut rt, "X");
+    rt.frame(0.016);
+    assert_eq!(
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .current_raw_markdown(),
+        "开头abXc"
+    );
+    rt.key(key(Key::Right));
+    queue_text(&mut rt, "def");
+    rt.ime(rune::Ime::Commit("输入法".into()));
+    queue_text(&mut rt, "ghi");
+    rt.key(key(Key::Backspace));
+    rt.key(key(Key::Enter));
+    queue_text(&mut rt, "## 标题");
+    rt.frame(0.016);
+    rt.settle_all();
+    let ed = &rt.state.kb.tab_by_id(&id).unwrap().editor;
+    assert_eq!(ed.current_raw_markdown(), "开头abXcdef输入法gh\n## 标题");
+    assert_eq!(ed.doc.heading_indices(), [1]);
+    assert!(!rt.state.kb.tab_by_id(&id).unwrap().inline_title_focused);
+}
+
+#[test]
+fn native_bursts_preserve_ime_composition_completion_and_last_line_following() {
+    let (mut rt, id) = writing_scene("备忘。");
+    rt.set_viewport((990., 520.), 1.);
+    rt.poll = Some(|s, _, tx| s.kb_poll_write_deadlines(tx));
+    let key = rt.presented_focus_key().unwrap().to_owned();
+    let mut raw = "备忘。".to_owned();
+    for _ in 0..100 {
+        let part = "a009xyzq";
+        queue_text(&mut rt, part);
+        raw.push_str(part);
+        rt.frame(0.016);
+    }
+    let ed = &rt.state.kb.tab_by_id(&id).unwrap().editor;
+    assert_eq!(ed.current_raw_markdown(), raw);
+    assert_eq!(rt.presented_focus_key(), Some(key.as_str()));
+    let (row, _) = rt.presented(&key).expect("editable row");
+    let (vp, _) = rt.presented(&format!("kb-p0-{id}-viewport")).unwrap();
+    assert!(
+        row[1] + row[3] <= vp[1] + vp[3] + 4.,
+        "caret below viewport {row:?} {vp:?}"
+    );
+    queue_text(&mut rt, "abc");
+    rt.ime(rune::Ime::Preedit("zhong".into(), Some((0, 5)), Vec::new()));
+    rt.frame(0.016);
+    let ed = &rt.state.kb.tab_by_id(&id).unwrap().editor;
+    assert!(ed.active_edit.preedit().is_some());
+    assert_eq!(ed.doc.body_markdown(), format!("{raw}abc"));
+    rt.ime(rune::Ime::Commit("中".into()));
+    queue_text(&mut rt, "abc[[草稿");
+    rt.frame(0.016);
+    let ed = &rt.state.kb.tab_by_id(&id).unwrap().editor;
+    assert_eq!(ed.current_raw_markdown(), format!("{raw}abc中abc[[草稿"));
+    assert!(crate::ui::kb::editor::active_completion_trigger(ed).is_some());
+}
+
+#[test]
+fn navigating_after_a_wrapping_burst_matches_unbatched_input() {
+    let run = |batch: bool, tail: u8| {
+        let (mut rt, id) = writing_scene("准备");
+        if batch {
+            rt.poll = Some(|s, _, tx| s.kb_poll_write_deadlines(tx));
+        }
+        queue_text(&mut rt, &"延长段落".repeat(32));
+        rt.key(KeyEvent {
+            key: Key::Up,
+            mods: Mods::default(),
+        });
+        match tail {
+            0 => queue_text(&mut rt, "New"),
+            1 => rt.paste("粘贴"),
+            _ => rt.ime(rune::Ime::Commit("中文".into())),
+        }
+        rt.frame(0.016);
+        let tab = rt.state.kb.tab_by_id(&id).unwrap();
+        (
+            tab.editor.active_edit.text.clone(),
+            tab.editor.active_edit.focus,
+        )
+    };
+    for tail in 0..3 {
+        let expected = run(false, tail);
+        let actual = run(true, tail);
+        assert_eq!(actual.1, expected.1, "incorrect caret for tail {tail}");
+        assert_eq!(actual.0, expected.0);
+    }
+}
+
+#[test]
+fn closing_immediately_after_a_shared_frame_waits_for_all_the_text() {
+    let root = tempfile::tempdir().unwrap();
+    let body = "校对原文。";
+    let (_profile, mut rt, id) = live_note(root.path(), "确认写入.md", body);
+    rt.poll = Some(|s, _, tx| s.kb_poll_write_deadlines(tx));
+    let edits = "没有丢失abc123";
+    queue_text(&mut rt, edits);
+    rt.key(KeyEvent {
+        key: Key::Command('w'),
+        mods: Mods {
+            cmd: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            ..Default::default()
+        },
+    });
+    rt.frame(0.016);
+    assert!(poll_until(&mut rt, Duration::from_secs(10), |s| s
+        .kb
+        .tab_by_id(&id)
+        .is_none()));
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("确认写入.md")).unwrap(),
+        format!("{body}{edits}")
+    );
+}

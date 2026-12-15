@@ -1405,6 +1405,7 @@ pub struct KbWorkspaceState {
     pub left_open: bool,
     pub left_width: f32,
     pub(super) library_split: super::left_pane::LibrarySplit,
+    pub(super) text_frame: super::editor::TextFrame,
     pub kb_switcher_open: bool,
     pub left_more_menu_open: bool,
     /// Quiet collapsible sections below the file tree (all collapsed by default).
@@ -1491,6 +1492,7 @@ impl Default for KbWorkspaceState {
             left_open: true,
             left_width: KB_LEFT_DEFAULT_W,
             library_split: Default::default(),
+            text_frame: Default::default(),
             kb_switcher_open: false,
             left_more_menu_open: false,
             sidebar_bookmarks_open: false,

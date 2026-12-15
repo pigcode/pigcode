@@ -12,6 +12,9 @@
 //! - Click navigation (opening existing notes OR creating ghost notes on click!)
 //! - Every user edit marks the owning tab dirty (`dirty_since = Some(Instant::now())`) for 500ms autosave.
 
+mod burst;
+pub(super) use burst::TextFrame;
+
 use std::borrow::Cow;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -873,7 +876,8 @@ fn build_textual_block(
                 }
             }))
             .on_input_key(move |s: &mut DesktopState, ev, tx| {
-                s.kb_handle_active_input_key(pane_idx, &tid_key, ev, tx)
+                s.kb_append_in_frame(pane_idx, &tid_key, ev, dec.base_style, tx)
+                    || s.kb_handle_active_input_key(pane_idx, &tid_key, ev, tx)
             })
             .on_input_change(move |s: &mut DesktopState, tx| {
                 s.kb_editor_on_input_change(pane_idx, &tid_chg, tx);

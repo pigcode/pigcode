@@ -197,14 +197,15 @@ impl DesktopState {
         self.kb_poll_tasks(tx);
         self.kb_wake_library_refresh(tx);
         self.kb_poll_graph_views(tx);
-        let mut mark_expired = self.kb_poll_images(tx);
+        let mut redraw = self.kb_poll_images(tx);
+        redraw |= self.kb.text_frame.poll(tx);
         let now = Instant::now();
         for tab in &mut self.kb.tabs {
             if let Some((_, until)) = tab.editor.reveal_mark {
                 if until <= now {
                     tab.editor.reveal_mark = None;
                     tab.editor.find.line_mark = None;
-                    mark_expired = true;
+                    redraw = true;
                 } else {
                     tx.wake_after(until - now);
                 }
@@ -233,7 +234,7 @@ impl DesktopState {
             tx.wake_after(delay.max(Duration::from_millis(1)));
         }
         let Some((intent, started)) = self.kb.pending_exit else {
-            return mark_expired;
+            return redraw;
         };
         if self.kb_blocked_capture_exit(tx) {
             self.kb.pending_exit = None;
