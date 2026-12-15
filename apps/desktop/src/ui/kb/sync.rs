@@ -4413,7 +4413,7 @@ impl DesktopState {
             } => {
                 let cache = self.kb.caches.entry(kb_id.clone()).or_default();
                 let first_load = !cache.tree_loaded
-                    && !cache.restored_folders
+                    && !cache.explicit_folders
                     && cache.expanded_folders.is_empty();
                 cache.tree = root;
                 cache.invalidate_tree_rows();

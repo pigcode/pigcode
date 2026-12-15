@@ -990,6 +990,7 @@ fn tree_node(
                         s.kb.tree_context_menu = None;
                         let cache = s.kb.caches.entry(kid.clone()).or_default();
                         cache.invalidate_tree_rows();
+                        cache.explicit_folders = true;
                         let set = &mut cache.expanded_folders;
                         if !set.remove(&folder_path) {
                             set.insert(folder_path.clone());

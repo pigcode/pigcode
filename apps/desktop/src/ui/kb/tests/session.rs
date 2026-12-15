@@ -633,3 +633,65 @@ fn restarting_a_chapter_comparison_can_still_return_to_one_writer() {
         ViewMode::LivePreview
     );
 }
+
+#[test]
+fn restart_remembers_inactive_libraries_even_when_folder_names_match() {
+    let seed = |root: &std::path::Path| {
+        std::fs::create_dir(root.join("归档")).unwrap();
+        std::fs::write(root.join("归档/备忘.md"), "资料").unwrap();
+    };
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    seed(a.path());
+    seed(b.path());
+    std::fs::write(b.path().join("参考.md"), "第二个库").unwrap();
+    let (profile, mut rt, _) = writing::live_note(a.path(), "首页.md", "第一个库");
+    let first = rt.state.kb.active_kb().unwrap().clone();
+    assert!(poll_until(&mut rt, WAIT, |s| s.kb.caches[&first.id].tree_loaded));
+    paint(&mut rt);
+    let nested = "kb-tree-note-归档/备忘.md";
+    assert!(rt.find(nested).is_some());
+    rt.click("kb-tree-dir-归档");
+    paint(&mut rt);
+    assert!(rt.find(nested).is_none());
+    rt.update(|s, _| {
+        s.send_bridge(BridgeCommand::KbRegister {
+            host_id: first.host_id.clone(),
+            params: KbRegisterParams {
+                root_path: b.path().to_string_lossy().into_owned(),
+                name: Some("资料库".into()),
+                description: None,
+                global_enabled: Some(false),
+                default_agent_policy: Some(KbAgentPolicy::ReadOnly),
+                trash_retention_days: None,
+            },
+        })
+    });
+    assert!(poll_until(&mut rt, WAIT, |s| s.kb.kbs.len() == 2));
+    let other = rt
+        .state
+        .kb
+        .kbs
+        .iter()
+        .find(|k| k.id != first.id)
+        .unwrap()
+        .id
+        .clone();
+    rt.update(|s, _| s.kb_switch_library(other.clone()));
+    open(&mut rt, "参考.md", 0);
+    assert!(poll_until(&mut rt, WAIT, |s| s.kb.caches[&other].tree_loaded));
+    paint(&mut rt);
+    assert!(rt.find(nested).is_some());
+    exit(&mut rt);
+    drop(rt);
+
+    let mut rt = desktop(profile.path());
+    assert!(poll_until(&mut rt, WAIT, |s| s.kb.tabs.len() == 2
+        && s.kb.active_kb_id.as_ref() == Some(&other)));
+    for (library, visible) in [(&first.id, false), (&other, true)] {
+        rt.update(|s, _| s.kb_switch_library(library.clone()));
+        assert!(poll_until(&mut rt, WAIT, |s| s.kb.caches[library].tree_loaded));
+        paint(&mut rt);
+        assert_eq!(rt.find(nested).is_some(), visible);
+    }
+}

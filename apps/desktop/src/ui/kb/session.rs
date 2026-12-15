@@ -5,8 +5,8 @@ mod page;
 
 use self::page::SavedTab;
 use super::state::{
-    KB_LEFT_MAX_W, KB_LEFT_MIN_W, KB_RIGHT_MAX_W, KB_RIGHT_MIN_W, KbInspectorTab, KbSplitMode,
-    KbTabKind, KbTabState, KbWorkspaceState,
+    KB_LEFT_MAX_W, KB_LEFT_MIN_W, KB_RIGHT_MAX_W, KB_RIGHT_MIN_W, KbDataCache, KbInspectorTab,
+    KbSplitMode, KbTabKind, KbTabState, KbWorkspaceState,
 };
 use crate::host_bridge::{BridgeCommand, KbPageContent, KbPageRead};
 use crate::state::{DesktopState, PrimaryNav};
@@ -39,7 +39,11 @@ pub(crate) struct Workspace {
     inspector: bool,
     right_width: u16,
     inspector_tab: KbInspectorTab,
+    // Keep the original field for older clients. Absence of an inactive
+    // tree means "use defaults", not "collapse every root".
     expanded: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    other_trees: Vec<LibraryTree>,
     bookmarks: bool,
     views: bool,
     tags: bool,
@@ -49,15 +53,42 @@ pub(crate) struct Workspace {
     tabs: [Vec<SavedTab>; 2],
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct LibraryTree {
+    host: HostId,
+    library: KbId,
+    expanded: Vec<String>,
+}
+
+fn folder_paths(cache: &KbDataCache) -> Vec<String> {
+    let mut paths = Vec::from_iter(cache.expanded_folders.iter().cloned());
+    paths.sort_unstable();
+    paths
+}
+
 impl Workspace {
     fn capture(kb: &KbWorkspaceState) -> Self {
-        let mut expanded = kb
+        let expanded = kb
             .active_kb_id
             .as_ref()
             .and_then(|id| kb.caches.get(id))
-            .map(|cache| cache.expanded_folders.iter().cloned().collect::<Vec<_>>())
+            .map(folder_paths)
             .unwrap_or_default();
-        expanded.sort_unstable();
+        // A library can have a populated index without ever having shown
+        // its tree. Only carry choices the user actually made or restored.
+        let other_trees = kb
+            .kbs
+            .iter()
+            .filter(|lib| Some(&lib.id) != kb.active_kb_id.as_ref())
+            .filter_map(|lib| {
+                let cache = kb.caches.get(&lib.id)?;
+                cache.explicit_folders.then(|| LibraryTree {
+                    host: lib.host_id.clone(),
+                    library: lib.id.clone(),
+                    expanded: folder_paths(cache),
+                })
+            })
+            .collect();
         Self {
             library: kb.active_kb().map(|k| (k.host_id.clone(), k.id.clone())),
             left: kb.left_open,
@@ -70,6 +101,7 @@ impl Workspace {
             views: kb.sidebar_views_open,
             tags: kb.sidebar_tags_open,
             expanded,
+            other_trees,
             split: kb.split_mode,
             focused: kb.active_pane,
             active: kb.panes.each_ref().map(|group| {
@@ -98,12 +130,21 @@ impl Workspace {
         kb.sidebar_bookmarks_open = self.bookmarks;
         kb.sidebar_views_open = self.views;
         kb.sidebar_tags_open = self.tags;
-        if let Some((host, id)) = &self.library
-            && kb.kb_by_id(id).is_some_and(|k| &k.host_id == host)
-        {
+        let active = self
+            .library
+            .iter()
+            .map(|(host, id)| (host, id, &self.expanded));
+        let others = self
+            .other_trees
+            .iter()
+            .map(|tree| (&tree.host, &tree.library, &tree.expanded));
+        for (host, id, expanded) in others.chain(active) {
+            if kb.kb_by_id(id).is_none_or(|k| &k.host_id != host) {
+                continue;
+            }
             let cache = kb.caches.entry(id.clone()).or_default();
-            cache.restored_folders = true;
-            cache.expanded_folders = self.expanded.iter().cloned().collect();
+            cache.explicit_folders = true;
+            cache.expanded_folders = expanded.iter().cloned().collect();
             cache.invalidate_tree_rows();
         }
     }

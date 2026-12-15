@@ -1201,7 +1201,7 @@ pub struct KbDataCache {
     pub reindexing: bool,
     pub total_notes: u64,
     pub expanded_folders: HashSet<String>,
-    pub(super) restored_folders: bool,
+    pub(super) explicit_folders: bool,
     pub(super) task_overview: Option<pigcode_protocol::kb::KbTaskListResult>,
     pub(super) overview_generation: u64,
     pub(super) pending_refresh: Option<Instant>,
