@@ -676,7 +676,8 @@ fn build_block_row(
         None
     };
 
-    let marked = ed.reveal_mark.is_some_and(|(marked, _)| marked == bid);
+    let reference = tab.reference_heading(idx);
+    let marked = !reference && ed.reveal_mark.is_some_and(|(marked, _)| marked == bid);
     let row = |content: El, flat: bool| {
         let id = tab.id.clone();
         let line = if marked {
@@ -719,7 +720,7 @@ fn build_block_row(
         block.revision.hash(&mut hasher);
         block.raw.hash(&mut hasher);
         ed.view_mode.hash(&mut hasher);
-        marked.hash(&mut hasher);
+        (marked, reference).hash(&mut hasher);
         cross_sel_range.hash(&mut hasher);
         for hit in ed.find.ranges(index) {
             hit.hash(&mut hasher);
@@ -990,6 +991,22 @@ fn build_textual_block(
     .line_fills(dec.line_fills);
     txt = super::links::bind_links(txt, pane_idx, tab, bid, proj.links, dec.links);
     txt = ed.find.decorate(txt, index, pt);
+    // Flashing the entire row only helps for the first moment. Keep a
+    // restrained mark on just the referenced heading as the author writes.
+    if cross_sel_range.is_none()
+        && let BlockKind::Heading { marker_range, .. } = &block.kind
+        && tab.reference_heading(index)
+        && marker_range.end < block.raw.len()
+    {
+        txt = txt.text_highlight(
+            TextHighlight::new(
+                marker_range.end..block.raw.len(),
+                t.external_link_fg.alpha(if t.dark { 0.24 } else { 0.12 }),
+            )
+            .radius(4.)
+            .pad(2.),
+        );
+    }
 
     if let Some(sel_r) = cross_sel_range
         && sel_r.start < sel_r.end

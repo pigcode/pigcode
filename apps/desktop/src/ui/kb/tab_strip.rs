@@ -213,6 +213,72 @@ fn status_dot(tab: &KbTabState, t: &PigcodeTheme) -> Option<Color> {
     }
 }
 
+/// Leave the reader where the user scrolled. The line number brings the
+/// chosen heading back without putting the caret in the reference pane.
+fn reference_badge(
+    tab: &KbTabState,
+    pane: usize,
+    active: bool,
+    width: f32,
+    t: &PigcodeTheme,
+) -> El {
+    let id = &tab.id;
+    let key = format!("kb-preview-label-{id}");
+    let tag = |caption: String| text(caption).font(t.ty_small).color(t.text_secondary);
+    let target = (active && !tab.editor.find.open)
+        .then(|| super::inspector::comparison_caption(tab))
+        .flatten();
+    let Some((line, path)) = target else {
+        let help = if tab.preview_ordinal().is_none() {
+            "章节结构已变化，请从大纲重新选择对照章节"
+        } else {
+            "关闭分屏回到原稿，钉选或编辑可保留此页"
+        };
+        return tag("对照".to_owned())
+            .key(key)
+            .help(help)
+            .px(5.)
+            .py(2.)
+            .radius(4.)
+            .fill(t.hover);
+    };
+    let caption = if width < 300. {
+        "对照".to_owned()
+    } else {
+        format!("对照 · 第 {line} 行")
+    };
+    let label = format!("回到对照章节，第 {line} 行，{path}");
+    let owner = id.clone();
+    instant_interactive(
+        el().key(key)
+            .role("button")
+            .label(label.clone())
+            .help(label)
+            .cursor(t.interactive_cursor())
+            .px(5.)
+            .h(20.)
+            .center()
+            .radius(4.)
+            .fill(t.hover)
+            .hover(t.selected)
+            .on_press_tx(move |s: &mut DesktopState, tx| {
+                if let Some(reader) = s.kb.pane_active_tab_mut(pane)
+                    && reader.id == owner
+                    && !reader.editor.find.open
+                    && let Some(ordinal) = reader.preview_ordinal()
+                    && let Some(pos) = reader.editor.doc.heading_caret(ordinal)
+                {
+                    reader.editor.pending_anchor = Some(pos.block_id);
+                    if s.kb.active_pane != pane {
+                        s.kb_refocus_writer(tx);
+                    }
+                    tx.instant();
+                }
+            })
+            .child(tag(caption).a11y_hidden()),
+    )
+}
+
 fn tab_item(
     state: &DesktopState,
     tab: &KbTabState,
@@ -332,17 +398,7 @@ fn tab_item(
     };
     item = item.child(leading);
     if tab.chapter_preview.is_some() {
-        item = item.child(
-            text("对照")
-                .key(format!("kb-preview-label-{id}"))
-                .font(t.ty_small)
-                .color(t.text_secondary)
-                .help("关闭分屏回到原稿，钉选或编辑可保留此页")
-                .px(5.)
-                .py(2.)
-                .radius(4.)
-                .fill(t.hover),
-        );
+        item = item.child(reference_badge(tab, pane, active, width, t));
     }
     if let Some(kb) = kb.filter(|_| different && (width > 420. || !single)) {
         item = item

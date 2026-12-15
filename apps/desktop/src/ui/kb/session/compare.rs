@@ -208,6 +208,7 @@ impl DesktopState {
             let block = doc.block_by_index(index)?;
             (block.raw == req.heading).then_some(block.id)
         };
+        let temporary = existing.is_none_or(|peer| peer.chapter_preview.is_some());
         let (id, bid) = if let Some(peer) = existing {
             if peer.has_pending_changes()
                 || peer.source_missing
@@ -232,7 +233,6 @@ impl DesktopState {
                 return;
             };
             tab.editor.view_mode = ViewMode::Reading;
-            tab.chapter_preview = Some(req.ordinal);
             self.kb.next_tab_seq = self.kb.next_tab_seq.saturating_add(1);
             self.kb.tabs.push(tab);
             self.kb.panes[other].tab_ids.push(id.clone());
@@ -252,8 +252,8 @@ impl DesktopState {
         }
         self.kb.activate(other, &id);
         if let Some(tab) = self.kb.tab_by_id_mut(&id) {
-            if tab.chapter_preview.is_some() {
-                tab.chapter_preview = Some(req.ordinal);
+            if temporary {
+                tab.mark_chapter(req.ordinal, None);
             }
             tab.editor.pending_anchor = Some(bid);
         }

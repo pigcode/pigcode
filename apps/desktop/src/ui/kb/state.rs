@@ -916,6 +916,28 @@ pub struct KbConflictState {
     pub(super) notified_revision: u64,
 }
 
+/// A heading ordinal alone can point to a different section after a file
+/// refresh. Keep the temporary reader dismissible even if its target is lost.
+#[derive(Clone, Copy)]
+pub(super) struct ChapterPreview {
+    pub ordinal: usize,
+    pub signature: u64,
+    matched: bool,
+}
+
+impl ChapterPreview {
+    // Only visit heading text when opening or reloading a reference. A
+    // paragraph edit may change the line number, but not the destination.
+    fn signature(doc: &DocumentBuffer, ordinal: usize) -> Option<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        for &i in doc.heading_indices().get(..=ordinal)? {
+            doc.blocks()[i].raw.hash(&mut hash);
+        }
+        Some(hash.finish())
+    }
+}
+
 /// One open tab in the KB workspace (Note editor, Global Graph, or 3-Layout Data View).
 pub struct KbTabState {
     pub id: String,
@@ -933,7 +955,7 @@ pub struct KbTabState {
     pub pinned: bool,
     /// Only a fresh chapter comparison can be dismissed on pane merge.
     /// Explicit pinning or editing promotes it to an ordinary tab.
-    pub(super) chapter_preview: Option<usize>,
+    pub(super) chapter_preview: Option<ChapterPreview>,
     pub revision: u64,
     pub content_sha256: String,
     pub note_type: Option<String>,
@@ -965,12 +987,37 @@ pub struct KbTabState {
 }
 
 impl KbTabState {
+    pub(super) fn mark_chapter(&mut self, ordinal: usize, saved: Option<u64>) {
+        let now = ChapterPreview::signature(&self.editor.doc, ordinal);
+        let signature = saved.or(now).unwrap_or_default();
+        self.chapter_preview = Some(ChapterPreview {
+            ordinal,
+            signature,
+            matched: now == Some(signature),
+        });
+    }
+
+    pub(super) fn preview_ordinal(&self) -> Option<usize> {
+        self.chapter_preview
+            .filter(|p| p.matched)
+            .map(|p| p.ordinal)
+    }
+
+    pub(super) fn reference_heading(&self, index: usize) -> bool {
+        let ed = &self.editor;
+        ed.view_mode == ViewMode::Reading
+            && !ed.find.open
+            && self
+                .preview_ordinal()
+                .is_some_and(|ord| ed.doc.heading_indices().get(ord) == Some(&index))
+    }
+
     pub(super) fn preview_target(&self) -> Option<BlockId> {
         let ed = &self.editor;
         if ed.find.open || ed.pending_anchor.is_some() || ed.view_mode != ViewMode::Reading {
             return None;
         }
-        ed.visible_row(*ed.doc.heading_indices().get(self.chapter_preview?)?)
+        ed.visible_row(*ed.doc.heading_indices().get(self.preview_ordinal()?)?)
     }
 
     /// Builds a note tab from a live `KbNoteDetail` returned by the Host.
@@ -1174,6 +1221,9 @@ impl KbTabState {
         self.conflict = None;
         if reload_editor {
             self.editor.reload_markdown(&detail.raw_content);
+            if let Some(marker) = self.chapter_preview {
+                self.mark_chapter(marker.ordinal, Some(marker.signature));
+            }
             self.dirty = false;
             self.dirty_since = None;
         }

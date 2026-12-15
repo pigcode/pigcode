@@ -21,6 +21,8 @@ enum Page {
         mode: ViewMode,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preview: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview_signature: Option<u64>,
         y: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         row: Option<ReadingRow>,
@@ -83,7 +85,8 @@ impl SavedTab {
                 key: tab.note_key.clone(),
                 path: tab.rel_path.clone(),
                 mode: ed.view_mode,
-                preview: tab.chapter_preview,
+                preview: tab.chapter_preview.map(|p| p.ordinal),
+                preview_signature: tab.chapter_preview.map(|p| p.signature),
                 y: ed.scroll_y_cell.get().round() as u32,
                 row: ReadingRow::capture(tab),
                 expanded: ed.frontmatter_expanded,
@@ -156,6 +159,7 @@ impl SavedTab {
                     path,
                     mode,
                     preview,
+                    preview_signature,
                     y,
                     row,
                     expanded,
@@ -170,7 +174,10 @@ impl SavedTab {
                     return None;
                 }
                 let mut tab = KbTabState::from_detail(id, self.host, self.library, *detail);
-                tab.chapter_preview = preview.filter(|_| mode == ViewMode::Reading && !self.pinned);
+                if let Some(ordinal) = preview.filter(|_| mode == ViewMode::Reading && !self.pinned)
+                {
+                    tab.mark_chapter(ordinal, preview_signature);
+                }
                 let ed = &mut tab.editor;
                 ed.view_mode = mode;
                 ed.frontmatter_expanded = expanded;

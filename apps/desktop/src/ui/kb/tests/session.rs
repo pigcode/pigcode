@@ -622,7 +622,7 @@ fn restarting_a_chapter_comparison_can_still_return_to_one_writer() {
         .is_some()));
     paint(&mut rt);
     assert_eq!(
-        rt.state.kb.pane_active_tab(1).unwrap().chapter_preview,
+        rt.state.kb.pane_active_tab(1).unwrap().preview_ordinal(),
         Some(0)
     );
     rt.click("kb-btn-close-split-pane");

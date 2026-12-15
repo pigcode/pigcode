@@ -462,6 +462,13 @@ fn open_the_exact_duplicate_heading_beside_preserves_the_writer_and_reuses_the_r
             .contains(&other.editor.doc.heading_indices()[1])
     );
     let peer = other.id.clone();
+    assert!(other.reference_heading(other.editor.doc.heading_indices()[3]));
+    assert!(!other.reference_heading(other.editor.doc.heading_indices()[1]));
+    assert!(
+        rt.accessibility_json()
+            .to_string()
+            .contains("第 306 行，交接 / 检查")
+    );
     assert_ne!(peer, id);
     rt.ime(rune::Ime::Commit("再写。".into()));
     settle(&mut rt);
@@ -715,6 +722,33 @@ fn a_preview_keeps_the_visible_heading_on_reflow_but_never_undoes_manual_scrolli
             .get()
             < 2.
     );
+    let writer = rt.state.kb.pane_active_tab(0).unwrap();
+    let key = active_input_key(0, &writer.id, writer.editor.active_block.unwrap());
+    rt.click(&format!("kb-preview-label-{peer}"));
+    settle(&mut rt);
+    assert!(visible(&rt), "explicit jump must restore the reference");
+    assert_eq!(rt.state.kb.active_pane, 0);
+    assert_eq!(rt.presented_focus_key(), Some(key.as_str()));
+}
+
+#[test]
+fn comparison_after_refresh_must_not_label_an_unrelated_heading() {
+    use crate::ui::kb::inspector::comparison_caption;
+    let (mut rt, id) = panels("---\ntags: [交接]\n---\n# 归档\n## 核验 ^id\n正文");
+    let tab = rt.state.kb.tab_by_id_mut(&id).unwrap();
+    tab.editor.view_mode = ViewMode::Reading;
+    tab.mark_chapter(1, None);
+    let saved = tab.chapter_preview.unwrap();
+    assert_eq!(comparison_caption(tab), Some((5, "归档 / 核验".into())));
+    tab.editor
+        .reload_markdown("新增一段\n# 归档\n## 核验 ^id\n正文");
+    tab.mark_chapter(1, Some(saved.signature));
+    assert_eq!(comparison_caption(tab), Some((3, "归档 / 核验".into())));
+    tab.editor.reload_markdown("# 发布\n## 核验 ^id\n正文");
+    tab.mark_chapter(1, Some(saved.signature));
+    assert!(comparison_caption(tab).is_none());
+    assert!(!tab.reference_heading(1));
+    assert!(tab.chapter_preview.is_some(), "still a dismissible reader");
 }
 
 #[test]

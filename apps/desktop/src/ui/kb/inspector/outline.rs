@@ -39,6 +39,20 @@ fn entry(tab: &KbTabState, ord: usize) -> (u8, &str) {
         },
     )
 }
+
+pub(in crate::ui::kb) fn comparison_caption(tab: &KbTabState) -> Option<(usize, String)> {
+    let ord = tab.preview_ordinal()?;
+    let doc = &tab.editor.doc;
+    let id = doc.block_by_index(*doc.heading_indices().get(ord)?)?.id;
+    let line = doc.source_line(pigcode_kb::DocPos::new(id, 0))?;
+    let mut path = tab.editor.outline_cache.rows(tab).path(tab, ord);
+    if !path.is_empty() {
+        path.push_str(" / ");
+    }
+    path.push_str(entry(tab, ord).1);
+    Some((line, path))
+}
+
 fn selection(tab: &KbTabState, visible: &[usize]) -> usize {
     let editor = &tab.editor;
     let default = || {
