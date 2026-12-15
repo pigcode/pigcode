@@ -15,6 +15,8 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 DESKTOP_TEST = "kb_long_input_release_benchmark"
+PANELS_TEST = "kb_expanded_sidebar_input_benchmark"
+MARKDOWN_TEST = "kb_markdown_boundaries_benchmark"
 
 
 def sample_notes() -> bytes:
@@ -31,11 +33,11 @@ def compress_notes(payload: bytes, stop: threading.Event) -> None:
 
 
 def measure(
-    command: list[str], cwd: Path, workers: int, payload: bytes, *, desktop: bool
+    command: list[str], cwd: Path, workers: int, payload: bytes, *, desktop: bool, panels: bool = False
 ) -> tuple[list[dict], bool]:
     start = "running 1 test" if desktop else " +0: KB-INPUT:"
     marker = "[KB-RUNE] " if desktop else "[KB-INPUT] "
-    expected = 2 if desktop else 1
+    expected = 2 if desktop and not panels else 1
     stop = threading.Event()
     jobs: list[threading.Thread] = []
     rows = []
@@ -77,12 +79,14 @@ def run(app: Path, workers: int, payload: bytes) -> tuple[dict, bool]:
     return dict(row, workers=workers, passed=passed), passed
 
 
-def desktop_rows(root: Path, command: list[str], workers: int, payload: bytes) -> list[dict]:
-    rows, verified = measure(command, root, workers, payload, desktop=True)
+def desktop_rows(
+    root: Path, command: list[str], workers: int, payload: bytes, *, panels: bool = False
+) -> list[dict]:
+    rows, verified = measure(command, root, workers, payload, desktop=True, panels=panels)
     if not verified:
         raise RuntimeError("桌面端输入后的原文或文件校验失败。")
     for row in rows:
-        values = sorted(row["frameUs"])
+        values = sorted(row["editUs"] if "editUs" in row else row["frameUs"])
         if len(values) != row["n"]:
             raise RuntimeError("缺少帧测量值。")
         for percentile in (50, 95, 99):
@@ -94,10 +98,21 @@ def desktop_rows(root: Path, command: list[str], workers: int, payload: bytes) -
     return rows
 
 
+def duration(us: int) -> str:
+    if us == 0:
+        return "<1 µs"
+    if us < 1000:
+        return f"{us} µs"
+    return f"{us/1000:.2f} ms"
+
+
 def main() -> int:
     max_workers = min(24, 2 * (os.cpu_count() or 1))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--desktop", action="store_true", help="测量 Rune Release 版，默认测手机编辑器")
+    scene = parser.add_mutually_exclusive_group()
+    scene.add_argument("--markdown", action="store_true", help="只测文档模型中的代码块与连续双链编辑，不含界面")
+    scene.add_argument("--panels", action="store_true", help="运行桌面端同时展开千个标签和五千个章节的场景")
     parser.add_argument("--workers", type=int, choices=range(max_workers + 1), default=0)
     parser.add_argument("--runs", type=int, choices=range(1, 11), default=1)
     parser.add_argument("--output", type=Path, help="写入每次输入的微秒测量值")
@@ -105,21 +120,29 @@ def main() -> int:
     payload = sample_notes()
     rows = []
     for i in range(opts.runs):
-        if opts.desktop:
+        if opts.markdown:
             command = [
-                "cargo", "test", "--release", "--locked", "-p", "pigcode-desktop",
-                "--bin", "pigcode-desktop", DESKTOP_TEST, "--", "--ignored", "--nocapture",
+                "cargo", "test", "--release", "--locked", "-p", "pigcode-kb",
+                "--test", "markdown_pressure", MARKDOWN_TEST, "--", "--ignored", "--nocapture",
             ]
             batch = desktop_rows(ROOT, command, opts.workers, payload)
+        elif opts.desktop or opts.panels:
+            command = [
+                "cargo", "test", "--release", "--locked", "-p", "pigcode-desktop",
+                "--bin", "pigcode-desktop", PANELS_TEST if opts.panels else DESKTOP_TEST,
+                "--", "--ignored", "--nocapture",
+            ]
+            batch = desktop_rows(ROOT, command, opts.workers, payload, panels=opts.panels)
         else:
             mobile, _ = run(ROOT / "apps/mobile/app", opts.workers, payload)
             batch = [mobile]
         rows.extend(batch)
         for row in batch:
             seek = f" · 跳转 {row['seekUs']/1000:.2f} ms" if "seekUs" in row else ""
+            phase = "文档模型 · " if "editUs" in row else ""
             print(
-                f"轮次 {i + 1} · {row.get('phase','手机正文')} · {row['n']} 次输入"
-                f" · P50 {row['p50Us']/1000:.2f} ms · P99 {row['p99Us']/1000:.2f} ms{seek}"
+                f"轮次 {i + 1} · {phase}{row.get('phase','手机正文')} · {row['n']} 次输入"
+                f" · P50 {duration(row['p50Us'])} · P99 {duration(row['p99Us'])}{seek}"
                 f" · 达到或超过 50 ms 共 {row['over50']} 次",
                 flush=True,
             )
