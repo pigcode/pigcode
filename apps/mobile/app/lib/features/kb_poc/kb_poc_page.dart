@@ -73,8 +73,7 @@ class _KbPocPageState extends State<KbPocPage> {
   final LayerLink _endHandleLink = LayerLink();
   final LayerLink _toolbarLink = LayerLink();
 
-  Timer? _caretBlinkTimer;
-  final _caretVisible = ValueNotifier(true);
+  final _caretVisible = KbCaretBlink();
   late KbEditorControls _controls;
   bool _isBenchMode = false;
   bool _frontmatterExpanded = false;
@@ -168,7 +167,6 @@ class _KbPocPageState extends State<KbPocPage> {
     _telemetryTimer?.cancel();
     _telemetry.dispose();
     _caretVisible.dispose();
-    _caretBlinkTimer?.cancel();
     _scrollController.removeListener(_onScrollChanged);
     _focusNode.removeListener(_onFocusChanged);
     _controller.removeListener(_onControllerChanged);
@@ -196,9 +194,9 @@ class _KbPocPageState extends State<KbPocPage> {
   void _onFocusChanged() {
     if (_focusNode.hasFocus && _controller.mode != ViewMode.reading) {
       _inputBridge.openOrSyncConnection();
-      _startCaretBlink();
+      _caretVisible.start();
     } else {
-      _stopCaretBlink();
+      _caretVisible.stop();
       _inputBridge.closeConnection();
       _selectionOverlay.hide();
     }
@@ -211,7 +209,7 @@ class _KbPocPageState extends State<KbPocPage> {
     if (!mounted) {
       return;
     }
-    _resetCaretBlink();
+    _caretVisible.touch();
     _sampleTelemetry();
     final next = _controller.controls;
     final changed = _controls != next;
@@ -237,31 +235,6 @@ class _KbPocPageState extends State<KbPocPage> {
       _selectionOverlay.syncOverlay(context, showToolbar: false);
       setState(() {});
     }
-  }
-
-  void _startCaretBlink() {
-    _caretVisible.value = true;
-    _caretBlinkTimer?.cancel();
-    _caretBlinkTimer = Timer.periodic(const Duration(milliseconds: 540), (_) {
-      if (!mounted || !_focusNode.hasFocus) {
-        return;
-      }
-      _caretVisible.value = !_caretVisible.value;
-    });
-  }
-
-  void _resetCaretBlink() {
-    if (!_focusNode.hasFocus) {
-      return;
-    }
-    _caretVisible.value = true;
-    _startCaretBlink();
-  }
-
-  void _stopCaretBlink() {
-    _caretBlinkTimer?.cancel();
-    _caretBlinkTimer = null;
-    _caretVisible.value = false;
   }
 
   void _activateEditorFocus() {

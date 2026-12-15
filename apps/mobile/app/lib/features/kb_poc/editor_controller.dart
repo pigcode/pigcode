@@ -484,20 +484,22 @@ class KbEditorController extends ChangeNotifier {
           SourceRange(startUtf16, endUtf16);
     }
 
+    var remapped = false;
     if (startUtf16 != endUtf16 || replacement.isNotEmpty) {
-      _document.replaceBlockText(
+      remapped = _document.replaceBlockText(
         blockId,
         startUtf16,
         endUtf16,
         replacement,
         newCaretUtf16: selectionExtentUtf16,
+        newAnchorUtf16: selectionBaseUtf16,
         coalesce: !nowComposing && replacement.length <= 1,
         timestampMs: DateTime.now().millisecondsSinceEpoch,
       );
     }
 
     final updatedBlock = _document.blockById(blockId);
-    if (updatedBlock != null) {
+    if (!remapped && updatedBlock != null) {
       final maxLen = updatedBlock.source.length;
       final base = UtfOffsetConverter.clampUtf16Boundary(
         updatedBlock.source,
@@ -549,7 +551,7 @@ class KbEditorController extends ChangeNotifier {
     if (publish) {
       onDocumentEdited?.call(_document.snapshot());
     }
-    if (syncPlatform) {
+    if (syncPlatform || remapped) {
       onSyncPlatformInput?.call();
     }
   }
@@ -680,12 +682,12 @@ class KbEditorController extends ChangeNotifier {
   }
 
   /// Replaces the current selection (single- or cross-block) with [text].
-  void replaceSelection(String text) {
+  void replaceSelection(String text, {DocSelection? range}) {
     if (_mode == ViewMode.reading || isComposing) {
       return;
     }
     final sw = Stopwatch()..start();
-    _document.replaceSelection(text);
+    _document.replaceSelection(text, range: range);
     _clearComposingState();
     _refreshCompletion();
     sw.stop();

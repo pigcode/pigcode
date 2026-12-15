@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 
 import '../../app/theme.dart';
@@ -42,7 +43,7 @@ class KbBlockItemWidget extends StatefulWidget {
   final KbEditorController controller;
   final BlockLayoutRegistry registry;
   final bool isEditorFocused;
-  final bool caretVisible;
+  final ValueListenable<bool> caretVisible;
   final BlockTapCallback onTapPosition;
   final void Function(BlockNode block, DocPos pos) onLongPressPosition;
   final TableCellEditCallback onEditTableCell;
@@ -296,7 +297,9 @@ class KbBlockItemWidget extends StatefulWidget {
       BlockKind.listItem => const EdgeInsets.symmetric(vertical: 2.5),
       _ =>
         block.source.isEmpty
-            ? const EdgeInsets.symmetric(vertical: 2)
+            ? (controller.mode == ViewMode.source
+                  ? const EdgeInsets.symmetric(vertical: 2)
+                  : EdgeInsets.zero)
             : const EdgeInsets.symmetric(vertical: 4),
     };
 
@@ -386,7 +389,7 @@ class _KbTextBlockWidget extends StatefulWidget {
   final int? caretOffset;
   final bool continuesAfter;
   final bool isEditorFocused;
-  final bool caretVisible;
+  final ValueListenable<bool> caretVisible;
   final TextRange? composingRange;
   final BlockTapCallback onTapPosition;
   final void Function(BlockNode block, DocPos pos) onLongPressPosition;
@@ -428,6 +431,20 @@ class _KbTextBlockWidgetState extends State<_KbTextBlockWidget> {
     );
   }
 
+  void _tapAt(Offset point) {
+    final pos = _handle.hitTestGlobal(point, widget.block);
+    widget.onTapPosition(
+      widget.block,
+      pos,
+      _handle.hitTestLinkAtSource(pos.utf16Offset),
+    );
+  }
+
+  void _longPressAt(Offset point) => widget.onLongPressPosition(
+    widget.block,
+    _handle.hitTestGlobal(point, widget.block),
+  );
+
   void _onSemanticTap() {
     final pos = _semanticPosition();
     widget.onTapPosition(
@@ -466,7 +483,22 @@ class _KbTextBlockWidgetState extends State<_KbTextBlockWidget> {
   @override
   void didUpdateWidget(covariant _KbTextBlockWidget oldWidget) {
     super.didUpdateWidget(oldWidget);
-    _rebuildDisplay();
+    final updated =
+        oldWidget.block.id == widget.block.id &&
+            identical(widget.colors, oldWidget.colors) &&
+            widget.composingRange == null &&
+            oldWidget.composingRange == null
+        ? _display.editPlainTail(
+            oldWidget.block.source,
+            widget.block.source,
+            widget.projection,
+          )
+        : null;
+    if (updated == null) {
+      _rebuildDisplay();
+    } else {
+      _display = updated;
+    }
     if (oldWidget.block.id != widget.block.id) {
       oldWidget.registry.unregister(oldWidget.block.id, _handle);
       _handle = BlockLayoutHandle(
@@ -506,33 +538,24 @@ class _KbTextBlockWidgetState extends State<_KbTextBlockWidget> {
         ? _display.offsetMap.sourceToDisplay(widget.caretOffset!)
         : null;
 
-    final richContent = GestureDetector(
-      excludeFromSemantics: true,
-      behavior: HitTestBehavior.opaque,
-      onTapUp: (details) {
-        final pos = _handle.hitTestGlobal(details.globalPosition, widget.block);
-        final hitLink = _handle.hitTestLinkAtSource(pos.utf16Offset);
-        widget.onTapPosition(widget.block, pos, hitLink);
-      },
-      onLongPressStart: (details) {
-        final pos = _handle.hitTestGlobal(details.globalPosition, widget.block);
-        widget.onLongPressPosition(widget.block, pos);
-      },
-      child: BlockParagraph(
-        key: _textKey,
-        display: _display,
-        colors: widget.colors,
-        caret: widget.isEditorFocused && widget.caretVisible
-            ? displayCaretOffset
-            : null,
-        selection: displaySelection,
-        continuesAfter: widget.continuesAfter,
-        headingLevel: widget.block.metadata.headingLevel,
-        hits: widget.findRanges,
-        activeHit: widget.activeFind,
-        onTap: _onSemanticTap,
-        onLongPress: _onSemanticLongPress,
-      ),
+    final richContent = BlockParagraph(
+      compactBlank:
+          widget.block.source.isEmpty &&
+          widget.controller?.mode != ViewMode.source,
+      onTapAt: _tapAt,
+      onLongPressAt: _longPressAt,
+      key: _textKey,
+      display: _display,
+      colors: widget.colors,
+      caret: widget.isEditorFocused ? displayCaretOffset : null,
+      blink: widget.caretVisible,
+      selection: displaySelection,
+      continuesAfter: widget.continuesAfter,
+      headingLevel: widget.block.metadata.headingLevel,
+      hits: widget.findRanges,
+      activeHit: widget.activeFind,
+      onTap: _onSemanticTap,
+      onLongPress: _onSemanticLongPress,
     );
 
     Widget content = richContent;
@@ -627,7 +650,7 @@ class _KbCalloutBlockWidget extends StatelessWidget {
   final int? caretOffset;
   final bool continuesAfter;
   final bool isEditorFocused;
-  final bool caretVisible;
+  final ValueListenable<bool> caretVisible;
   final TextRange? composingRange;
   final BlockTapCallback onTapPosition;
   final void Function(BlockNode block, DocPos pos) onLongPressPosition;
@@ -752,7 +775,7 @@ class _KbTableBlockWidget extends StatelessWidget {
   final int? caretOffset;
   final bool continuesAfter;
   final bool isEditorFocused;
-  final bool caretVisible;
+  final ValueListenable<bool> caretVisible;
   final TextRange? composingRange;
   final BlockTapCallback onTapPosition;
   final void Function(BlockNode block, DocPos pos) onLongPressPosition;
@@ -950,7 +973,7 @@ class _KbEmbedBlockWidget extends StatelessWidget {
   final int? caretOffset;
   final bool continuesAfter;
   final bool isEditorFocused;
-  final bool caretVisible;
+  final ValueListenable<bool> caretVisible;
   final TextRange? composingRange;
   final BlockTapCallback onTapPosition;
   final void Function(BlockNode block, DocPos pos) onLongPressPosition;
@@ -1126,7 +1149,7 @@ class _KbCodeFenceBlockWidget extends StatelessWidget {
   final int? caretOffset;
   final bool continuesAfter;
   final bool isEditorFocused;
-  final bool caretVisible;
+  final ValueListenable<bool> caretVisible;
   final TextRange? composingRange;
   final BlockTapCallback onTapPosition;
   final void Function(BlockNode block, DocPos pos) onLongPressPosition;
@@ -1204,7 +1227,7 @@ class _KbMathBlockWidget extends StatelessWidget {
   final int? caretOffset;
   final bool continuesAfter;
   final bool isEditorFocused;
-  final bool caretVisible;
+  final ValueListenable<bool> caretVisible;
   final TextRange? composingRange;
   final BlockTapCallback onTapPosition;
   final void Function(BlockNode block, DocPos pos) onLongPressPosition;
@@ -1313,7 +1336,7 @@ class _KbMermaidBlockWidget extends StatelessWidget {
   final int? caretOffset;
   final bool continuesAfter;
   final bool isEditorFocused;
-  final bool caretVisible;
+  final ValueListenable<bool> caretVisible;
   final TextRange? composingRange;
   final BlockTapCallback onTapPosition;
   final void Function(BlockNode block, DocPos pos) onLongPressPosition;

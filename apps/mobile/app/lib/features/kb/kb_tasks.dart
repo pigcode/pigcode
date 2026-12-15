@@ -8,6 +8,7 @@ import '../../state/kb.dart';
 import '../../state/providers.dart' show clockProvider;
 import 'kb_capture.dart';
 import 'kb_deadline.dart';
+import 'kb_query_controller.dart';
 import 'kb_saved_search.dart';
 
 class KbTasksPage extends ConsumerStatefulWidget {
@@ -38,14 +39,14 @@ String _display(String source) {
 }
 
 class _KbTasksPageState extends ConsumerState<KbTasksPage> {
-  final _search = TextEditingController();
+  late final _search = KbQueryController((_) => _schedule(reset: true));
   final _scroll = ScrollController();
   Timer? _debounce;
   bool? _filter = false;
   String? _due, _folder;
   String get _query => _folder == null
-      ? _search.text.trim()
-      : 'path:"$_folder/" ${_search.text.trim()}'.trimRight();
+      ? _search.query.trim()
+      : 'path:"$_folder/" ${_search.query.trim()}'.trimRight();
   ({String? value})? _undoDate;
   KbTaskListResult? _page;
   String? _error;
@@ -61,7 +62,7 @@ class _KbTasksPageState extends ConsumerState<KbTasksPage> {
     super.initState();
     if (widget.initial case final value?) {
       _filter = value.checked;
-      _search.text = value.text;
+      _search.reset(value.text);
       _due = value.due;
       _folder = value.folder;
     }
@@ -374,7 +375,7 @@ class _KbTasksPageState extends ConsumerState<KbTasksPage> {
                         host: widget.library.hostId,
                         kb: widget.library.id,
                         tasks: true,
-                        text: _search.text.trim(),
+                        text: _search.query.trim(),
                         checked: _filter,
                         due: _due,
                         folder: _folder,
@@ -439,7 +440,7 @@ class _KbTasksPageState extends ConsumerState<KbTasksPage> {
                               _filter = false;
                               _due = null;
                               _folder = null;
-                              _search.clear();
+                              _search.reset();
                               await _load(reset: true);
                             }
                           },
@@ -457,8 +458,9 @@ class _KbTasksPageState extends ConsumerState<KbTasksPage> {
                   key: const ValueKey('kb-tasks-query'),
                   controller: _search,
                   maxLines: 1,
-                  onChanged: (_) => _schedule(reset: true),
-                  onSubmitted: (_) => unawaited(_load(reset: true)),
+                  onSubmitted: (_) {
+                    if (!_search.composing) unawaited(_load(reset: true));
+                  },
                   textInputAction: TextInputAction.search,
                   style: TextStyle(fontSize: 14.5, color: c.textPrimary),
                   decoration: InputDecoration(
@@ -486,7 +488,7 @@ class _KbTasksPageState extends ConsumerState<KbTasksPage> {
                             tooltip: '清除搜索',
                             icon: const Icon(Icons.cancel_outlined, size: 18),
                             onPressed: () {
-                              _search.clear();
+                              _search.reset();
                               unawaited(_load(reset: true));
                             },
                           ),

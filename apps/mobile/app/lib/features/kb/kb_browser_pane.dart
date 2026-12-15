@@ -11,6 +11,7 @@ import 'kb_capture.dart';
 import 'kb_data_view.dart';
 import 'kb_deadline.dart';
 import 'kb_graph_view.dart';
+import 'kb_query_controller.dart';
 import 'kb_saved_search.dart';
 import 'kb_tasks.dart';
 
@@ -136,9 +137,10 @@ class KbBrowserPane extends ConsumerStatefulWidget {
 
 class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
   final Set<String> _collapsedFolders = <String>{};
-  final TextEditingController _searchController = TextEditingController();
+  late final _searchController = KbQueryController(_onSearchChanged);
   Timer? _searchDebounce;
 
+  bool _treeExpanded = true;
   bool _viewsExpanded = false;
   bool _bookmarksExpanded = false;
   bool _tagsExpanded = false;
@@ -156,7 +158,7 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.searchActive && !widget.searchActive) {
       _searchDebounce?.cancel();
-      _searchController.clear();
+      _searchController.reset();
     }
   }
 
@@ -372,294 +374,352 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
       return const Center(child: CircularProgressIndicator(strokeWidth: 2));
     }
 
+    final rows = _treeRows(kbState);
+    final collapsibleTree = kbState.totalNotes > 16;
     return RefreshIndicator(
       onRefresh: notifier.refreshTree,
-      child: ListView(
+      child: CustomScrollView(
         key: const ValueKey<String>('kb-browser-scroll'),
-        padding: const EdgeInsets.only(top: 6, bottom: 36),
-        children: <Widget>[
-          if (kbState.activeKb case final library?) ...[
-            KbTaskReminder(
-              lib: library,
-              onOpen: (search) =>
-                  unawaited(_openTasks(library, initial: search)),
-            ),
-            KbResumeCapture(lib: library, online: kbState.isOnline),
-            KbSearchShortcuts(
-              lib: library,
-              onSelect: (entry) {
-                if (entry.tasks) {
-                  unawaited(_openTasks(library, initial: entry));
-                } else {
-                  _searchDebounce?.cancel();
-                  _searchController.text = entry.text;
-                  widget.onSearchActiveChanged?.call(true);
-                  unawaited(
-                    notifier.searchNotes(
-                      text: entry.text,
-                      tag: entry.tag,
-                      clearTag: entry.tag == null,
-                      folderPrefix: entry.folder,
-                      clearFolder: entry.folder == null,
-                      noteType: entry.type,
-                      clearType: entry.type == null,
-                    ),
-                  );
-                }
-              },
-            ),
-            _buildQuietNavigationRow(
-              key: const ValueKey('kb-section-tasks'),
-              colors: colors,
-              icon: Icons.check_box_outlined,
-              label: '待办事项',
-              onTap: () => unawaited(_openTasks(library)),
-            ),
-            const PigcodeHairline(indent: 16),
-            const SizedBox(height: 6),
-          ],
+        physics: const AlwaysScrollableScrollPhysics(),
+        slivers: [
+          SliverList.list(
+            children: [
+              const SizedBox(height: 6),
+              if (kbState.activeKb case final library?) ...[
+                KbTaskReminder(
+                  lib: library,
+                  onOpen: (search) =>
+                      unawaited(_openTasks(library, initial: search)),
+                ),
+                KbResumeCapture(lib: library, online: kbState.isOnline),
+                KbSearchShortcuts(
+                  lib: library,
+                  onSelect: (entry) {
+                    if (entry.tasks) {
+                      unawaited(_openTasks(library, initial: entry));
+                    } else {
+                      _searchDebounce?.cancel();
+                      _searchController.reset(entry.text);
+                      widget.onSearchActiveChanged?.call(true);
+                      unawaited(
+                        notifier.searchNotes(
+                          text: entry.text,
+                          tag: entry.tag,
+                          clearTag: entry.tag == null,
+                          folderPrefix: entry.folder,
+                          clearFolder: entry.folder == null,
+                          noteType: entry.type,
+                          clearType: entry.type == null,
+                        ),
+                      );
+                    }
+                  },
+                ),
+                _buildQuietNavigationRow(
+                  key: const ValueKey('kb-section-tasks'),
+                  colors: colors,
+                  icon: Icons.check_box_outlined,
+                  label: '待办事项',
+                  onTap: () => unawaited(_openTasks(library)),
+                ),
+                const PigcodeHairline(indent: 16),
+                const SizedBox(height: 6),
+                if (collapsibleTree)
+                  _buildCollapsibleHeader(
+                    key: const ValueKey('kb-section-folders'),
+                    colors: colors,
+                    icon: Icons.folder_copy_outlined,
+                    label: '笔记目录 · ${kbState.totalNotes} 篇',
+                    expanded: _treeExpanded,
+                    onTap: () => setState(() => _treeExpanded = !_treeExpanded),
+                  ),
+              ],
+            ],
+          ),
           if (kbState.treeNodes.isEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 48),
-              child: Text(
-                kbState.isOnline ? '当前知识库尚无笔记，点击右上角「+」开始写作' : '离线模式下暂无缓存目录',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 13.5, color: colors.textMuted),
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 28,
+                  vertical: 48,
+                ),
+                child: Text(
+                  kbState.isOnline ? '当前知识库尚无笔记，点击右上角「+」开始写作' : '离线模式下暂无缓存目录',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 13.5, color: colors.textMuted),
+                ),
               ),
             )
-          else
-            ..._buildTreeWidgets(
-              colors,
-              kbState,
-              kbState.treeNodes,
-              depth: 0,
-              offlineCache: offlineCache,
+          else if (!collapsibleTree || _treeExpanded)
+            SliverFixedExtentList.builder(
+              itemExtent: 42,
+              itemCount: rows.length,
+              itemBuilder: (context, i) => _treeRow(
+                colors,
+                kbState,
+                rows[i].$1,
+                rows[i].$2,
+                offlineCache,
+              ),
             ),
-          const SizedBox(height: 20),
-          const PigcodeHairline(indent: 16),
-          const SizedBox(height: 8),
-          // Ultra-quiet collapsible sections below the tree (collapsed by default).
-          _buildCollapsibleHeader(
-            key: const ValueKey<String>('kb-section-views'),
-            colors: colors,
-            icon: Icons.table_chart_outlined,
-            label: '视图',
-            expanded: _viewsExpanded,
-            onTap: () {
-              final next = !_viewsExpanded;
-              setState(() => _viewsExpanded = next);
-              if (next) {
-                unawaited(notifier.loadViews());
-              }
-            },
-          ),
-          if (_viewsExpanded) ..._buildViewRows(colors, kbState),
-          _buildQuietNavigationRow(
-            key: const ValueKey<String>('kb-section-graph'),
-            colors: colors,
-            icon: Icons.hub_outlined,
-            label: '图谱',
-            onTap: () {
-              unawaited(
-                Navigator.of(context).push<void>(
-                  MaterialPageRoute<void>(
-                    builder: (_) => KbGlobalGraphPage(
-                      onNavigateToHosts: widget.onNavigateToHosts,
-                      onNavigateToThreads: widget.onNavigateToThreads,
+          SliverList.list(
+            children: [
+              const SizedBox(height: 20),
+              const PigcodeHairline(indent: 16),
+              const SizedBox(height: 8),
+              // Ultra-quiet collapsible sections below the tree (collapsed by default).
+              _buildCollapsibleHeader(
+                key: const ValueKey<String>('kb-section-views'),
+                colors: colors,
+                icon: Icons.table_chart_outlined,
+                label: '视图',
+                expanded: _viewsExpanded,
+                onTap: () {
+                  final next = !_viewsExpanded;
+                  setState(() => _viewsExpanded = next);
+                  if (next) {
+                    unawaited(notifier.loadViews());
+                  }
+                },
+              ),
+              if (_viewsExpanded) ..._buildViewRows(colors, kbState),
+              _buildQuietNavigationRow(
+                key: const ValueKey<String>('kb-section-graph'),
+                colors: colors,
+                icon: Icons.hub_outlined,
+                label: '图谱',
+                onTap: () {
+                  unawaited(
+                    Navigator.of(context).push<void>(
+                      MaterialPageRoute<void>(
+                        builder: (_) => KbGlobalGraphPage(
+                          onNavigateToHosts: widget.onNavigateToHosts,
+                          onNavigateToThreads: widget.onNavigateToThreads,
+                        ),
+                      ),
                     ),
+                  );
+                },
+              ),
+              _buildCollapsibleHeader(
+                key: const ValueKey<String>('kb-section-bookmarks'),
+                colors: colors,
+                icon: Icons.bookmark_border_rounded,
+                label: '书签',
+                expanded: _bookmarksExpanded,
+                onTap: () {
+                  final next = !_bookmarksExpanded;
+                  setState(() => _bookmarksExpanded = next);
+                  if (next) {
+                    unawaited(notifier.loadBookmarks());
+                  }
+                },
+              ),
+              if (_bookmarksExpanded) ..._buildBookmarkRows(colors, kbState),
+              _buildCollapsibleHeader(
+                key: const ValueKey<String>('kb-section-tags'),
+                colors: colors,
+                icon: Icons.tag_rounded,
+                label: '标签',
+                expanded: _tagsExpanded,
+                onTap: () => setState(() => _tagsExpanded = !_tagsExpanded),
+              ),
+            ],
+          ),
+          if (_tagsExpanded)
+            _TagRows(
+              key: ValueKey(kbState.activeKbId),
+              tags: kbState.tagCounts,
+              onSelect: (tag) {
+                _searchController.reset();
+                widget.onSearchActiveChanged?.call(true);
+                unawaited(
+                  notifier.searchNotes(
+                    tag: tag,
+                    text: '',
+                    clearFolder: true,
+                    clearType: true,
                   ),
-                ),
-              );
-            },
+                );
+              },
+            ),
+          SliverList.list(
+            children: [
+              _buildCollapsibleHeader(
+                key: const ValueKey<String>('kb-section-trash'),
+                colors: colors,
+                icon: Icons.delete_outline_rounded,
+                label: '回收站',
+                expanded: _trashExpanded,
+                onTap: () {
+                  final next = !_trashExpanded;
+                  setState(() => _trashExpanded = next);
+                  if (next) {
+                    unawaited(notifier.loadTrash());
+                  }
+                },
+              ),
+              if (_trashExpanded) ..._buildTrashRows(colors, kbState),
+
+              const SizedBox(height: 36),
+            ],
           ),
-          _buildCollapsibleHeader(
-            key: const ValueKey<String>('kb-section-bookmarks'),
-            colors: colors,
-            icon: Icons.bookmark_border_rounded,
-            label: '书签',
-            expanded: _bookmarksExpanded,
-            onTap: () {
-              final next = !_bookmarksExpanded;
-              setState(() => _bookmarksExpanded = next);
-              if (next) {
-                unawaited(notifier.loadBookmarks());
-              }
-            },
-          ),
-          if (_bookmarksExpanded) ..._buildBookmarkRows(colors, kbState),
-          _buildCollapsibleHeader(
-            key: const ValueKey<String>('kb-section-tags'),
-            colors: colors,
-            icon: Icons.tag_rounded,
-            label: '标签',
-            expanded: _tagsExpanded,
-            onTap: () => setState(() => _tagsExpanded = !_tagsExpanded),
-          ),
-          if (_tagsExpanded) ..._buildTagRows(colors, kbState),
-          _buildCollapsibleHeader(
-            key: const ValueKey<String>('kb-section-trash'),
-            colors: colors,
-            icon: Icons.delete_outline_rounded,
-            label: '回收站',
-            expanded: _trashExpanded,
-            onTap: () {
-              final next = !_trashExpanded;
-              setState(() => _trashExpanded = next);
-              if (next) {
-                unawaited(notifier.loadTrash());
-              }
-            },
-          ),
-          if (_trashExpanded) ..._buildTrashRows(colors, kbState),
         ],
       ),
     );
   }
 
-  List<Widget> _buildTreeWidgets(
+  // Flatten only when an immutable tree arrives or a folder changes.
+  // The sliver builds row widgets and looks up drafts on demand.
+  List<KbTreeNode>? _treeSource;
+  String? _library;
+  final _flattened = <(KbTreeNode, int)>[];
+  List<(KbTreeNode, int)> _treeRows(KbState state) {
+    if (_library != state.activeKbId) {
+      _library = state.activeKbId;
+      _treeSource = null;
+      _treeExpanded = true;
+      _collapsedFolders.clear();
+    }
+    if (identical(_treeSource, state.treeNodes)) return _flattened;
+    _treeSource = state.treeNodes;
+    _flattened.clear();
+    void add(List<KbTreeNode> children, int depth) {
+      for (final n in children) {
+        if (n.kind == KbTreeNodeKind.folder) {
+          _flattened.add((n, depth));
+          if (!_collapsedFolders.contains(n.relPath)) {
+            add(n.children, depth + 1);
+          }
+        } else if (n.kind == KbTreeNodeKind.note) {
+          _flattened.add((n, depth));
+        }
+      }
+    }
+
+    add(state.treeNodes, 0);
+    return _flattened;
+  }
+
+  Widget _treeRow(
     PigcodeColors colors,
     KbState kbState,
-    List<KbTreeNode> nodes, {
-    required int depth,
-    required KbOfflineCache offlineCache,
-  }) {
-    final widgets = <Widget>[];
+    KbTreeNode node,
+    int depth,
+    KbOfflineCache offlineCache,
+  ) {
     final activeKbId = kbState.activeKbId;
     final activeRelPath = kbState.activeTab?.relPath;
+    final indent = 16.0 + depth.clamp(0, 7) * 18.0;
+    if (node.kind == KbTreeNodeKind.folder) {
+      final collapsed = _collapsedFolders.contains(node.relPath);
+      return InkWell(
+        key: ValueKey<String>('kb-folder-${node.relPath}'),
+        onTap: () => setState(() {
+          _treeSource = null;
+          if (collapsed) {
+            _collapsedFolders.remove(node.relPath);
+          } else {
+            _collapsedFolders.add(node.relPath);
+          }
+        }),
+        onLongPress: () => unawaited(_showFolderActionSheet(node)),
+        splashColor: Colors.transparent,
+        highlightColor: colors.hover,
+        child: SizedBox(
+          height: 42,
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(indent, 0, 16, 0),
+            child: Row(
+              children: <Widget>[
+                Icon(
+                  collapsed
+                      ? Icons.chevron_right_rounded
+                      : Icons.expand_more_rounded,
+                  size: 16,
+                  color: colors.textMuted,
+                ),
+                const SizedBox(width: 6),
+                Icon(Icons.folder_outlined, size: 16, color: colors.textMuted),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    node.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w500,
+                      color: colors.textPrimary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+    final isSelected = activeRelPath == node.relPath;
+    final hasOfflineDraft =
+        activeKbId != null &&
+        kbState.pendingDrafts.containsKey(
+          KbOfflineCache.noteKeyFor(activeKbId, node.relPath),
+        );
+    final isCached =
+        !kbState.isOnline &&
+        activeKbId != null &&
+        offlineCache.readCachedNote(activeKbId, node.relPath) != null;
+    final displayStem = kbFilenameStem(node.relPath);
 
-    for (final node in nodes) {
-      final indent = 16.0 + depth * 18.0;
-      if (node.kind == KbTreeNodeKind.folder) {
-        final collapsed = _collapsedFolders.contains(node.relPath);
-        widgets.add(
-          InkWell(
-            key: ValueKey<String>('kb-folder-${node.relPath}'),
-            onTap: () => setState(() {
-              if (collapsed) {
-                _collapsedFolders.remove(node.relPath);
-              } else {
-                _collapsedFolders.add(node.relPath);
-              }
-            }),
-            onLongPress: () => unawaited(_showFolderActionSheet(node)),
-            splashColor: Colors.transparent,
-            highlightColor: colors.hover,
-            child: SizedBox(
-              height: 42,
-              child: Padding(
-                padding: EdgeInsets.fromLTRB(indent, 0, 16, 0),
-                child: Row(
-                  children: <Widget>[
-                    Icon(
-                      collapsed
-                          ? Icons.chevron_right_rounded
-                          : Icons.expand_more_rounded,
-                      size: 16,
-                      color: colors.textMuted,
-                    ),
-                    const SizedBox(width: 6),
-                    Icon(
-                      Icons.folder_outlined,
-                      size: 16,
-                      color: colors.textMuted,
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        node.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 14.5,
-                          fontWeight: FontWeight.w500,
-                          color: colors.textPrimary,
-                        ),
-                      ),
-                    ),
-                  ],
+    return InkWell(
+      key: ValueKey<String>('kb-tree-note-${node.relPath}'),
+      onTap: () => unawaited(_openPath(node.relPath)),
+      onLongPress: () => unawaited(_showNoteActionSheet(node)),
+      splashColor: Colors.transparent,
+      highlightColor: colors.hover,
+      child: Container(
+        height: 42,
+        color: isSelected ? colors.selected : Colors.transparent,
+        padding: EdgeInsets.fromLTRB(indent + 22, 0, 16, 0),
+        child: Row(
+          children: <Widget>[
+            Icon(
+              Icons.description_outlined,
+              size: 16,
+              color: isSelected ? colors.textPrimary : colors.textMuted,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                displayStem,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 14.5,
+                  fontWeight: isSelected ? FontWeight.w500 : FontWeight.w400,
+                  color: colors.textPrimary,
                 ),
               ),
             ),
-          ),
-        );
-        if (!collapsed && node.children.isNotEmpty) {
-          widgets.addAll(
-            _buildTreeWidgets(
-              colors,
-              kbState,
-              node.children,
-              depth: depth + 1,
-              offlineCache: offlineCache,
-            ),
-          );
-        }
-      } else if (node.kind == KbTreeNodeKind.note) {
-        final isSelected = activeRelPath == node.relPath;
-        final hasOfflineDraft =
-            activeKbId != null &&
-            kbState.pendingDrafts.containsKey(
-              KbOfflineCache.noteKeyFor(activeKbId, node.relPath),
-            );
-        final isCached =
-            activeKbId != null &&
-            offlineCache.readCachedNote(activeKbId, node.relPath) != null;
-        final displayStem = kbFilenameStem(node.relPath);
-
-        widgets.add(
-          InkWell(
-            key: ValueKey<String>('kb-tree-note-${node.relPath}'),
-            onTap: () => unawaited(_openPath(node.relPath)),
-            onLongPress: () => unawaited(_showNoteActionSheet(node)),
-            splashColor: Colors.transparent,
-            highlightColor: colors.hover,
-            child: Container(
-              height: 42,
-              color: isSelected ? colors.selected : Colors.transparent,
-              padding: EdgeInsets.fromLTRB(indent + 22, 0, 16, 0),
-              child: Row(
-                children: <Widget>[
-                  Icon(
-                    Icons.description_outlined,
-                    size: 16,
-                    color: isSelected ? colors.textPrimary : colors.textMuted,
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      displayStem,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 14.5,
-                        fontWeight: isSelected
-                            ? FontWeight.w500
-                            : FontWeight.w400,
-                        color: colors.textPrimary,
-                      ),
-                    ),
-                  ),
-                  if (hasOfflineDraft)
-                    Padding(
-                      padding: const EdgeInsets.only(left: 8),
-                      child: PigcodeStatusDot(color: colors.warning, size: 6),
-                    )
-                  else if (!kbState.isOnline && isCached)
-                    Padding(
-                      padding: const EdgeInsets.only(left: 8),
-                      child: Icon(
-                        Icons.offline_pin_outlined,
-                        size: 14,
-                        color: colors.textMuted,
-                      ),
-                    ),
-                ],
+            if (hasOfflineDraft)
+              Padding(
+                padding: const EdgeInsets.only(left: 8),
+                child: PigcodeStatusDot(color: colors.warning, size: 6),
+              )
+            else if (!kbState.isOnline && isCached)
+              Padding(
+                padding: const EdgeInsets.only(left: 8),
+                child: Icon(
+                  Icons.offline_pin_outlined,
+                  size: 14,
+                  color: colors.textMuted,
+                ),
               ),
-            ),
-          ),
-        );
-      }
-    }
-    return widgets;
+          ],
+        ),
+      ),
+    );
   }
 
   Widget _buildCollapsibleHeader({
@@ -670,38 +730,72 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
     required bool expanded,
     required VoidCallback onTap,
   }) {
-    return InkWell(
+    return Builder(
       key: key,
-      onTap: onTap,
-      splashColor: Colors.transparent,
-      highlightColor: colors.hover,
-      child: SizedBox(
-        height: 42,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: Row(
-            children: <Widget>[
-              Icon(
-                expanded
-                    ? Icons.expand_more_rounded
-                    : Icons.chevron_right_rounded,
-                size: 16,
-                color: colors.textMuted,
-              ),
-              const SizedBox(width: 6),
-              Icon(icon, size: 16, color: colors.textMuted),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  label,
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w500,
-                    color: colors.textSecondary,
+      builder: (rowContext) => InkWell(
+        onTap: () {
+          onTap();
+          if (!expanded) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!rowContext.mounted) return;
+              final scroll = Scrollable.maybeOf(rowContext);
+              final view = scroll?.context.findRenderObject();
+              final header = rowContext.findRenderObject();
+              if (view is! RenderBox ||
+                  header is! RenderBox ||
+                  !header.hasSize ||
+                  !view.hasSize) {
+                return;
+              }
+              final bottom = header
+                  .localToGlobal(Offset(0, header.size.height), ancestor: view)
+                  .dy;
+              // Expose the first results if they would otherwise be below
+              // the screen. Leave the user's position alone when they fit.
+              if (view.size.height - bottom >= 168) return;
+              unawaited(
+                Scrollable.ensureVisible(
+                  rowContext,
+                  alignment: .20,
+                  duration: MediaQuery.disableAnimationsOf(rowContext)
+                      ? Duration.zero
+                      : const Duration(milliseconds: 160),
+                  curve: Curves.easeOut,
+                ),
+              );
+            });
+          }
+        },
+        splashColor: Colors.transparent,
+        highlightColor: colors.hover,
+        child: SizedBox(
+          height: 42,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Row(
+              children: <Widget>[
+                Icon(
+                  expanded
+                      ? Icons.expand_more_rounded
+                      : Icons.chevron_right_rounded,
+                  size: 16,
+                  color: colors.textMuted,
+                ),
+                const SizedBox(width: 6),
+                Icon(icon, size: 16, color: colors.textMuted),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w500,
+                      color: colors.textSecondary,
+                    ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -979,56 +1073,6 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
     ];
   }
 
-  List<Widget> _buildTagRows(PigcodeColors colors, KbState kbState) {
-    final entries = kbState.tagCounts.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
-    if (entries.isEmpty) {
-      return <Widget>[
-        Padding(
-          padding: const EdgeInsets.fromLTRB(44, 6, 16, 12),
-          child: Text(
-            '暂无标签',
-            style: TextStyle(fontSize: 13, color: colors.textMuted),
-          ),
-        ),
-      ];
-    }
-    return <Widget>[
-      for (final entry in entries)
-        InkWell(
-          key: ValueKey<String>('kb-tag-item-${entry.key}'),
-          onTap: () {
-            widget.onSearchActiveChanged?.call(true);
-            unawaited(
-              ref.read(kbProvider.notifier).searchNotes(tag: entry.key),
-            );
-          },
-          child: SizedBox(
-            height: 40,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(44, 0, 16, 0),
-              child: Row(
-                children: <Widget>[
-                  Expanded(
-                    child: Text(
-                      '#${entry.key}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 14, color: colors.textPrimary),
-                    ),
-                  ),
-                  Text(
-                    '${entry.value}',
-                    style: TextStyle(fontSize: 12, color: colors.textMuted),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-    ];
-  }
-
   List<Widget> _buildTrashRows(PigcodeColors colors, KbState kbState) {
     final notifier = ref.read(kbProvider.notifier);
     if (kbState.isLoadingTrash && kbState.trashItems.isEmpty) {
@@ -1139,9 +1183,25 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
     ];
   }
 
+  Map<String, int>? _lastTags;
+  List<String> _orderedTags = const [];
+  Iterable<String> _tagsForSearch(KbState state) sync* {
+    if (!identical(_lastTags, state.tagCounts)) {
+      _lastTags = state.tagCounts;
+      _orderedTags = state.tagCounts.keys.toList()..sort();
+    }
+    // A tag chosen outside the first eight must still have a visible
+    // control to remove the filter, even when it has no remaining notes.
+    final selected = state.searchTagFilter;
+    if (selected != null) yield selected;
+    yield* _orderedTags
+        .where((t) => t != selected)
+        .take(selected == null ? 8 : 7);
+  }
+
   Widget _buildSearchSection(PigcodeColors colors, KbState kbState) {
     final notifier = ref.read(kbProvider.notifier);
-    final allTags = kbState.tagCounts.keys.toList()..sort();
+    final allTags = _tagsForSearch(kbState);
     final folders = kbState.folderPaths;
 
     return Column(
@@ -1156,10 +1216,12 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
                   key: const ValueKey<String>('kb-search-input'),
                   controller: _searchController,
                   autofocus: true,
-                  onChanged: _onSearchChanged,
-                  onSubmitted: (v) {
+                  onSubmitted: (_) {
+                    if (_searchController.composing) return;
                     _searchDebounce?.cancel();
-                    unawaited(notifier.searchNotes(text: v));
+                    unawaited(
+                      notifier.searchNotes(text: _searchController.query),
+                    );
                   },
                   decoration: InputDecoration(
                     hintText: '标题、路径、正文或 #标签',
@@ -1167,9 +1229,10 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
                     prefixIcon: const Icon(Icons.search_rounded, size: 18),
                     suffixIcon: _searchController.text.isNotEmpty
                         ? IconButton(
+                            tooltip: '清除笔记搜索',
                             onPressed: () {
                               _searchDebounce?.cancel();
-                              _searchController.clear();
+                              _searchController.reset();
                               unawaited(notifier.searchNotes(text: ''));
                             },
                             icon: const Icon(Icons.close_rounded, size: 16),
@@ -1183,7 +1246,7 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
                   search: KbSavedSearch(
                     host: lib.hostId,
                     kb: lib.id,
-                    text: _searchController.text.trim(),
+                    text: _searchController.query.trim(),
                     tag: kbState.searchTagFilter,
                     folder: kbState.searchFolderPrefix,
                     type: kbState.searchTypeFilter,
@@ -1195,7 +1258,7 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
                   key: const ValueKey<String>('kb-search-close'),
                   onPressed: () {
                     _searchDebounce?.cancel();
-                    _searchController.clear();
+                    _searchController.reset();
                     notifier.clearSearch();
                     widget.onSearchActiveChanged!(false);
                   },
@@ -1572,6 +1635,167 @@ class _RenameNoteDialogState extends State<_RenameNoteDialog> {
           },
           child: const Text('确认重命名'),
         ),
+      ],
+    );
+  }
+}
+
+class _TagRows extends StatefulWidget {
+  const _TagRows({super.key, required this.tags, required this.onSelect});
+  final Map<String, int> tags;
+  final ValueChanged<String> onSelect;
+  @override
+  State<_TagRows> createState() => _TagRowsState();
+}
+
+class _TagRowsState extends State<_TagRows> {
+  late final _input = KbQueryController((_) => setState(_filter));
+  late List<MapEntry<String, int>> _all;
+  late List<MapEntry<String, int>> _results;
+
+  void _filter() {
+    final pattern = _input.query
+        .replaceFirst(RegExp(r'^\s*#+'), '')
+        .trim()
+        .toLowerCase();
+    if (pattern.isEmpty) {
+      _results = _all;
+      return;
+    }
+    final parts = pattern.split(RegExp(r'\s+'));
+    _results = _all
+        .where((e) {
+          final tag = e.key.toLowerCase();
+          return parts.every(tag.contains);
+        })
+        .toList(growable: false);
+  }
+
+  void _index() {
+    _all = widget.tags.entries.toList()
+      ..sort((a, b) {
+        final diff = b.value.compareTo(a.value);
+        return diff == 0 ? a.key.compareTo(b.key) : diff;
+      });
+    _filter();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _index();
+  }
+
+  @override
+  void didUpdateWidget(_TagRows oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(widget.tags, oldWidget.tags)) _index();
+  }
+
+  @override
+  void dispose() {
+    _input.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = PigcodeColors.of(context);
+    return SliverMainAxisGroup(
+      slivers: [
+        if (_all.length > 8 || _input.text.isNotEmpty)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(36, 3, 16, 6),
+              child: TextField(
+                key: const ValueKey('kb-tag-query'),
+                controller: _input,
+                autocorrect: false,
+                enableSuggestions: false,
+                textInputAction: TextInputAction.search,
+                onSubmitted: (_) {
+                  if (_input.composing) return;
+                  if (_results.length == 1) widget.onSelect(_results.first.key);
+                },
+                style: TextStyle(color: c.textPrimary, fontSize: 14),
+                decoration: InputDecoration(
+                  hintText: '筛选标签',
+                  isDense: true,
+                  filled: true,
+                  fillColor: c.field,
+                  contentPadding: const EdgeInsets.symmetric(
+                    vertical: 10,
+                    horizontal: 8,
+                  ),
+                  prefixIcon: Icon(
+                    Icons.search_rounded,
+                    size: 16,
+                    color: c.textMuted,
+                  ),
+                  prefixIconConstraints: const BoxConstraints(minWidth: 34),
+                  suffixIconConstraints: const BoxConstraints(maxHeight: 38),
+                  suffixIcon: _input.text.isEmpty
+                      ? null
+                      : IconButton(
+                          tooltip: '清除标签筛选',
+                          onPressed: () {
+                            _input.clear();
+                          },
+                          icon: Icon(
+                            Icons.cancel_outlined,
+                            size: 17,
+                            color: c.textSecondary,
+                          ),
+                        ),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(9),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        if (_results.isEmpty)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(44, 6, 16, 12),
+              child: Text(
+                _input.text.isEmpty ? '暂无标签' : '没有匹配的标签',
+                style: TextStyle(fontSize: 13, color: c.textMuted),
+              ),
+            ),
+          )
+        else
+          SliverFixedExtentList.builder(
+            itemExtent: 42,
+            itemCount: _results.length,
+            itemBuilder: (context, i) {
+              final entry = _results[i];
+              return InkWell(
+                key: ValueKey('kb-tag-item-${entry.key}'),
+                onTap: () => widget.onSelect(entry.key),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(44, 0, 16, 0),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '#${entry.key}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 14, color: c.textPrimary),
+                        ),
+                      ),
+                      Text(
+                        '${entry.value}',
+                        style: TextStyle(fontSize: 12, color: c.textMuted),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
       ],
     );
   }

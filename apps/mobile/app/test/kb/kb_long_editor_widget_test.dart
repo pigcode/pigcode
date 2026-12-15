@@ -30,6 +30,44 @@ Future<void> _openWorkspace(
 }
 
 void main() {
+  testWidgets('光标闪烁只重绘插入点，不重建或重排正文', (tester) async {
+    final h = await createWidgetHarness();
+    addTearDown(h.container.dispose);
+    h.server.notesByKb['kb_arch']!['engineering/架构决策.md']!.rawContent =
+        '第一行 **加粗**\n\n第二行';
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await _openWorkspace(tester, h.container);
+    await tester.tap(
+      find.byKey(const ValueKey('kb-tree-note-engineering/架构决策.md')),
+    );
+    await tester.pumpAndSettle();
+    final first = find.byType(KbBlockItemWidget).first;
+    await tester.tap(first);
+    await tester.pumpAndSettle();
+    final item = tester.widget<KbBlockItemWidget>(first);
+    final frame = tester.getRect(first);
+    final handle = item.registry.handleFor(item.block.id)!;
+    final before = handle.displayProjection;
+    final rebuild = debugOnRebuildDirtyWidget;
+    var edits = 0;
+    try {
+      debugOnRebuildDirtyWidget = (element, again) {
+        if (element.widget is KbBlockItemWidget) edits++;
+      };
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(const Duration(milliseconds: 560));
+      }
+    } finally {
+      debugOnRebuildDirtyWidget = rebuild;
+    }
+    expect(edits, 0);
+    expect(identical(before, handle.displayProjection), isTrue);
+    expect(tester.getRect(first), frame);
+    expect(tester.testTextInput.isVisible, isTrue);
+  });
+
   testWidgets('万行笔记连打时只重建正在编辑的段落，保存与撤销使用最新原文', (tester) async {
     final h = await createWidgetHarness();
     addTearDown(h.container.dispose);
@@ -562,5 +600,278 @@ void main() {
     await tester.pump(const Duration(milliseconds: 650));
     await tester.pumpAndSettle();
     expect(note.rawContent, '确认内容API测试没有丢失。');
+  });
+  testWidgets('行号预览能校验属性与上界，取消保留查找，万行远跳后一键回到原处', (tester) async {
+    final h = await createWidgetHarness();
+    addTearDown(h.container.dispose);
+    tester.view.physicalSize = const Size(320, 626);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final note = h.server.notesByKb['kb_arch']!['engineering/架构决策.md']!;
+    final original =
+        '---\nowner: 🍁\n---\n## 第一次发布\n~~~dart\n// 这一行\n~~~\n${'过渡段\n' * 9992}最后一行🌿';
+    note.rawContent = original;
+    await _openWorkspace(tester, h.container, dark: true);
+    Future<void> tap(String key) async {
+      final item = find.byKey(ValueKey(key));
+      expect(item, findsOneWidget, reason: key);
+      await tester.tap(item);
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> fill(String key, String text) async {
+      await tester.enterText(find.byKey(ValueKey(key)), text);
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.pumpAndSettle();
+    }
+
+    await tap('kb-tree-note-engineering/架构决策.md');
+    await tap('kb-editor-mode-toggle');
+    await tap('kb-editor-find');
+    tester.view.viewInsets = const FakeViewPadding(bottom: 245);
+    await fill('kb-note-find-input', '发布');
+    expect(find.byKey(const ValueKey('kb-note-find-replace')), findsNothing);
+    await tap('kb-note-find-list');
+    expect(find.text('4 行'), findsOneWidget);
+    await tap('kb-note-find-line');
+    await fill('kb-note-line-input', '2');
+    expect(find.textContaining('属性'), findsWidgets);
+    await fill('kb-note-line-input', '10001');
+    expect(find.textContaining('10000'), findsWidgets);
+    await tester.testTextInput.receiveAction(TextInputAction.go);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('kb-note-line-input')), findsOneWidget);
+    await fill('kb-note-line-input', '6');
+    expect(find.textContaining('这一行'), findsOneWidget);
+    await tap('kb-note-line-cancel');
+    expect(find.text('1 / 1'), findsOneWidget);
+    await tap('kb-note-find-line');
+    await fill('kb-note-line-input', '10000');
+    expect(find.textContaining('最后一行🌿'), findsOneWidget);
+    await tap('kb-note-line-jump');
+    tester.view.resetViewInsets();
+    await tester.pumpAndSettle();
+    final last = find.byWidgetPredicate(
+      (w) => w is KbBlockItemWidget && w.block.source == '最后一行🌿',
+    );
+    expect(last, findsOneWidget);
+    expect(tester.getTopLeft(last).dy, inInclusiveRange(40, 610));
+    await tap('kb-return-to-place');
+    expect(last, findsNothing);
+    expect(note.rawContent, original);
+    expect(h.container.read(kbProvider).activeTab!.isDirty, isFalse);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('单篇替换支持预览、取消、筛选、跨段一次撤销，不更改属性或未命中的同名内容', (tester) async {
+    final h = await createWidgetHarness();
+    addTearDown(h.container.dispose);
+    tester.view.physicalSize = const Size(320, 626);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final note = h.server.notesByKb['kb_arch']!['engineering/架构决策.md']!;
+    const original =
+        '---\nowner: API\n---\n## API 发布\n\n🍃 API 小写 api\n\n### API 归档';
+    note.rawContent = original;
+    await _openWorkspace(tester, h.container);
+    Future<void> tap(String key) async {
+      final item = find.byKey(ValueKey(key));
+      expect(item, findsOneWidget, reason: key);
+      await tester.tap(item);
+      await tester.pumpAndSettle();
+    }
+
+    await tap('kb-tree-note-engineering/架构决策.md');
+    final editor = tester
+        .widget<KbBlockItemWidget>(find.byType(KbBlockItemWidget).first)
+        .controller;
+    await tap('kb-editor-find');
+    tester.view.viewInsets = const FakeViewPadding(bottom: 245);
+    await tester.enterText(
+      find.byKey(const ValueKey('kb-note-find-input')),
+      'API',
+    );
+    await tester.pump(const Duration(milliseconds: 170));
+    await tester.pumpAndSettle();
+    await tap('kb-note-find-headings');
+    await tap('kb-note-find-replace');
+    await tester.enterText(
+      find.byKey(const ValueKey('kb-note-replace-input')),
+      '接口',
+    );
+    await tester.pumpAndSettle();
+    await tap('kb-note-replace-all');
+    expect(find.textContaining('2 处'), findsOneWidget);
+    expect(find.textContaining('第 4–8 行内'), findsOneWidget);
+    expect(find.textContaining('章节链接'), findsOneWidget);
+    await tap('kb-note-replace-cancel');
+    expect(editor.document.toMarkdown(), original);
+    await tap('kb-note-replace-all');
+    await tap('kb-note-replace-confirm');
+    final batch = original.replaceAll('# API', '# 接口');
+    expect(editor.document.toMarkdown(), batch);
+    expect(editor.document.undoDepth, 1);
+    final store = h.container.read(kbProvider.notifier);
+    final key = h.container.read(kbProvider).activeTab!.key;
+    await store.saveTabNow(key);
+    await tester.pumpAndSettle();
+    expect(note.rawContent, batch);
+    await tap('kb-note-replace-undo');
+    expect(editor.document.toMarkdown(), original);
+    expect(editor.selection.isCollapsed, isTrue);
+    await tap('kb-note-find-headings');
+    await tap('kb-note-find-case');
+    await tap('kb-note-find-next');
+    await tap('kb-note-replace-one');
+    expect(
+      editor.document.toMarkdown(),
+      original.replaceFirst('🍃 API', '🍃 接口'),
+    );
+    await tap('kb-note-replace-undo');
+    await tap('kb-note-find-close');
+    await store.saveTabNow(key);
+    await tester.pumpAndSettle();
+    expect(note.rawContent, original);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('空白行保留点击和光标位置，输入再撤销不改变原始空行', (tester) async {
+    final h = await createWidgetHarness();
+    addTearDown(h.container.dispose);
+    const raw = '第一行\n\n第三行';
+    h.server.notesByKb['kb_arch']!['engineering/架构决策.md']!.rawContent = raw;
+    await _openWorkspace(tester, h.container);
+    await tester.tap(
+      find.byKey(const ValueKey('kb-tree-note-engineering/架构决策.md')),
+    );
+    await tester.pumpAndSettle();
+    final gap = find.byWidgetPredicate(
+      (w) => w is KbBlockItemWidget && w.block.source.isEmpty,
+    );
+    final first = tester.widget<KbBlockItemWidget>(gap.first);
+    expect(tester.getSize(gap.first).height, inInclusiveRange(18, 22));
+    await tester.tap(gap.first);
+    await tester.pumpAndSettle();
+    final editor = first.controller;
+    expect(
+      editor.selection.focus,
+      DocPos(blockId: first.block.id, utf16Offset: 0),
+    );
+    expect(tester.testTextInput.isVisible, isTrue);
+    expect(
+      first.registry
+          .handleFor(first.block.id)!
+          .caretGeometryForSource(0)!
+          .lineHeight,
+      greaterThan(16),
+    );
+    editor.replaceSelection('第二行');
+    await tester.pump();
+    expect(editor.document.toMarkdown(), '第一行\n第二行\n第三行');
+    editor.undo();
+    await tester.pumpAndSettle();
+    expect(editor.document.toMarkdown(), raw);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('千个标签可按完整路径筛选，选中第九个以后的标签也能看到并清除筛选', (tester) async {
+    final h = await createWidgetHarness();
+    addTearDown(h.container.dispose);
+    tester.view.physicalSize = const Size(390, 598);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final note = h.server.notesByKb['kb_arch']!['engineering/架构决策.md']!;
+    note.tags = List.generate(
+      1000,
+      (i) => '专题/${i.toString().padLeft(4, '0')}',
+    );
+    await h.container
+        .read(kbProvider.notifier)
+        .selectKb('kb_arch', forceReload: true);
+    expect(h.container.read(kbProvider).tagCounts['专题/0999'], 1);
+    await _openWorkspace(tester, h.container);
+    Future<void> tap(String key) async {
+      final button = find.byKey(ValueKey(key));
+      expect(button, findsOneWidget, reason: key);
+      await tester.ensureVisible(button);
+      await tester.pumpAndSettle();
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+    }
+
+    await tap('kb-section-tags');
+    expect(find.byKey(const ValueKey('kb-tag-item-专题/0999')), findsNothing);
+    final field = find.byKey(const ValueKey('kb-tag-query'));
+    expect(field, findsOneWidget);
+    expect(tester.getBottomLeft(field).dy, lessThanOrEqualTo(500));
+    await tester.enterText(field, '#专题 0999');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('kb-tag-item-专题/0001')), findsNothing);
+    await tap('kb-tag-item-专题/0999');
+    expect(h.container.read(kbProvider).searchTagFilter, '专题/0999');
+    await tap('kb-search-tag-chip-专题/0999');
+    expect(h.container.read(kbProvider).searchTagFilter, isNull);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('返回目录后同一标签能继续撤销重做，关页和外部改写后丢弃旧历史', (tester) async {
+    final h = await createWidgetHarness();
+    addTearDown(h.container.dispose);
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    const path = 'engineering/架构决策.md';
+    final file = h.server.notesByKb['kb_arch']![path]!;
+    file.rawContent = '只保留这一句话。';
+    await _openWorkspace(tester, h.container);
+    final store = h.container.read(kbProvider.notifier);
+    Future<void> tap(String key) async {
+      await tester.tap(find.byKey(ValueKey(key)));
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> save() async {
+      await store.saveTabNow(h.container.read(kbProvider).activeTab!.key);
+      await tester.pumpAndSettle();
+    }
+
+    const tree = 'kb-tree-note-$path';
+    final paragraph = find.byType(KbBlockItemWidget).first;
+    KbBlockItemWidget block() => tester.widget<KbBlockItemWidget>(paragraph);
+    await tap(tree);
+    final original = block();
+    final edit = original.controller;
+    edit.setCaret(original.block.id, original.block.source.length);
+    edit.replaceSelection('测试');
+    await save();
+    expect(file.rawContent, '只保留这一句话。测试');
+    await tap('kb-editor-back');
+    await tap(tree);
+    expect(block().controller.canUndo, isTrue);
+    expect(block().controller.undo(), isTrue);
+    await save();
+    expect(file.rawContent, '只保留这一句话。');
+    await tap('kb-editor-back');
+    await tap(tree);
+    expect(block().controller.redo(), isTrue);
+    await save();
+    expect(file.rawContent, '只保留这一句话。测试');
+    await tap('kb-editor-back');
+    expect(
+      await store.closeTab(h.container.read(kbProvider).activeTab!.key),
+      isTrue,
+    );
+    await tester.pumpAndSettle();
+    await tap(tree);
+    expect(block().controller.canUndo, isFalse);
+    block().controller.replaceSelection('写入');
+    await save();
+    await tap('kb-editor-back');
+    file.rawContent = '外部版本';
+    file.revision++;
+    await tap(tree);
+    expect(block().controller.document.toMarkdown(), '外部版本');
+    expect(block().controller.canUndo, isFalse);
+    expect(tester.takeException(), isNull);
   });
 }

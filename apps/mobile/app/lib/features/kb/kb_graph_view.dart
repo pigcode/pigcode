@@ -8,6 +8,7 @@ import 'package:pigcode_protocol_dart/pigcode_protocol.dart';
 import '../../app/theme.dart';
 import '../../state/kb.dart';
 import 'kb_editor_view.dart';
+import 'kb_query_controller.dart';
 
 /// Positioned vertex inside [KbForceGraphLayout].
 final class KbGraphLayoutNode {
@@ -818,7 +819,7 @@ class KbGlobalGraphPage extends ConsumerStatefulWidget {
 class _KbGlobalGraphPageState extends ConsumerState<KbGlobalGraphPage> {
   final GlobalKey<KbGraphCanvasState> _canvasKey =
       GlobalKey<KbGraphCanvasState>();
-  final TextEditingController _searchController = TextEditingController();
+  late final _searchController=KbQueryController((_)=>setState((){}));
 
   bool _searchVisible = false;
   bool _includeGhosts = true;
@@ -1108,6 +1109,7 @@ class _KbGlobalGraphPageState extends ConsumerState<KbGlobalGraphPage> {
                 children: <Widget>[
                   IconButton(
                     key: const ValueKey<String>('kb-graph-back'),
+                    tooltip:'返回知识库',
                     onPressed: () => Navigator.of(context).maybePop(),
                     icon: Icon(
                       Icons.chevron_left_rounded,
@@ -1147,7 +1149,7 @@ class _KbGlobalGraphPageState extends ConsumerState<KbGlobalGraphPage> {
                       setState(() {
                         _searchVisible = !_searchVisible;
                         if (!_searchVisible) {
-                          _searchController.clear();
+                          _searchController.reset();
                         }
                       });
                     },
@@ -1190,7 +1192,7 @@ class _KbGlobalGraphPageState extends ConsumerState<KbGlobalGraphPage> {
                 key: const ValueKey<String>('kb-graph-search-input'),
                 controller: _searchController,
                 autofocus: true,
-                onChanged: (_) => setState(() {}),
+
                 style: TextStyle(fontSize: 14, color: colors.textPrimary),
                 decoration: InputDecoration(
                   hintText: '输入标题或标签高亮图谱节点…',
@@ -1217,7 +1219,7 @@ class _KbGlobalGraphPageState extends ConsumerState<KbGlobalGraphPage> {
                     key: _canvasKey,
                     canvasKey: const ValueKey<String>('kb-global-graph-canvas'),
                     graph: graph,
-                    highlightQuery: _searchController.text,
+                    highlightQuery: _searchController.query,
                     onTapNode: (node) => setState(() => _selectedNode = node),
                   ),
           ),

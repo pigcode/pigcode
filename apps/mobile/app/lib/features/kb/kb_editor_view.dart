@@ -214,15 +214,27 @@ class _KbEditorViewState extends ConsumerState<KbEditorView>
   final LayerLink _endHandleLink = LayerLink();
   final LayerLink _toolbarLink = LayerLink();
 
-  Timer? _caretBlinkTimer;
   Timer? _markTimer;
   int? _markedBlock;
-  final _caretVisible = ValueNotifier(true);
+  TextRange? _markedLine;
+  final _caretVisible = KbCaretBlink();
   late KbEditorControls _controls;
   bool _navTitleVisible = false;
   final _committingTitles = <Object>{};
-  // 缓冲区的生命期跟随打开的标签。即使两篇正文完全相同，也不能共用历史。
-  final _documents = Expando<DocumentBuffer>();
+  // On a phone the entire editor route is disposed on Back. Only the
+  // open tab owns the weak key; closing it or switching hosts expires the
+  // history. Never share a buffer between two mounted editors.
+  static final _documents = Expando<DocumentBuffer>();
+
+  static DocumentBuffer? _takeDocument(KbOpenTab tab) {
+    final doc = _documents[tab.editorSession];
+    _documents[tab.editorSession] = null;
+    if (doc == null) return null;
+    final raw = tab.workingRawContent;
+    if (doc.toMarkdown() == raw || doc.tryUpdateFrontmatter(raw)) return doc;
+    return null;
+  }
+
   Object? _loadedSession;
   late List<KbTreeNode> _catalogTree;
   String? _loadedTabKey;
@@ -237,8 +249,11 @@ class _KbEditorViewState extends ConsumerState<KbEditorView>
     _inlineTitleController = TextEditingController(
       text: initialTab?.title ?? '',
     );
-    _controller = KbEditorController.fromMarkdown(
-      initialTab?.workingRawContent ?? '',
+    final reopened = initialTab == null ? null : _takeDocument(initialTab);
+    _controller = KbEditorController(
+      document:
+          reopened ??
+          DocumentBuffer.fromMarkdown(initialTab?.workingRawContent ?? ''),
       wikilinkCatalog: kbState.wikilinkCatalog,
     );
     _loadedTabKey = initialTab?.key;
@@ -301,7 +316,6 @@ class _KbEditorViewState extends ConsumerState<KbEditorView>
     _find.dispose();
     _composing.dispose();
     _choiceHint.dispose();
-    _caretBlinkTimer?.cancel();
     _markTimer?.cancel();
     _scrollController.removeListener(_onScrollChanged);
     _inlineTitleFocusNode.removeListener(_onInlineTitleFocusChanged);
@@ -316,6 +330,12 @@ class _KbEditorViewState extends ConsumerState<KbEditorView>
     _inlineTitleController.dispose();
     _focusNode.dispose();
     _scrollController.dispose();
+    final session = _loadedSession;
+    if (session != null && (_controller.canUndo || _controller.canRedo)) {
+      final doc = _controller.document;
+      doc.finishPreedit(commit: false);
+      _documents[session] = doc;
+    }
     _controller.dispose();
     super.dispose();
   }
@@ -364,15 +384,18 @@ class _KbEditorViewState extends ConsumerState<KbEditorView>
       _inlineTitleController.clear();
       return;
     }
-    final doc = switched ? _documents[tab.editorSession] : _controller.document;
-    final raw = tab.workingRawContent;
-    if (doc == null ||
-        (doc.toMarkdown() != raw && !doc.tryUpdateFrontmatter(raw))) {
-      _controller.loadMarkdown(raw);
-    } else if (switched) {
-      _controller.loadDocument(doc);
+    if (switched) {
+      final restored = _takeDocument(tab);
+      _controller.loadDocument(
+        restored ?? DocumentBuffer.fromMarkdown(tab.workingRawContent),
+      );
+    } else {
+      final doc = _controller.document;
+      final raw = tab.workingRawContent;
+      if (doc.toMarkdown() != raw && !doc.tryUpdateFrontmatter(raw)) {
+        _controller.loadMarkdown(raw);
+      }
     }
-    if (switched) _documents[tab.editorSession] = null;
     if ((switched || !_inlineTitleFocusNode.hasFocus) &&
         _inlineTitleController.text != tab.title) {
       _inlineTitleController.text = tab.title;
@@ -654,7 +677,7 @@ class _KbEditorViewState extends ConsumerState<KbEditorView>
     WidgetsBinding.instance.scheduleFrame();
   }
 
-  void _jumpToBlock(int index) {
+  void _jumpToBlock(int index, {int? offset}) {
     if (index < 0 || index >= _controller.blockCount) return;
     final key = _loadedTabKey;
     final id = _controller.document.blockAt(index).id;
@@ -663,8 +686,18 @@ class _KbEditorViewState extends ConsumerState<KbEditorView>
       // Placing the cursor on the Markdown prefix exposes "- [ ]".
       // A navigation jump should leave the interactive checkmark in place.
       _controller.setCaret(id, block.source.length);
+    } else if (offset != null) {
+      _controller.setCaret(id, offset);
     } else {
       _controller.jumpToBlockIndex(index);
+    }
+    _markedLine = null;
+    if (offset != null && block.source.contains('\n')) {
+      final end = block.source.indexOf('\n', offset);
+      _markedLine = TextRange(
+        start: offset,
+        end: end < 0 ? block.source.length : end,
+      );
     }
     _markTimer?.cancel();
     setState(() => _markedBlock = id);
@@ -673,17 +706,35 @@ class _KbEditorViewState extends ConsumerState<KbEditorView>
         setState(() => _markedBlock = null);
       }
     });
-    _reveal(index, id, key);
+    if (offset == null) {
+      _reveal(index, id, key);
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _markedBlock == id) {
+          _reveal(index, id, key, sourceOffset: offset);
+        }
+      });
+    }
   }
 
-  void _reveal(int index, int id, String? key, {bool searching = false}) {
+  void _reveal(
+    int index,
+    int id,
+    String? key, {
+    bool searching = false,
+    int? sourceOffset,
+  }) {
     if (!_scrollController.hasClients) return;
     // Estimate a jump for an unmounted SliverList child. Once laid out,
     // reveal its actual bounds rather than relying on uniform row heights.
     void reveal(int attempts) {
       if (!mounted ||
           key != _loadedTabKey ||
-          (searching && (!_find.visible || _find.current?.index != index)) ||
+          (searching &&
+              (!_find.visible ||
+                  _find.jumping ||
+                  _find.current?.index != index)) ||
+          (sourceOffset != null && _markedBlock != id) ||
           !_scrollController.hasClients ||
           index >= _controller.blockCount ||
           _controller.document.blockAt(index).id != id) {
@@ -692,8 +743,8 @@ class _KbEditorViewState extends ConsumerState<KbEditorView>
       final handle = _registry.handleFor(id);
       final target = handle?.blockBoxKey.currentContext;
       if (target != null) {
-        if (searching &&
-            _viewport.revealMatch(id, _find.current!.range.start)) {
+        final offset = searching ? _find.current?.range.start : sourceOffset;
+        if (offset != null && _viewport.revealMatch(id, offset)) {
           return;
         }
         unawaited(
@@ -737,9 +788,45 @@ class _KbEditorViewState extends ConsumerState<KbEditorView>
     _find.show(_controller.document);
   }
 
+  void _openLine() {
+    if (_waitingForChoice() || _find.composing) return;
+    if (!_find.visible) {
+      _focusNode.unfocus();
+      _inlineTitleFocusNode.unfocus();
+      _findStart = _viewport.capture();
+    }
+    _markTimer?.cancel();
+    _markedBlock = null;
+    _find.showLine(
+      _controller.document,
+      _viewport.capture()?.anchor?.blockIndex ?? 0,
+    );
+  }
+
+  void _goToLine() {
+    final target = _find.destination;
+    if (!_find.jumping ||
+        target == null ||
+        _find.composing ||
+        _waitingForChoice()) {
+      return;
+    }
+    final index = _controller.document.indexOfBlock(target.blockId);
+    if (index < 0) return;
+    _viewport.remember(_findStart, index);
+    _closeFind();
+    _jumpToBlock(index, offset: target.utf16Offset);
+  }
+
+  void _dismissFind() {
+    if (!_find.dismissPanel()) _closeFind();
+  }
+
   void _closeFind() {
     if (!_find.visible) return;
     _find.focus.unfocus();
+    _find.replacementFocus.unfocus();
+    _find.lineFocus.unfocus();
     _findStart = null;
     setState(_find.hide);
   }
@@ -761,6 +848,7 @@ class _KbEditorViewState extends ConsumerState<KbEditorView>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted ||
           !_find.visible ||
+          _find.jumping ||
           key != _loadedTabKey ||
           match == null ||
           _find.current != match) {
@@ -797,10 +885,10 @@ class _KbEditorViewState extends ConsumerState<KbEditorView>
   void _onFocusChanged() {
     if (_focusNode.hasPrimaryFocus && _controller.mode != ViewMode.reading) {
       _inputBridge.openOrSyncConnection();
-      _startCaretBlink();
+      _caretVisible.start();
       _viewport.revealCaret();
     } else {
-      _stopCaretBlink();
+      _caretVisible.stop();
       _inputBridge.closeConnection();
       _selectionOverlay.hide();
     }
@@ -813,7 +901,7 @@ class _KbEditorViewState extends ConsumerState<KbEditorView>
     if (!mounted) {
       return;
     }
-    _resetCaretBlink();
+    _caretVisible.touch();
     _viewport.revealCaret();
     _composing.value = _controller.isComposing;
     if (!_controller.isComposing) _choiceHint.value = false;
@@ -854,31 +942,6 @@ class _KbEditorViewState extends ConsumerState<KbEditorView>
     if (needsRebuild) {
       setState(() {});
     }
-  }
-
-  void _startCaretBlink() {
-    _caretVisible.value = true;
-    _caretBlinkTimer?.cancel();
-    _caretBlinkTimer = Timer.periodic(const Duration(milliseconds: 540), (_) {
-      if (!mounted || !_focusNode.hasPrimaryFocus) {
-        return;
-      }
-      _caretVisible.value = !_caretVisible.value;
-    });
-  }
-
-  void _resetCaretBlink() {
-    if (!_focusNode.hasPrimaryFocus) {
-      return;
-    }
-    _caretVisible.value = true;
-    _startCaretBlink();
-  }
-
-  void _stopCaretBlink() {
-    _caretBlinkTimer?.cancel();
-    _caretBlinkTimer = null;
-    _caretVisible.value = false;
   }
 
   void _activateEditorFocus() {
@@ -1595,10 +1658,17 @@ class _KbEditorViewState extends ConsumerState<KbEditorView>
     final command =
         HardwareKeyboard.instance.isMetaPressed ||
         HardwareKeyboard.instance.isControlPressed;
+    if (command &&
+        key == LogicalKeyboardKey.keyL &&
+        !_controller.isComposing &&
+        !_find.composing) {
+      _openLine();
+      return KeyEventResult.handled;
+    }
     if (_find.visible) {
       if (_find.composing) return KeyEventResult.ignored;
       if (key == LogicalKeyboardKey.escape) {
-        _closeFind();
+        _dismissFind();
         return KeyEventResult.handled;
       }
       if ((command && key == LogicalKeyboardKey.keyG) ||
@@ -1607,6 +1677,7 @@ class _KbEditorViewState extends ConsumerState<KbEditorView>
         return KeyEventResult.handled;
       }
       if (command && key == LogicalKeyboardKey.keyF) {
+        if (_find.jumping) _openFind();
         _find.focus.requestFocus();
         return KeyEventResult.handled;
       }
@@ -2009,7 +2080,15 @@ class _KbEditorViewState extends ConsumerState<KbEditorView>
     );
 
     final toolbar = _find.visible
-        ? KbNoteFindBar(find: _find, onClose: _closeFind)
+        ? KbNoteFindBar(
+            find: _find,
+            onClose: _dismissFind,
+            editor: isReading || tab.activeConflict != null
+                ? null
+                : _controller,
+            showLine: _openLine,
+            jump: _goToLine,
+          )
         : topBar;
     return ValueListenableBuilder(
       valueListenable: _composing,
@@ -2021,7 +2100,7 @@ class _KbEditorViewState extends ConsumerState<KbEditorView>
             return;
           }
           if (_find.visible) {
-            _closeFind();
+            _dismissFind();
           } else {
             _waitingForChoice();
           }
@@ -2259,37 +2338,46 @@ class _KbEditorViewState extends ConsumerState<KbEditorView>
                           controller: _controller,
                           caretVisible: _caretVisible,
                           builder: (context, block, visible) {
+                            final item = KbBlockItemWidget(
+                              block: block,
+                              findRanges:
+                                  _markedBlock == block.id &&
+                                      _markedLine != null
+                                  ? [_markedLine!]
+                                  : _find.ranges[block.id] ?? const [],
+                              activeFind: _markedBlock == block.id
+                                  ? _markedLine
+                                  : _find.current != null &&
+                                        _find.current!.index ==
+                                            _controller.document.indexOfBlock(
+                                              block.id,
+                                            )
+                                  ? _find.current?.range
+                                  : null,
+                              controller: _controller,
+                              registry: _registry,
+                              isEditorFocused: _focusNode.hasPrimaryFocus,
+                              caretVisible: visible,
+                              onTapPosition: _handleBlockTap,
+                              onLongPressPosition: _handleBlockLongPress,
+                              onEditTableCell: _handleEditTableCell,
+                              embedImageBuilder: (ctx, target) =>
+                                  _KbChunkedAssetImage(
+                                    kbId: tab.kbId,
+                                    relPath: target,
+                                  ),
+                              onOpenEmbedNote: _handleNavigateLink,
+                            );
+                            if (_markedBlock != block.id ||
+                                _markedLine != null) {
+                              return item;
+                            }
                             return DecoratedBox(
                               decoration: BoxDecoration(
-                                color: _markedBlock == block.id
-                                    ? colors.warningTint
-                                    : Colors.transparent,
+                                color: colors.warningTint,
                                 borderRadius: BorderRadius.circular(5),
                               ),
-                              child: KbBlockItemWidget(
-                                block: block,
-                                findRanges: _find.ranges[block.id] ?? const [],
-                                activeFind:
-                                    _find.current?.index ==
-                                        _controller.document.indexOfBlock(
-                                          block.id,
-                                        )
-                                    ? _find.current?.range
-                                    : null,
-                                controller: _controller,
-                                registry: _registry,
-                                isEditorFocused: _focusNode.hasPrimaryFocus,
-                                caretVisible: visible,
-                                onTapPosition: _handleBlockTap,
-                                onLongPressPosition: _handleBlockLongPress,
-                                onEditTableCell: _handleEditTableCell,
-                                embedImageBuilder: (ctx, target) =>
-                                    _KbChunkedAssetImage(
-                                      kbId: tab.kbId,
-                                      relPath: target,
-                                    ),
-                                onOpenEmbedNote: _handleNavigateLink,
-                              ),
+                              child: item,
                             );
                           },
                         ),

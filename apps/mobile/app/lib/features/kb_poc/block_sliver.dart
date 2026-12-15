@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
@@ -20,7 +22,43 @@ extension KbEditorControlState on KbEditorController {
       (document, mode, completion, linkPrompt, selection.isCollapsed);
 }
 
-typedef KbVisibleBlockBuilder = Widget Function(BuildContext, BlockNode, bool);
+/// Keep one clock per focused editor. During a burst the caret stays lit
+/// and no new timers are scheduled by individual keystrokes.
+class KbCaretBlink extends ValueNotifier<bool> {
+  KbCaretBlink() : super(false);
+  Timer? _timer;
+  bool _typing = false;
+
+  void start() {
+    value = true;
+    _timer ??= Timer.periodic(const Duration(milliseconds: 540), (_) {
+      if (!_typing) value = !value;
+      _typing = false;
+    });
+  }
+
+  void touch() {
+    if (_timer == null) return;
+    _typing = true;
+    value = true;
+  }
+
+  void stop() {
+    _timer?.cancel();
+    _timer = null;
+    _typing = false;
+    value = false;
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+}
+
+typedef KbVisibleBlockBuilder =
+    Widget Function(BuildContext, BlockNode, ValueListenable<bool>);
 
 /// The sliver tracks structure. Each mounted slot observes its own block,
 /// including selection transitions and editor-only state not stored in Markdown.
@@ -96,7 +134,6 @@ typedef _PaintState = (
   TextRange?,
   bool,
   bool,
-  bool,
 );
 
 class _SlotState extends State<_Slot> {
@@ -115,7 +152,6 @@ class _SlotState extends State<_Slot> {
       ctrl.mode,
       selected ? sel : null,
       ctrl.composingRangeForBlock(block.id),
-      selected && sel.isCollapsed && owner.caretVisible.value,
       ctrl.isCalloutCollapsed(block.id),
       ctrl.isTableInSourceMode(block.id),
     );
@@ -125,7 +161,6 @@ class _SlotState extends State<_Slot> {
   void initState() {
     super.initState();
     widget.owner.controller.addListener(_edit);
-    widget.owner.caretVisible.addListener(_blink);
   }
 
   @override
@@ -135,16 +170,11 @@ class _SlotState extends State<_Slot> {
       oldWidget.owner.controller.removeListener(_edit);
       widget.owner.controller.addListener(_edit);
     }
-    if (oldWidget.owner.caretVisible != widget.owner.caretVisible) {
-      oldWidget.owner.caretVisible.removeListener(_blink);
-      widget.owner.caretVisible.addListener(_blink);
-    }
   }
 
   @override
   void dispose() {
     widget.owner.controller.removeListener(_edit);
-    widget.owner.caretVisible.removeListener(_blink);
     super.dispose();
   }
 
@@ -152,15 +182,11 @@ class _SlotState extends State<_Slot> {
     if (_state() != _painted) setState(() {});
   }
 
-  void _blink() {
-    if (_painted?.$3?.isCollapsed == true) _edit();
-  }
-
   @override
   Widget build(BuildContext context) {
     final current = _painted = _state();
     if (current == null) return const SizedBox.shrink();
-    return widget.owner.builder(context, current.$1, current.$5);
+    return widget.owner.builder(context, current.$1, widget.owner.caretVisible);
   }
 }
 

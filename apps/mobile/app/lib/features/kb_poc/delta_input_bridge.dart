@@ -185,17 +185,33 @@ class KbDeltaInputBridge with DeltaTextInputClient {
     if (controller.mode == ViewMode.reading || textEditingDeltas.isEmpty) {
       return;
     }
+    deltaEventCount += textEditingDeltas.length;
+    // One platform transaction may include the paste, new selection and a
+    // composing update against the original window. Once split, that window
+    // no longer exists. Apply its final value once, before moving the caret.
+    if (textEditingDeltas.length > 1 &&
+        (_isMultiBlockWindow || textEditingDeltas.any(_changesLines))) {
+      final last = textEditingDeltas.last;
+      updateEditingValue(last.apply(TextEditingValue(text: last.oldText)));
+      return;
+    }
     _applyingPlatformDelta = true;
     var needsResync = false;
 
     try {
       for (final delta in textEditingDeltas) {
-        deltaEventCount += 1;
         if (_isMultiBlockWindow) {
           needsResync = _handleMultiBlockDelta(delta) || needsResync;
           continue;
         }
-        needsResync = _handleSingleBlockDelta(delta) || needsResync;
+        final count = controller.document.blockCount;
+        final resync = _handleSingleBlockDelta(delta);
+        needsResync =
+            needsResync ||
+            resync ||
+            count != controller.document.blockCount ||
+            controller.selection.isMultiBlock ||
+            _windowBlockId != controller.selection.focus.blockId;
       }
     } finally {
       _applyingPlatformDelta = false;
@@ -205,6 +221,15 @@ class KbDeltaInputBridge with DeltaTextInputClient {
       syncToPlatform(force: true);
     }
   }
+
+  static bool _changesLines(TextEditingDelta delta) => switch (delta) {
+    TextEditingDeltaInsertion(:final textInserted) => textInserted.contains(
+      '\n',
+    ),
+    TextEditingDeltaReplacement(:final replacementText) =>
+      replacementText.contains('\n'),
+    _ => false,
+  };
 
   bool _handleMultiBlockDelta(TextEditingDelta delta) {
     if (delta is TextEditingDeltaInsertion) {
@@ -285,9 +310,9 @@ class KbDeltaInputBridge with DeltaTextInputClient {
         return true;
       }
 
-      final nextWindowText = delta.apply(
-        TextEditingValue(text: expectedWindow),
-      ).text;
+      final nextWindowText = delta
+          .apply(TextEditingValue(text: expectedWindow))
+          .text;
       final base = (delta.selection.baseOffset - _leadingSentinelLen).clamp(
         0,
         block.source.length + inserted.length,
@@ -370,9 +395,9 @@ class KbDeltaInputBridge with DeltaTextInputClient {
         composing: composingBlock,
       );
 
-      final nextWindowText = delta.apply(
-        TextEditingValue(text: expectedWindow),
-      ).text;
+      final nextWindowText = delta
+          .apply(TextEditingValue(text: expectedWindow))
+          .text;
       _lastSyncedValue = TextEditingValue(
         text: nextWindowText,
         selection: delta.selection,
@@ -421,19 +446,13 @@ class KbDeltaInputBridge with DeltaTextInputClient {
       final b = (rangeEnd - _leadingSentinelLen).clamp(a, block.source.length);
 
       if (repText == '\n' && !isComposingNow && !controller.isComposing) {
-        if (a != b) {
-          controller.applyImeEdit(
-            blockId: blockId,
-            startUtf16: a,
-            endUtf16: b,
-            replacement: '',
-            selectionBaseUtf16: a,
-            selectionExtentUtf16: a,
-            composing: TextRange.empty,
-          );
-        } else {
-          controller.setCaret(blockId, a, syncPlatform: false);
-        }
+        controller.setSelection(
+          DocSelection(
+            anchor: DocPos(blockId: blockId, utf16Offset: a),
+            focus: DocPos(blockId: blockId, utf16Offset: b),
+          ),
+          syncPlatform: false,
+        );
         controller.splitBlockAtCaret();
         return true;
       }
@@ -458,9 +477,9 @@ class KbDeltaInputBridge with DeltaTextInputClient {
         composing: composingBlock,
       );
 
-      final nextWindowText = delta.apply(
-        TextEditingValue(text: expectedWindow),
-      ).text;
+      final nextWindowText = delta
+          .apply(TextEditingValue(text: expectedWindow))
+          .text;
       _lastSyncedValue = TextEditingValue(
         text: nextWindowText,
         selection: delta.selection,
@@ -472,11 +491,8 @@ class KbDeltaInputBridge with DeltaTextInputClient {
     if (delta is TextEditingDeltaNonTextUpdate) {
       final clampedBase = (delta.selection.baseOffset - _leadingSentinelLen)
           .clamp(0, block.source.length);
-      final clampedExtent =
-          (delta.selection.extentOffset - _leadingSentinelLen).clamp(
-            0,
-            block.source.length,
-          );
+      final clampedExtent = (delta.selection.extentOffset - _leadingSentinelLen)
+          .clamp(0, block.source.length);
       final composingBlock = _mapComposingToBlock(delta.composing);
       controller.updateSelectionAndComposingFromIme(
         blockId: blockId,
@@ -516,7 +532,7 @@ class KbDeltaInputBridge with DeltaTextInputClient {
         _leadingSentinelLen > 0 && nextWindowText.startsWith(kLeadingSentinel);
     final newBody = hadSentinelInNext
         ? nextWindowText.substring(_leadingSentinelLen)
-        : nextWindowText.replaceAll(kLeadingSentinel, '');
+        : nextWindowText;
     final nextShift = hadSentinelInNext ? _leadingSentinelLen : 0;
 
     // Detect sentinel-only deletion -> Backspace at block start!
@@ -529,19 +545,22 @@ class KbDeltaInputBridge with DeltaTextInputClient {
     }
 
     final diff = computeMinimalDiff(oldBody, newBody);
-    final base = (nextSelection.baseOffset - nextShift).clamp(0, newBody.length);
+    final base = (nextSelection.baseOffset - nextShift).clamp(
+      0,
+      newBody.length,
+    );
     final extent = (nextSelection.extentOffset - nextShift).clamp(
       0,
       newBody.length,
     );
-    final composing =
-        nextComposing.isValid && !nextComposing.isCollapsed
+    final composing = nextComposing.isValid && !nextComposing.isCollapsed
         ? TextRange(
             start: (nextComposing.start - nextShift).clamp(0, newBody.length),
             end: (nextComposing.end - nextShift).clamp(0, newBody.length),
           )
         : TextRange.empty;
 
+    final beforeCount = controller.document.blockCount;
     controller.applyImeEdit(
       blockId: blockId,
       startUtf16: diff.start,
@@ -551,7 +570,18 @@ class KbDeltaInputBridge with DeltaTextInputClient {
       selectionExtentUtf16: extent,
       composing: composing,
     );
-    return !hadSentinelInNext && _leadingSentinelLen > 0;
+    if ((!hadSentinelInNext && _leadingSentinelLen > 0) ||
+        beforeCount != controller.document.blockCount ||
+        controller.selection.isMultiBlock ||
+        blockId != controller.selection.focus.blockId) {
+      return true;
+    }
+    _lastSyncedValue = TextEditingValue(
+      text: nextWindowText,
+      selection: nextSelection,
+      composing: nextComposing,
+    );
+    return false;
   }
 
   String _stripLeadingSentinel(String window) {
@@ -588,7 +618,14 @@ class KbDeltaInputBridge with DeltaTextInputClient {
       final doc = controller.document;
       final blockId = _windowBlockId ?? doc.selection.focus.blockId;
       final block = doc.blockById(blockId);
-      if (block != null) {
+      if (_isMultiBlockWindow) {
+        if (value.text != kMultiBlockPlaceholder) {
+          controller.replaceSelection(
+            computeMinimalDiff(kMultiBlockPlaceholder, value.text).inserted,
+          );
+        }
+        needsResync = true;
+      } else if (block != null) {
         final expected = _leadingSentinelLen > 0
             ? '$kLeadingSentinel${block.source}'
             : block.source;

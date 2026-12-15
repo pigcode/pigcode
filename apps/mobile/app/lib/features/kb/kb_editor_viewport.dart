@@ -206,7 +206,7 @@ class KbEditorViewport {
       final pos = editor.selection.focus;
       final caret = registry
           .handleFor(pos.blockId)
-          ?.caretGeometryForSource(pos.utf16Offset);
+          ?.caretGeometryForSource(pos.utf16Offset, ancestor: view);
       if (caret == null) {
         final index = editor.document.indexOfBlock(pos.blockId);
         if (retry && index >= 0) {
@@ -217,14 +217,13 @@ class KbEditorViewport {
         }
         return;
       }
-      final top = view.localToGlobal(Offset.zero).dy;
       // Keep one line of context below the insertion point when possible.
       final pad = ((view.size.height - caret.lineHeight) / 2).clamp(
         0.0,
         caret.lineHeight + 12,
       );
-      final below = caret.globalBottom.dy - (top + view.size.height - pad);
-      final above = caret.globalTopLeft.dy - (top + pad);
+      final below = caret.globalBottom.dy - (view.size.height - pad);
+      final above = caret.globalTopLeft.dy - pad;
       if (below > 0) {
         _move(scroll.offset + below);
       } else if (above < 0) {

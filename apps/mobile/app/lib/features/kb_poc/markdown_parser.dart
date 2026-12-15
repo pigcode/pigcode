@@ -17,10 +17,7 @@ class ParsedBlock {
 
 /// Output of parsing an entire Markdown document into frontmatter + blocks.
 class ParsedDocument {
-  const ParsedDocument({
-    required this.frontmatter,
-    required this.blocks,
-  });
+  const ParsedDocument({required this.frontmatter, required this.blocks});
 
   final FrontmatterData? frontmatter;
   final List<ParsedBlock> blocks;
@@ -42,7 +39,9 @@ abstract final class MarkdownBlockParser {
   static final RegExp _calloutHeaderRegex = RegExp(
     r'^([ \t]*>[ \t]*)(\[![A-Za-z0-9_-]+\][+-]?)(?:([ \t]+)(.*))?$',
   );
-  static final RegExp _fenceOpenRegex = RegExp(r'^[ \t]{0,3}(`{3,}|~{3,})(.*)$');
+  static final RegExp _fenceOpenRegex = RegExp(
+    r'^[ \t]{0,3}(`{3,}|~{3,})(.*)$',
+  );
   static final RegExp _tableSepRegex = RegExp(
     r'^[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)*\|?[ \t]*$',
   );
@@ -66,7 +65,12 @@ abstract final class MarkdownBlockParser {
 
   /// Parses a full Markdown document into isolated YAML frontmatter and
   /// `'\n'`-separated body blocks matching `fixtures/kb_live_preview` schema v1.
-  static ParsedDocument parseDocument(String markdown) {
+  /// Only a complete note may have metadata. Horizontal rules delimiting
+  /// pasted body text must stay in the body, even on the first pasted line.
+  static ParsedDocument parseDocument(
+    String markdown, {
+    bool allowFrontmatter = true,
+  }) {
     final normalized = markdown.replaceAll('\r\n', '\n');
     final lines = normalized.split('\n');
     var lineIdx = 0;
@@ -74,7 +78,7 @@ abstract final class MarkdownBlockParser {
 
     // 1. YAML Frontmatter isolation: line 0 is `---` (optional trailing spaces/tabs),
     //    closing delimiter line is `---` or `...`.
-    if (lines.isNotEmpty && _isFrontmatterOpen(lines[0])) {
+    if (allowFrontmatter && lines.isNotEmpty && _isFrontmatterOpen(lines[0])) {
       var closingIdx = -1;
       for (var i = 1; i < lines.length; i++) {
         final trimmed = lines[i].trimRight();
@@ -203,6 +207,11 @@ abstract final class MarkdownBlockParser {
   /// Incrementally parses a single block's [source] string into kind, metadata,
   /// and inline AST nodes.
   static ParsedBlock parseSingleBlock(String source) {
+    if (!source.contains('\n') &&
+        !source.contains('|') &&
+        !_blockStart.hasMatch(source.trimLeft())) {
+      return _paragraph(source);
+    }
     final lines = source.split('\n');
     final firstLine = lines.isEmpty ? '' : lines.first;
 
@@ -326,9 +335,9 @@ abstract final class MarkdownBlockParser {
       final spaceAfterTag = calloutMatch.group(3) ?? '';
       final rawTitle = calloutMatch.group(4) ?? '';
 
-      final typeMatch = RegExp(r'^\[!([A-Za-z0-9_-]+)\]([+-])?$').firstMatch(
-        headerTag,
-      );
+      final typeMatch = RegExp(
+        r'^\[!([A-Za-z0-9_-]+)\]([+-])?$',
+      ).firstMatch(headerTag);
       final type = (typeMatch?.group(1) ?? 'note').toLowerCase();
       final fold = typeMatch?.group(2);
       final headerStart = quotePrefix.length;
@@ -341,7 +350,9 @@ abstract final class MarkdownBlockParser {
         source: source,
         metadata: BlockMetadata(
           calloutType: type,
-          calloutTitle: rawTitle.trim().isEmpty ? type.toUpperCase() : rawTitle.trim(),
+          calloutTitle: rawTitle.trim().isEmpty
+              ? type.toUpperCase()
+              : rawTitle.trim(),
           calloutFold: fold,
           prefixEndUtf16: quotePrefix.length,
           calloutHeaderStartUtf16: headerStart,
@@ -360,10 +371,7 @@ abstract final class MarkdownBlockParser {
       return ParsedBlock(
         kind: BlockKind.blockquote,
         source: source,
-        metadata: BlockMetadata(
-          quoteDepth: depth,
-          prefixEndUtf16: prefixEnd,
-        ),
+        metadata: BlockMetadata(quoteDepth: depth, prefixEndUtf16: prefixEnd),
         inlineNodes: _parseQuotedInlineNodes(source, startLine: 0),
       );
     }
@@ -473,6 +481,10 @@ abstract final class MarkdownBlockParser {
     return _paragraph(source);
   }
 
+  // Only these characters can begin an inline construct. Skip stretches of
+  // ordinary prose in the VM instead of checking every rule at every offset.
+  static final _opener = RegExp(r'[\x5c\x60$!\[h*~=_#]');
+
   /// Parses inline syntax nodes inside `[startOffset, endOffset)` of [source].
   static List<InlineNode> parseInlineNodes(
     String source, {
@@ -488,6 +500,8 @@ abstract final class MarkdownBlockParser {
     var i = startOffset;
 
     while (i < end) {
+      i = source.indexOf(_opener, i);
+      if (i < 0 || i >= end) break;
       final cu = source.codeUnitAt(i);
 
       // 1. Backslash escape (`\*`, `\|`, `\[`, etc.).
@@ -507,7 +521,7 @@ abstract final class MarkdownBlockParser {
       }
 
       // 2. Inline code (`` `...` ``).
-      if (cu == 0x60 /* ` */) {
+      if (cu == 0x60 /* ` */ ) {
         var tickCount = 1;
         while (i + tickCount < end &&
             source.codeUnitAt(i + tickCount) == 0x60) {
@@ -608,7 +622,7 @@ abstract final class MarkdownBlockParser {
       }
 
       // 6. Standard Markdown link `[text](url)`.
-      if (cu == 0x5B /* [ */) {
+      if (cu == 0x5B /* [ */ ) {
         final linkResult = _tryParseMarkdownLink(source, i, end);
         if (linkResult != null) {
           nodes.add(linkResult);
@@ -713,7 +727,7 @@ abstract final class MarkdownBlockParser {
       }
 
       // 11. Italic `*...*` or `_..._`.
-      if (cu == 0x2A /* * */ || cu == 0x5F /* _ */) {
+      if (cu == 0x2A /* * */ || cu == 0x5F /* _ */ ) {
         final validUnderscoreStart =
             cu != 0x5F ||
             i == startOffset ||
@@ -742,7 +756,7 @@ abstract final class MarkdownBlockParser {
       }
 
       // 12. Nested `#tag/subtag` (excluding URL fragments & pure digits).
-      if (cu == 0x23 /* # */) {
+      if (cu == 0x23 /* # */ ) {
         final atBoundary =
             i == startOffset || _isTagBoundaryBefore(source.codeUnitAt(i - 1));
         if (atBoundary) {
@@ -914,7 +928,8 @@ abstract final class MarkdownBlockParser {
     var start = lineStart;
     var end = lineEnd;
     while (start < end &&
-        (source.codeUnitAt(start) == 0x20 || source.codeUnitAt(start) == 0x09)) {
+        (source.codeUnitAt(start) == 0x20 ||
+            source.codeUnitAt(start) == 0x09)) {
       start += 1;
     }
     while (end > start &&
@@ -922,7 +937,7 @@ abstract final class MarkdownBlockParser {
             source.codeUnitAt(end - 1) == 0x09)) {
       end -= 1;
     }
-    if (start < end && source.codeUnitAt(start) == 0x7C /* | */) {
+    if (start < end && source.codeUnitAt(start) == 0x7C /* | */ ) {
       start += 1;
     }
     if (end > start &&
@@ -950,15 +965,12 @@ abstract final class MarkdownBlockParser {
       }
       final raw = source.substring(ts, te);
       final unescaped = raw.replaceAll(r'\|', '|');
-      cells.add((
-        trimmedRange: SourceRange(ts, te),
-        unescapedText: unescaped,
-      ));
+      cells.add((trimmedRange: SourceRange(ts, te), unescapedText: unescaped));
     }
 
     while (i < end) {
       final cu = source.codeUnitAt(i);
-      if (cu == 0x60 /* ` */) {
+      if (cu == 0x60 /* ` */ ) {
         inBacktick = !inBacktick;
         i += 1;
         continue;
@@ -970,7 +982,7 @@ abstract final class MarkdownBlockParser {
         i += 2;
         continue;
       }
-      if (!inBacktick && cu == 0x7C /* | */) {
+      if (!inBacktick && cu == 0x7C /* | */ ) {
         flushCell(i);
         cellStart = i + 1;
       }
@@ -1054,7 +1066,9 @@ abstract final class MarkdownBlockParser {
   }
 
   static int _findClosingInlineMath(String s, int from, int end) {
-    if (from >= end || s.codeUnitAt(from) == 0x20 || s.codeUnitAt(from) == 0x09) {
+    if (from >= end ||
+        s.codeUnitAt(from) == 0x20 ||
+        s.codeUnitAt(from) == 0x09) {
       return -1;
     }
     for (var i = from; i < end; i++) {
@@ -1066,7 +1080,7 @@ abstract final class MarkdownBlockParser {
         i += 1;
         continue;
       }
-      if (cu == 0x24 /* $ */) {
+      if (cu == 0x24 /* $ */ ) {
         if (i == from) {
           return -1;
         }
@@ -1123,7 +1137,7 @@ abstract final class MarkdownBlockParser {
     }
     if (closeBracket <= start + 1 ||
         closeBracket + 1 >= end ||
-        s.codeUnitAt(closeBracket + 1) != 0x28 /* ( */) {
+        s.codeUnitAt(closeBracket + 1) != 0x28 /* ( */ ) {
       return null;
     }
     var p = closeBracket + 2;

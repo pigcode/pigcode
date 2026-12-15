@@ -86,7 +86,10 @@ class BlockLayoutHandle {
   }
 
   /// Computes global caret coordinates for a source UTF-16 offset.
-  CaretGeometry? caretGeometryForSource(int srcUtf16) {
+  CaretGeometry? caretGeometryForSource(
+    int srcUtf16, {
+    RenderObject? ancestor,
+  }) {
     final rp = renderParagraph;
     if (rp != null) {
       final disp = displayProjection.offsetMap.sourceToDisplay(srcUtf16);
@@ -94,13 +97,13 @@ class BlockLayoutHandle {
       final localOffset = rp.getOffsetForCaret(pos, Rect.zero);
       final caretHeight = rp.getFullHeightForCaret(pos);
       return CaretGeometry(
-        globalTopLeft: rp.localToGlobal(localOffset),
+        globalTopLeft: rp.localToGlobal(localOffset, ancestor: ancestor),
         lineHeight: caretHeight > 0 ? caretHeight : 22.0,
       );
     }
     final box = blockBox;
     if (box != null) {
-      final topLeft = box.localToGlobal(Offset.zero);
+      final topLeft = box.localToGlobal(Offset.zero, ancestor: ancestor);
       return CaretGeometry(
         globalTopLeft: srcUtf16 == 0
             ? topLeft

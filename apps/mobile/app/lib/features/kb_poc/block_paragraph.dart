@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
@@ -10,24 +12,31 @@ class BlockParagraph extends LeafRenderObjectWidget {
   const BlockParagraph({
     super.key,
     required this.display,
+    required this.compactBlank,
     required this.colors,
     required this.caret,
+    required this.blink,
     required this.selection,
     required this.continuesAfter,
     required this.hits,
     required this.activeHit,
     required this.headingLevel,
+    required this.onTapAt,
+    required this.onLongPressAt,
     required this.onTap,
     required this.onLongPress,
   });
   final DisplayProjection display;
+  final bool compactBlank;
   final PigcodeColors colors;
   final int? caret;
+  final ValueListenable<bool> blink;
   final TextRange? selection;
   final bool continuesAfter;
   final List<TextRange> hits;
   final TextRange? activeHit;
   final int headingLevel;
+  final ValueChanged<Offset> onTapAt, onLongPressAt;
   final VoidCallback onTap, onLongPress;
 
   @override
@@ -70,6 +79,26 @@ class RenderBlockParagraph extends RenderBox
   BoxConstraints? _measured;
   Size? _extent;
 
+  ValueListenable<bool>? _listening;
+  void _listen(ValueListenable<bool>? blink) {
+    if (identical(_listening, blink)) return;
+    _listening?.removeListener(markNeedsPaint);
+    _listening = blink;
+    blink?.addListener(markNeedsPaint);
+  }
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    if (_data.caret != null) _listen(_data.blink);
+  }
+
+  @override
+  void detach() {
+    _listen(null);
+    super.detach();
+  }
+
   void update(
     BlockParagraph next,
     TextDirection direction,
@@ -78,6 +107,7 @@ class RenderBlockParagraph extends RenderBox
   ) {
     final previous = _data;
     _data = next;
+    if (attached) _listen(next.caret == null ? null : next.blink);
     final changed = previous.display.displayText != next.display.displayText;
     if (changed ||
         _painter.textDirection != direction ||
@@ -87,6 +117,7 @@ class RenderBlockParagraph extends RenderBox
       markNeedsSemanticsUpdate();
     }
     if (changed ||
+        previous.compactBlank != next.compactBlank ||
         _painter.text != next.display.textSpan ||
         _painter.textDirection != direction ||
         _painter.locale != locale ||
@@ -115,11 +146,23 @@ class RenderBlockParagraph extends RenderBox
 
   @override
   void dispose() {
+    _tap?.dispose();
+    _longPress?.dispose();
     _painter.dispose();
     super.dispose();
   }
 
   Size _measure(TextPainter painter, BoxConstraints bounds) {
+    // A Markdown paragraph break is a real, tappable line. It has no
+    // glyphs, and must still fit an insertion caret at larger font sizes.
+    if (_data.compactBlank) {
+      return bounds.constrain(
+        Size(
+          bounds.hasBoundedWidth ? bounds.maxWidth : bounds.minWidth,
+          painter.textScaler.scale(16).clamp(16.0, double.infinity) + 4,
+        ),
+      );
+    }
     painter.layout(
       minWidth: bounds.hasBoundedWidth ? bounds.maxWidth : bounds.minWidth,
       maxWidth: bounds.maxWidth,
@@ -175,8 +218,8 @@ class RenderBlockParagraph extends RenderBox
     if (selection != null && !selection.isCollapsed) {
       _highlight(canvas, selection, _data.colors.selectionHighlight, true);
     }
-    _painter.paint(canvas, Offset.zero);
-    if (_data.caret case final caret?) {
+    if (!_data.compactBlank) _painter.paint(canvas, Offset.zero);
+    if (_data.caret case final caret? when _data.blink.value) {
       final pos = TextPosition(offset: caret);
       final at = getOffsetForCaret(pos, Rect.zero);
       final height = getFullHeightForCaret(pos);
@@ -242,12 +285,36 @@ class RenderBlockParagraph extends RenderBox
     }
   }
 
+  // Allocate recognizers only on interaction. Keep them alive while
+  // typing in this paragraph; each keystroke only replaces display data.
+  TapGestureRecognizer? _tap;
+  LongPressGestureRecognizer? _longPress;
+
+  @override
+  void handleEvent(PointerEvent event, BoxHitTestEntry entry) {
+    if (event is! PointerDownEvent) return;
+    _tap ??= TapGestureRecognizer(debugOwner: this)
+      ..onTapUp = (details) {
+        if (attached) _data.onTapAt(details.globalPosition);
+      };
+    _longPress ??= LongPressGestureRecognizer(debugOwner: this)
+      ..onLongPressStart = (details) {
+        if (attached) _data.onLongPressAt(details.globalPosition);
+      };
+    _tap!.addPointer(event);
+    _longPress!.addPointer(event);
+  }
+
   @override
   bool hitTestSelf(Offset position) => true;
-  TextPosition getPositionForOffset(Offset offset) =>
-      _painter.getPositionForOffset(offset);
+  TextPosition getPositionForOffset(Offset offset) => _data.compactBlank
+      ? const TextPosition(offset: 0)
+      : _painter.getPositionForOffset(offset);
   Offset getOffsetForCaret(TextPosition pos, Rect prototype) =>
-      _painter.getOffsetForCaret(pos, prototype);
-  double getFullHeightForCaret(TextPosition pos) =>
-      _painter.getFullHeightForCaret(pos, Rect.zero);
+      _data.compactBlank
+      ? Offset.zero
+      : _painter.getOffsetForCaret(pos, prototype);
+  double getFullHeightForCaret(TextPosition pos) => _data.compactBlank
+      ? size.height
+      : _painter.getFullHeightForCaret(pos, Rect.zero);
 }

@@ -4,7 +4,10 @@ import 'package:flutter/material.dart';
 
 import '../../app/theme.dart';
 import '../kb_poc/document_model.dart';
+import '../kb_poc/editor_controller.dart';
 import '../kb_poc/utf_offset.dart';
+
+part 'kb_note_actions.dart';
 
 typedef KbTextHit = ({int index, TextRange range});
 
@@ -13,11 +16,22 @@ typedef KbTextHit = ({int index, TextRange range});
 class KbNoteFind {
   KbNoteFind(this.onChange) {
     input.addListener(_schedule);
+    replacement.addListener(_replacementChanged);
   }
   final ValueChanged<bool> onChange;
   final input = TextEditingController();
   final focus = FocusNode(debugLabel: 'kb-note-find');
   final scroll = ScrollController();
+  final line = TextEditingController();
+  final lineFocus = FocusNode(debugLabel: 'kb-note-line');
+  final replacement = TextEditingController();
+  final replacementFocus = FocusNode(debugLabel: 'kb-replacement');
+  bool jumping = false;
+  bool resumeFind = false;
+  bool replacing = false;
+  ({int revision, int count, String to, String impact})? confirmation;
+  ({int revision, int index})? lastEdit;
+  String status = '';
   final hits = <KbTextHit>[];
   final ranges = <int, List<TextRange>>{};
   bool visible = false;
@@ -31,7 +45,10 @@ class KbNoteFind {
   int _revision = -1;
 
   KbTextHit? get current => hits.isEmpty ? null : hits[index];
-  bool get composing => !input.value.composing.isCollapsed;
+  bool get composing =>
+      !input.value.composing.isCollapsed ||
+      !replacement.value.composing.isCollapsed ||
+      !line.value.composing.isCollapsed;
   String get label => _needle.isEmpty
       ? ''
       : hits.isEmpty
@@ -42,11 +59,16 @@ class KbNoteFind {
     _debounce?.cancel();
     input.dispose();
     focus.dispose();
+    line.dispose();
+    lineFocus.dispose();
+    replacement.dispose();
+    replacementFocus.dispose();
     scroll.dispose();
   }
 
   void show(DocumentBuffer doc) {
     _doc = doc;
+    jumping = false;
     final selected = doc.selection.isMultiBlock ? '' : doc.selectedMarkdown();
     if (selected.isNotEmpty &&
         selected.length <= 128 &&
@@ -65,6 +87,12 @@ class KbNoteFind {
 
   void hide({bool reset = false}) {
     visible = false;
+    jumping = false;
+    resumeFind = false;
+    replacing = false;
+    clearFeedback();
+    replacement.clear();
+    line.clear();
     listOpen = false;
     _debounce?.cancel();
     _doc = null;
@@ -81,6 +109,7 @@ class KbNoteFind {
   void follow(DocumentBuffer doc) {
     if (!visible || (_doc == doc && _revision == doc.editRevision)) return;
     _doc = doc;
+    clearFeedback();
     _debounce?.cancel();
     _debounce = Timer(Duration.zero, () => _scan(reset: false));
   }
@@ -89,6 +118,7 @@ class KbNoteFind {
     if (!visible) return;
     _debounce?.cancel();
     if (composing || _needle == input.text) return;
+    clearFeedback();
     _debounce = Timer(
       const Duration(milliseconds: 80),
       () => _scan(reset: true),
@@ -99,6 +129,7 @@ class KbNoteFind {
     _debounce?.cancel();
     final doc = _doc;
     if (!visible || doc == null || composing) return;
+    clearFeedback();
     _revision = doc.editRevision;
     _needle = input.text;
     hits.clear();
@@ -133,17 +164,23 @@ class KbNoteFind {
   }
 
   void toggleCase() {
+    if (composing) return;
     caseSensitive = !caseSensitive;
     _scan(reset: true);
   }
 
   void toggleHeadings() {
+    if (composing) return;
     onlyHeadings = !onlyHeadings;
     _scan(reset: true);
   }
 
   void toggleList() {
-    if (hits.isEmpty) return;
+    if (hits.isEmpty || composing) return;
+    if (!listOpen) {
+      focus.unfocus();
+      replacementFocus.unfocus();
+    }
     listOpen = !listOpen;
     onChange(false);
   }
@@ -157,7 +194,7 @@ class KbNoteFind {
   }
 
   void move(int delta) {
-    if (composing) return;
+    if (composing || jumping) return;
     if (_needle != input.text) {
       _scan(reset: true);
       return;
@@ -172,6 +209,7 @@ class KbNoteFind {
     index = at;
     listOpen = false;
     focus.unfocus();
+    replacementFocus.unfocus();
     onChange(true);
   }
 
@@ -208,13 +246,23 @@ class KbNoteFind {
 }
 
 class KbNoteFindBar extends StatelessWidget {
-  const KbNoteFindBar({super.key, required this.find, required this.onClose});
+  const KbNoteFindBar({
+    super.key,
+    required this.find,
+    required this.onClose,
+    required this.editor,
+    required this.showLine,
+    required this.jump,
+  });
+  final KbEditorController? editor;
+  final VoidCallback showLine, jump;
   final KbNoteFind find;
   final VoidCallback onClose;
 
   @override
   Widget build(BuildContext context) {
     final c = PigcodeColors.of(context);
+    if (find.jumping) return _LineBar(find, onClose, jump);
     Widget icon(String key, String label, IconData symbol, VoidCallback? tap) =>
         IconButton(
           key: ValueKey('kb-note-find-$key'),
@@ -245,7 +293,7 @@ class KbNoteFindBar extends StatelessWidget {
             foregroundColor: on ? c.textPrimary : c.textSecondary,
             minimumSize: const Size(32, 34),
             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            padding: const EdgeInsets.symmetric(horizontal: 9),
+            padding: const EdgeInsets.symmetric(horizontal: 6),
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(7),
             ),
@@ -261,12 +309,12 @@ class KbNoteFindBar extends StatelessWidget {
     final media = MediaQuery.of(context);
     final available =
         media.size.height - media.viewInsets.bottom - media.padding.top;
-    final count = available < 360
+    final count = available - (find.replacing ? 86 : 0) < 360
         ? 2
         : available < 520
         ? 3
         : 4;
-    return Column(
+    final bar = Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         Padding(
@@ -332,41 +380,82 @@ class KbNoteFindBar extends StatelessWidget {
         ),
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
-          child: Row(
-            children: [
-              chip('case', 'Aa', '区分大小写', find.caseSensitive, find.toggleCase),
-              chip(
-                'headings',
-                '仅标题',
-                '仅查找章节标题',
-                find.onlyHeadings,
-                find.toggleHeadings,
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Semantics(
-                  liveRegion: true,
-                  child: Text(
-                    find.label,
-                    key: const ValueKey('kb-note-find-counter'),
-                    textAlign: TextAlign.right,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(color: c.textSecondary, fontSize: 13),
-                  ),
+          child: LayoutBuilder(
+            builder: (context, bounds) {
+              final options = <Widget>[
+                chip(
+                  'case',
+                  'Aa',
+                  '区分大小写',
+                  find.caseSensitive,
+                  find.toggleCase,
                 ),
-              ),
-              const SizedBox(width: 6),
-              chip(
+                chip(
+                  'headings',
+                  '仅标题',
+                  '仅查找章节标题',
+                  find.onlyHeadings,
+                  find.toggleHeadings,
+                ),
+                if (editor != null)
+                  chip(
+                    'replace',
+                    '替换',
+                    '查找和替换',
+                    find.replacing,
+                    find.toggleReplace,
+                  ),
+                chip('line', '行号', '跳到指定行', false, showLine),
+              ];
+              final counter = Semantics(
+                liveRegion: true,
+                child: Text(
+                  find.label,
+                  key: const ValueKey('kb-note-find-counter'),
+                  textAlign: TextAlign.right,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: c.textSecondary, fontSize: 13),
+                ),
+              );
+              final results = chip(
                 'list',
                 '列表',
                 '查看所有匹配',
                 find.listOpen,
                 enabled ? find.toggleList : null,
-              ),
-            ],
+              );
+              // Keep the hit counter and every filter reachable at large
+              // accessibility sizes without shrinking the system text scale.
+              final scale = media.textScaler.scale(13) / 13;
+              if (bounds.maxWidth < 292 * scale ||
+                  find.label.length > 10 && bounds.maxWidth < 340 * scale) {
+                return Wrap(
+                  spacing: 4,
+                  runSpacing: 2,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    ...options,
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(minWidth: 42),
+                      child: counter,
+                    ),
+                    results,
+                  ],
+                );
+              }
+              return Row(
+                spacing: 3,
+                children: [
+                  ...options,
+                  Expanded(child: counter),
+                  results,
+                ],
+              );
+            },
           ),
         ),
+        if (find.replacing && editor != null) _ReplaceBar(find, editor!),
         const PigcodeHairline(),
         if (find.listOpen && enabled)
           SizedBox(
@@ -388,9 +477,9 @@ class KbNoteFindBar extends StatelessWidget {
                       child: Row(
                         children: [
                           SizedBox(
-                            width: 38,
+                            width: 61,
                             child: Text(
-                              '${i + 1}',
+                              '${find.sourceLine(i) ?? '—'} 行',
                               style: TextStyle(
                                 fontSize: 12,
                                 color: c.textSecondary,
@@ -432,6 +521,17 @@ class KbNoteFindBar extends StatelessWidget {
           ),
         if (find.listOpen && enabled) const PigcodeHairline(),
       ],
+    );
+    // A hardware keyboard, landscape rotation or large text can leave
+    // less than two rows above the soft keyboard. Keep controls reachable.
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        maxHeight: (available - 90).clamp(
+          70,
+          available.clamp(70, double.infinity),
+        ),
+      ),
+      child: SingleChildScrollView(primary: false, child: bar),
     );
   }
 }

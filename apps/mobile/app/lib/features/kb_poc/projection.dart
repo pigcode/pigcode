@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 
 import '../../app/theme.dart';
@@ -473,7 +474,10 @@ BlockProjection projectBlock(
             final prefixRange = SourceRange(offset, offset + prefixLen);
             if (lineActive) {
               spans.add(
-                ProjectedSpan(range: prefixRange, style: SpanStyle.syntaxMarker),
+                ProjectedSpan(
+                  range: prefixRange,
+                  style: SpanStyle.syntaxMarker,
+                ),
               );
             } else {
               concealed.add(prefixRange);
@@ -643,9 +647,7 @@ BlockProjection projectBlock(
       }
       final delim = block.metadata.tableDelimiterRange;
       if (delim != null && !delim.isEmpty) {
-        spans.add(
-          ProjectedSpan(range: delim, style: SpanStyle.tableDelimiter),
-        );
+        spans.add(ProjectedSpan(range: delim, style: SpanStyle.tableDelimiter));
       }
 
     case BlockKind.embedBlock:
@@ -799,7 +801,10 @@ void _projectInlineList(
             strikes.add(node.contentRange);
           }
         }
-        final openRange = SourceRange(node.range.start, node.contentRange.start);
+        final openRange = SourceRange(
+          node.range.start,
+          node.contentRange.start,
+        );
         final closeRange = SourceRange(node.contentRange.end, node.range.end);
         if (expanded) {
           if (!openRange.isEmpty) {
@@ -1019,9 +1024,7 @@ void _projectInlineList(
             ),
           );
         } else {
-          concealed.add(
-            SourceRange(node.range.start, node.contentRange.start),
-          );
+          concealed.add(SourceRange(node.range.start, node.contentRange.start));
           concealed.add(SourceRange(node.contentRange.end, node.range.end));
           spans.add(
             ProjectedSpan(range: node.contentRange, style: SpanStyle.link),
@@ -1310,6 +1313,71 @@ class DisplayProjection {
   final TextSpan textSpan;
   final OffsetMap offsetMap;
   final BlockProjection projection;
+
+  /// Keep already resolved links, styled runs and offset segments when only
+  /// the last plain run changes. The parser still decides *all* formatting.
+  /// Touching a marker or moving a conceal boundary uses the full builder.
+  DisplayProjection? editPlainTail(
+    String before,
+    String after,
+    BlockProjection next,
+  ) {
+    final runs = textSpan.children;
+    final segments = offsetMap._segments;
+    if (next.kind != BlockKind.paragraph ||
+        projection.kind != next.kind ||
+        runs == null ||
+        runs.isEmpty ||
+        segments.isEmpty ||
+        runs.last is! TextSpan) {
+      return null;
+    }
+    final last = runs.last as TextSpan;
+    final old = last.text;
+    final segment = segments.last;
+    if (old == null ||
+        old.isEmpty ||
+        !identical(last.style, textSpan.style) ||
+        segment.isAtomicReplacement ||
+        segment.dispEnd == segment.dispStart ||
+        segment.srcEnd != before.length ||
+        !before.endsWith(old)) {
+      return null;
+    }
+    final start = before.length - old.length;
+    if (start < segment.srcStart ||
+        after.length <= start ||
+        !after.startsWith(before.substring(0, start)) ||
+        !listEquals(next.spans, projection.spans) ||
+        !listEquals(next.concealed, projection.concealed) ||
+        !listEquals(next.replacements, projection.replacements) ||
+        !listEquals(next.strikes, projection.strikes)) {
+      return null;
+    }
+    final tail = after.substring(start);
+    final text =
+        displayText.substring(0, displayText.length - old.length) + tail;
+    final updatedRuns = List.of(runs, growable: false);
+    updatedRuns.last = TextSpan(text: tail, style: last.style);
+    final updatedSegments = List.of(segments, growable: false);
+    updatedSegments.last = _OffsetSegment(
+      srcStart: segment.srcStart,
+      srcEnd: after.length,
+      dispStart: segment.dispStart,
+      dispEnd: text.length,
+      isAtomicReplacement: false,
+    );
+    return DisplayProjection(
+      displayText: text,
+      textSpan: TextSpan(style: textSpan.style, children: updatedRuns),
+      offsetMap: OffsetMap._(
+        updatedSegments,
+        sourceLength: after.length,
+        displayLength: text.length,
+      ),
+      projection: next,
+    );
+  }
 }
 
 /// Builds a styled Flutter [DisplayProjection] + [OffsetMap] from a [BlockNode]
@@ -1323,7 +1391,32 @@ DisplayProjection buildDisplayProjection({
 }) {
   final source = block.source;
   final srcLen = source.length;
-
+  if (projection.replacements.isEmpty &&
+      projection.concealed.isEmpty &&
+      projection.spans.isEmpty &&
+      projection.strikes.isEmpty &&
+      (composingRange == null ||
+          composingRange.isCollapsed ||
+          !composingRange.isValid)) {
+    return DisplayProjection(
+      displayText: source,
+      textSpan: TextSpan(style: _baseTextStyle(colors), text: source),
+      offsetMap: OffsetMap._(
+        [
+          _OffsetSegment(
+            srcStart: 0,
+            srcEnd: srcLen,
+            dispStart: 0,
+            dispEnd: srcLen,
+            isAtomicReplacement: false,
+          ),
+        ],
+        sourceLength: srcLen,
+        displayLength: srcLen,
+      ),
+      projection: projection,
+    );
+  }
   final mutations = <_DisplayMutation>[];
   for (final r in projection.replacements) {
     if (r.range.start < srcLen && r.range.end > r.range.start) {
@@ -1512,8 +1605,9 @@ class _DisplayMutation {
   final SpanStyle? style;
 }
 
+final _defaultStyles = Expando<TextStyle>();
 TextStyle _baseTextStyle(PigcodeColors colors) {
-  return TextStyle(
+  return _defaultStyles[colors] ??= TextStyle(
     fontSize: 16,
     height: 1.625,
     fontWeight: FontWeight.w400,

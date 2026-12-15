@@ -3,6 +3,8 @@ import 'package:flutter/foundation.dart';
 import 'markdown_parser.dart';
 import 'utf_offset.dart';
 
+part 'document_index.dart';
+
 /// Viewing/editing mode matching ADR-0002 three-state Live Preview architecture.
 enum ViewMode {
   livePreview('live_preview'),
@@ -369,7 +371,12 @@ final class MarkdownSnapshot {
     final fm = _frontmatter;
     if (fm != null) {
       out.write(fm.raw);
-      if (fm.trailingNewline) out.write('\n');
+      if (fm.trailingNewline ||
+          _parts.length > 1 ||
+          _parts.first._lines.length > 1 ||
+          _parts.first._lines.first.isNotEmpty) {
+        out.write('\n');
+      }
     }
     out.writeAll(_parts.map((chunk) => chunk.text), '\n');
     return out.toString();
@@ -395,7 +402,7 @@ class DocumentBuffer {
     this._nextRevision,
     this._selection,
   ) {
-    _rebuildIndex();
+    _index = _BodyIndex(_blocks);
   }
 
   /// Parses [markdown] into isolated YAML frontmatter + top-level [BlockNode]s
@@ -450,8 +457,7 @@ class DocumentBuffer {
 
   int _editRevision = 0;
   int get editRevision => _editRevision;
-  static const _chunkSize = 128;
-  final Map<int, int> _idToIndex = <int, int>{};
+  late final _BodyIndex _index;
   int _nextBlockId;
   int _nextRevision;
   DocSelection _selection;
@@ -469,10 +475,11 @@ class DocumentBuffer {
   /// state or undo history. A changed body needs a regular document reload.
   bool tryUpdateFrontmatter(String markdown) {
     final old = _frontmatter;
+    final raw = toMarkdown();
     final prefixLength = old == null
         ? 0
-        : old.raw.length + (old.trailingNewline ? 1 : 0);
-    final body = toMarkdown().substring(prefixLength);
+        : old.raw.length + (raw.startsWith('\n', old.raw.length) ? 1 : 0);
+    final body = raw.substring(prefixLength);
     if (!markdown.endsWith(body)) return false;
     final prefix = markdown.substring(0, markdown.length - body.length);
     if (prefix.isEmpty) {
@@ -525,6 +532,16 @@ class DocumentBuffer {
     if (_blocks[preview.index].source == preview.node.source) return false;
     final after = _selection;
     _selection = preview.before;
+    if (preview.node.source.contains('\n')) {
+      _replaceFragment(
+        preview.index,
+        preview.index,
+        preview.node.source,
+        after.anchor.utf16Offset,
+        after.focus.utf16Offset,
+      );
+      return true;
+    }
     _applyPatch(
       startIndex: preview.index,
       removeCount: 1,
@@ -535,14 +552,34 @@ class DocumentBuffer {
   }
 
   BlockNode? blockById(int blockId) {
-    final idx = _idToIndex[blockId];
-    if (idx == null || idx < 0 || idx >= _blocks.length) {
+    final idx = indexOfBlock(blockId);
+    if (idx < 0 || idx >= _blocks.length) {
       return null;
     }
     return blockAt(idx);
   }
 
-  int indexOfBlock(int blockId) => _idToIndex[blockId] ?? -1;
+  int indexOfBlock(int blockId) => _index.indexOf(blockId);
+
+  /// One-based Markdown line numbers. YAML lines count, but cannot receive
+  /// the body caret. Soft wraps never add to this count.
+  int get firstBodyLine => (_frontmatter?.lineCount ?? 0) + 1;
+  int get lineCount {
+    if (_frontmatter?.trailingNewline == false &&
+        _blocks.length == 1 &&
+        _blocks.first.source.isEmpty) {
+      return firstBodyLine - 1;
+    }
+    return firstBodyLine - 1 + _index.lines;
+  }
+
+  DocPos? startOfLine(int line) => line > lineCount
+      ? null
+      : _index.startOfLine(_blocks, line - firstBodyLine);
+  int? lineOf(DocPos pos) {
+    final bodyLine = _index.lineOf(pos);
+    return bodyLine == null ? null : firstBodyLine + bodyLine;
+  }
 
   (DocPos, DocPos) orderedEndpoints([DocSelection? sel]) {
     final s = sel ?? _selection;
@@ -581,24 +618,7 @@ class DocumentBuffer {
     return SourceRange(localStart, localEnd);
   }
 
-  _MarkdownPart _captureChunk(int chunk) {
-    final start = chunk * _chunkSize;
-    final count = (_blocks.length - start).clamp(0, _chunkSize);
-    return _MarkdownPart(
-      List.generate(count, (i) => _blocks[start + i].source, growable: false),
-    );
-  }
-
-  MarkdownSnapshot snapshot() {
-    return _snapshot ??= MarkdownSnapshot._(
-      _frontmatter,
-      List.generate(
-        (_blocks.length + _chunkSize - 1) ~/ _chunkSize,
-        _captureChunk,
-        growable: false,
-      ),
-    );
-  }
+  MarkdownSnapshot snapshot() => _snapshot ??= _index.snapshot(_frontmatter);
 
   /// Losslessly reconstructs the full Markdown document string.
   String toMarkdown() => snapshot().text;
@@ -692,18 +712,85 @@ class DocumentBuffer {
     );
   }
 
-  void replaceBlockText(
+  /// Parse only the replaced region and map the IME's UTF-16 positions to
+  /// the resulting blocks. Parsing a paste as a whole document would swallow
+  /// a leading YAML example. The entire change is one undo entry.
+  void _replaceFragment(
+    int start,
+    int end,
+    String text,
+    int anchor,
+    int focus,
+  ) {
+    final first = _blocks[start];
+    final last = _blocks[end];
+    final parsed = MarkdownBlockParser.parseDocument(
+      text,
+      allowFrontmatter: false,
+    );
+    final nodes = <BlockNode>[
+      for (final (i, part) in parsed.blocks.indexed)
+        BlockNode(
+          id: i == 0 ? first.id : _nextBlockId++,
+          revision: _nextRevision++,
+          kind: part.kind,
+          source: part.source,
+          separatorAfter: i + 1 < parsed.blocks.length
+              ? '\n'
+              : last.separatorAfter,
+          metadata: part.metadata,
+          inlineNodes: part.inlineNodes,
+        ),
+    ];
+    DocPos position(int value) {
+      var offset = value.clamp(0, text.length);
+      if (text.contains('\r\n')) {
+        offset -= '\r\n'.allMatches(text.substring(0, offset)).length;
+      }
+      for (final block in nodes) {
+        if (offset <= block.source.length) {
+          return DocPos(
+            blockId: block.id,
+            utf16Offset: UtfOffsetConverter.clampUtf16Boundary(
+              block.source,
+              offset,
+            ),
+          );
+        }
+        offset -= block.source.length + 1;
+      }
+      return DocPos(
+        blockId: nodes.last.id,
+        utf16Offset: nodes.last.source.length,
+      );
+    }
+
+    final cursor = position(focus);
+    _applyPatch(
+      startIndex: start,
+      removeCount: end - start + 1,
+      insertBlocks: nodes,
+      afterSelection: DocSelection(
+        anchor: anchor == focus ? cursor : position(anchor),
+        focus: cursor,
+      ),
+    );
+  }
+
+  /// Returns true when the input window needs remapping after a line break.
+  bool replaceBlockText(
     int blockId,
     int startUtf16,
     int endUtf16,
     String replacement, {
     int? newCaretUtf16,
+    int? newAnchorUtf16,
     bool coalesce = false,
     int? timestampMs,
   }) {
     final idx = indexOfBlock(blockId);
     if (idx < 0) {
-      return;
+      return false;
     }
     final oldBlock = blockAt(idx);
     final a = UtfOffsetConverter.clampUtf16Boundary(
@@ -718,6 +805,11 @@ class DocumentBuffer {
         oldBlock.source.substring(0, a) +
         replacement +
         oldBlock.source.substring(b);
+    if (_preview == null && replacement.contains('\n')) {
+      final focus = newCaretUtf16 ?? a + replacement.length;
+      _replaceFragment(idx, idx, updatedSource, newAnchorUtf16 ?? focus, focus);
+      return true;
+    }
     final parsed = MarkdownBlockParser.parseSingleBlock(updatedSource);
     final newBlock = BlockNode(
       id: oldBlock.id,
@@ -739,7 +831,7 @@ class DocumentBuffer {
       assert(preview.index == idx);
       _preview = (index: idx, node: newBlock, before: preview.before);
       _selection = afterSelection;
-      return;
+      return false;
     }
     _applyPatch(
       startIndex: idx,
@@ -749,6 +841,7 @@ class DocumentBuffer {
       coalesceBlockId: coalesce ? oldBlock.id : null,
       timestampMs: timestampMs ?? 0,
     );
+    return false;
   }
 
   void splitBlockAt(DocPos pos) {
@@ -896,8 +989,14 @@ class DocumentBuffer {
     replaceSelection('');
   }
 
-  void replaceSelection(String text, {bool coalesce = false}) {
-    final (start, end) = orderedEndpoints();
+  /// An explicit range is independent of the live selection. In particular
+  /// undoing Replace All must not leave the whole document selected.
+  void replaceSelection(
+    String text, {
+    bool coalesce = false,
+    DocSelection? range,
+  }) {
+    final (start, end) = orderedEndpoints(range);
     final startIdx = indexOfBlock(start.blockId);
     final endIdx = indexOfBlock(end.blockId);
     if (startIdx < 0 || endIdx < 0) {
@@ -905,19 +1004,8 @@ class DocumentBuffer {
     }
 
     if (startIdx == endIdx) {
-      if (text == '\n') {
-        if (!_selection.isCollapsed) {
-          replaceBlockText(
-            start.blockId,
-            start.utf16Offset,
-            end.utf16Offset,
-            '',
-          );
-          splitBlockAt(_selection.focus);
-          _collapseLastTwoUndoEntries();
-        } else {
-          splitBlockAt(start);
-        }
+      if (text == '\n' && (range ?? _selection).isCollapsed) {
+        splitBlockAt(start);
         return;
       }
       replaceBlockText(
@@ -944,62 +1032,8 @@ class DocumentBuffer {
     );
     final combined = prefix + text + suffix;
 
-    if (text.contains('\n')) {
-      final parsed = MarkdownBlockParser.parseDocument(combined);
-      final inserted = <BlockNode>[];
-      for (var i = 0; i < parsed.blocks.length; i++) {
-        final raw = parsed.blocks[i];
-        final isLast = i == parsed.blocks.length - 1;
-        inserted.add(
-          BlockNode(
-            id: i == 0 ? firstBlock.id : _nextBlockId++,
-            revision: _nextRevision++,
-            kind: raw.kind,
-            source: raw.source,
-            separatorAfter: isLast ? lastBlock.separatorAfter : '\n',
-            metadata: raw.metadata,
-            inlineNodes: raw.inlineNodes,
-          ),
-        );
-      }
-      final caretBlock = inserted.last;
-      final caretOffset = (caretBlock.source.length - suffix.length).clamp(
-        0,
-        caretBlock.source.length,
-      );
-      _applyPatch(
-        startIndex: startIdx,
-        removeCount: endIdx - startIdx + 1,
-        insertBlocks: inserted,
-        afterSelection: DocSelection.collapsed(
-          DocPos(blockId: caretBlock.id, utf16Offset: caretOffset),
-        ),
-      );
-      return;
-    }
-
-    final parsed = MarkdownBlockParser.parseSingleBlock(combined);
-    final merged = BlockNode(
-      id: firstBlock.id,
-      revision: _nextRevision++,
-      kind: parsed.kind,
-      source: combined,
-      separatorAfter: lastBlock.separatorAfter,
-      metadata: parsed.metadata,
-      inlineNodes: parsed.inlineNodes,
-    );
-    final caretOffset = UtfOffsetConverter.clampUtf16Boundary(
-      combined,
-      prefix.length + text.length,
-    );
-    _applyPatch(
-      startIndex: startIdx,
-      removeCount: endIdx - startIdx + 1,
-      insertBlocks: <BlockNode>[merged],
-      afterSelection: DocSelection.collapsed(
-        DocPos(blockId: firstBlock.id, utf16Offset: caretOffset),
-      ),
-    );
+    final caret = prefix.length + text.length;
+    _replaceFragment(startIdx, endIdx, combined, caret, caret);
   }
 
   bool toggleTaskCheckbox(int blockId) {
@@ -1096,12 +1130,8 @@ class DocumentBuffer {
     }
     _editRevision++;
     final patch = _undoStack.removeLast();
-    _blocks.replaceRange(
-      patch.startIndex,
-      patch.startIndex + patch.newBlocks.length,
-      patch.oldBlocks,
-    );
-    _rebuildIndex();
+    _index.replace(_blocks, patch.startIndex, patch.newBlocks, patch.oldBlocks);
+    _snapshot = null;
     _selection = patch.beforeSelection;
     _redoStack.add(patch);
     return true;
@@ -1113,12 +1143,8 @@ class DocumentBuffer {
     }
     _editRevision++;
     final patch = _redoStack.removeLast();
-    _blocks.replaceRange(
-      patch.startIndex,
-      patch.startIndex + patch.oldBlocks.length,
-      patch.newBlocks,
-    );
-    _rebuildIndex();
+    _index.replace(_blocks, patch.startIndex, patch.oldBlocks, patch.newBlocks);
+    _snapshot = null;
     _selection = patch.afterSelection;
     _undoStack.add(patch);
     return true;
@@ -1135,22 +1161,8 @@ class DocumentBuffer {
     final beforeSelection = _selection;
     _editRevision++;
     final removed = _blocks.sublist(startIndex, startIndex + removeCount);
-    _blocks.replaceRange(startIndex, startIndex + removeCount, insertBlocks);
-    if (removeCount == 1 &&
-        insertBlocks.length == 1 &&
-        removed.first.id == insertBlocks.first.id) {
-      // Paths for ordinary input keep the index and all untouched chunks.
-      if (_snapshot case final previous?) {
-        final i = startIndex ~/ _chunkSize;
-        final parts = List.of(previous._parts, growable: false);
-        final source = List.of(parts[i]._lines, growable: false);
-        source[startIndex % _chunkSize] = insertBlocks.single.source;
-        parts[i] = _MarkdownPart(source);
-        _snapshot = MarkdownSnapshot._(_frontmatter, parts);
-      }
-    } else {
-      _rebuildIndex();
-    }
+    _index.replace(_blocks, startIndex, removed, insertBlocks);
+    _snapshot = null;
     _selection = afterSelection;
     _redoStack.clear();
 
@@ -1188,36 +1200,5 @@ class DocumentBuffer {
         timestampMs: timestampMs,
       ),
     );
-  }
-
-  void _collapseLastTwoUndoEntries() {
-    if (_undoStack.length < 2) {
-      return;
-    }
-    final second = _undoStack.removeLast();
-    final first = _undoStack.removeLast();
-    if (first.startIndex == second.startIndex &&
-        first.newBlocks.length == second.oldBlocks.length) {
-      _undoStack.add(
-        _UndoPatch(
-          startIndex: first.startIndex,
-          oldBlocks: first.oldBlocks,
-          newBlocks: second.newBlocks,
-          beforeSelection: first.beforeSelection,
-          afterSelection: second.afterSelection,
-        ),
-      );
-    } else {
-      _undoStack.add(first);
-      _undoStack.add(second);
-    }
-  }
-
-  void _rebuildIndex() {
-    _snapshot = null;
-    _idToIndex.clear();
-    for (var i = 0; i < _blocks.length; i++) {
-      _idToIndex[_blocks[i].id] = i;
-    }
   }
 }

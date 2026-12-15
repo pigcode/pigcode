@@ -928,6 +928,7 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
                 children: <Widget>[
                   IconButton(
                     key: const ValueKey<String>('kb-view-back'),
+                    tooltip: '返回知识库',
                     onPressed: () => Navigator.of(context).maybePop(),
                     icon: Icon(
                       Icons.chevron_left_rounded,
