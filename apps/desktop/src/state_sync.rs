@@ -12809,7 +12809,14 @@ impl DesktopState {
     #[must_use]
     pub fn resolve_usage_ring_state(&self) -> UsageRingDisplay {
         let now_ms = crate::state::now_unix_ms();
-        let agents = self.usage_host_agents();
+        // The icon rail is painted on every editor frame. Borrow enabled
+        // instances here rather than cloning all their nested configuration.
+        let slot = self.store.host_slot(&self.usage_host_id());
+        let agents = || {
+            slot.into_iter()
+                .flat_map(|slot| slot.agents.iter())
+                .filter(|agent| agent.enabled)
+        };
 
         fn pick_critical_window(
             inst: &AgentInstanceOption,
@@ -12826,7 +12833,7 @@ impl DesktopState {
 
         let (chosen, is_auto): (Option<&AgentInstanceOption>, bool) =
             if let Some(pinned_id) = self.usage_ring_instance_id.as_deref() {
-                let pinned = agents.iter().find(|a| a.id == pinned_id);
+                let pinned = agents().find(|a| a.id == pinned_id);
                 if pinned.is_some() {
                     (pinned, false)
                 } else {
@@ -12843,14 +12850,11 @@ impl DesktopState {
             // otherwise fall back to the enabled instance with the highest used_percent (lowest remaining).
             let active_id = self.active_thread_instance_id();
             let active_with_quota = active_id.as_deref().and_then(|aid| {
-                agents
-                    .iter()
-                    .find(|a| a.id == aid && pick_critical_window(a, now_ms).is_some())
+                agents().find(|a| a.id == aid && pick_critical_window(a, now_ms).is_some())
             });
             active_with_quota
                 .or_else(|| {
-                    agents
-                        .iter()
+                    agents()
                         .filter_map(|a| {
                             pick_critical_window(a, now_ms).map(|w| (a, w.used_percent))
                         })
@@ -12860,9 +12864,9 @@ impl DesktopState {
                 .or_else(|| {
                     active_id
                         .as_deref()
-                        .and_then(|aid| agents.iter().find(|a| a.id == aid))
+                        .and_then(|aid| agents().find(|a| a.id == aid))
                 })
-                .or_else(|| agents.first())
+                .or_else(|| agents().next())
         };
 
         let Some(inst) = target else {

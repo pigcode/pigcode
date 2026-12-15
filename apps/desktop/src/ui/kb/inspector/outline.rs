@@ -5,6 +5,75 @@ use rune::{Key, el};
 use rune_kit::TextInput;
 use std::{borrow::Cow, rc::Rc};
 
+/// The visible heading ordinals and sibling relationships do not change on
+/// ordinary edits to body text. Keep them per document, including a query
+/// that is still open while the author continues typing.
+#[derive(Default)]
+pub(in crate::ui::kb) struct OutlineCache(std::cell::RefCell<Option<(u64, Rc<OutlineRows>)>>);
+
+struct OutlineRows {
+    query: String,
+    indices: Vec<usize>,
+    level: u8,
+    moves: Vec<(bool, bool)>,
+    keys: u64,
+}
+
+impl OutlineCache {
+    fn rows(&self, tab: &KbTabState) -> Rc<OutlineRows> {
+        let doc = &tab.editor.doc;
+        let query = &tab.editor.outline_query.text;
+        let mut cache = self.0.borrow_mut();
+        if let Some((version, rows)) = cache.as_mut()
+            && rows.query == *query
+            && (*version == doc.version()
+                || doc.single_block_edit_since(*version).is_some_and(|i| {
+                    !matches!(doc.blocks()[i].kind, pigcode_kb::BlockKind::Heading { .. })
+                }))
+        {
+            *version = doc.version();
+            return rows.clone();
+        }
+        let indices = filtered(tab);
+        let mut moves = vec![(false, false); doc.heading_indices().len()];
+        let mut stack = Vec::<(u8, usize)>::new();
+        let mut level = 6;
+        for &ord in &indices {
+            let pigcode_kb::BlockKind::Heading { level: depth, .. } =
+                doc.blocks()[doc.heading_indices()[ord]].kind
+            else {
+                continue;
+            };
+            level = level.min(depth);
+            // The nearest peer after popping subheadings is exactly the
+            // section that can be swapped, even when levels are skipped.
+            while stack.last().is_some_and(|(prev, _)| *prev > depth) {
+                stack.pop();
+            }
+            if let Some(&(prev, peer)) = stack.last()
+                && prev == depth
+            {
+                moves[ord].0 = true;
+                moves[peer].1 = true;
+                stack.pop();
+            }
+            stack.push((depth, ord));
+        }
+        use std::hash::{Hash, Hasher};
+        let mut keys = std::collections::hash_map::DefaultHasher::new();
+        indices.hash(&mut keys);
+        let rows = Rc::new(OutlineRows {
+            query: query.clone(),
+            indices,
+            level,
+            moves,
+            keys: keys.finish(),
+        });
+        *cache = Some((doc.version(), rows.clone()));
+        rows
+    }
+}
+
 fn entry(tab: &KbTabState, ord: usize) -> (u8, &str) {
     let doc = &tab.editor.doc;
     let Some(b) = doc
@@ -121,11 +190,12 @@ impl DesktopState {
                 }
             }
             Key::Up | Key::Down | Key::Enter => {
-                let rows = filtered(tab);
+                let data = tab.editor.outline_cache.rows(tab);
+                let rows = &data.indices;
                 if rows.is_empty() {
                     return true;
                 }
-                let current = selection(tab, &rows);
+                let current = selection(tab, rows);
                 if *key == Key::Enter {
                     self.kb_reset_outline(false, tx);
                     self.kb_jump_to_heading(rows[current], tx);
@@ -223,10 +293,9 @@ pub(super) fn view(state: &DesktopState, t: &PigcodeTheme) -> El {
             t,
         );
     }
-    let filtering = !tab.editor.outline_query.text.trim().is_empty();
-    let visible = Rc::new(filtered(tab));
-    let base_level = visible.iter().map(|&i| entry(tab, i).0).min().unwrap_or(1);
-    let current = visible.get(selection(tab, &visible)).copied();
+    let data = tab.editor.outline_cache.rows(tab);
+    let visible = &data.indices;
+    let current = visible.get(selection(tab, visible)).copied();
     let mut layout = col()
         .key("kb-outline-panel")
         .w_full()
@@ -253,7 +322,8 @@ pub(super) fn view(state: &DesktopState, t: &PigcodeTheme) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
-    let index = visible.clone();
+    let index = data.clone();
+    let keys = data.keys;
     let count = visible.len();
     let theme = t.clone();
     let focus_key = current.map(|i| format!("kb-outline-item-{i}"));
@@ -264,172 +334,223 @@ pub(super) fn view(state: &DesktopState, t: &PigcodeTheme) -> El {
         .virtual_rows(
             count,
             28.,
-            move |_: &DesktopState, i| Cow::Owned(format!("kb-outline-item-{}", index[i])),
+            move |_: &DesktopState, i| Cow::Owned(format!("kb-outline-item-{}", index.indices[i])),
             move |s: &DesktopState, i| {
                 let Some(tab) = s.kb.focused_tab() else {
                     return el();
                 };
-                let Some(&ord) = visible.get(i) else {
+                let Some(&ord) = data.indices.get(i) else {
                     return el();
                 };
                 if ord >= tab.editor.doc.heading_indices().len() {
                     return el();
                 }
-                item(
-                    tab,
-                    ord,
-                    base_level,
-                    current == Some(ord),
-                    filtering,
-                    &theme,
-                )
+                item(tab, ord, &data, current == Some(ord), &theme)
             },
         )
-        .virtual_rows_version((
-            tab.id.clone(),
-            headings.len(),
-            tab.editor.outline_query.text.clone(),
-        ))
+        .virtual_rows_version((tab.id.clone(), keys))
         .virtual_selected_row(focus_key.as_deref())
         .reveal_selected(true)
-        .virtual_overscan(0.6, 0.5);
+        .virtual_overscan(0.25, 0.12);
     layout = layout.child(rows.child(list));
     layout
 }
 
-fn item(
-    tab: &KbTabState,
-    ord: usize,
-    base_level: u8,
-    selected: bool,
-    filtering: bool,
-    t: &PigcodeTheme,
-) -> El {
+fn item(tab: &KbTabState, ord: usize, rows: &OutlineRows, selected: bool, t: &PigcodeTheme) -> El {
     let cursor = t.interactive_cursor();
     let (level, label) = entry(tab, ord);
-    let indent = 7. + f32::from(level.saturating_sub(base_level)) * 12.;
-    let editable = tab.editor.view_mode != pigcode_kb::ViewMode::Reading && !filtering;
-    let sibling = |i: usize| entry(tab, i).0;
-    let can_up =
-        editable && (0..ord).rev().map(sibling).find(|&other| other <= level) == Some(level);
-    let can_down = editable
-        && (ord + 1..tab.editor.doc.heading_indices().len())
-            .map(sibling)
-            .find(|&other| other <= level)
-            == Some(level);
-    row()
-        .key(format!("kb-outline-item-{ord}"))
-        .hover_group()
-        .hover_motion_within(rune::Anim::INSTANT, rune::Anim::INSTANT)
-        .fill(if selected {
-            t.selected
-        } else {
-            Color::TRANSPARENT
-        })
-        .w_full()
-        .h(28.0)
-        .pl(indent)
-        .pr(4.0)
-        .gap(4.0)
-        .center_y()
-        .radius(6.0)
-        .child(instant_interactive(
+    let indent = 7. + f32::from(level.saturating_sub(rows.level)) * 12.;
+    let editable =
+        tab.editor.view_mode != pigcode_kb::ViewMode::Reading && rows.query.trim().is_empty();
+    let (can_up, can_down) = if editable {
+        rows.moves[ord]
+    } else {
+        (false, false)
+    };
+    let palette = (
+        t.ty_ui,
+        t.pointer_cursor,
+        t.hover,
+        t.selected,
+        t.text_primary,
+        t.text_secondary,
+        t.text_muted,
+    );
+    rune::memo(
+        format!("kb-outline-item-{ord}"),
+        (
+            &tab.id,
+            label,
+            indent.to_bits(),
+            selected,
+            can_up,
+            can_down,
+            palette,
+        ),
+        || {
             row()
-                .key(format!("kb-outline-jump-{ord}"))
-                .role("button")
-                .label(format!("跳转到标题 {label}"))
-                .checked(selected)
-                .cursor(cursor)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .h_full()
-                .gap(5.0)
-                .center_y()
-                .radius(5.0)
-                .hover(if selected {
-                    Color::TRANSPARENT
-                } else {
-                    t.hover
-                })
-                .press(if selected {
-                    Color::TRANSPARENT
-                } else {
+                .hover_group()
+                .hover_motion_within(rune::Anim::INSTANT, rune::Anim::INSTANT)
+                .fill(if selected {
                     t.selected
+                } else {
+                    Color::TRANSPARENT
                 })
-                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
-                    s.kb_reset_outline(false, tx);
-                    s.kb_jump_to_heading(ord, tx);
-                })
-                .children(selected.then(|| {
-                    el().key(format!("kb-outline-current-{}-{ord}", tab.id))
-                        .absolute(0., 0.)
-                        .size(0., 0.)
-                        .a11y_hidden()
-                        .on_mount(move |_: &mut DesktopState, tx| {
-                            tx.scroll_into_view_in(
-                                "kb-inspector-outline",
-                                format!("kb-outline-item-{ord}"),
-                            );
-                        })
-                }))
-                .child(
-                    text(label.to_owned())
-                        .help_when_truncated(label.to_owned())
-                        .font(t.ty_ui)
-                        .color(if selected {
-                            t.text_primary
-                        } else {
-                            t.text_secondary
-                        })
-                        .truncate()
+                .w_full()
+                .h(28.0)
+                .pl(indent)
+                .pr(4.0)
+                .gap(4.0)
+                .center_y()
+                .radius(6.0)
+                .child(instant_interactive(
+                    row()
+                        .key(format!("kb-outline-jump-{ord}"))
+                        .role("button")
+                        .label(format!("跳转到标题 {label}"))
+                        .checked(selected)
+                        .cursor(cursor)
                         .grow(1.0)
                         .shrink()
-                        .min_w(0.0),
-                ),
-        ))
-        .children(can_up.then(|| {
-            instant_interactive(
-                el().key(format!("kb-outline-up-{ord}"))
-                    .group_opacity(0., 1.)
-                    .role("button")
-                    .label(format!("上移章节 {label}"))
-                    .help("上移章节")
-                    .cursor(cursor)
-                    .size(20.0, 20.0)
-                    .radius(4.0)
-                    .center()
-                    .hover(t.hover)
-                    .on_press(move |s: &mut DesktopState| {
-                        s.kb_reorder_heading(ord, true);
-                    })
-                    .child(
-                        icon(&icons::ARROW_UP, 11.0)
-                            .color(t.text_muted)
-                            .a11y_hidden(),
-                    ),
-            )
-        }))
-        .children(can_down.then(|| {
-            instant_interactive(
-                el().key(format!("kb-outline-down-{ord}"))
-                    .group_opacity(0., 1.)
-                    .role("button")
-                    .label(format!("下移章节 {label}"))
-                    .help("下移章节")
-                    .cursor(cursor)
-                    .size(20.0, 20.0)
-                    .radius(4.0)
-                    .center()
-                    .hover(t.hover)
-                    .on_press(move |s: &mut DesktopState| {
-                        s.kb_reorder_heading(ord, false);
-                    })
-                    .child(
-                        icon(&icons::ARROW_DOWN, 11.0)
-                            .color(t.text_muted)
-                            .a11y_hidden(),
-                    ),
-            )
-        }))
+                        .min_w(0.0)
+                        .h_full()
+                        .gap(5.0)
+                        .center_y()
+                        .radius(5.0)
+                        .hover(if selected {
+                            Color::TRANSPARENT
+                        } else {
+                            t.hover
+                        })
+                        .press(if selected {
+                            Color::TRANSPARENT
+                        } else {
+                            t.selected
+                        })
+                        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                            s.kb_reset_outline(false, tx);
+                            s.kb_jump_to_heading(ord, tx);
+                        })
+                        .children(selected.then(|| {
+                            el().key(format!("kb-outline-current-{}-{ord}", tab.id))
+                                .absolute(0., 0.)
+                                .size(0., 0.)
+                                .a11y_hidden()
+                                .on_mount(move |_: &mut DesktopState, tx| {
+                                    tx.scroll_into_view_in(
+                                        "kb-inspector-outline",
+                                        format!("kb-outline-item-{ord}"),
+                                    );
+                                })
+                        }))
+                        .child(
+                            text(label.to_owned())
+                                .help_when_truncated(label.to_owned())
+                                .font(t.ty_ui)
+                                .color(if selected {
+                                    t.text_primary
+                                } else {
+                                    t.text_secondary
+                                })
+                                .truncate()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        ),
+                ))
+                .children(can_up.then(|| {
+                    instant_interactive(
+                        el().key(format!("kb-outline-up-{ord}"))
+                            .group_opacity(0., 1.)
+                            .role("button")
+                            .label(format!("上移章节 {label}"))
+                            .help("上移章节")
+                            .cursor(cursor)
+                            .size(20.0, 20.0)
+                            .radius(4.0)
+                            .center()
+                            .hover(t.hover)
+                            .on_press(move |s: &mut DesktopState| {
+                                s.kb_reorder_heading(ord, true);
+                            })
+                            .child(
+                                icon(&icons::ARROW_UP, 11.0)
+                                    .color(t.text_muted)
+                                    .a11y_hidden(),
+                            ),
+                    )
+                }))
+                .children(can_down.then(|| {
+                    instant_interactive(
+                        el().key(format!("kb-outline-down-{ord}"))
+                            .group_opacity(0., 1.)
+                            .role("button")
+                            .label(format!("下移章节 {label}"))
+                            .help("下移章节")
+                            .cursor(cursor)
+                            .size(20.0, 20.0)
+                            .radius(4.0)
+                            .center()
+                            .hover(t.hover)
+                            .on_press(move |s: &mut DesktopState| {
+                                s.kb_reorder_heading(ord, false);
+                            })
+                            .child(
+                                icon(&icons::ARROW_DOWN, 11.0)
+                                    .color(t.text_muted)
+                                    .a11y_hidden(),
+                            ),
+                    )
+                }))
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn typing_reuses_outline_while_titles_and_filters_recompute_peers() {
+        let mut state = DesktopState::default();
+        state.load_kb_workspace_scene_fixture(false);
+        let tab = state.kb.pane_active_tab_mut(0).unwrap();
+        let body = "# 总览\n## 甲\n#### 一\n#### 二\n## 乙\n说明\n# 总结\n### 丙";
+        tab.editor.reload_markdown(body);
+        let rows = tab.editor.outline_cache.rows(tab);
+        assert_eq!(rows.indices.len(), 7);
+        assert_eq!(
+            rows.moves,
+            [
+                (false, true),
+                (false, true),
+                (false, true),
+                (true, false),
+                (true, false),
+                (true, false),
+                (false, false)
+            ]
+        );
+        let text = tab.editor.doc.blocks()[5].id;
+        tab.editor
+            .doc
+            .replace_block_raw(text, "续写", None)
+            .unwrap();
+        let typed = tab.editor.outline_cache.rows(tab);
+        assert!(Rc::ptr_eq(&rows, &typed));
+        tab.editor.outline_query.replace_text("甲");
+        let previous = tab.editor.outline_cache.rows(tab);
+        assert_eq!(previous.indices, [1]);
+        let first = tab.editor.doc.blocks()[1].id;
+        tab.editor
+            .doc
+            .replace_block_raw(first, "## 替换", None)
+            .unwrap();
+        assert!(tab.editor.outline_cache.rows(tab).indices.is_empty());
+        tab.editor.doc.undo();
+        assert_eq!(tab.editor.outline_cache.rows(tab).indices, [1]);
+        tab.editor.reload_markdown("# 总览\n## 乙\n## 甲");
+        let swapped = tab.editor.outline_cache.rows(tab);
+        assert_eq!(swapped.indices, [2]);
+        assert_ne!(swapped.keys, previous.keys);
+    }
 }

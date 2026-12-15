@@ -1341,6 +1341,13 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
                     return true;
                 }
             }
+            ('l', false)
+                if state.nav == PrimaryNav::KnowledgeBase
+                    && !ev.mods.alt
+                    && state.kb_open_line(state.kb.active_pane, tx) =>
+            {
+                return true;
+            }
             ('g', backwards)
                 if state.nav == PrimaryNav::KnowledgeBase
                     && !state.kb.settings_open

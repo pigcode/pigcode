@@ -782,7 +782,6 @@ fn tree_rows(
     let host = kb.host_id.clone();
     let id = kb.id.clone();
     let keys = id.clone();
-    let heights = id.clone();
     let theme = t.clone();
     let active = state
         .kb
@@ -827,14 +826,8 @@ fn tree_rows(
                 tree_node(s, &host, &id, node, depth, active.as_deref(), &theme)
             },
         )
-        .virtual_row_heights(move |s: &DesktopState, i| {
-            let (node, _) = s.kb.caches.get(&heights)?.node_at(i)?;
-            Some(if node.kind == KbTreeNodeKind::Asset {
-                26.
-            } else {
-                31.
-            })
-        })
+        // Folders and notes are 31 px. Mounted attachment rows refine the
+        // estimate themselves, without walking the tree on each edit.
         .virtual_rows_version(version)
         .virtual_overscan(0.65, 0.4)
         .reveal_selected(true)
@@ -1664,213 +1657,9 @@ fn build_analysis_row(state: &DesktopState, kb_id: &KbId, kind: KbTabKind, t: &P
     r
 }
 
-pub(super) fn count_tags(
-    summaries: &[pigcode_protocol::kb::KbNoteSummary],
-) -> BTreeMap<String, usize> {
-    // Expand nested `#parent/child` tags so parent prefix counts include all descendant notes.
-    let mut tag_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for note in summaries {
-        let mut seen_for_note = std::collections::HashSet::new();
-        for raw_tag in &note.tags {
-            let clean = raw_tag.trim().trim_start_matches('#');
-            if clean.is_empty() {
-                continue;
-            }
-            let mut acc = String::new();
-            for part in clean.split('/') {
-                if part.is_empty() {
-                    continue;
-                }
-                if !acc.is_empty() {
-                    acc.push('/');
-                }
-                acc.push_str(part);
-                if seen_for_note.insert(acc.clone()) {
-                    *tag_counts.entry(acc.clone()).or_insert(0) += 1;
-                }
-            }
-        }
-    }
-
-    tag_counts
-}
-
-fn build_tags_section(
-    state: &DesktopState,
-    host_id: &pigcode_protocol::HostId,
-    kb_id: &KbId,
-    t: &PigcodeTheme,
-) -> El {
-    let fallback;
-    let tag_counts = match state.kb.caches.get(kb_id) {
-        Some(cache) if state.live_mode || !cache.tag_counts.is_empty() => &cache.tag_counts,
-        other => {
-            fallback = count_tags(other.map_or(&[], |c| c.note_summaries.as_slice()));
-            &fallback
-        }
-    };
-
-    let expanded = state.kb.sidebar_tags_open;
-    let mut section = col().key("kb-section-tags-wrap").w_full().gap(1.0).child(
-        build_collapsible_section_header(
-            "kb-section-tags",
-            "标签",
-            tag_counts.len(),
-            expanded,
-            t,
-            |s| s.kb.sidebar_tags_open = !s.kb.sidebar_tags_open,
-        ),
-    );
-
-    if !expanded {
-        return section;
-    }
-
-    if tag_counts.is_empty() {
-        return section.child(
-            el().w_full()
-                .pl(22.0)
-                .pr(8.0)
-                .py(4.0)
-                .child(text("暂无标签").font(t.ty_small).color(t.text_muted)),
-        );
-    }
-
-    let cursor = t.interactive_cursor();
-    for (tag, count) in tag_counts {
-        let depth = tag.matches('/').count();
-        let active = state.kb.selected_tag.as_deref() == Some(tag.as_str());
-        let leaf = tag.rsplit('/').next().unwrap_or(tag);
-        let tag_for_click = tag.clone();
-        let mut row_el = instant_interactive(
-            row()
-                .key(format!("kb-tag-item-{tag}"))
-                .role("button")
-                .label(format!("按标签 #{tag} 筛选"))
-                .cursor(cursor)
-                .w_full()
-                .h(26.0)
-                .pl(18.0 + (depth as f32) * 12.0)
-                .pr(8.0)
-                .gap(5.0)
-                .center_y()
-                .radius(6.0)
-                .fill(if active {
-                    t.selected
-                } else {
-                    Color::TRANSPARENT
-                })
-                .on_press(move |s: &mut DesktopState| {
-                    let next = if s.kb.selected_tag.as_deref() == Some(tag_for_click.as_str()) {
-                        None
-                    } else {
-                        Some(tag_for_click.clone())
-                    };
-                    s.kb_select_tag_filter(next);
-                })
-                .child(icon(&ICON_TAG, 11.5).color(t.text_muted).a11y_hidden())
-                .child(
-                    text(format!("#{leaf}"))
-                        .font(t.ty_caption)
-                        .color(if active {
-                            t.text_primary
-                        } else {
-                            t.text_secondary
-                        })
-                        .truncate()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0),
-                )
-                .child(text(count.to_string()).font(t.ty_small).color(t.text_muted)),
-        );
-        if !active {
-            row_el = row_el.hover(t.hover).press(t.selected);
-        }
-        section = section.child(row_el);
-    }
-
-    if let Some(sel_tag) = &state.kb.selected_tag {
-        section = section
-            .child(
-                el().py(4.0)
-                    .px(12.0)
-                    .child(hairline(t.hairline).w_full().a11y_hidden()),
-            )
-            .child(
-                el().pl(18.0).pb(2.0).child(
-                    text(format!("包含 #{sel_tag}"))
-                        .font(t.ty_small)
-                        .color(t.text_muted),
-                ),
-            );
-
-        let prefix = format!("{sel_tag}/");
-        let local_matches = state
-            .kb
-            .caches
-            .get(kb_id)
-            .into_iter()
-            .flat_map(|cache| &cache.note_summaries)
-            .filter(|note| {
-                note.tags.iter().any(|tag| {
-                    let clean = tag.trim().trim_start_matches('#');
-                    clean == sel_tag || clean.starts_with(&prefix)
-                })
-            })
-            .map(|n| (n.rel_path.clone(), filename_stem_from_rel_path(&n.rel_path)));
-
-        for (rel_path, title) in local_matches {
-            let hid = host_id.clone();
-            let kid = kb_id.clone();
-            let rel_open = rel_path.clone();
-            section = section.child(instant_interactive(
-                row()
-                    .key(format!("kb-tag-hit-{rel_path}"))
-                    .role("button")
-                    .label(format!("打开标签筛选结果 {title}"))
-                    .cursor(cursor)
-                    .w_full()
-                    .h(26.0)
-                    .pl(20.0)
-                    .pr(8.0)
-                    .gap(6.0)
-                    .center_y()
-                    .radius(6.0)
-                    .hover(t.hover)
-                    .press(t.selected)
-                    .on_press_tx(move |s: &mut DesktopState, tx| {
-                        tx.instant();
-                        let pane = s.kb_click_pane(s.kb.active_pane, tx);
-                        s.kb_open_note(
-                            hid.clone(),
-                            kid.clone(),
-                            rel_open.clone(),
-                            pane,
-                            false,
-                            None,
-                        );
-                    })
-                    .child(
-                        icon(&icons::FILE_TEXT, 11.5)
-                            .color(t.text_muted)
-                            .a11y_hidden(),
-                    )
-                    .child(
-                        text(title)
-                            .font(t.ty_caption)
-                            .color(t.text_primary)
-                            .truncate()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0),
-                    ),
-            ));
-        }
-    }
-
-    section
-}
+mod tags;
+use tags::build_tags_section;
+pub(super) use tags::{TagCatalog, count_tags};
 
 fn build_trash_section(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) -> El {
     let items = state

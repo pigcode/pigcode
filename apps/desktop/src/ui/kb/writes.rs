@@ -204,6 +204,7 @@ impl DesktopState {
             if let Some((_, until)) = tab.editor.reveal_mark {
                 if until <= now {
                     tab.editor.reveal_mark = None;
+                    tab.editor.find.line_mark = None;
                     mark_expired = true;
                 } else {
                     tx.wake_after(until - now);

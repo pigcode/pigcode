@@ -115,6 +115,7 @@ impl DesktopState {
         self.kb.active_host_id = Some(summary.host_id.clone());
         self.kb.kb_switcher_open = false;
         self.kb.selected_tag = None;
+        self.kb.tag_query = Default::default();
         self.kb_load_settings_draft(&summary);
         self.kb_refresh_kb_contents(&kb_id);
     }
@@ -5922,6 +5923,7 @@ tags:
             detail2.summary.clone(),
             detail_plain.summary.clone(),
         ];
+        cache.tag_counts = super::left_pane::count_tags(&cache.note_summaries);
         cache.bookmarks = vec![KbBookmarkItem {
             target: "adr/ADR-0001 知识库架构总览.md".into(),
             kind: "note".into(),

@@ -296,7 +296,9 @@ fn build_pane_tab_bar(
     if let Some(tab) = active_tab
         && tab.kind == KbTabKind::Note
     {
-        if (state.kb.split_mode == KbSplitMode::Single || zoomed) && pane_width >= 500. {
+        // Decide per pane: two side-by-side notes may have different save
+        // status. Narrow tabs retain their dirty marker and the More menu.
+        if pane_width >= 500. {
             let (status, color) = if tab.conflict.is_some() {
                 ("有冲突", t.danger)
             } else if tab.source_missing {
@@ -312,31 +314,32 @@ fn build_pane_tab_bar(
             } else {
                 ("已保存", t.text_muted)
             };
-            actions = actions
-                .child(
-                    text(status)
-                        .key(format!("kb-save-status-{pane_idx}"))
-                        .font(t.ty_small)
-                        .color(color)
-                        .mr(7.),
+            actions = actions.child(
+                text(status)
+                    .key(format!("kb-save-status-{pane_idx}"))
+                    .font(t.ty_small)
+                    .color(color)
+                    .mr(7.),
+            );
+        }
+        if pane_width >= 380. {
+            actions = actions.child(
+                toolbar_button(
+                    format!("kb-btn-find-p{pane_idx}"),
+                    "在笔记内查找",
+                    &icons::SEARCH,
+                    tab.editor.find.open,
+                    t,
                 )
-                .child(
-                    toolbar_button(
-                        format!("kb-btn-find-p{pane_idx}"),
-                        "在笔记内查找",
-                        &icons::SEARCH,
-                        tab.editor.find.open,
-                        t,
-                    )
-                    .help(if cfg!(target_os = "macos") {
-                        "在笔记内查找 (⌘F)"
-                    } else {
-                        "在笔记内查找 (Ctrl+F)"
-                    })
-                    .on_press_tx(move |s: &mut DesktopState, tx| {
-                        s.kb_open_find(pane_idx, tx);
-                    }),
-                );
+                .help(if cfg!(target_os = "macos") {
+                    "在笔记内查找 (⌘F)"
+                } else {
+                    "在笔记内查找 (Ctrl+F)"
+                })
+                .on_press_tx(move |s: &mut DesktopState, tx| {
+                    s.kb_open_find(pane_idx, tx);
+                }),
+            );
         }
         let reading = tab.editor.view_mode == ViewMode::Reading;
         let tid = tab.id.clone();
@@ -683,6 +686,14 @@ fn mount_pane_more_popover(
                     .on_press_tx(move |s: &mut DesktopState, tx| {
                         s.kb.pane_more_menu_open = None;
                         s.kb_open_find(pane_idx, tx);
+                    }),
+            )
+            .child(
+                item("jump-line", "跳到行", &super::ICON_OUTLINE)
+                    .child(shortcut("⌘L", "Ctrl+L"))
+                    .on_press_tx(move |s: &mut DesktopState, tx| {
+                        s.kb.pane_more_menu_open = None;
+                        s.kb_open_line(pane_idx, tx);
                     }),
             )
             .child(

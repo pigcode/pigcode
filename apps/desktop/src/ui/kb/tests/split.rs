@@ -778,3 +778,49 @@ fn real_text_drag_in_both_active_and_inactive_rows_still_selects_the_intended_ra
         assert!(ed.is_cross_block_selection());
     }
 }
+
+#[test]
+fn find_and_replace_remain_in_their_own_split_pane_after_resizing() {
+    let mut rt = split(KbSplitMode::Horizontal);
+    let other = rt.state.kb.pane_active_tab(0).unwrap().id.clone();
+    assert!(rt.find("kb-btn-find-p1").is_some());
+    rt.click("kb-btn-find-p1");
+    settle(&mut rt);
+    rt.paste("记录");
+    settle(&mut rt);
+    rt.click("kb-find-replace-1");
+    settle(&mut rt);
+    rt.paste("笔记");
+    settle(&mut rt);
+    move_divider(&mut rt, 136., 0.);
+    assert_eq!(rt.state.kb.pane_active_tab(0).unwrap().id, other);
+    assert_eq!(
+        rt.state
+            .kb
+            .pane_active_tab(1)
+            .unwrap()
+            .editor
+            .find
+            .query
+            .text,
+        "记录"
+    );
+    let bounds = pane(&rt, 1);
+    for key in [
+        "kb-find-replace-1",
+        "kb-find-line-jump-1",
+        "kb-find-clear-1",
+        "kb-replace-input-1",
+        "kb-replace-all-1",
+    ] {
+        let rect = element_rect(&rt, key).unwrap_or_else(|| panic!("missing {key}"));
+        assert!(
+            rect[0] >= bounds[0] - 0.5 && rect[0] + rect[2] <= bounds[0] + bounds[2] + 0.5,
+            "{key} {rect:?} outside {bounds:?}"
+        );
+    }
+    move_divider(&mut rt, -300., 0.);
+    assert!(rt.find("kb-save-status-1").is_some());
+    assert!(rt.find("kb-replace-input-1").is_some());
+    assert!(rt.find("kb-replace-input-0").is_none());
+}

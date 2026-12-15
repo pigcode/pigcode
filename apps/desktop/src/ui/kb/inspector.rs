@@ -529,6 +529,7 @@ fn build_outlinks_view(state: &DesktopState, groups: &[(usize, usize)], t: &Pigc
 // ============================================================================
 
 mod outline;
+pub(super) use outline::OutlineCache;
 
 // ============================================================================
 // 4. Version History Timeline (`kb.history.{list,diff,restore}`)

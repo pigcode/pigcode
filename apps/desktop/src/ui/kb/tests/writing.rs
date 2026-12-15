@@ -863,3 +863,113 @@ fn adding_a_property_takes_focus_before_the_next_character() {
     assert_eq!(note.prop_draft.adding_key.text, "phase");
     assert_eq!(note.editor.current_raw_markdown(), "继续写作前要保存的正文");
 }
+
+#[test]
+fn line_edits_keep_the_selected_result_and_unaffected_row_heights() {
+    let raw = format!(
+        "前言\n\n{}第一处 校对\n\n第二处 校对\n\n结尾",
+        "说明文字\n\n".repeat(5000)
+    );
+    let (mut rt, id) = writing_scene(&raw);
+    rt.update(|s, tx| {
+        assert!(s.kb_open_find(0, tx));
+    });
+    rt.frame(0.);
+    rt.paste("校对");
+    rt.frame(0.);
+    rt.click("kb-find-next-0");
+    rt.frame(0.);
+    let (before, anchor) = {
+        let ed = &rt.state.kb.tab_by_id(&id).unwrap().editor;
+        let target = ed
+            .doc
+            .blocks()
+            .iter()
+            .position(|b| b.raw.starts_with("第二处"))
+            .unwrap();
+        assert!(ed.find.ranges(target).any(|(_, selected)| selected));
+        (ed.doc.blocks()[0].id, ed.doc.blocks()[target].id)
+    };
+    rt.update(|s, _| {
+        let ed = &mut s.kb.tab_by_id_mut(&id).unwrap().editor;
+        let anchor_index = ed.doc.block_index(anchor).unwrap();
+        ed.row_heights_cache[anchor_index] = 73.5;
+        ed.doc
+            .replace_block_raw(before, "校对\n\n前言", None)
+            .unwrap();
+        ed.bump_structure();
+        s.kb_mark_tab_dirty(&id);
+    });
+    let ed = &rt.state.kb.tab_by_id(&id).unwrap().editor;
+    let target = ed.doc.block_index(anchor).unwrap();
+    assert!(
+        ed.find.ranges(target).any(|(_, selected)| selected),
+        "the selected match moved to another paragraph"
+    );
+    assert_eq!(ed.row_heights_cache.len(), ed.doc.block_count());
+    assert_eq!(ed.row_heights_cache[target], 73.5);
+    rt.update(|s, _| {
+        let ed = &mut s.kb.tab_by_id_mut(&id).unwrap().editor;
+        ed.doc.undo();
+        ed.bump_structure();
+        s.kb_mark_tab_dirty(&id);
+    });
+    let ed = &rt.state.kb.tab_by_id(&id).unwrap().editor;
+    assert!(
+        ed.find
+            .ranges(ed.doc.block_index(anchor).unwrap())
+            .any(|(_, active)| active)
+    );
+    assert_eq!(ed.row_heights_cache.len(), ed.doc.block_count());
+    assert!(ed.current_raw_markdown() == raw);
+}
+
+#[test]
+fn blank_line_accepts_an_edit_and_undo_in_normal_and_source_views() {
+    let (mut rt, id) = writing_scene("上文\n\n下文");
+    for mode in [ViewMode::LivePreview, ViewMode::Source] {
+        rt.update(|s, tx| s.kb_editor_set_view_mode(0, &id, mode, tx));
+        rt.frame(0.);
+        rt.settle_all();
+        let bid = rt.state.kb.focused_tab().unwrap().editor.doc.blocks()[1].id;
+        let key = crate::ui::kb::editor::block_text_key(0, &id, bid);
+        let Some((x, y)) = rt.find(&key) else {
+            assert_eq!(
+                rt.state.kb.focused_tab().unwrap().editor.active_block,
+                Some(bid)
+            );
+            continue;
+        };
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        rt.ime(rune::Ime::Commit("新段落".into()));
+        rt.frame(0.);
+        assert_eq!(
+            rt.state
+                .kb
+                .focused_tab()
+                .unwrap()
+                .editor
+                .current_raw_markdown(),
+            "上文\n新段落\n下文"
+        );
+        cmd(&mut rt, 'z', false);
+        rt.frame(0.);
+        assert_eq!(
+            rt.state
+                .kb
+                .focused_tab()
+                .unwrap()
+                .editor
+                .current_raw_markdown(),
+            "上文\n\n下文"
+        );
+        rt.update(|s, tx| {
+            s.kb_editor_focus_block_from_doc(0, &id, pigcode_kb::BlockId(1), 0, 0, tx)
+        });
+        rt.frame(0.);
+    }
+}

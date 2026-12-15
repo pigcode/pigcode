@@ -1,6 +1,8 @@
 //! In-note find. Match against the current buffer, including unsaved text.
 //! Byte ranges use the same Unicode matching rules as the file viewer.
 
+mod line;
+mod replace;
 use std::ops::Range;
 
 use pigcode_kb::{BlockProjection, ByteRange, DocumentBuffer};
@@ -27,9 +29,33 @@ pub(crate) struct NoteFind {
     headings_only: bool,
     show_list: bool,
     remembered: bool,
+    jump: Option<line::LineQuery>,
+    replacement: Option<replace::Replacement>,
+    pub(super) line_mark: Option<(usize, Range<usize>)>,
 }
 
 impl NoteFind {
+    fn composing(&self) -> bool {
+        self.query.preedit().is_some()
+            || self
+                .jump
+                .as_ref()
+                .is_some_and(|j| j.edit.preedit().is_some())
+            || self
+                .replacement
+                .as_ref()
+                .is_some_and(|r| r.input.preedit().is_some())
+    }
+    pub(super) fn selected_block(&self) -> Option<usize> {
+        self.matches.get(self.active).map(|(i, _)| *i)
+    }
+
+    pub(super) fn cancel_confirmation(&mut self) {
+        if let Some(replace) = self.replacement.as_mut() {
+            replace.clear_feedback();
+        }
+    }
+
     fn match_ranges(raw: &str, query: &str, fold: bool) -> Vec<Range<usize>> {
         if query.is_empty() {
             return Vec::new();
@@ -60,6 +86,8 @@ impl NoteFind {
     }
 
     pub fn refresh(&mut self, doc: &DocumentBuffer) {
+        self.cancel_confirmation();
+        self.line_mark = None;
         self.matches.clear();
         if !self.open || self.query.text.is_empty() {
             self.active = 0;
@@ -87,31 +115,48 @@ impl NoteFind {
         }
     }
 
-    /// A single non-structural edit leaves all other block indices stable.
-    /// Preserve the active hit even when matches are added before it.
-    pub(super) fn update_block(&mut self, doc: &DocumentBuffer, index: usize) {
-        if !self.open
-            || self.query.text.is_empty()
-            || self.headings_only
-                && !matches!(
-                    doc.blocks()[index].kind,
-                    pigcode_kb::BlockKind::Heading { .. }
-                )
-        {
+    /// Splice only the edited rows. Inserting or removing rows before the
+    /// active result changes its ordinal, but should keep the same paragraph.
+    pub(super) fn update_rows(
+        &mut self,
+        doc: &DocumentBuffer,
+        old: Range<usize>,
+        new: Range<usize>,
+    ) {
+        self.cancel_confirmation();
+        self.line_mark = None;
+        if !self.open || self.query.text.is_empty() {
             return;
         }
+        let first = self.matches.partition_point(|(i, _)| *i < old.start);
+        let end = self.matches.partition_point(|(i, _)| *i < old.end);
         let (query, fold) = self.pattern();
-        let begin = self.matches.partition_point(|(i, _)| *i < index);
-        let end = self.matches.partition_point(|(i, _)| *i <= index);
-        let hits = Self::match_ranges(&doc.blocks()[index].raw, &query, fold);
-        let new_len = hits.len();
-        if !self.matches.is_empty() && self.active >= end {
-            self.active = self.active - (end - begin) + new_len;
-        } else if self.active >= begin && self.active < end {
-            self.active = begin + (self.active - begin).min(new_len.saturating_sub(1));
+        let mut updated = Vec::new();
+        for index in new.clone() {
+            let block = &doc.blocks()[index];
+            if self.headings_only && !matches!(block.kind, pigcode_kb::BlockKind::Heading { .. }) {
+                continue;
+            }
+            updated.extend(
+                Self::match_ranges(&block.raw, &query, fold)
+                    .into_iter()
+                    .map(|hit| (index, hit)),
+            );
         }
-        self.matches
-            .splice(begin..end, hits.into_iter().map(|r| (index, r)));
+        if old == new && self.matches[first..end] == updated {
+            return;
+        }
+        if old.len() != new.len() {
+            for (index, _) in &mut self.matches[end..] {
+                *index = *index - old.len() + new.len();
+            }
+        }
+        if !self.matches.is_empty() && self.active >= end {
+            self.active = self.active - (end - first) + updated.len();
+        } else if self.active >= first && self.active < end {
+            self.active = first + (self.active - first).min(updated.len().saturating_sub(1));
+        }
+        self.matches.splice(first..end, updated);
         if self.matches.is_empty() {
             self.show_list = false;
         }
@@ -125,6 +170,12 @@ impl NoteFind {
             .take_while(move |(i, _)| *i == index)
             .enumerate()
             .map(move |(i, (_, range))| (range, start + i == self.active))
+            .chain(
+                self.line_mark
+                    .iter()
+                    .filter(move |(i, _)| *i == index)
+                    .map(|(_, range)| (range, true)),
+            )
     }
 
     pub(super) fn hit_is_hidden(&self, index: usize, projection: &BlockProjection) -> bool {
@@ -155,6 +206,9 @@ impl NoteFind {
     }
 
     fn close(&mut self) {
+        self.jump = None;
+        self.line_mark = None;
+        self.replacement = None;
         self.open = false;
         self.show_list = false;
         self.remembered = false;
@@ -189,6 +243,7 @@ impl DesktopState {
             return true;
         }
         if tab.kind != KbTabKind::Note
+            || tab.editor.find.composing()
             || tab.editor.active_edit.preedit().is_some()
             || tab
                 .editor
@@ -212,6 +267,7 @@ impl DesktopState {
         if !selected.is_empty() && !selected.contains(['\n', '\r']) {
             editor.find.query.replace_text(selected.to_owned());
         }
+        editor.find.jump = None;
         editor.find.open = true;
         editor
             .find
@@ -228,10 +284,24 @@ impl DesktopState {
         let Some(tab) = self.kb.pane_active_tab_mut(pane) else {
             return false;
         };
-        if !tab.editor.find.open || tab.editor.find.query.preedit().is_some() {
+        if !tab.editor.find.open || tab.editor.find.composing() {
             return false;
         }
-        tab.editor.find.close();
+        let find = &mut tab.editor.find;
+        if find.jump.take().is_some_and(|q| q.resume_find) {
+            tx.focus_when_shown(input_key(pane), false);
+            tx.instant();
+            return true;
+        }
+        if let Some(rewrite) = find.replacement.as_mut()
+            && rewrite.confirm.is_some()
+        {
+            rewrite.clear_feedback();
+            tx.focus_when_shown(replace::input(pane), false);
+            tx.instant();
+            return true;
+        }
+        find.close();
         // A distant hit can unmount the original paragraph. Asking Rune to
         // focus that stale key would fall through to the filename. Keep the
         // hit in view and wait for an explicit click in the new paragraph.
@@ -274,7 +344,7 @@ impl DesktopState {
         let Some(tab) = self.kb.pane_active_tab_mut(pane) else {
             return false;
         };
-        if !tab.editor.find.open || tab.editor.find.query.preedit().is_some() {
+        if !tab.editor.find.open || tab.editor.find.jump.is_some() || tab.editor.find.composing() {
             return false;
         }
         tab.editor.find.step(backwards);
@@ -348,7 +418,7 @@ fn change(s: &mut DesktopState, pane: usize, action: Action, tx: &mut Tx) {
         return;
     };
     let find = &mut tab.editor.find;
-    if find.query.preedit().is_some() {
+    if find.composing() {
         return;
     }
     match action {
@@ -375,7 +445,27 @@ fn change(s: &mut DesktopState, pane: usize, action: Action, tx: &mut Tx) {
     tx.instant();
 }
 
-fn filters(pane: usize, find: &NoteFind, t: &PigcodeTheme) -> El {
+fn chip(key: String, title: &str, hint: &str, on: bool, t: &PigcodeTheme) -> El {
+    super::chrome::control(
+        el().key(key)
+            .role("button")
+            .label(hint)
+            .help(hint)
+            .h(26.)
+            .px(7.)
+            .center()
+            .child(text(title.to_string()).font(t.ty_caption).color(if on {
+                t.text_primary
+            } else {
+                t.text_secondary
+            })),
+        on,
+        t,
+    )
+}
+
+fn filters(pane: usize, tab: &KbTabState, t: &PigcodeTheme) -> El {
+    let find = &tab.editor.find;
     let mut buttons = row()
         .key(format!("kb-find-filters-{pane}"))
         .gap(3.)
@@ -409,7 +499,36 @@ fn filters(pane: usize, find: &NoteFind, t: &PigcodeTheme) -> El {
             t,
         ));
     }
-    buttons
+    buttons = buttons.child(el().w(1.).h(13.).mx(3.).fill(t.hairline).a11y_hidden());
+    if replace::allowed(tab) {
+        buttons = buttons.child(
+            chip(
+                format!("kb-find-replace-{pane}"),
+                "替换",
+                "查找和替换",
+                find.replacement.is_some(),
+                t,
+            )
+            .checked(find.replacement.is_some())
+            .on_press_tx(move |s: &mut DesktopState, tx| s.kb_toggle_replacement(pane, tx)),
+        );
+    }
+    buttons.child(
+        chip(
+            format!("kb-find-line-jump-{pane}"),
+            "行号",
+            if cfg!(target_os = "macos") {
+                "跳到行 (⌘L)"
+            } else {
+                "跳到行 (Ctrl+L)"
+            },
+            false,
+            t,
+        )
+        .on_press_tx(move |s: &mut DesktopState, tx| {
+            s.kb_open_line(pane, tx);
+        }),
+    )
 }
 
 fn preview(tab: &KbTabState, pane: usize, pos: usize, t: &PigcodeTheme) -> El {
@@ -462,11 +581,17 @@ fn preview(tab: &KbTabState, pane: usize, pos: usize, t: &PigcodeTheme) -> El {
         .filter(|heading| heading.id != block.id)
         .map(|heading| super::chrome::excerpt(heading.raw.trim_start_matches('#').trim()));
     let selected = pos == find.active;
+    let source_line = doc
+        .source_line(pigcode_kb::DocPos::new(block.id, range.start))
+        .unwrap_or(1);
     let row = row()
         .role("button")
         .key(format!("kb-find-hit-{pane}-{pos}"))
         .checked(selected)
-        .label(format!("定位第 {} 处 {plain}", pos + 1))
+        .label(format!(
+            "定位第 {} 处，第 {source_line} 行 {plain}",
+            pos + 1
+        ))
         .help(plain.clone())
         .w_full()
         .h(32.)
@@ -474,10 +599,14 @@ fn preview(tab: &KbTabState, pane: usize, pos: usize, t: &PigcodeTheme) -> El {
         .center_y()
         .gap(9.)
         .child(
-            text((pos + 1).to_string())
+            text(format!("{source_line} 行"))
                 .font(t.ty_small)
                 .color(t.text_muted)
-                .w(25.)
+                .w(if doc.source_line_count() >= 1000 {
+                    57.
+                } else {
+                    41.
+                })
                 .truncate(),
         )
         .child(
@@ -531,6 +660,9 @@ fn results(pane: usize, find: &NoteFind, t: &PigcodeTheme) -> El {
                     .map_or_else(el, |tab| preview(tab, pane, i, &theme))
             },
         )
+        // Match rows always use ordinal keys, independent of the query.
+        .virtual_rows_version(pane)
+        .virtual_rows_append_only()
         .virtual_selected_row(Some(format!("kb-find-hit-{pane}-{}", find.active).as_str()))
         .reveal_selected(true)
         .virtual_overscan(0.35, 0.3);
@@ -547,6 +679,46 @@ fn results(pane: usize, find: &NoteFind, t: &PigcodeTheme) -> El {
         .child(list)
 }
 pub(super) fn bar(pane: usize, tab: &KbTabState, width: f32, t: &PigcodeTheme) -> El {
+    let find = &tab.editor.find;
+    let count = find.matches.len();
+    if let Some(jump) = find.jump.as_ref() {
+        return line::bar(pane, tab, jump, t);
+    }
+    let key = format!("kb-find-bar-{pane}");
+    if find.show_list || find.replacement.is_some() || find.query.focused {
+        return find_bar(pane, tab, width, t).key(key);
+    }
+    // The article is taking input. Do not rebuild an idle toolbar on every
+    // keystroke. Only its count and cursor depend on document matches.
+    let palette = (
+        t.dark,
+        t.pointer_cursor,
+        t.ty_caption,
+        t.ty_small,
+        t.ty_ui,
+        t.text_primary,
+        t.text_secondary,
+        t.text_muted,
+        t.hover,
+        t.selected,
+        t.surface_active,
+        t.hairline,
+    );
+    let state = (
+        &tab.id,
+        &find.query,
+        find.match_case,
+        find.headings_only,
+        count,
+        find.active,
+        replace::allowed(tab),
+        width.to_bits(),
+        palette,
+    );
+    rune::memo(key, state, || find_bar(pane, tab, width, t))
+}
+
+fn find_bar(pane: usize, tab: &KbTabState, width: f32, t: &PigcodeTheme) -> El {
     let find = &tab.editor.find;
     let count = find.matches.len();
     let counter = if find.query.text.is_empty() {
@@ -579,7 +751,7 @@ pub(super) fn bar(pane: usize, tab: &KbTabState, width: f32, t: &PigcodeTheme) -
         .build(&t.kit)
         .key(input_key(pane))
         .focus_return("kb-workspace-root");
-    let compact = width < 452.;
+    let compact = width < 590.;
     let when_matched = |widget: El| {
         if count == 0 {
             widget.aria_disabled(true).opacity(0.36).inert()
@@ -636,10 +808,11 @@ pub(super) fn bar(pane: usize, tab: &KbTabState, width: f32, t: &PigcodeTheme) -
                 .child(input),
         )
         .children((!find.query.text.is_empty() && !compact).then(clear))
-        .children((!compact).then(|| filters(pane, find, t)))
+        .children((!compact).then(|| filters(pane, tab, t)))
         .child(
             text(counter)
                 .key(format!("kb-find-counter-{pane}"))
+                .ml(if compact { 0. } else { 5. })
                 .font(t.ty_caption)
                 .color(t.text_secondary)
                 .min_w(0.)
@@ -681,7 +854,6 @@ pub(super) fn bar(pane: usize, tab: &KbTabState, width: f32, t: &PigcodeTheme) -
             }),
         );
     rune::col()
-        .key(format!("kb-find-bar-{pane}"))
         .w_full()
         .shrink()
         .min_h(0.)
@@ -693,10 +865,16 @@ pub(super) fn bar(pane: usize, tab: &KbTabState, width: f32, t: &PigcodeTheme) -
                 .px(8.)
                 .pb(5.)
                 .center_y()
-                .child(filters(pane, find, t))
+                .child(filters(pane, tab, t))
                 .child(el().key(format!("kb-find-spacer-{pane}")).grow(1.))
                 .children((!find.query.text.is_empty()).then(clear))
         }))
+        .children(
+            find.replacement
+                .as_ref()
+                .filter(|_| replace::allowed(tab))
+                .map(|r| replace::bar(pane, tab, r, width, t)),
+        )
         .children((find.show_list && count > 0).then(|| results(pane, find, t)))
         .child(
             hairline(t.hairline)
@@ -725,7 +903,7 @@ mod tests {
         doc.replace_block_raw(doc.blocks()[0].id, "# 发布概览", None)
             .unwrap();
         let index = doc.single_block_edit_since(v).unwrap();
-        find.update_block(&doc, index);
+        find.update_rows(&doc, index..index + 1, index..index + 1);
         assert_eq!(find.matches.len(), 2);
         assert_eq!(find.active, 1);
         assert_eq!(find.matches[1].0, *doc.heading_indices().last().unwrap());
@@ -762,19 +940,19 @@ mod tests {
         };
         for replacement in ["校对 Api-api 🚀", "无", "API", "接口 API api API"] {
             doc.replace_block_raw(id, replacement, None).unwrap();
-            find.update_block(&doc, index);
+            find.update_rows(&doc, index..index + 1, index..index + 1);
             check(&doc, &find);
         }
         doc.undo();
-        find.update_block(&doc, index);
+        find.update_rows(&doc, index..index + 1, index..index + 1);
         check(&doc, &find);
         doc.redo();
-        find.update_block(&doc, index);
+        find.update_rows(&doc, index..index + 1, index..index + 1);
         check(&doc, &find);
         let last = chosen.0;
         doc.replace_block_raw(doc.blocks()[last].id, "已删除命中", None)
             .unwrap();
-        find.update_block(&doc, last);
+        find.update_rows(&doc, last..last + 1, last..last + 1);
         assert_eq!(find.active + 1, find.matches.len());
     }
 

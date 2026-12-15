@@ -279,7 +279,7 @@ pub fn build_live_editor_body(
         .growth(GrowthSpec::default())
         .virtual_rows(
             block_count,
-            34.0,
+            ed.typical_height(),
             move |s: &DesktopState, i| {
                 let id =
                     s.kb.tab_by_id(&tid_for_key)
@@ -298,43 +298,50 @@ pub fn build_live_editor_body(
                     &pt_for_rows,
                 )
             },
-        )
-        .virtual_row_heights(move |s: &DesktopState, i| {
+        );
+    // Rune consults the known-height callback for *every* row on each
+    // layout pass. On long notes use a steady document estimate and let
+    // the virtualizer refine it as it measures each visible row.
+    let blocks_list = if block_count > 512 {
+        blocks_list
+    } else {
+        blocks_list.virtual_row_heights(move |s: &DesktopState, i| {
             s.kb.tab_by_id(&tid_for_h)
                 .and_then(|tb| tb.editor.row_heights_cache.get(i).copied())
         })
-        .virtual_rows_version(list_version)
-        // Long articles have many short paragraphs and few heavy rows.
-        // Keep a smaller buffer for scroll continuity around the viewport.
-        .virtual_overscan(
-            if block_count > 512 { 0.32 } else { 1.0 },
-            if block_count > 512 { 0.12 } else { 0.5 },
-        )
-        .on_visible_rows(move |s: &mut DesktopState, range| {
-            let track = s.kb.inspector.open
-                && s.kb.inspector.tab == super::state::KbInspectorTab::Outline
-                && s.kb.focused_tab().is_some_and(|tab| tab.id == tid_for_vis);
-            let Some(tb) = s.kb.tab_by_id_mut(&tid_for_vis) else {
-                return false;
-            };
-            let old = if track {
-                tb.editor.outline_position()
-            } else {
-                0
-            };
-            tb.editor.visible_block_range = range;
-            let new = if track {
-                tb.editor.outline_position()
-            } else {
-                0
-            };
-            // Visiting a distant section must not walk through every block.
-            if !track || old == new {
-                return false;
-            }
-            let headings = tb.editor.doc.heading_indices();
-            headings.partition_point(|&i| i <= old) != headings.partition_point(|&i| i <= new)
-        });
+    }
+    .virtual_rows_version(list_version)
+    // Long articles have many short paragraphs and few heavy rows.
+    // Keep a smaller buffer for scroll continuity around the viewport.
+    .virtual_overscan(
+        if block_count > 512 { 0.32 } else { 1.0 },
+        if block_count > 512 { 0.12 } else { 0.5 },
+    )
+    .on_visible_rows(move |s: &mut DesktopState, range| {
+        let track = s.kb.inspector.open
+            && s.kb.inspector.tab == super::state::KbInspectorTab::Outline
+            && s.kb.focused_tab().is_some_and(|tab| tab.id == tid_for_vis);
+        let Some(tb) = s.kb.tab_by_id_mut(&tid_for_vis) else {
+            return false;
+        };
+        let old = if track {
+            tb.editor.outline_position()
+        } else {
+            0
+        };
+        tb.editor.visible_block_range = range;
+        let new = if track {
+            tb.editor.outline_position()
+        } else {
+            0
+        };
+        // Visiting a distant section must not walk through every block.
+        if !track || old == new {
+            return false;
+        }
+        let headings = tb.editor.doc.heading_indices();
+        headings.partition_point(|&i| i <= old) != headings.partition_point(|&i| i <= new)
+    });
 
     page = page.child(blocks_list);
 
@@ -613,6 +620,75 @@ fn build_block_row(
         None
     };
 
+    let marked = ed.reveal_mark.is_some_and(|(marked, _)| marked == bid);
+    let row = |content: El, flat: bool| {
+        let id = tab.id.clone();
+        let line = if marked {
+            col()
+                .radius(4.)
+                .fill(pt.warning.alpha(if pt.dark { 0.17 } else { 0.13 }))
+                .child(content)
+        } else if flat {
+            content
+        } else {
+            col().child(content)
+        };
+        line.w_full()
+            .on_layout_tx(move |s: &mut DesktopState, rect, tx| {
+                if let Some(tab) = s.kb.tab_by_id_mut(&id) {
+                    tab.editor.block_rects.insert(bid, rect);
+                }
+                tx.live_only();
+            })
+    };
+    let textual = || {
+        let render = || {
+            let content =
+                build_textual_block(pane_idx, tab, block, is_active, cross_sel_range, t, pt);
+            row(content, !is_active)
+        };
+        if is_active {
+            return render();
+        }
+        let index = idx;
+        // Strategy D-1: Inactive textual blocks are cached via `memo`.
+        // Include `ed.structure_version`, `tab.revision`, and `block.raw` alongside `block.revision`
+        // because `reload_markdown()` rebuilds `DocumentBuffer` (resetting every `BlockId` to `1..N`
+        // and `block.revision` to `0`) on external FS hot-reload, rename backlink auto-refactor,
+        // conflict "采用远端", and history restore.
+        let key = block_row_key(pane_idx, tab_id, bid);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        ed.structure_version.hash(&mut hasher);
+        tab.revision.hash(&mut hasher);
+        block.revision.hash(&mut hasher);
+        block.raw.hash(&mut hasher);
+        ed.view_mode.hash(&mut hasher);
+        (
+            t.dark,
+            pt.pointer_cursor,
+            t.text_body,
+            t.text_primary,
+            t.text_secondary,
+            t.text_muted,
+            t.ty_ui_medium,
+            t.ty_caption,
+            t.ty_small,
+            t.selection_bg,
+            pt.warning,
+            marked,
+        )
+            .hash(&mut hasher);
+        cross_sel_range.hash(&mut hasher);
+        for hit in ed.find.ranges(index) {
+            hit.hash(&mut hasher);
+        }
+        let memo_rev = hasher.finish();
+
+        // Memoize the complete virtual row, including its geometry callback.
+        // A live text input retains a separate, focusable key.
+        memo(key, memo_rev, render)
+    };
+
     // A rich table or callout may hide its Markdown. Show the matching
     // block as searchable text while find is open, without changing modes.
     let inner = if ed.view_mode != ViewMode::Source && ed.find.ranges(idx).next().is_none() {
@@ -699,28 +775,12 @@ fn build_block_row(
                     })
                     .child(hairline(t.hairline).w_full().a11y_hidden())
             }
-            _ => build_textual_block(pane_idx, tab, block, is_active, cross_sel_range, t, pt),
+            _ => return textual(),
         }
     } else {
-        build_textual_block(pane_idx, tab, block, is_active, cross_sel_range, t, pt)
+        return textual();
     };
-
-    let tid_rect = tab.id.clone();
-    let row = if ed.reveal_mark.is_some_and(|(marked, _)| marked == bid) {
-        col()
-            .radius(4.)
-            .fill(pt.warning.alpha(if pt.dark { 0.17 } else { 0.13 }))
-    } else {
-        col()
-    };
-    row.w_full()
-        .on_layout_tx(move |s: &mut DesktopState, rect, tx| {
-            if let Some(tb) = s.kb.tab_by_id_mut(&tid_rect) {
-                tb.editor.block_rects.insert(bid, rect);
-            }
-            tx.live_only();
-        })
-        .child(inner)
+    row(inner, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -806,127 +866,127 @@ fn build_textual_block(
                 pt,
             )
         } else {
-            col().w_full().pl(list_indent_px).child(inp)
+            if list_indent_px > 0. {
+                col().w_full().pl(list_indent_px).child(inp)
+            } else {
+                inp
+            }
         };
 
         return wrap_block_chrome(block, is_code_fence, true, false, content, t);
     }
 
-    // Strategy D-1: Inactive textual blocks are cached via `memo`.
-    // Include `ed.structure_version`, `tab.revision`, and `block.raw` alongside `block.revision`
-    // because `reload_markdown()` rebuilds `DocumentBuffer` (resetting every `BlockId` to `1..N`
-    // and `block.revision` to `0`) on external FS hot-reload, rename backlink auto-refactor,
-    // conflict "采用远端", and history restore.
-    let memo_key = format!("kb-memo-p{pane_idx}-{tab_id}-blk-{}", bid.0);
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    ed.structure_version.hash(&mut hasher);
-    tab.revision.hash(&mut hasher);
-    block.revision.hash(&mut hasher);
-    block.raw.hash(&mut hasher);
-    ed.view_mode.hash(&mut hasher);
-    t.dark.hash(&mut hasher);
-    cross_sel_range.hash(&mut hasher);
-    for hit in ed.find.ranges(index) {
-        hit.hash(&mut hasher);
-    }
-    let memo_rev = hasher.finish();
     let view_mode = ed.view_mode;
-
-    memo(&memo_key, memo_rev, || {
-        let proj = ed.effective_projection(block);
-        let dec = to_rune_decorations(block, &proj, view_mode, t, pt);
-        let display_source = if block.raw.is_empty() {
-            " ".to_owned()
+    let tid_down = tab_id.clone();
+    let clickable = col()
+        .w_full()
+        .cursor(if view_mode == ViewMode::Reading {
+            Cursor::Default
         } else {
-            block.raw.clone()
-        };
-        let render_font = if block.raw.is_empty() && view_mode != ViewMode::Source {
-            dec.base_style.lh(10.0)
-        } else {
-            dec.base_style
-        };
+            Cursor::Text
+        })
+        .on_drag(move |s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| {
+            if d.phase == Phase::Down {
+                let wp = d.window_point();
+                let mods = d.press_mods();
+                s.kb_editor_inactive_pointer_down(
+                    pane_idx,
+                    &tid_down,
+                    bid,
+                    wp[0],
+                    wp[1],
+                    mods.shift,
+                    mods.cmd || mods.ctrl,
+                    tx,
+                );
+            // Activating a paragraph replaces this preview with an input.
+            // Rune cancels the old row's gesture during that remount. The
+            // original press still belongs to the document until release.
+            } else if d.phase == Phase::Up
+                && !d.cancelled()
+                && let Some(tb) = s.kb.tab_by_id_mut(&tid_down)
+            {
+                tb.editor.drag_active = false;
+                tb.editor.drag_anchor = None;
+            }
+        });
 
-        let tid_down = tab_id.clone();
-
-        let mut txt = text(display_source)
+    // The common blank row has a real hit target but no glyphs to
+    // shape. Source view still uses its regular monospace line height.
+    let plain = matches!(block.kind, BlockKind::Paragraph);
+    if plain && block.raw.is_empty() && view_mode != ViewMode::Source {
+        let gap = el()
             .key(block_text_key(pane_idx, &tab_id, bid))
             .w_full()
-            .wrap()
-            .font(render_font)
-            .color(dec.base_color)
-            .spans(dec.spans)
-            .conceal(dec.concealed)
-            .replace_ranges(dec.replacements)
-            .strikes(dec.strikes)
-            .line_fills(dec.line_fills);
-        txt = super::links::bind_links(txt, pane_idx, tab, bid, proj.links, dec.links);
-        txt = ed.find.decorate(txt, index, pt);
-
-        if let Some(sel_r) = cross_sel_range
-            && sel_r.start < sel_r.end
-            && !block.raw.is_empty()
-        {
-            txt = txt.text_highlight(TextHighlight::new(sel_r.start..sel_r.end, t.selection_bg));
+            .h(10.);
+        let mut blank = clickable.py(1.5);
+        if cross_sel_range.is_some() {
+            blank = blank
+                .radius(4.)
+                .fill(t.selection_bg.alpha(t.selection_bg.a * 0.35));
         }
-
-        let clickable_txt = col()
-            .w_full()
-            .cursor(if view_mode == ViewMode::Reading {
-                Cursor::Default
-            } else {
-                Cursor::Text
-            })
-            .on_drag(move |s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| {
-                if d.phase == Phase::Down {
-                    let wp = d.window_point();
-                    let mods = d.press_mods();
-                    s.kb_editor_inactive_pointer_down(
-                        pane_idx,
-                        &tid_down,
-                        bid,
-                        wp[0],
-                        wp[1],
-                        mods.shift,
-                        mods.cmd || mods.ctrl,
-                        tx,
-                    );
-                // Activating a paragraph replaces this preview with an input.
-                // Rune cancels the old row's gesture during that remount. The
-                // original press still belongs to the document until release.
-                } else if d.phase == Phase::Up
-                    && !d.cancelled()
-                    && let Some(tb) = s.kb.tab_by_id_mut(&tid_down)
-                {
-                    tb.editor.drag_active = false;
-                    tb.editor.drag_anchor = None;
-                }
-            })
-            .child(txt);
-
-        let content = if let Some(cb) = dec.task_checkbox {
-            wrap_with_task_checkbox(
-                pane_idx,
-                &tab_id,
-                bid,
-                cb.checked,
-                cb.depth,
-                clickable_txt,
-                view_mode,
-                pt,
-            )
-        } else {
-            col().w_full().pl(list_indent_px).child(clickable_txt)
-        };
-
-        wrap_block_chrome(
-            block,
-            is_code_fence,
-            false,
-            cross_sel_range.is_some(),
-            content,
-            t,
-        )
+        return blank.child(gap);
+    }
+    let proj = ed.projection_for_row(block, false);
+    let dec = to_rune_decorations(block, &proj, view_mode, t, pt);
+    let mut txt = text(if block.raw.is_empty() {
+        " ".to_string()
+    } else {
+        block.raw.clone()
     })
+    .key(block_text_key(pane_idx, &tab_id, bid))
+    .w_full()
+    .wrap()
+    .font(dec.base_style)
+    .color(dec.base_color)
+    .spans(dec.spans)
+    .conceal(dec.concealed)
+    .replace_ranges(dec.replacements)
+    .strikes(dec.strikes)
+    .line_fills(dec.line_fills);
+    txt = super::links::bind_links(txt, pane_idx, tab, bid, proj.links, dec.links);
+    txt = ed.find.decorate(txt, index, pt);
+
+    if let Some(sel_r) = cross_sel_range
+        && sel_r.start < sel_r.end
+        && !block.raw.is_empty()
+    {
+        txt = txt.text_highlight(TextHighlight::new(sel_r.start..sel_r.end, t.selection_bg));
+    }
+
+    if cross_sel_range.is_none() {
+        if plain {
+            return clickable.py(1.5).child(txt);
+        }
+        if let BlockKind::Heading { level, .. } = &block.kind {
+            return clickable.pt(heading_padding(*level)).pb(2.).child(txt);
+        }
+    }
+    let clickable_txt = clickable.child(txt);
+
+    let content = if let Some(cb) = dec.task_checkbox {
+        wrap_with_task_checkbox(
+            pane_idx,
+            &tab_id,
+            bid,
+            cb.checked,
+            cb.depth,
+            clickable_txt,
+            view_mode,
+            pt,
+        )
+    } else {
+        clickable_txt.pl(list_indent_px)
+    };
+
+    wrap_block_chrome(
+        block,
+        is_code_fence,
+        false,
+        cross_sel_range.is_some(),
+        content,
+        t,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -979,6 +1039,14 @@ fn wrap_with_task_checkbox(
         .child(el().grow(1.0).shrink().min_w(0.0).child(body_el))
 }
 
+fn heading_padding(level: u8) -> f32 {
+    match level {
+        1 => 14.,
+        2 => 10.,
+        _ => 6.,
+    }
+}
+
 fn wrap_block_chrome(
     block: &BlockNode,
     is_code_fence: bool,
@@ -990,12 +1058,7 @@ fn wrap_block_chrome(
     let mut wrapper = col().w_full();
     match &block.kind {
         BlockKind::Heading { level, .. } => {
-            let pt = match level {
-                1 => 14.0,
-                2 => 10.0,
-                _ => 6.0,
-            };
-            wrapper = wrapper.pt(pt).pb(2.0);
+            wrapper = wrapper.pt(heading_padding(*level)).pb(2.0);
         }
         BlockKind::CodeFence { language, .. } if is_code_fence => {
             let lang_label = if language.is_empty() {
@@ -2051,13 +2114,16 @@ impl DesktopState {
             tb.dirty_since = Some(std::time::Instant::now());
             tb.save_error = None;
             let ed = &mut tb.editor;
-            let change = ed.doc.single_block_edit_since(ed.derived_version);
+            let previous = ed.derived_version;
             ed.derived_version = ed.doc.version();
-            if let Some(block) = change {
-                ed.find.update_block(&ed.doc, block);
-                return;
+            if let Some((old, new)) = ed.doc.changed_blocks_since(previous) {
+                ed.find.update_rows(&ed.doc, old, new);
+                if ed.doc.single_block_edit_since(previous).is_some() {
+                    return;
+                }
+            } else {
+                ed.find.refresh(&ed.doc);
             }
-            ed.find.refresh(&ed.doc);
         }
         self.kb_ensure_tab_embeds_loaded(tab_id);
     }
@@ -2228,7 +2294,7 @@ impl DesktopState {
                     &s.appearance,
                 );
                 let kb_t = KbTheme::from_pigcode(&pt);
-                let proj = pigcode_kb::project_block(&block, None, view_mode);
+                let proj = tb.editor.projection_for_row(&block, false);
                 let dec = to_rune_decorations(&block, &proj, view_mode, &kb_t, &pt);
                 let authored_off = match disp_off {
                     Some(d) => dec.display_mapper.display_to_authored(&block.raw, d),
@@ -2325,7 +2391,7 @@ impl DesktopState {
                         &s.appearance,
                     );
                     let kb_t = KbTheme::from_pigcode(&pt);
-                    let proj = pigcode_kb::project_block(&block, None, view_mode);
+                    let proj = tb.editor.projection_for_row(&block, false);
                     let dec = to_rune_decorations(&block, &proj, view_mode, &kb_t, &pt);
                     dec.display_mapper.display_to_authored(&block.raw, disp_off)
                 }

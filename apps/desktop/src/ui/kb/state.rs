@@ -466,6 +466,7 @@ pub struct KbNoteEditorState {
     pub(crate) find: super::find::NoteFind,
     pub(super) derived_version: u64,
     pub(super) outline_query: TextEdit,
+    pub(super) outline_cache: super::inspector::OutlineCache,
     pub(super) outline_choice: Option<usize>,
     pub doc: DocumentBuffer,
     pub view_mode: ViewMode,
@@ -511,6 +512,8 @@ pub struct KbNoteEditorState {
     pub scroll_y_cell: Rc<Cell<f32>>,
     pub structure_version: u64,
     pub row_heights_cache: Vec<f32>,
+    heights_version: u64,
+    typical_height: f32,
     pub row_heights_width: f32,
 }
 
@@ -543,6 +546,13 @@ impl KbNoteEditorState {
     }
 
     pub(super) fn outline_position(&self) -> usize {
+        // Find centers its match, so the first row on screen can belong to
+        // the preceding chapter. Keep the outline tied to the visible hit.
+        if let Some(index) = self.find.selected_block()
+            && self.visible_block_range.contains(&index)
+        {
+            return index;
+        }
         // Near the end of a document the target cannot scroll to the top.
         // Prefer the active visible destination over a preceding heading.
         self.active_block
@@ -577,7 +587,7 @@ impl KbNoteEditorState {
             }
         }
         let initial_w = 680.0_f32;
-        let row_heights_cache = doc
+        let row_heights_cache: Vec<_> = doc
             .blocks()
             .iter()
             .map(|b| {
@@ -591,7 +601,9 @@ impl KbNoteEditorState {
         Self {
             find: Default::default(),
             derived_version: doc.version(),
+            heights_version: doc.version(),
             outline_query: TextEdit::default(),
+            outline_cache: Default::default(),
             outline_choice: None,
             pending_anchor: None,
             reveal_mark: None,
@@ -627,6 +639,7 @@ impl KbNoteEditorState {
             viewport_rect: [0.0, 80.0, 800.0, 720.0],
             scroll_y_cell: Rc::new(Cell::new(0.0)),
             structure_version: 1,
+            typical_height: Self::typical(&row_heights_cache),
             row_heights_cache,
             row_heights_width: initial_w,
         }
@@ -649,6 +662,7 @@ impl KbNoteEditorState {
             }
         }
         self.doc = doc;
+        self.outline_cache = Default::default();
         self.block_rects.clear();
         self.drag_active = false;
         self.drag_anchor = None;
@@ -676,6 +690,7 @@ impl KbNoteEditorState {
     pub fn rebuild_row_heights_cache(&mut self, content_w: f32) {
         let w = content_w.clamp(320.0, 900.0);
         self.row_heights_width = w;
+        self.heights_version = self.doc.version();
         self.row_heights_cache.clear();
         self.row_heights_cache.reserve(self.doc.block_count());
         for b in self.doc.blocks() {
@@ -686,29 +701,80 @@ impl KbNoteEditorState {
             };
             self.row_heights_cache.push(h);
         }
+        self.typical_height = Self::typical(&self.row_heights_cache);
     }
 
-    /// Updates a single block's cached height estimate in O(1).
+    fn typical(heights: &[f32]) -> f32 {
+        if heights.is_empty() {
+            return 34.;
+        }
+        // A few tall embeds should not determine an entire page's scroll
+        // geometry. Mounted rows always use actual measured heights.
+        (heights.iter().map(|h| h.min(240.)).sum::<f32>() / heights.len() as f32)
+            .round()
+            .max(12.)
+    }
+
+    pub(super) fn typical_height(&self) -> f32 {
+        self.typical_height
+    }
+
+    fn sync_row_heights(&mut self) -> bool {
+        let Some((old, new)) = self.doc.changed_blocks_since(self.heights_version) else {
+            return false;
+        };
+        if old.end > self.row_heights_cache.len()
+            || self.row_heights_cache.len() - old.len() + new.len() != self.doc.block_count()
+        {
+            return false;
+        }
+        self.heights_version = self.doc.version();
+        let width = self.row_heights_width;
+        let collapsed = &self.collapsed_callouts;
+        let mut heights = self.doc.blocks()[new.clone()].iter().map(|block| {
+            if collapsed.contains(&block.id) {
+                40.
+            } else {
+                DocumentBuffer::estimate_block_height_px(block, width)
+            }
+        });
+        if old.len() == 1 && new.len() == 1 {
+            self.row_heights_cache[old.start] = heights.next().expect("one updated block");
+        } else {
+            let large_change = old.len().max(new.len()) > self.row_heights_cache.len() / 4;
+            self.row_heights_cache.splice(old, heights);
+            if large_change {
+                self.typical_height = Self::typical(&self.row_heights_cache);
+            }
+        }
+        true
+    }
+
+    /// A collapsed callout can change height without changing the document.
     pub fn update_row_height_for_block(&mut self, block_id: BlockId) {
-        if self.row_heights_cache.len() != self.doc.block_count() {
-            self.rebuild_row_heights_cache(self.row_heights_width);
+        if self.doc.version() != self.heights_version {
+            if !self.sync_row_heights() {
+                self.rebuild_row_heights_cache(self.row_heights_width);
+            }
             return;
         }
         if let Some(idx) = self.doc.block_index(block_id) {
             let b = &self.doc.blocks()[idx];
-            let h = if self.collapsed_callouts.contains(&b.id) {
-                40.0
+            self.row_heights_cache[idx] = if self.collapsed_callouts.contains(&b.id) {
+                40.
             } else {
                 DocumentBuffer::estimate_block_height_px(b, self.row_heights_width)
             };
-            self.row_heights_cache[idx] = h;
         }
     }
 
-    /// Marks structural block-list changes and refreshes row heights.
+    /// Keep the measured neighbourhood when Enter, Backspace or Undo
+    /// affects only a small part of a long note.
     pub fn bump_structure(&mut self) {
         self.structure_version = self.structure_version.saturating_add(1);
-        self.rebuild_row_heights_cache(self.row_heights_width);
+        if !self.sync_row_heights() {
+            self.rebuild_row_heights_cache(self.row_heights_width);
+        }
     }
 
     /// Loads `block_id` into `active_edit` without requesting focus yet.
@@ -735,20 +801,33 @@ impl KbNoteEditorState {
     /// Returns effective `BlockProjection`, honoring LP-1 Preedit freeze.
     #[must_use]
     pub fn effective_projection(&self, block: &pigcode_kb::BlockNode) -> BlockProjection {
-        if self.active_block == Some(block.id)
+        self.projection_for_row(block, true)
+    }
+
+    /// Painting and pointer mapping must use identical concealment, including
+    /// search hits inside aliases. Inactive panes do not expose caret syntax.
+    pub(super) fn projection_for_row(
+        &self,
+        block: &pigcode_kb::BlockNode,
+        editing: bool,
+    ) -> BlockProjection {
+        if editing
+            && self.active_block == Some(block.id)
             && self.active_edit.preedit().is_some()
             && self.frozen_block == Some(block.id)
             && let Some(frozen) = &self.frozen_projection
         {
             return frozen.clone();
         }
-        let active_sel = if self.view_mode == ViewMode::Reading {
+        let active_sel = if self.view_mode == ViewMode::Reading
+            || (!editing && !self.is_cross_block_selection())
+        {
             None
         } else {
             self.doc.selection_in_block(block.id, self.selection)
         };
         let projection = pigcode_kb::project_block(block, active_sel, self.view_mode);
-        if self.find.open
+        if (self.find.open || self.find.line_mark.is_some())
             && self.view_mode != ViewMode::Source
             && let Some(index) = self.doc.block_index(block.id)
             && self.find.hit_is_hidden(index, &projection)
@@ -1082,7 +1161,7 @@ pub struct KbDataCache {
     pub(super) overview_generation: u64,
     pub(super) pending_refresh: Option<Instant>,
     pub(super) refresh_files: bool,
-    pub(super) tag_counts: BTreeMap<String, usize>,
+    pub(super) tag_counts: super::left_pane::TagCatalog,
     pub note_summaries: Vec<KbNoteSummary>,
     pub index_generation: u64,
     pub index_pages: BTreeMap<String, KbNoteSummary>,
@@ -1287,6 +1366,7 @@ pub struct KbWorkspaceState {
     pub tree_context_menu: Option<KbTreeContextMenu>,
     pub(super) link_menu: Option<super::links::LinkMenu>,
     pub selected_tag: Option<String>,
+    pub(super) tag_query: TextEdit,
     pub inline_rename: Option<KbInlineRename>,
 
     // Instant blank-note creation -> auto-focus inline title handoff
@@ -1369,6 +1449,7 @@ impl Default for KbWorkspaceState {
             tree_context_menu: None,
             link_menu: None,
             selected_tag: None,
+            tag_query: TextEdit::default(),
             inline_rename: None,
             pending_new_blank_note_rel: None,
             pending_focus_inline_title: None,
