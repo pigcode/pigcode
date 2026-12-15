@@ -380,3 +380,27 @@ fn deleting_across_libraries_keeps_context_and_offers_a_scoped_undo() {
         "a different toast must not undo a delete"
     );
 }
+
+#[test]
+fn deleting_a_temporary_pair_closes_the_reader_and_protects_edits_after_dispatch() {
+    let folder = tempfile::tempdir().unwrap();
+    let (_profile, mut rt, id) =
+        writing::live_note(folder.path(), "小记.md", "正文\n## 小节\n片段");
+    rt.update(|s, _| assert!(s.kb_compare_chapter(0)));
+    assert!(poll_until(&mut rt, Duration::from_secs(9), |s| s
+        .kb
+        .pane_active_tab(1)
+        .is_some()));
+    let kb = &mut rt.state.kb;
+    let library = kb.active_kb_id.clone().unwrap();
+    let tab = kb.tab_by_id_mut(&id).unwrap();
+    tab.editor.reload_markdown("还没有写入的最后一句");
+    tab.dirty = true;
+    kb.detach_deleted(&library, "小记.md");
+    assert_eq!(kb.split_mode, KbSplitMode::Single);
+    assert!(kb.panes[1].tab_ids.is_empty());
+    let writer = kb.focused_tab().unwrap();
+    assert_eq!(writer.id, id);
+    assert!(writer.dirty && writer.source_missing);
+    assert_eq!(writer.editor.current_raw_markdown(), "还没有写入的最后一句");
+}

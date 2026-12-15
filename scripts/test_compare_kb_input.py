@@ -48,6 +48,31 @@ def passes(before: list[dict], after: list[dict]) -> bool:
 
 
 class FrameComparison(unittest.TestCase):
+    def test_peak_breakdown_uses_the_exact_input_in_the_right_run(self):
+        rows = sustained() + sustained()
+        for row in rows:
+            row["cpuUs"] = [1_499] * 120
+        row = rows[-1]
+        row["frameUs"][17] = 35_000
+        row["readyUs"][17] = 12_000
+        row["responseUs"][17] = 47_000
+        row["cpuUs"][17] = 860
+        row["readyUs"][3] = 20_000
+        row["responseUs"][3] = 21_500
+        run = read(rows)
+        self.assertEqual(run.peaks["续写"], bench.Peak(2, 18, 47_000, 12_000, 35_000, 860))
+        self.assertFalse(passes(sustained() + sustained(), rows))
+
+    def test_clock_missing_or_unavailable_never_becomes_a_zero(self):
+        self.assertIsNone(read(panels()).peaks[bench.PANELS[0]].cpu)
+        rows = panels()
+        rows[0]["cpuUs"] = [None] * 120
+        self.assertIsNone(read(rows).peaks[bench.PANELS[0]].cpu)
+        for bad in (None, [], [1] * 119, [True] * 120, [-1] * 120):
+            rows[0]["cpuUs"] = bad
+            with self.subTest(bad=str(bad)[:8]), self.assertRaises(ValueError):
+                read(rows)
+
     def test_individual_stalls_count_even_when_p99_passes(self):
         self.assertFalse(passes(samples(2), samples(6)))
         self.assertTrue(passes(samples(6), samples(2)))

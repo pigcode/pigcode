@@ -63,16 +63,19 @@ fn measure(count: usize) {
                 .contains(&index)
         );
         let mut frame = Vec::with_capacity(count);
+        let mut cpu = Vec::with_capacity(count);
         let mut ready = Vec::with_capacity(count);
         let mut response = Vec::with_capacity(count);
         let epoch = Instant::now();
         for i in 0..count as u64 {
             let due = epoch + Duration::from_nanos(i * 1_000_000_000 / HZ);
             std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            let mark = rune::thread_cpu_mark();
             let start = Instant::now();
             rt.ime(rune::Ime::Commit("字".into()));
             rt.frame(0.);
             let end = Instant::now();
+            cpu.push(cpu_micros(mark));
             ready.push(start.saturating_duration_since(due).as_micros());
             frame.push((end - start).as_micros());
             response.push((end - due).as_micros());
@@ -86,7 +89,7 @@ fn measure(count: usize) {
         );
         measurements.push(serde_json::json!({
             "phase":phase,"block":index,"rate":HZ,"n":frame.len(),
-            "frameUs":frame,"readyUs":ready,"responseUs":response,
+            "frameUs":frame,"readyUs":ready,"responseUs":response,"cpuUs":cpu,
         }));
     }
     for row in measurements {

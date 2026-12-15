@@ -16,10 +16,20 @@ SUSTAINED = ("先写", "续写")
 LIMIT_US = 50_000
 
 
+class Peak(NamedTuple):
+    run: int
+    index: int
+    elapsed: int
+    wait: int | None
+    frame: int
+    cpu: int | None
+
+
 class Run(NamedTuple):
     workers: int
     block: int
     phases: dict[str, list[list[int]]]
+    peaks: dict[str, Peak]
     rate: int = 0
 
 
@@ -36,6 +46,7 @@ def read_run(path: Path) -> Run:
     if not groups or len(rows) % len(groups):
         raise ValueError(f"{path} 没有识别到完整的桌面输入场景")
     phases: dict[str, list[list[int]]] = {phase: [] for phase in groups}
+    peaks: dict[str, Peak] = {}
     conditions = set()
     size = 480 if groups == SUSTAINED and rows[0].get("n") == 480 else 120
     for i, row in enumerate(rows):
@@ -49,6 +60,13 @@ def read_run(path: Path) -> Run:
             or any(type(row.get(k)) is not int or row[k] < 0 for k in ("workers", "block"))
         ):
             raise ValueError(f"{path} 第 {i + 1} 项的帧数、耗时或测量条件无效")
+        # A missing thread clock is allowed, a truncated sample array is not.
+        cpu = row.get("cpuUs")
+        if "cpuUs" in row and (
+            not isinstance(cpu, list) or len(cpu) != size
+            or any(v is not None and (type(v) is not int or v < 0) for v in cpu)
+        ):
+            raise ValueError(f"{path} 第 {i + 1} 项的线程耗时与输入记录不对应")
         rate = 0
         if groups == BURSTS and (
             type(row.get("keysPerFrame")) is not int or row["keysPerFrame"] != 8
@@ -63,12 +81,21 @@ def read_run(path: Path) -> Run:
                     or any(c - a - b not in (0, 1) for a, b, c in zip(wait, samples, elapsed))):
                 raise ValueError(f"{path} 第 {i + 1} 项缺少有效的输入频率、排队或完整响应计时")
             samples = elapsed
+        # Only break down the actual peak. The longest CPU sample and
+        # longest wait may have happened on entirely different keystrokes.
+        position = samples.index(max(samples))
+        if phase not in peaks or samples[position] > peaks[phase].elapsed:
+            peaks[phase] = Peak(
+                len(phases[phase]) + 1, position + 1, samples[position],
+                row["readyUs"][position] if rate else None, row["frameUs"][position],
+                cpu[position] if cpu is not None else None,
+            )
         phases[phase].append(samples)
         conditions.add((row["workers"], row["block"], rate))
     if len(conditions) != 1:
         raise ValueError(f"{path} 混用了不同负载、段落或输入频率")
     workers, block, rate = conditions.pop()
-    return Run(workers, block, phases, rate)
+    return Run(workers, block, phases, peaks, rate)
 
 
 def percentile(ordered: list[int], ratio: float) -> int:
@@ -102,6 +129,12 @@ def compare(before: Run, after: Run) -> bool:
         for name, q in (("P50", 0.50), ("P95", 0.95), ("P99", 0.99), ("最长", 1.0)):
             a, b = percentile(old, q), percentile(new, q)
             print(f"  {name}  {a / 1000:.3f} → {b / 1000:.3f} ms")
+        for name, run in (("旧版", before), ("新版", after)):
+            peak = run.peaks[phase]
+            wait = f" · 开始前等待 {peak.wait / 1000:.3f} ms" if peak.wait is not None else ""
+            cpu = f"{peak.cpu / 1000:.3f} ms" if peak.cpu is not None else "无数据"
+            print(f"  {name}峰值在第 {peak.run} 轮第 {peak.index} 次{wait}"
+                  f" · 处理耗时 {peak.frame / 1000:.3f} ms · 其中线程 CPU {cpu}")
         if groups in (PANELS, BURSTS):
             deviations = [
                 statistics.pstdev(percentile(sorted(r), .99) for r in run.phases[phase])

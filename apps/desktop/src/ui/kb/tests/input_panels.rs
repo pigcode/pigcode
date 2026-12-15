@@ -46,12 +46,15 @@ fn kb_expanded_sidebar_input_benchmark() {
     assert!(rt.find("kb-outline-filter").is_some());
     assert!(rt.find("kb-section-tags").is_some());
     let mut frames = Vec::with_capacity(120);
+    let mut cpu = Vec::with_capacity(120);
     let mut nodes = Vec::with_capacity(120);
     for _ in 0..120 {
+        let mark = rune::thread_cpu_mark();
         let start = Instant::now();
         rt.ime(rune::Ime::Commit("字".into()));
         rt.frame(0.);
         frames.push(start.elapsed().as_micros());
+        cpu.push(super::input_bench::cpu_micros(mark));
         nodes.push(rt.stats.layout_nodes);
         expected.push('字');
     }
@@ -68,7 +71,7 @@ fn kb_expanded_sidebar_input_benchmark() {
     println!(
         "[KB-RUNE] {}",
         serde_json::json!({
-            "phase":"展开标签与大纲","block":index,"n":frames.len(),"frameUs":frames,"layoutNodes":nodes
+            "phase":"展开标签与大纲","block":index,"n":frames.len(),"frameUs":frames,"layoutNodes":nodes,"cpuUs":cpu
         })
     );
 }

@@ -30,10 +30,12 @@ fn kb_keyboard_burst_benchmark() {
     assert!(rt.find("kb-find-counter-0").is_some());
     let mut times = Vec::with_capacity(120);
     let mut commits = Vec::with_capacity(120);
+    let mut cpu = Vec::with_capacity(120);
     let mut nodes = Vec::with_capacity(120);
     for n in 0..120 {
         let batch = format!("w{n:03}stuv");
         let previous = rt.stats.commits;
+        let mark = rune::thread_cpu_mark();
         let now = Instant::now();
         for ch in batch.chars() {
             rt.key(KeyEvent {
@@ -43,6 +45,7 @@ fn kb_keyboard_burst_benchmark() {
         }
         rt.frame(0.);
         times.push(now.elapsed().as_micros());
+        cpu.push(super::super::input_bench::cpu_micros(mark));
         commits.push(rt.stats.commits - previous);
         nodes.push(rt.stats.layout_nodes);
         expected.push_str(&batch);
@@ -59,7 +62,7 @@ fn kb_keyboard_burst_benchmark() {
         "[KB-RUNE] {}",
         serde_json::json!({
             "phase":"连续按键","block":index,"n":times.len(),"keysPerFrame":8,
-            "frameUs":times,"commits":commits,"layoutNodes":nodes,
+            "frameUs":times,"commits":commits,"layoutNodes":nodes,"cpuUs":cpu,
         })
     );
 }

@@ -2,6 +2,14 @@
 //! extra worker threads or hard-coded machine speed in the timed section.
 use super::*;
 
+// Read the thread clock outside the wall-time interval, keeping elapsed
+// time (and any scheduling delays) as the primary measurement. Unsupported
+// clocks give a null for this input, never an artificial zero.
+pub(super) fn cpu_micros(mark: Option<rune::ThreadCpuMark>) -> Option<u64> {
+    mark.and_then(rune::thread_cpu_since)
+        .map(|ns| (ns / 1000.) as u64)
+}
+
 fn note() -> String {
     let mut lines = Vec::with_capacity(10_000);
     for section in 1..=200 {
@@ -74,14 +82,17 @@ fn kb_long_input_release_benchmark() {
                 .visible_block_range
                 .contains(&index)
         );
+        let mut cpu_us = Vec::with_capacity(120);
         let mut input_us = Vec::new();
         let mut frame_us = Vec::new();
         for _ in 0..120 {
+            let mark = rune::thread_cpu_mark();
             let start = Instant::now();
             rt.ime(rune::Ime::Commit("字".into()));
             let input = start.elapsed().as_micros();
             rt.frame(0.);
             frame_us.push(start.elapsed().as_micros());
+            cpu_us.push(cpu_micros(mark));
             input_us.push(input);
             next.push('字');
         }
@@ -94,7 +105,7 @@ fn kb_long_input_release_benchmark() {
         println!(
             "[KB-RUNE] {}",
             serde_json::json!({"phase":phase,"block":index,"n":frame_us.len(),
-            "inputUs":input_us,"frameUs":frame_us})
+            "inputUs":input_us,"frameUs":frame_us,"cpuUs":cpu_us})
         );
     }
     rt.update(|s, _| s.kb_save_tab_now(&id));
