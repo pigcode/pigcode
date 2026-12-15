@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""比较两份 benchmark_kb_input.py --desktop --output 的原始计时。"""
+"""比较两份同场景的桌面输入记录，支持 --desktop、--panels 和 --sustained。"""
 from __future__ import annotations
 
 import argparse
 import json
 import math
+import statistics
 from pathlib import Path
 from typing import NamedTuple
 
 PHASES = ("正文", "同时查找")
+PANELS = ("展开标签与大纲",)
+SUSTAINED = ("先写", "续写")
 LIMIT_US = 50_000
 
 
@@ -16,33 +19,50 @@ class Run(NamedTuple):
     workers: int
     block: int
     phases: dict[str, list[list[int]]]
+    rate: int = 0
+
+
+def samples_ok(samples, size: int) -> bool:
+    return (isinstance(samples, list) and len(samples) == size
+            and all(type(v) is int and v >= 0 for v in samples))
 
 
 def read_run(path: Path) -> Run:
     rows = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(rows, list) or not rows or len(rows) % len(PHASES):
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
         raise ValueError(f"{path} 缺少完整的桌面端测量轮次")
-    phases: dict[str, list[list[int]]] = {phase: [] for phase in PHASES}
+    groups = next((g for g in (PHASES, PANELS, SUSTAINED) if rows[0].get("phase") == g[0]), None)
+    if not groups or len(rows) % len(groups):
+        raise ValueError(f"{path} 没有识别到完整的桌面输入场景")
+    phases: dict[str, list[list[int]]] = {phase: [] for phase in groups}
     conditions = set()
+    size = 480 if groups == SUSTAINED and rows[0].get("n") == 480 else 120
     for i, row in enumerate(rows):
-        phase = PHASES[i % len(PHASES)]
+        phase = groups[i % len(groups)]
         if not isinstance(row, dict) or row.get("phase") != phase or row.get("verified") is not True:
             raise ValueError(f"{path} 第 {i + 1} 项缺少已校验的「{phase}」数据")
         samples = row.get("frameUs")
         if (
-            not isinstance(samples, list)
-            or len(samples) != 120
-            or row.get("n") != len(samples)
-            or any(type(v) is not int or v < 0 for v in samples)
+            not samples_ok(samples, size)
+            or type(row.get("n")) is not int or row["n"] != len(samples)
             or any(type(row.get(k)) is not int or row[k] < 0 for k in ("workers", "block"))
         ):
             raise ValueError(f"{path} 第 {i + 1} 项的帧数、耗时或测量条件无效")
+        rate = 0
+        if groups == SUSTAINED:
+            rate = row.get("rate")
+            wait, elapsed = row.get("readyUs"), row.get("responseUs")
+            if (type(rate) is not int or rate <= 0 or not samples_ok(elapsed, size)
+                    or not samples_ok(wait, size)
+                    or any(c - a - b not in (0, 1) for a, b, c in zip(wait, samples, elapsed))):
+                raise ValueError(f"{path} 第 {i + 1} 项缺少有效的输入频率、排队或完整响应计时")
+            samples = elapsed
         phases[phase].append(samples)
-        conditions.add((row["workers"], row["block"]))
+        conditions.add((row["workers"], row["block"], rate))
     if len(conditions) != 1:
-        raise ValueError(f"{path} 混用了不同负载或段落")
-    workers, block = conditions.pop()
-    return Run(workers, block, phases)
+        raise ValueError(f"{path} 混用了不同负载、段落或输入频率")
+    workers, block, rate = conditions.pop()
+    return Run(workers, block, phases, rate)
 
 
 def percentile(ordered: list[int], ratio: float) -> int:
@@ -52,12 +72,19 @@ def percentile(ordered: list[int], ratio: float) -> int:
 def compare(before: Run, after: Run) -> bool:
     if before.workers != after.workers or before.block != after.block:
         raise ValueError("两版的后台线程数或输入段落不同")
-    rounds = len(before.phases[PHASES[0]])
-    if rounds != len(after.phases[PHASES[0]]):
+    if before.phases.keys() != after.phases.keys() or before.rate != after.rate:
+        raise ValueError("两版的输入场景或输入频率不同")
+    groups = tuple(before.phases)
+    rounds = len(before.phases[groups[0]])
+    if len(before.phases[groups[0]][0]) != len(after.phases[groups[0]][0]):
+        raise ValueError("两版每轮输入次数不同")
+    if rounds != len(after.phases[groups[0]]):
         raise ValueError("两版的测量轮次不同")
     print(f"两版各 {rounds} 轮，{before.workers} 个后台线程，第 {before.block + 1} 个段落")
     passed = True
-    for phase in PHASES:
+    if before.rate:
+        print(f"每秒 {before.rate} 次，按计划输入时刻计时，包含系统排队")
+    for phase in groups:
         current = after.phases[phase]
         # 始终从每帧数据重算。单轮的分位数不能用来合并分位数。
         old, new = (
@@ -69,6 +96,22 @@ def compare(before: Run, after: Run) -> bool:
         for name, q in (("P50", 0.50), ("P95", 0.95), ("P99", 0.99), ("最长", 1.0)):
             a, b = percentile(old, q), percentile(new, q)
             print(f"  {name}  {a / 1000:.3f} → {b / 1000:.3f} ms")
+        if groups == PANELS:
+            deviations = [
+                statistics.pstdev(percentile(sorted(r), .99) for r in run.phases[phase])
+                for run in (before, after)
+            ]
+            if rounds > 1:
+                print(f"  各轮 P99 标准差  {deviations[0]/1000:.3f} → {deviations[1]/1000:.3f} ms")
+                if deviations[1] > deviations[0]:
+                    print("  多面板各轮 P99 波动增大，请交替复测")
+                    passed = False
+            if percentile(new, .99) > percentile(old, .99):
+                print("  多面板 P99 上升，请交替复测")
+                passed = False
+        if groups == SUSTAINED and max(new) > max(old):
+            print("  含排队的响应峰值上升，请交替复测")
+            passed = False
         if total > previous:
             print(f"  慢帧增加了 {total - previous} 次")
             passed = False

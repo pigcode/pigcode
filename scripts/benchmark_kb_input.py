@@ -16,6 +16,7 @@ import zlib
 ROOT = Path(__file__).resolve().parents[1]
 DESKTOP_TEST = "kb_long_input_release_benchmark"
 PANELS_TEST = "kb_expanded_sidebar_input_benchmark"
+SUSTAINED_TESTS = {16: "kb_sustained_input_benchmark", 64: "kb_endurance_input_benchmark"}
 MARKDOWN_TEST = "kb_markdown_boundaries_benchmark"
 
 
@@ -26,18 +27,23 @@ def sample_notes() -> bytes:
     ).encode()
 
 
-def compress_notes(payload: bytes, stop: threading.Event) -> None:
-    end = time.monotonic() + 35
+def compress_notes(payload: bytes, stop: threading.Event, timeout: int = 35) -> None:
+    end = time.monotonic() + timeout
     while not stop.is_set() and time.monotonic() < end:
         zlib.compress(payload, 4)
 
 
 def measure(
-    command: list[str], cwd: Path, workers: int, payload: bytes, *, desktop: bool, panels: bool = False
+    command: list[str], cwd: Path, workers: int, payload: bytes, *, desktop: bool,
+    panels: bool = False, sustained: int = 0
 ) -> tuple[list[dict], bool]:
     start = "running 1 test" if desktop else " +0: KB-INPUT:"
     marker = "[KB-RUNE] " if desktop else "[KB-INPUT] "
     expected = 2 if desktop and not panels else 1
+    samples = sustained * 15 // 2 if sustained else 120
+    # Keep the old hard stop for all short benchmarks. Only the explicit
+    # one-minute run should allow the pressure workers to run longer.
+    timeout = max(35, sustained + 18)
     stop = threading.Event()
     jobs: list[threading.Thread] = []
     rows = []
@@ -51,7 +57,7 @@ def measure(
                 log.append(line)
                 if workers and not jobs and start in line:
                     jobs = [
-                        threading.Thread(target=compress_notes, args=(payload, stop), daemon=True)
+                        threading.Thread(target=compress_notes, args=(payload, stop, timeout), daemon=True)
                         for _ in range(workers)
                     ]
                     for job in jobs:
@@ -67,7 +73,7 @@ def measure(
             stop.set()
             for job in jobs:
                 job.join(timeout=0.2)
-    if len(rows) != expected or any(row["n"] != 120 for row in rows):
+    if len(rows) != expected or any(row["n"] != samples for row in rows):
         raise RuntimeError("未取得完整的测量结果。\n" + "".join(log))
     return rows, code == 0
 
@@ -80,13 +86,18 @@ def run(app: Path, workers: int, payload: bytes) -> tuple[dict, bool]:
 
 
 def desktop_rows(
-    root: Path, command: list[str], workers: int, payload: bytes, *, panels: bool = False
+    root: Path, command: list[str], workers: int, payload: bytes, *,
+    panels: bool = False, sustained: int = 0
 ) -> list[dict]:
-    rows, verified = measure(command, root, workers, payload, desktop=True, panels=panels)
+    rows, verified = measure(
+        command, root, workers, payload, desktop=True, panels=panels, sustained=sustained
+    )
     if not verified:
         raise RuntimeError("桌面端输入后的原文或文件校验失败。")
     for row in rows:
-        values = sorted(row["editUs"] if "editUs" in row else row["frameUs"])
+        # Sustained runs measure from the scheduled arrival, including queue time.
+        field = next(k for k in ("editUs", "responseUs", "frameUs") if k in row)
+        values = sorted(row[field])
         if len(values) != row["n"]:
             raise RuntimeError("缺少帧测量值。")
         for percentile in (50, 95, 99):
@@ -112,6 +123,8 @@ def main() -> int:
     parser.add_argument("--desktop", action="store_true", help="测量 Rune Release 版，默认测手机编辑器")
     scene = parser.add_mutually_exclusive_group()
     scene.add_argument("--markdown", action="store_true", help="只测文档模型中的代码块与连续双链编辑，不含界面")
+    scene.add_argument("--sustained", type=int, nargs="?", const=16, default=0, choices=SUSTAINED_TESTS,
+                       help="万行笔记每秒输入 15 次，含系统排队，默认 16 秒，可指定 64 秒")
     scene.add_argument("--panels", action="store_true", help="运行桌面端同时展开千个标签和五千个章节的场景")
     parser.add_argument("--workers", type=int, choices=range(max_workers + 1), default=0)
     parser.add_argument("--runs", type=int, choices=range(1, 11), default=1)
@@ -126,24 +139,28 @@ def main() -> int:
                 "--test", "markdown_pressure", MARKDOWN_TEST, "--", "--ignored", "--nocapture",
             ]
             batch = desktop_rows(ROOT, command, opts.workers, payload)
-        elif opts.desktop or opts.panels:
+        elif opts.desktop or opts.panels or opts.sustained:
+            test = SUSTAINED_TESTS.get(opts.sustained, PANELS_TEST if opts.panels else DESKTOP_TEST)
             command = [
                 "cargo", "test", "--release", "--locked", "-p", "pigcode-desktop",
-                "--bin", "pigcode-desktop", PANELS_TEST if opts.panels else DESKTOP_TEST,
+                "--bin", "pigcode-desktop", test,
                 "--", "--ignored", "--nocapture",
             ]
-            batch = desktop_rows(ROOT, command, opts.workers, payload, panels=opts.panels)
+            batch = desktop_rows(
+                ROOT, command, opts.workers, payload, panels=opts.panels, sustained=opts.sustained
+            )
         else:
             mobile, _ = run(ROOT / "apps/mobile/app", opts.workers, payload)
             batch = [mobile]
         rows.extend(batch)
         for row in batch:
             seek = f" · 跳转 {row['seekUs']/1000:.2f} ms" if "seekUs" in row else ""
-            phase = "文档模型 · " if "editUs" in row else ""
+            peak = f" · 最长 {duration(row['maxUs'])}" if "maxUs" in row else ""
+            phase = "文档模型 · " if "editUs" in row else "含排队 · " if opts.sustained else ""
             print(
                 f"轮次 {i + 1} · {phase}{row.get('phase','手机正文')} · {row['n']} 次输入"
                 f" · P50 {duration(row['p50Us'])} · P99 {duration(row['p99Us'])}{seek}"
-                f" · 达到或超过 50 ms 共 {row['over50']} 次",
+                f"{peak} · 达到或超过 50 ms 共 {row['over50']} 次",
                 flush=True,
             )
     if opts.output:

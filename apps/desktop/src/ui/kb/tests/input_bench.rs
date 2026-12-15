@@ -106,3 +106,5 @@ fn kb_long_input_release_benchmark() {
         std::fs::read_to_string(root.path().join(name)).unwrap() == source.replacen(&raw, &next, 1)
     );
 }
+
+mod sustained;

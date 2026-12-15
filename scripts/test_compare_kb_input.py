@@ -24,6 +24,17 @@ def samples(stalls: int, phase: str = "同时查找") -> list[dict]:
     return rows
 
 
+def panels() -> list[dict]:
+    return [dict(phase=bench.PANELS[0], n=120, workers=12, block=5001, verified=True,
+                 frameUs=[1_500] * 120) for _ in range(3)]
+
+
+def sustained() -> list[dict]:
+    return [dict(phase=name, n=120, workers=12, block=4974, verified=True, rate=15,
+                 frameUs=[1_500] * 120, readyUs=[300] * 120, responseUs=[1_800] * 120)
+            for name in bench.SUSTAINED]
+
+
 def read(rows: list[dict]) -> bench.Run:
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "frames.json"
@@ -48,6 +59,53 @@ class FrameComparison(unittest.TestCase):
         together = samples(1)
         together[1]["frameUs"][-1] = 50_001
         self.assertFalse(passes(samples(2), together))
+
+    def test_panels_check_pooled_p99_and_variation_between_runs(self):
+        uniform = panels()
+        for row in uniform:
+            row["frameUs"][:2] = [3_000, 3_000]
+        self.assertFalse(passes(panels(), uniform))
+        self.assertTrue(passes(uniform, panels()))
+        # Identical pooled P99, different distribution across rounds.
+        variable = panels()
+        variable[0]["frameUs"][:6] = [3_000] * 6
+        self.assertFalse(passes(uniform, variable))
+        self.assertTrue(passes(variable, uniform))
+
+    def test_sustained_checks_peak_including_queue_in_each_phase(self):
+        for k, _ in enumerate(bench.SUSTAINED):
+            rows = sustained()
+            rows[k]["readyUs"][0] = 13_500
+            rows[k]["responseUs"][0] = 15_001  # rounded microseconds
+            self.assertFalse(passes(sustained(), rows))
+            self.assertTrue(passes(rows, sustained()))
+
+    def test_extended_samples_cannot_be_mixed_with_short_or_truncated_runs(self):
+        extended = sustained()
+        for row in extended:
+            for key in ("frameUs", "readyUs", "responseUs"):
+                row[key] *= 4
+            row["n"] = 480
+        self.assertTrue(passes(extended, extended))
+        with self.assertRaises(ValueError):
+            passes(extended, sustained())
+        with self.assertRaises(ValueError):
+            read([extended[0], sustained()[1]])
+        extended[-1]["responseUs"].pop()
+        with self.assertRaises(ValueError):
+            read(extended)
+
+    def test_reject_invalid_queue_timing_rate_or_scenario(self):
+        for patch in (dict(rate=0), dict(readyUs=None), dict(responseUs=[500] * 120),
+                      dict(readyUs=[False] * 120), dict(responseUs=[2_000] * 120)):
+            rows = sustained()
+            rows[0].update(patch)
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                read(rows)
+        with self.assertRaises(ValueError):
+            passes(sustained(), [row | dict(rate=30) for row in sustained()])
+        with self.assertRaises(ValueError):
+            passes(sustained(), samples(0))
 
     def test_reject_incomplete_or_unverified_rows(self):
         for patch in (dict(verified=False), dict(n=119), dict(frameUs=[True] * 120),
