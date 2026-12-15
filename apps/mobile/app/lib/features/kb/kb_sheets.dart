@@ -7,6 +7,7 @@ import 'package:pigcode_protocol_dart/pigcode_protocol.dart';
 import '../../app/theme.dart';
 import '../../core/formatters.dart';
 import '../../state/kb.dart';
+import '../kb_poc/document_model.dart' show DocumentBuffer;
 import 'kb_graph_view.dart';
 
 /// Modal Conflict Resolution sheet surfaced whenever `kb.note.update` fails
@@ -196,12 +197,18 @@ class KbInspectorSheet extends ConsumerStatefulWidget {
     required this.onOpenNotePath,
     required this.onJumpToHeadingBlock,
     this.initialTab = KbInspectorTab.backlinks,
+    this.document,
+    this.currentSection,
+    this.allowReorder = true,
   });
 
   final KbOpenTab tab;
   final ValueChanged<String> onOpenNotePath;
   final ValueChanged<int> onJumpToHeadingBlock;
   final KbInspectorTab initialTab;
+  final DocumentBuffer Function()? document;
+  final int? currentSection;
+  final bool allowReorder;
 
   @override
   ConsumerState<KbInspectorSheet> createState() => _KbInspectorSheetState();
@@ -210,10 +217,105 @@ class KbInspectorSheet extends ConsumerStatefulWidget {
 class _KbInspectorSheetState extends ConsumerState<KbInspectorSheet> {
   late KbInspectorTab _section;
 
+  final _filter = TextEditingController();
+  String _committedFilter = '';
+  bool _positionOutline = true;
+  void _onFilter() {
+    if (!_filter.value.composing.isCollapsed ||
+        _filter.text == _committedFilter) {
+      return;
+    }
+    setState(() {
+      _committedFilter = _filter.text;
+      _positionOutline = true;
+      _organizing = false;
+    });
+  }
+
+  final _tabs = ScrollController();
+  bool _organizing = false;
+  String? _indexed;
+  List<KbOutlineHeading> _headings = const [];
+  @override
+  void dispose() {
+    _tabs.dispose();
+    _filter.dispose();
+    super.dispose();
+  }
+
+  List<KbOutlineHeading> _outline(String raw) {
+    if (!identical(_indexed, raw)) {
+      final doc = widget.document?.call();
+      _headings = doc != null && doc.toMarkdown() == raw
+          ? kbOutlineFromDocument(doc)
+          : extractKbOutline(raw);
+      _indexed = raw;
+    }
+    return _headings;
+  }
+
+  Widget _sections(
+    PigcodeColors colors,
+    KbState state,
+    List<KbOutlineHeading> outline,
+  ) {
+    final entries = [
+      (KbInspectorTab.backlinks, '反链(${state.backlinks.length})'),
+      (KbInspectorTab.outlinks, '出链(${state.outlinks.length})'),
+      (KbInspectorTab.outline, '大纲(${outline.length})'),
+      (KbInspectorTab.history, '历史(${state.historySnapshots.length})'),
+      (KbInspectorTab.graph, '图谱'),
+    ];
+    return SingleChildScrollView(
+      key: const ValueKey('kb-inspector-tab-bar'),
+      controller: _tabs,
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      child: Row(
+        children: [
+          for (final (tab, label) in entries)
+            Semantics(
+              selected: _section == tab,
+              child: TextButton(
+                key: ValueKey('kb-inspector-section-${tab.name}'),
+                style: TextButton.styleFrom(
+                  foregroundColor: _section == tab
+                      ? colors.textPrimary
+                      : colors.textSecondary,
+                  backgroundColor: _section == tab ? colors.selected : null,
+                  minimumSize: const Size(50, 40),
+                  padding: const EdgeInsets.symmetric(horizontal: 9),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(9),
+                  ),
+                  textStyle: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                  ),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: () {
+                  if (tab == _section) return;
+                  FocusScope.of(context).unfocus();
+                  setState(() {
+                    _section = tab;
+                    _positionOutline = true;
+                    _organizing = false;
+                  });
+                },
+                child: Text(label, maxLines: 1),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
   @override
   void initState() {
     super.initState();
     _section = widget.initialTab;
+    _filter.addListener(_onFilter);
     Future<void>.microtask(() {
       if (mounted) {
         ref.read(kbProvider.notifier).loadInspectorForActiveTab();
@@ -226,122 +328,93 @@ class _KbInspectorSheetState extends ConsumerState<KbInspectorSheet> {
     final colors = PigcodeColors.of(context);
     final kbState = ref.watch(kbProvider);
     final currentTab = kbState.activeTab ?? widget.tab;
-    final outline = extractKbOutline(currentTab.workingRawContent);
+    final outline = _outline(currentTab.workingRawContent);
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom;
 
-    return DraggableScrollableSheet(
-      expand: false,
-      initialChildSize: 0.72,
-      minChildSize: 0.45,
-      maxChildSize: 0.94,
-      builder: (context, scrollController) {
-        return SafeArea(
-          top: false,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 10, 12, 8),
-                child: Row(
-                  children: <Widget>[
-                    Expanded(
-                      child: Text(
-                        '上下文检查器 · ${currentTab.title}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w600,
-                          color: colors.textPrimary,
+    return Padding(
+      padding: EdgeInsets.only(bottom: keyboard),
+      child: DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: keyboard > 0 ? 0.97 : 0.78,
+        minChildSize: keyboard > 0 ? 0.75 : 0.50,
+        maxChildSize: 0.97,
+        builder: (context, scrollController) {
+          return SafeArea(
+            top: false,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 10, 12, 8),
+                  child: Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: Text(
+                          '笔记详情 · ${currentTab.title}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                            color: colors.textPrimary,
+                          ),
                         ),
                       ),
-                    ),
-                    IconButton(
-                      onPressed: () => Navigator.of(context).pop(),
-                      icon: const Icon(Icons.close_rounded, size: 18),
-                      visualDensity: VisualDensity.compact,
-                    ),
-                  ],
+                      IconButton(
+                        tooltip: '关闭笔记详情',
+                        onPressed: () => Navigator.of(context).pop(),
+                        icon: const Icon(Icons.close_rounded, size: 18),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-                child: PigcodeInlineChoiceBar<KbInspectorTab>(
-                  key: const ValueKey<String>('kb-inspector-tab-bar'),
-                  selected: _section,
-                  onChanged: (next) => setState(() => _section = next),
-                  options: <({KbInspectorTab value, String label, IconData? icon})>[
-                    (
-                      value: KbInspectorTab.backlinks,
-                      label: '反链(${kbState.backlinks.length})',
-                      icon: null,
+                _sections(colors, kbState, outline),
+                const PigcodeHairline(),
+                Expanded(
+                  child: switch (_section) {
+                    KbInspectorTab.backlinks => _buildBacklinks(
+                      colors,
+                      kbState,
+                      scrollController,
                     ),
-                    (
-                      value: KbInspectorTab.outlinks,
-                      label: '出链(${kbState.outlinks.length})',
-                      icon: null,
+                    KbInspectorTab.outlinks => _buildOutlinks(
+                      colors,
+                      kbState,
+                      scrollController,
                     ),
-                    (
-                      value: KbInspectorTab.outline,
-                      label: '大纲(${outline.length})',
-                      icon: null,
+                    KbInspectorTab.outline => _buildOutline(
+                      colors,
+                      outline,
+                      scrollController,
                     ),
-                    (
-                      value: KbInspectorTab.history,
-                      label: '历史(${kbState.historySnapshots.length})',
-                      icon: null,
+                    KbInspectorTab.history => _buildHistory(
+                      colors,
+                      kbState,
+                      scrollController,
                     ),
-                    (
-                      value: KbInspectorTab.graph,
-                      label: '图谱',
-                      icon: null,
+                    KbInspectorTab.graph => KbLocalGraphPanel(
+                      onOpenNotePath: (relPath) {
+                        Navigator.of(context).pop();
+                        widget.onOpenNotePath(relPath);
+                      },
+                      onCreateGhostNote: (relPath) async {
+                        final navigator = Navigator.of(context);
+                        final created = await ref
+                            .read(kbProvider.notifier)
+                            .createNote(relPath: relPath, body: '');
+                        if (created != null && mounted) {
+                          navigator.pop();
+                        }
+                      },
                     ),
-                  ],
+                  },
                 ),
-              ),
-              const PigcodeHairline(),
-              Expanded(
-                child: switch (_section) {
-                  KbInspectorTab.backlinks => _buildBacklinks(
-                    colors,
-                    kbState,
-                    scrollController,
-                  ),
-                  KbInspectorTab.outlinks => _buildOutlinks(
-                    colors,
-                    kbState,
-                    scrollController,
-                  ),
-                  KbInspectorTab.outline => _buildOutline(
-                    colors,
-                    outline,
-                    scrollController,
-                  ),
-                  KbInspectorTab.history => _buildHistory(
-                    colors,
-                    kbState,
-                    scrollController,
-                  ),
-                  KbInspectorTab.graph => KbLocalGraphPanel(
-                    onOpenNotePath: (relPath) {
-                      Navigator.of(context).pop();
-                      widget.onOpenNotePath(relPath);
-                    },
-                    onCreateGhostNote: (relPath) async {
-                      final navigator = Navigator.of(context);
-                      final created = await ref
-                          .read(kbProvider.notifier)
-                          .createNote(relPath: relPath, body: '');
-                      if (created != null && mounted) {
-                        navigator.pop();
-                      }
-                    },
-                  ),
-                },
-              ),
-            ],
-          ),
-        );
-      },
+              ],
+            ),
+          );
+        },
+      ),
     );
   }
 
@@ -401,10 +474,7 @@ class _KbInspectorSheetState extends ConsumerState<KbInspectorSheet> {
                     item.contextSnippet!,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: colors.textSecondary,
-                    ),
+                    style: TextStyle(fontSize: 12, color: colors.textSecondary),
                   ),
                 ),
             ],
@@ -478,7 +548,9 @@ class _KbInspectorSheetState extends ConsumerState<KbInspectorSheet> {
             Navigator.of(context).pop();
             final path = item.targetRelPath ?? item.rawTarget;
             final anchor = item.subpath?.replaceFirst(RegExp(r'^#'), '');
-            widget.onOpenNotePath(anchor == null || anchor.isEmpty ? path : '$path#$anchor');
+            widget.onOpenNotePath(
+              anchor == null || anchor.isEmpty ? path : '$path#$anchor',
+            );
           },
         );
       },
@@ -493,70 +565,233 @@ class _KbInspectorSheetState extends ConsumerState<KbInspectorSheet> {
     if (outline.isEmpty) {
       return Center(
         child: Text(
-          '当前笔记暂无标题大纲',
-          style: TextStyle(fontSize: 13.5, color: colors.textMuted),
+          '正文中添加标题后，可在这里查找章节。',
+          style: TextStyle(fontSize: 13.5, color: colors.textSecondary),
         ),
       );
     }
-    return ListView.separated(
-      controller: scrollController,
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      itemCount: outline.length,
-      separatorBuilder: (_, _) => const PigcodeHairline(indent: 16),
-      itemBuilder: (context, index) {
-        final h = outline[index];
-        final indent = ((h.level - 1).clamp(0, 4)) * 12.0;
-        return ListTile(
-          key: ValueKey<String>('kb-outline-item-$index'),
-          dense: true,
-          contentPadding: EdgeInsets.fromLTRB(16 + indent, 0, 8, 0),
-          title: Text(
-            h.title,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: h.level <= 2 ? 14 : 13,
-              fontWeight: h.level <= 2 ? FontWeight.w600 : FontWeight.w400,
-              color: colors.textPrimary,
-            ),
-          ),
-          subtitle: Text(
-            'H${h.level} · 第 ${h.lineIndex + 1} 行',
-            style: TextStyle(fontSize: 11, color: colors.textMuted),
-          ),
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              IconButton(
-                key: ValueKey<String>('kb-outline-up-$index'),
-                tooltip: '上移章节',
-                onPressed: index > 0
-                    ? () => ref
-                          .read(kbProvider.notifier)
-                          .reorderActiveOutlineHeading(index, index - 1)
-                    : null,
-                icon: const Icon(Icons.arrow_upward_rounded, size: 16),
-                visualDensity: VisualDensity.compact,
+    final terms = _committedFilter
+        .toLowerCase()
+        .split(RegExp(r'\s+'))
+        .where((s) => s.isNotEmpty)
+        .toList();
+    final matching = <int>[
+      for (var i = 0; i < outline.length; i++)
+        if (terms.every(
+          (term) => outline[i].title.toLowerCase().contains(term),
+        ))
+          i,
+    ];
+    final scaled = MediaQuery.textScalerOf(context).scale(15) * 2.8 + 2;
+    final extent = scaled < 46 ? 46.0 : scaled;
+    if (_positionOutline && matching.isNotEmpty) {
+      _positionOutline = false;
+      final filter = _committedFilter;
+      final current = terms.isEmpty
+          ? outline.indexWhere((h) => h.blockIndex == widget.currentSection)
+          : 0;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted ||
+            _section != KbInspectorTab.outline ||
+            filter != _committedFilter ||
+            !scrollController.hasClients) {
+          return;
+        }
+        final pos = scrollController.position;
+        final offset = (current * extent - pos.viewportDimension * .35).clamp(
+          0.0,
+          pos.maxScrollExtent,
+        );
+        if ((pos.pixels - offset).abs() > 0.5) scrollController.jumpTo(offset);
+      });
+    }
+    final root = outline.map((h) => h.level).reduce((a, b) => a < b ? a : b);
+    final canEdit = widget.allowReorder && terms.isEmpty && outline.length > 1;
+    final organize = _organizing && canEdit;
+    void open(int index) {
+      if (!_filter.value.composing.isCollapsed) return;
+      final active = ref.read(kbProvider).activeTab;
+      if (!identical(active?.editorSession, widget.tab.editorSession) ||
+          active?.workingRawContent != _indexed) {
+        return;
+      }
+      FocusScope.of(context).unfocus();
+      Navigator.of(context).pop();
+      widget.onJumpToHeadingBlock(outline[index].blockIndex);
+    }
+
+    Widget move(int index, int dir) {
+      final destination = kbOutlineSibling(outline, index, dir);
+      final up = dir < 0;
+      return IconButton(
+        key: ValueKey('kb-outline-${up ? 'up' : 'down'}-$index'),
+        tooltip: up ? '上移章节' : '下移章节',
+        onPressed: destination == null
+            ? null
+            : () {
+                final active = ref.read(kbProvider).activeTab;
+                if (!identical(
+                      active?.editorSession,
+                      widget.tab.editorSession,
+                    ) ||
+                    active?.workingRawContent != _indexed) {
+                  return;
+                }
+                ref
+                    .read(kbProvider.notifier)
+                    .reorderActiveOutlineHeading(index, destination);
+              },
+        icon: Icon(
+          up ? Icons.arrow_upward_rounded : Icons.arrow_downward_rounded,
+          size: 17,
+        ),
+        visualDensity: VisualDensity.compact,
+      );
+    }
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 12, 8),
+          child: Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  key: const ValueKey('kb-outline-filter'),
+                  controller: _filter,
+
+                  onSubmitted: (_) {
+                    if (matching.isNotEmpty) open(matching.first);
+                  },
+                  textInputAction: TextInputAction.search,
+                  style: TextStyle(color: colors.textPrimary, fontSize: 14),
+                  decoration: InputDecoration(
+                    hintText: '查找章节',
+                    filled: true,
+                    fillColor: colors.field,
+                    prefixIcon: const Icon(Icons.search_rounded, size: 18),
+                    suffixIcon: _filter.text.isEmpty
+                        ? null
+                        : IconButton(
+                            tooltip: '清除章节查找',
+                            onPressed: _filter.clear,
+                            icon: const Icon(Icons.cancel_outlined, size: 17),
+                          ),
+                    isDense: true,
+                    contentPadding: const EdgeInsets.symmetric(vertical: 9),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(10),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
               ),
-              IconButton(
-                key: ValueKey<String>('kb-outline-down-$index'),
-                tooltip: '下移章节',
-                onPressed: index + 1 < outline.length
-                    ? () => ref
-                          .read(kbProvider.notifier)
-                          .reorderActiveOutlineHeading(index, index + 1)
-                    : null,
-                icon: const Icon(Icons.arrow_downward_rounded, size: 16),
-                visualDensity: VisualDensity.compact,
-              ),
+              if (canEdit)
+                TextButton(
+                  key: const ValueKey('kb-outline-organize'),
+                  onPressed: () {
+                    FocusScope.of(context).unfocus();
+                    setState(() => _organizing = !_organizing);
+                  },
+                  style: TextButton.styleFrom(
+                    foregroundColor: colors.textPrimary,
+                  ),
+                  child: Text(organize ? '完成' : '整理'),
+                )
+              else if (terms.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(left: 12, right: 4),
+                  child: Text(
+                    '${matching.length} 项',
+                    style: TextStyle(fontSize: 12, color: colors.textSecondary),
+                  ),
+                ),
             ],
           ),
-          onTap: () {
-            Navigator.of(context).pop();
-            widget.onJumpToHeadingBlock(h.blockIndex);
-          },
-        );
-      },
+        ),
+        if (matching.isEmpty)
+          Expanded(
+            child: Center(
+              child: Text(
+                '没有匹配的章节',
+                style: TextStyle(color: colors.textSecondary),
+              ),
+            ),
+          )
+        else
+          Expanded(
+            child: ListView.builder(
+              controller: scrollController,
+              itemExtent: extent,
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+              itemCount: matching.length,
+              padding: const EdgeInsets.only(top: 2, bottom: 20),
+              itemBuilder: (context, pos) {
+                final i = matching[pos];
+                final h = outline[i];
+                final indent = (h.level - root).clamp(0, 4) * 14.0;
+                final current = h.blockIndex == widget.currentSection;
+                return Semantics(
+                  selected: current,
+                  key: current ? ValueKey('kb-outline-current-$i') : null,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 1,
+                    ),
+                    child: Material(
+                      color: current ? colors.selected : Colors.transparent,
+                      borderRadius: BorderRadius.circular(8),
+                      child: InkWell(
+                        key: ValueKey('kb-outline-item-$i'),
+                        onTap: organize ? null : () => open(i),
+                        borderRadius: BorderRadius.circular(8),
+                        child: Container(
+                          constraints: const BoxConstraints(minHeight: 44),
+                          padding: EdgeInsets.only(
+                            left: 8 + indent,
+                            right: organize ? 0 : 10,
+                          ),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  h.title,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    height: 1.4,
+                                    fontWeight: h.level == root || current
+                                        ? FontWeight.w600
+                                        : FontWeight.w400,
+                                    fontSize: h.level == root ? 15 : 14,
+                                    color: colors.textPrimary,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              if (organize) ...[
+                                move(i, -1),
+                                move(i, 1),
+                              ] else
+                                Text(
+                                  '第 ${h.lineIndex + 1} 行',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: colors.textSecondary,
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+      ],
     );
   }
 
@@ -718,10 +953,7 @@ class _KbInspectorSheetState extends ConsumerState<KbInspectorSheet> {
 }
 
 class _UnifiedDiffViewer extends StatelessWidget {
-  const _UnifiedDiffViewer({
-    required this.colors,
-    required this.unifiedDiff,
-  });
+  const _UnifiedDiffViewer({required this.colors, required this.unifiedDiff});
 
   final PigcodeColors colors;
   final String unifiedDiff;
@@ -904,11 +1136,7 @@ class KbConflictCopyBanners extends StatelessWidget {
             padding: const EdgeInsets.fromLTRB(16, 4, 8, 4),
             child: Row(
               children: <Widget>[
-                Icon(
-                  Icons.file_copy_outlined,
-                  size: 14,
-                  color: colors.warning,
-                ),
+                Icon(Icons.file_copy_outlined, size: 14, color: colors.warning),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(

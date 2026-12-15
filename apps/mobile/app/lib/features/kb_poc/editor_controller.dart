@@ -6,10 +6,7 @@ import 'projection.dart';
 import 'utf_offset.dart';
 
 /// Trigger kind for inline completion overlays (`[[` wikilinks or `/` slash commands).
-enum CompletionKind {
-  wikilink,
-  slash,
-}
+enum CompletionKind { wikilink, slash }
 
 /// Candidate item displayed in the completion overlay bar (LP-4).
 @immutable
@@ -121,7 +118,8 @@ class KbEditorController extends ChangeNotifier {
       id: 'adr/0004-kb-storage-and-cross-platform-boundary',
       label: 'ADR-0004 知识库内核与双端边界',
       subtitle: 'adr/0004-kb-storage-and-cross-platform-boundary',
-      insertText: '[[adr/0004-kb-storage-and-cross-platform-boundary|存储与双端边界]] ',
+      insertText:
+          '[[adr/0004-kb-storage-and-cross-platform-boundary|存储与双端边界]] ',
     ),
     CompletionItem(
       id: 'research/live-preview-poc-gate',
@@ -255,7 +253,7 @@ class KbEditorController extends ChangeNotifier {
 
   /// Optional callback invoked whenever the user edits the document content
   /// (never invoked on programmatic [loadMarkdown]), supplying full lossless Markdown.
-  ValueChanged<String>? onDocumentEdited;
+  ValueChanged<MarkdownSnapshot>? onDocumentEdited;
 
   /// Optional callback invoked when the user jumps to a wikilink target.
   ValueChanged<ProjectedLink>? onNavigateLink;
@@ -300,6 +298,22 @@ class KbEditorController extends ChangeNotifier {
 
   bool get canUndo => _document.canUndo;
   bool get canRedo => _document.canRedo;
+
+  /// Undo/redo availability is independent from the document layout.
+  late final _history = ValueNotifier((canUndo, canRedo));
+  ValueListenable<(bool, bool)> get history => _history;
+
+  @override
+  void notifyListeners() {
+    _history.value = (canUndo, canRedo);
+    super.notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _history.dispose();
+    super.dispose();
+  }
 
   /// Returns the effective composing range for [blockId], or `null` if none.
   TextRange? composingRangeForBlock(int blockId) {
@@ -347,8 +361,8 @@ class KbEditorController extends ChangeNotifier {
 
   /// 恢复笔记自己的选区与撤销历史。输入法组合态和浮层只属于当前编辑器。
   void loadDocument(DocumentBuffer document) {
-    _document = document;
     _clearComposingState();
+    _document = document;
     _completion = null;
     _linkPrompt = null;
     _calloutCollapsed.clear();
@@ -410,7 +424,9 @@ class KbEditorController extends ChangeNotifier {
     bool syncPlatform = true,
   }) {
     setSelection(
-      DocSelection.collapsed(DocPos(blockId: blockId, utf16Offset: utf16Offset)),
+      DocSelection.collapsed(
+        DocPos(blockId: blockId, utf16Offset: utf16Offset),
+      ),
       resetPreferredVisualX: resetPreferredVisualX,
       syncPlatform: syncPlatform,
     );
@@ -451,10 +467,16 @@ class KbEditorController extends ChangeNotifier {
       return;
     }
 
+    if (isComposing && _composingBlockId != blockId) _clearComposingState();
     final wasComposing = isComposing && _composingBlockId == blockId;
     final nowComposing = composing.isValid && !composing.isCollapsed;
 
+    var publish =
+        !wasComposing &&
+        !nowComposing &&
+        (startUtf16 != endUtf16 || replacement.isNotEmpty);
     if (!wasComposing && nowComposing) {
+      _document.beginPreedit(blockId);
       // Capture current block selection before entering Preedit so conceal
       // ranges remain frozen during IME composition (LP-1).
       _frozenProjectionSelection =
@@ -502,9 +524,12 @@ class KbEditorController extends ChangeNotifier {
           composing.end.clamp(cs, maxLen),
         );
         _composingBlockId = blockId;
-        _composingRange = ce > cs ? TextRange(start: cs, end: ce) : TextRange.empty;
-      } else {
-        _clearComposingState();
+        _composingRange = ce > cs
+            ? TextRange(start: cs, end: ce)
+            : TextRange.empty;
+        if (!isComposing) publish = _clearComposingState(commit: true);
+      } else if (wasComposing) {
+        publish = _clearComposingState(commit: true);
       }
     } else {
       _clearComposingState();
@@ -521,8 +546,8 @@ class KbEditorController extends ChangeNotifier {
     sw.stop();
     lastEditLatencyUs = sw.elapsedMicroseconds;
     notifyListeners();
-    if (startUtf16 != endUtf16 || replacement.isNotEmpty) {
-      onDocumentEdited?.call(_document.toMarkdown());
+    if (publish) {
+      onDocumentEdited?.call(_document.snapshot());
     }
     if (syncPlatform) {
       onSyncPlatformInput?.call();
@@ -539,6 +564,11 @@ class KbEditorController extends ChangeNotifier {
     final block = _document.blockById(blockId);
     if (block == null) {
       return;
+    }
+    if (isComposing && _composingBlockId != blockId) _clearComposingState();
+    if (composing.isValid && !composing.isCollapsed && !isComposing) {
+      _document.beginPreedit(blockId);
+      _frozenProjectionSelection = _document.selectionRangeInBlock(blockId);
     }
     final maxLen = block.source.length;
     final base = UtfOffsetConverter.clampUtf16Boundary(
@@ -559,13 +589,17 @@ class KbEditorController extends ChangeNotifier {
       final cs = composing.start.clamp(0, maxLen);
       final ce = composing.end.clamp(cs, maxLen);
       _composingBlockId = blockId;
-      _composingRange = ce > cs ? TextRange(start: cs, end: ce) : TextRange.empty;
+      _composingRange = ce > cs
+          ? TextRange(start: cs, end: ce)
+          : TextRange.empty;
       _completion = null;
     } else {
-      _clearComposingState();
-      _refreshCompletion();
+      _composingRange = TextRange.empty;
     }
+    final publish = !isComposing && _clearComposingState(commit: true);
+    if (!isComposing) _refreshCompletion();
     notifyListeners();
+    if (publish) onDocumentEdited?.call(_document.snapshot());
   }
 
   /// Splits the current block at caret (Enter), respecting IME Preedit guard.
@@ -585,7 +619,7 @@ class KbEditorController extends ChangeNotifier {
     sw.stop();
     lastEditLatencyUs = sw.elapsedMicroseconds;
     notifyListeners();
-    onDocumentEdited?.call(_document.toMarkdown());
+    onDocumentEdited?.call(_document.snapshot());
     onSyncPlatformInput?.call();
   }
 
@@ -595,14 +629,16 @@ class KbEditorController extends ChangeNotifier {
       return false;
     }
     final sw = Stopwatch()..start();
-    final merged = _document.mergeWithPrevious(_document.selection.focus.blockId);
+    final merged = _document.mergeWithPrevious(
+      _document.selection.focus.blockId,
+    );
     if (merged) {
       _clearComposingState();
       _refreshCompletion();
       sw.stop();
       lastEditLatencyUs = sw.elapsedMicroseconds;
       notifyListeners();
-      onDocumentEdited?.call(_document.toMarkdown());
+      onDocumentEdited?.call(_document.snapshot());
       onSyncPlatformInput?.call();
     }
     return merged;
@@ -621,7 +657,7 @@ class KbEditorController extends ChangeNotifier {
       sw.stop();
       lastEditLatencyUs = sw.elapsedMicroseconds;
       notifyListeners();
-      onDocumentEdited?.call(_document.toMarkdown());
+      onDocumentEdited?.call(_document.snapshot());
       onSyncPlatformInput?.call();
     }
     return changed;
@@ -639,7 +675,7 @@ class KbEditorController extends ChangeNotifier {
     _clearComposingState();
     _refreshCompletion();
     notifyListeners();
-    onDocumentEdited?.call(_document.toMarkdown());
+    onDocumentEdited?.call(_document.snapshot());
     onSyncPlatformInput?.call();
   }
 
@@ -655,7 +691,7 @@ class KbEditorController extends ChangeNotifier {
     sw.stop();
     lastEditLatencyUs = sw.elapsedMicroseconds;
     notifyListeners();
-    onDocumentEdited?.call(_document.toMarkdown());
+    onDocumentEdited?.call(_document.snapshot());
     onSyncPlatformInput?.call();
   }
 
@@ -673,13 +709,13 @@ class KbEditorController extends ChangeNotifier {
 
   /// Flips `[ ]` <-> `[x]` in a task item's source with Undo support (LP-4).
   bool toggleTaskCheckbox(int blockId) {
-    if (_mode == ViewMode.reading) {
+    if (_mode == ViewMode.reading || isComposing) {
       return false;
     }
     final changed = _document.toggleTaskCheckbox(blockId);
     if (changed) {
       notifyListeners();
-      onDocumentEdited?.call(_document.toMarkdown());
+      onDocumentEdited?.call(_document.snapshot());
       onSyncPlatformInput?.call();
     }
     return changed;
@@ -703,13 +739,13 @@ class KbEditorController extends ChangeNotifier {
 
   /// Updates a single cell in a GFM table and records an undoable edit.
   bool updateTableCell(int blockId, int row, int col, String value) {
-    if (_mode == ViewMode.reading) {
+    if (_mode == ViewMode.reading || isComposing) {
       return false;
     }
     final changed = _document.updateTableCell(blockId, row, col, value);
     if (changed) {
       notifyListeners();
-      onDocumentEdited?.call(_document.toMarkdown());
+      onDocumentEdited?.call(_document.snapshot());
       onSyncPlatformInput?.call();
     }
     return changed;
@@ -721,8 +757,7 @@ class KbEditorController extends ChangeNotifier {
     if (isComposing || session == null || session.items.isEmpty) {
       return false;
     }
-    final nextIdx =
-        (session.selectedIndex + delta) % session.items.length;
+    final nextIdx = (session.selectedIndex + delta) % session.items.length;
     _completion = session.copyWith(
       selectedIndex: nextIdx < 0 ? nextIdx + session.items.length : nextIdx,
     );
@@ -751,7 +786,7 @@ class KbEditorController extends ChangeNotifier {
     );
     _completion = null;
     notifyListeners();
-    onDocumentEdited?.call(_document.toMarkdown());
+    onDocumentEdited?.call(_document.snapshot());
     onSyncPlatformInput?.call();
     return true;
   }
@@ -813,12 +848,17 @@ class KbEditorController extends ChangeNotifier {
     if (_mode == ViewMode.reading) {
       return false;
     }
-    _clearComposingState();
+    if (isComposing) {
+      _clearComposingState();
+      notifyListeners();
+      onSyncPlatformInput?.call();
+      return true;
+    }
     final ok = _document.undo();
     if (ok) {
       _refreshCompletion();
       notifyListeners();
-      onDocumentEdited?.call(_document.toMarkdown());
+      onDocumentEdited?.call(_document.snapshot());
       onSyncPlatformInput?.call();
     }
     return ok;
@@ -826,7 +866,7 @@ class KbEditorController extends ChangeNotifier {
 
   /// Unified cross-block Redo (LP-3).
   bool redo() {
-    if (_mode == ViewMode.reading) {
+    if (_mode == ViewMode.reading || isComposing) {
       return false;
     }
     _clearComposingState();
@@ -834,7 +874,7 @@ class KbEditorController extends ChangeNotifier {
     if (ok) {
       _refreshCompletion();
       notifyListeners();
-      onDocumentEdited?.call(_document.toMarkdown());
+      onDocumentEdited?.call(_document.snapshot());
       onSyncPlatformInput?.call();
     }
     return ok;
@@ -897,10 +937,11 @@ class KbEditorController extends ChangeNotifier {
     );
   }
 
-  void _clearComposingState() {
+  bool _clearComposingState({bool commit = false}) {
     _composingBlockId = null;
     _composingRange = TextRange.empty;
     _frozenProjectionSelection = null;
+    return _document.finishPreedit(commit: commit);
   }
 
   void _initDefaultCalloutCollapseStates() {
@@ -912,7 +953,9 @@ class KbEditorController extends ChangeNotifier {
   }
 
   void _refreshCompletion() {
-    if (_mode == ViewMode.reading || isComposing || !_document.selection.isCollapsed) {
+    if (_mode == ViewMode.reading ||
+        isComposing ||
+        !_document.selection.isCollapsed) {
       _completion = null;
       return;
     }
@@ -965,8 +1008,7 @@ class KbEditorController extends ChangeNotifier {
     // 2. Check `/` slash command trigger at line start or after space.
     final lastSlash = linePrefix.lastIndexOf('/');
     if (lastSlash != -1) {
-      final atStartOrSpace =
-          lastSlash == 0 || linePrefix[lastSlash - 1] == ' ';
+      final atStartOrSpace = lastSlash == 0 || linePrefix[lastSlash - 1] == ' ';
       final afterSlash = linePrefix.substring(lastSlash + 1);
       if (atStartOrSpace &&
           !afterSlash.contains(' ') &&

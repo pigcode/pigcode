@@ -350,6 +350,41 @@ class _UndoPatch {
   final int timestampMs;
 }
 
+/// Value snapshot for autosave and immutable tab state. Changing a paragraph
+/// replaces just one chunk. Readers materialize a flat string only when they
+/// need it, and older in-flight writes keep their original bytes.
+final class MarkdownSnapshot {
+  MarkdownSnapshot.fromText(String source)
+    : _parts = const [],
+      _frontmatter = null,
+      _text = source;
+  MarkdownSnapshot._(this._frontmatter, this._parts);
+  final List<_MarkdownPart> _parts;
+  final FrontmatterData? _frontmatter;
+  String? _text;
+  String get text => _text ??= _join();
+
+  String _join() {
+    final out = StringBuffer();
+    final fm = _frontmatter;
+    if (fm != null) {
+      out.write(fm.raw);
+      if (fm.trailingNewline) out.write('\n');
+    }
+    out.writeAll(_parts.map((chunk) => chunk.text), '\n');
+    return out.toString();
+  }
+}
+
+/// Immutable string references, independent of the live list. Avoid building
+/// a new paragraph group on every keystroke before a save is requested.
+final class _MarkdownPart {
+  _MarkdownPart(this._lines);
+  final List<String> _lines;
+  String? _text;
+  String get text => _text ??= _lines.join('\n');
+}
+
 /// Pure-Dart document model holding isolated YAML frontmatter, stable-ID blocks,
 /// unified cross-block [DocSelection], and an O(1)-per-edit Undo/Redo stack.
 class DocumentBuffer {
@@ -408,6 +443,14 @@ class DocumentBuffer {
 
   FrontmatterData? _frontmatter;
   final List<BlockNode> _blocks;
+  MarkdownSnapshot? _snapshot;
+  // Provisional text participates in display and selection only. All
+  // serialization, undo/redo and autosave read the committed block sequence.
+  ({int index, BlockNode node, DocSelection before})? _preview;
+
+  int _editRevision = 0;
+  int get editRevision => _editRevision;
+  static const _chunkSize = 128;
   final Map<int, int> _idToIndex = <int, int>{};
   int _nextBlockId;
   int _nextRevision;
@@ -434,6 +477,7 @@ class DocumentBuffer {
     final prefix = markdown.substring(0, markdown.length - body.length);
     if (prefix.isEmpty) {
       _frontmatter = null;
+      _snapshot = null;
       return true;
     }
     final frontmatter = MarkdownBlockParser.parseDocument(prefix).frontmatter;
@@ -442,10 +486,15 @@ class DocumentBuffer {
       return false;
     }
     _frontmatter = frontmatter;
+    _snapshot = null;
     return true;
   }
 
-  List<BlockNode> get blocks => List<BlockNode>.unmodifiable(_blocks);
+  List<BlockNode> get blocks => _preview == null
+      ? List<BlockNode>.unmodifiable(_blocks)
+      : List<BlockNode>.unmodifiable(
+          List.generate(blockCount, blockAt, growable: false),
+        );
   int get blockCount => _blocks.length;
   DocSelection get selection => _selection;
 
@@ -454,14 +503,43 @@ class DocumentBuffer {
   int get undoDepth => _undoStack.length;
   int get redoDepth => _redoStack.length;
 
-  BlockNode blockAt(int index) => _blocks[index];
+  BlockNode blockAt(int index) =>
+      _preview?.index == index ? _preview!.node : _blocks[index];
+
+  void beginPreedit(int blockId) {
+    if (_preview != null) return;
+    final i = indexOfBlock(blockId);
+    if (i >= 0) _preview = (index: i, node: _blocks[i], before: _selection);
+  }
+
+  /// Publish at most one undoable patch. A cancelled candidate never clears
+  /// redo, including when the IME deletes its provisional text explicitly.
+  bool finishPreedit({required bool commit}) {
+    final preview = _preview;
+    if (preview == null) return false;
+    _preview = null;
+    if (!commit) {
+      _selection = preview.before;
+      return false;
+    }
+    if (_blocks[preview.index].source == preview.node.source) return false;
+    final after = _selection;
+    _selection = preview.before;
+    _applyPatch(
+      startIndex: preview.index,
+      removeCount: 1,
+      insertBlocks: [preview.node],
+      afterSelection: after,
+    );
+    return true;
+  }
 
   BlockNode? blockById(int blockId) {
     final idx = _idToIndex[blockId];
     if (idx == null || idx < 0 || idx >= _blocks.length) {
       return null;
     }
-    return _blocks[idx];
+    return blockAt(idx);
   }
 
   int indexOfBlock(int blockId) => _idToIndex[blockId] ?? -1;
@@ -493,7 +571,7 @@ class DocumentBuffer {
     if (startIdx < 0 || endIdx < 0 || idx < startIdx || idx > endIdx) {
       return null;
     }
-    final blockLen = _blocks[idx].source.length;
+    final blockLen = blockAt(idx).source.length;
     final localStart = idx == startIdx
         ? start.utf16Offset.clamp(0, blockLen)
         : 0;
@@ -503,24 +581,27 @@ class DocumentBuffer {
     return SourceRange(localStart, localEnd);
   }
 
-  /// Losslessly reconstructs the full Markdown document string.
-  String toMarkdown() {
-    final buf = StringBuffer();
-    final fm = _frontmatter;
-    if (fm != null) {
-      buf.write(fm.raw);
-      if (fm.trailingNewline) {
-        buf.write('\n');
-      }
-    }
-    for (var i = 0; i < _blocks.length; i++) {
-      buf.write(_blocks[i].source);
-      if (i + 1 < _blocks.length) {
-        buf.write('\n');
-      }
-    }
-    return buf.toString();
+  _MarkdownPart _captureChunk(int chunk) {
+    final start = chunk * _chunkSize;
+    final count = (_blocks.length - start).clamp(0, _chunkSize);
+    return _MarkdownPart(
+      List.generate(count, (i) => _blocks[start + i].source, growable: false),
+    );
   }
+
+  MarkdownSnapshot snapshot() {
+    return _snapshot ??= MarkdownSnapshot._(
+      _frontmatter,
+      List.generate(
+        (_blocks.length + _chunkSize - 1) ~/ _chunkSize,
+        _captureChunk,
+        growable: false,
+      ),
+    );
+  }
+
+  /// Losslessly reconstructs the full Markdown document string.
+  String toMarkdown() => snapshot().text;
 
   /// Returns the exact raw Markdown string spanned by [sel] (LP-3).
   String selectedMarkdown([DocSelection? sel]) {
@@ -624,7 +705,7 @@ class DocumentBuffer {
     if (idx < 0) {
       return;
     }
-    final oldBlock = _blocks[idx];
+    final oldBlock = blockAt(idx);
     final a = UtfOffsetConverter.clampUtf16Boundary(
       oldBlock.source,
       startUtf16,
@@ -654,6 +735,12 @@ class DocumentBuffer {
     final afterSelection = DocSelection.collapsed(
       DocPos(blockId: oldBlock.id, utf16Offset: caret),
     );
+    if (_preview case final preview?) {
+      assert(preview.index == idx);
+      _preview = (index: idx, node: newBlock, before: preview.before);
+      _selection = afterSelection;
+      return;
+    }
     _applyPatch(
       startIndex: idx,
       removeCount: 1,
@@ -1007,6 +1094,7 @@ class DocumentBuffer {
     if (_undoStack.isEmpty) {
       return false;
     }
+    _editRevision++;
     final patch = _undoStack.removeLast();
     _blocks.replaceRange(
       patch.startIndex,
@@ -1023,6 +1111,7 @@ class DocumentBuffer {
     if (_redoStack.isEmpty) {
       return false;
     }
+    _editRevision++;
     final patch = _redoStack.removeLast();
     _blocks.replaceRange(
       patch.startIndex,
@@ -1044,12 +1133,21 @@ class DocumentBuffer {
     int timestampMs = 0,
   }) {
     final beforeSelection = _selection;
+    _editRevision++;
     final removed = _blocks.sublist(startIndex, startIndex + removeCount);
     _blocks.replaceRange(startIndex, startIndex + removeCount, insertBlocks);
     if (removeCount == 1 &&
         insertBlocks.length == 1 &&
         removed.first.id == insertBlocks.first.id) {
-      // Index map unchanged.
+      // Paths for ordinary input keep the index and all untouched chunks.
+      if (_snapshot case final previous?) {
+        final i = startIndex ~/ _chunkSize;
+        final parts = List.of(previous._parts, growable: false);
+        final source = List.of(parts[i]._lines, growable: false);
+        source[startIndex % _chunkSize] = insertBlocks.single.source;
+        parts[i] = _MarkdownPart(source);
+        _snapshot = MarkdownSnapshot._(_frontmatter, parts);
+      }
     } else {
       _rebuildIndex();
     }
@@ -1116,6 +1214,7 @@ class DocumentBuffer {
   }
 
   void _rebuildIndex() {
+    _snapshot = null;
     _idToIndex.clear();
     for (var i = 0; i < _blocks.length; i++) {
       _idToIndex[_blocks[i].id] = i;

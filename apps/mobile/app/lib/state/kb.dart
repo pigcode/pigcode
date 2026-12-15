@@ -768,7 +768,8 @@ final class KbOpenTab {
     required this.kbId,
     required this.relPath,
     required this.note,
-    required this.workingRawContent,
+    String? workingRawContent,
+    markdown.MarkdownSnapshot? snapshot,
     required this.workingProperties,
     this.pendingProperties = const {},
     this.workingNoteType,
@@ -781,14 +782,18 @@ final class KbOpenTab {
     this.remotePendingRevision,
     this.editorReloadVersion = 0,
     this.lastSavedAt,
-  }) : editorSession = editorSession ?? Object();
+  }) : assert((snapshot == null) != (workingRawContent == null)),
+       _body =
+           snapshot ?? markdown.MarkdownSnapshot.fromText(workingRawContent!),
+       editorSession = editorSession ?? Object();
 
   /// 同一标签改名、保存或移动后继续使用原编辑会话，关闭再打开时重新创建。
   final Object editorSession;
   final KbId kbId;
   final String relPath;
   final KbNoteDetail note;
-  final String workingRawContent;
+  final markdown.MarkdownSnapshot _body;
+  String get workingRawContent => _body.text;
   final Map<String, Object?> workingProperties;
 
   /// Only values not yet acknowledged by the host. Null means remove a key.
@@ -829,6 +834,7 @@ final class KbOpenTab {
     String? relPath,
     KbNoteDetail? note,
     String? workingRawContent,
+    markdown.MarkdownSnapshot? snapshot,
     Map<String, Object?>? workingProperties,
     Map<String, Object?>? pendingProperties,
     String? workingNoteType,
@@ -851,7 +857,11 @@ final class KbOpenTab {
       kbId: kbId,
       relPath: relPath ?? this.relPath,
       note: note ?? this.note,
-      workingRawContent: workingRawContent ?? this.workingRawContent,
+      snapshot:
+          snapshot ??
+          (workingRawContent == null
+              ? _body
+              : markdown.MarkdownSnapshot.fromText(workingRawContent)),
       workingProperties: workingProperties ?? this.workingProperties,
       pendingProperties: pendingProperties ?? this.pendingProperties,
       workingNoteType: clearWorkingNoteType
@@ -892,56 +902,48 @@ final class KbOutlineHeading {
 
 /// Extracts heading outline entries from Markdown (skipping YAML frontmatter
 /// and fenced code blocks) with exact line and body-block indices.
-List<KbOutlineHeading> extractKbOutline(String rawMarkdown) {
-  final lines = rawMarkdown.split('\n');
-  var idx = 0;
-  if (lines.isNotEmpty && lines.first.trim() == '---') {
-    idx = 1;
-    while (idx < lines.length && lines[idx].trim() != '---') {
-      idx += 1;
-    }
-    if (idx < lines.length) {
-      idx += 1;
-    }
-  }
-  final headings = <KbOutlineHeading>[];
-  var inFence = false;
-  var fenceChar = '';
-  var bodyBlockIndex = 0;
-  final headingRe = RegExp(r'^(#{1,6})\s+(.+?)\s*#*\s*$');
-  final fenceRe = RegExp(r'^\s*(`{3,}|~{3,})');
+List<KbOutlineHeading> extractKbOutline(String rawMarkdown) =>
+    kbOutlineFromDocument(markdown.DocumentBuffer.fromMarkdown(rawMarkdown));
 
-  for (var i = idx; i < lines.length; i++) {
-    final line = lines[i];
-    final fm = fenceRe.firstMatch(line);
-    if (fm != null) {
-      final token = fm.group(1)!;
-      if (!inFence) {
-        inFence = true;
-        fenceChar = token[0];
-      } else if (token[0] == fenceChar) {
-        inFence = false;
-        bodyBlockIndex += 1;
-      }
-      continue;
-    }
-    if (inFence) {
-      continue;
-    }
-    final hm = headingRe.firstMatch(line);
-    if (hm != null) {
+/// Use the editor's real block boundaries. A table, quote or fenced section
+/// can span many source lines while occupying exactly one viewport item.
+List<KbOutlineHeading> kbOutlineFromDocument(markdown.DocumentBuffer doc) {
+  var line = doc.frontmatter?.lineCount ?? 0;
+  final headings = <KbOutlineHeading>[];
+  for (var i = 0; i < doc.blockCount; i++) {
+    final block = doc.blockAt(i);
+    if (block.kind == markdown.BlockKind.heading) {
+      final title = block.source
+          .substring(block.metadata.prefixEndUtf16)
+          .trim()
+          .replaceFirst(RegExp(r'\s+\^[\w-]+$'), '')
+          .replaceFirst(RegExp(r'\s+#+$'), '');
       headings.add(
         KbOutlineHeading(
-          level: hm.group(1)!.length,
-          title: hm.group(2)!.trim(),
-          lineIndex: i,
-          blockIndex: bodyBlockIndex,
+          level: block.metadata.headingLevel,
+          title: title.isEmpty ? '未命名章节' : title,
+          lineIndex: line,
+          blockIndex: i,
         ),
       );
     }
-    bodyBlockIndex += 1;
+    line++;
+    if (block.source.contains('\n')) {
+      line += '\n'.allMatches(block.source).length;
+    }
   }
   return headings;
+}
+
+/// Adjacent sibling including its descendants. Never cross a parent boundary.
+int? kbOutlineSibling(List<KbOutlineHeading> outline, int from, int direction) {
+  if (from < 0 || from >= outline.length || direction.abs() != 1) return null;
+  final level = outline[from].level;
+  for (var i = from + direction; i >= 0 && i < outline.length; i += direction) {
+    if (outline[i].level == level) return i;
+    if (outline[i].level < level) return null;
+  }
+  return null;
 }
 
 /// Reorders a top-level or nested heading section inside [rawMarkdown], moving
@@ -1005,6 +1007,7 @@ String reorderKbOutlineSection(
 /// Immutable Riverpod state snapshot for the Mobile Knowledge Base workspace.
 final class KbState {
   const KbState({
+    this._panelVersion,
     this.hostId,
     this.isOnline = false,
     this.kbs = const <KbSummary>[],
@@ -1051,6 +1054,9 @@ final class KbState {
     this.errorMessage,
   });
 
+  // A marker for the surrounding panels, never a snapshot of the text.
+  // Only consecutive, body-only edits can share one marker.
+  final Object? _panelVersion;
   final HostId? hostId;
   final bool isOnline;
   final List<KbSummary> kbs;
@@ -1203,6 +1209,7 @@ final class KbState {
   }
 
   KbState copyWith({
+    bool bodyOnly = false,
     HostId? hostId,
     bool clearHostId = false,
     bool? isOnline,
@@ -1261,6 +1268,7 @@ final class KbState {
     bool clearErrorMessage = false,
   }) {
     return KbState(
+      panelVersion: bodyOnly ? (_panelVersion ?? Object()) : Object(),
       hostId: clearHostId ? null : (hostId ?? this.hostId),
       isOnline: isOnline ?? this.isOnline,
       kbs: kbs ?? this.kbs,
@@ -1412,6 +1420,9 @@ final class KbNotifier extends Notifier<KbState> {
   // A manual save, a property edit, and closing a tab can all race the timer.
   // Read the next base revision only after the previous write has settled.
   final Map<String, Future<bool>> _saveTails = {};
+  // A slow disk needs at most one follow-up write for each open editor. It
+  // reads the newest snapshot when it reaches the front of the save queue.
+  final _queuedOfflineEdits = <Object>{};
 
   final Set<String> _inFlightOwnWrites = <String>{};
   final Map<String, int> _lastOwnWrittenRevision = <String, int>{};
@@ -2227,25 +2238,44 @@ final class KbNotifier extends Notifier<KbState> {
     if (tab == null || tab.workingRawContent == nextRawContent) {
       return;
     }
+    editTabSnapshot(tabKey, markdown.MarkdownSnapshot.fromText(nextRawContent));
+  }
+
+  void editTabSnapshot(String tabKey, markdown.MarkdownSnapshot body) {
+    final tab = _tabByKey(tabKey);
+    if (tab == null || identical(tab._body, body)) return;
     if (tab.activeConflict != null) {
       _upsertTab(
-        tab.copyWith(workingRawContent: nextRawContent, isDirty: true),
+        tab.copyWith(snapshot: body, isDirty: true),
         activate: false,
+        bodyOnly: true,
       );
       return;
     }
     final isOffline = _activeClient == null;
     final updated = tab.copyWith(
-      workingRawContent: nextRawContent,
+      snapshot: body,
       isDirty: true,
       saveStatus: isOffline ? KbSaveStatus.offlineQueued : KbSaveStatus.dirty,
       clearSaveError: true,
     );
-    _upsertTab(updated, activate: false);
+    _upsertTab(
+      updated,
+      activate: false,
+      bodyOnly: tab.saveStatus != KbSaveStatus.error && tab.saveError == null,
+    );
 
     _autosaveTimers.remove(tabKey)?.cancel();
     if (isOffline) {
-      unawaited(saveTabNow(tabKey));
+      if (_queuedOfflineEdits.add(tab.editorSession)) {
+        unawaited(
+          _queueSave(
+            tabKey,
+            KbSnapshotReason.manual,
+            offlineEditor: tab.editorSession,
+          ),
+        );
+      }
       return;
     }
     _scheduleAutosave(tabKey);
@@ -2314,13 +2344,24 @@ final class KbNotifier extends Notifier<KbState> {
   Future<bool> saveTabNow(
     String tabKey, {
     KbSnapshotReason snapshotReason = KbSnapshotReason.manual,
+  }) => _queueSave(tabKey, snapshotReason);
+
+  Future<bool> _queueSave(
+    String tabKey,
+    KbSnapshotReason snapshotReason, {
+    Object? offlineEditor,
   }) {
     _autosaveTimers.remove(tabKey)?.cancel();
     final host = state.hostId;
     final previous = _saveTails[tabKey];
     Future<bool> write() async {
       if (previous != null) await previous;
+      if (offlineEditor != null) _queuedOfflineEdits.remove(offlineEditor);
       if (_disposed || host != state.hostId) return false;
+      if (offlineEditor != null &&
+          !identical(offlineEditor, _tabByKey(tabKey)?.editorSession)) {
+        return false;
+      }
       try {
         final flush = _flushingDrafts;
         if (flush != null && _activeClient != null) await flush;
@@ -2363,6 +2404,17 @@ final class KbNotifier extends Notifier<KbState> {
     if (!tab.isDirty && tab.pendingProperties.isEmpty) return true;
     final client = _activeClient;
     if (client == null) {
+      final stored = offlineCache.getDraft(tab.kbId, tab.relPath);
+      // A manual close queued behind an autosave can reuse the completed
+      // write only for exactly the same revision, content and no new fields.
+      if (tab.saveStatus == KbSaveStatus.offlineQueued &&
+          stored != null &&
+          stored.baseRevision == tab.baseRevision &&
+          stored.baseSha256 == tab.note.contentSha256 &&
+          tab.pendingProperties.isEmpty &&
+          stored.rawContent == tab.workingRawContent) {
+        return false;
+      }
       await _enqueueTabAsOfflineDraft(tab);
       return false;
     }
@@ -5106,7 +5158,11 @@ final class KbNotifier extends Notifier<KbState> {
     return null;
   }
 
-  void _upsertTab(KbOpenTab tab, {required bool activate}) {
+  void _upsertTab(
+    KbOpenTab tab, {
+    required bool activate,
+    bool bodyOnly = false,
+  }) {
     var replaced = false;
     final nextTabs = <KbOpenTab>[];
     for (final existing in state.openTabs) {
@@ -5123,6 +5179,8 @@ final class KbNotifier extends Notifier<KbState> {
       nextTabs.add(tab);
     }
     state = state.copyWith(
+      bodyOnly:
+          bodyOnly && !activate && replaced && state.activeTabKey == tab.key,
       openTabs: List<KbOpenTab>.unmodifiable(nextTabs),
       activeTabKey: activate ? tab.key : (state.activeTabKey ?? tab.key),
     );
@@ -5219,3 +5277,12 @@ int _countTreeNotes(List<KbTreeNode> nodes) {
 /// Global Riverpod provider for the Mobile Knowledge Base workspace.
 final NotifierProvider<KbNotifier, KbState> kbProvider =
     NotifierProvider<KbNotifier, KbState>(KbNotifier.new);
+
+/// Observe navigation, title, save state, conflicts and metadata. Body text
+/// is rendered directly by the editor. Actions still read the latest state.
+extension KbWorkspaceWatch on WidgetRef {
+  KbState watchKbPanels() {
+    watch(kbProvider.select((state) => state._panelVersion ?? state));
+    return read(kbProvider);
+  }
+}

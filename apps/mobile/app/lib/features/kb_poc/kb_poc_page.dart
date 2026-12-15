@@ -8,10 +8,12 @@ import '../../app/theme.dart';
 import 'benchmark_generator.dart';
 import 'block_layout_registry.dart';
 import 'block_renderers.dart';
+import 'block_sliver.dart';
 import 'completion_overlay.dart';
 import 'delta_input_bridge.dart';
 import 'document_model.dart';
 import 'editor_controller.dart';
+import 'history_buttons.dart';
 import 'projection.dart';
 import 'selection_overlay_controller.dart';
 
@@ -72,7 +74,8 @@ class _KbPocPageState extends State<KbPocPage> {
   final LayerLink _toolbarLink = LayerLink();
 
   Timer? _caretBlinkTimer;
-  bool _caretVisible = true;
+  final _caretVisible = ValueNotifier(true);
+  late KbEditorControls _controls;
   bool _isBenchMode = false;
   bool _frontmatterExpanded = false;
   KbBenchmarkStats? _benchStats;
@@ -80,6 +83,16 @@ class _KbPocPageState extends State<KbPocPage> {
   double _firstLayoutMs = 0;
   bool _notifiedReady = false;
   late final Stopwatch _firstFrameStopwatch;
+  final _telemetry = ValueNotifier(0);
+  Timer? _telemetryTimer;
+  // Sample the latest input and viewport data at a readable rate. Input
+  // itself, accessibility, undo and the timing counters stay synchronous.
+  void _sampleTelemetry() {
+    _telemetryTimer ??= Timer(const Duration(milliseconds: 250), () {
+      _telemetryTimer = null;
+      if (mounted) _telemetry.value++;
+    });
+  }
 
   @override
   void initState() {
@@ -118,6 +131,7 @@ class _KbPocPageState extends State<KbPocPage> {
     );
 
     _controller.onSyncPlatformInput = _handleSyncPlatformInput;
+    _controls = _controller.controls;
     _controller.addListener(_onControllerChanged);
     _focusNode.addListener(_onFocusChanged);
     _scrollController.addListener(_onScrollChanged);
@@ -151,6 +165,9 @@ class _KbPocPageState extends State<KbPocPage> {
 
   @override
   void dispose() {
+    _telemetryTimer?.cancel();
+    _telemetry.dispose();
+    _caretVisible.dispose();
     _caretBlinkTimer?.cancel();
     _scrollController.removeListener(_onScrollChanged);
     _focusNode.removeListener(_onFocusChanged);
@@ -195,6 +212,11 @@ class _KbPocPageState extends State<KbPocPage> {
       return;
     }
     _resetCaretBlink();
+    _sampleTelemetry();
+    final next = _controller.controls;
+    final changed = _controls != next;
+    _controls = next;
+    if (!changed && _controller.selection.isCollapsed) return;
     setState(() {});
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) {
@@ -210,6 +232,7 @@ class _KbPocPageState extends State<KbPocPage> {
   }
 
   void _onScrollChanged() {
+    _sampleTelemetry();
     if (!_controller.selection.isCollapsed && mounted) {
       _selectionOverlay.syncOverlay(context, showToolbar: false);
       setState(() {});
@@ -217,15 +240,13 @@ class _KbPocPageState extends State<KbPocPage> {
   }
 
   void _startCaretBlink() {
-    _caretVisible = true;
+    _caretVisible.value = true;
     _caretBlinkTimer?.cancel();
     _caretBlinkTimer = Timer.periodic(const Duration(milliseconds: 540), (_) {
       if (!mounted || !_focusNode.hasFocus) {
         return;
       }
-      setState(() {
-        _caretVisible = !_caretVisible;
-      });
+      _caretVisible.value = !_caretVisible.value;
     });
   }
 
@@ -233,14 +254,14 @@ class _KbPocPageState extends State<KbPocPage> {
     if (!_focusNode.hasFocus) {
       return;
     }
-    _caretVisible = true;
+    _caretVisible.value = true;
     _startCaretBlink();
   }
 
   void _stopCaretBlink() {
     _caretBlinkTimer?.cancel();
     _caretBlinkTimer = null;
-    _caretVisible = false;
+    _caretVisible.value = false;
   }
 
   void _activateEditorFocus() {
@@ -314,11 +335,8 @@ class _KbPocPageState extends State<KbPocPage> {
     final saved = await showModalBottomSheet<String>(
       context: context,
       isScrollControlled: true,
-      builder: (_) => _TableCellEditSheet(
-        row: row,
-        col: col,
-        initialValue: currentValue,
-      ),
+      builder: (_) =>
+          _TableCellEditSheet(row: row, col: col, initialValue: currentValue),
     );
     if (saved != null && mounted) {
       _controller.updateTableCell(block.id, row, col, saved);
@@ -555,21 +573,10 @@ class _KbPocPageState extends State<KbPocPage> {
       appBar: AppBar(
         title: Text(_isBenchMode ? '知识库 PoC · 10k 压测' : '知识库实时预览 PoC'),
         actions: <Widget>[
-          IconButton(
-            key: const ValueKey<String>('kb-poc-undo-button'),
-            tooltip: '撤销',
-            onPressed: _controller.canUndo && _controller.mode != ViewMode.reading
-                ? _controller.undo
-                : null,
-            icon: const Icon(Icons.undo_rounded, size: 19),
-          ),
-          IconButton(
-            key: const ValueKey<String>('kb-poc-redo-button'),
-            tooltip: '重做',
-            onPressed: _controller.canRedo && _controller.mode != ViewMode.reading
-                ? _controller.redo
-                : null,
-            icon: const Icon(Icons.redo_rounded, size: 19),
+          KbHistoryButtons(
+            controller: _controller,
+            undoKey: const ValueKey('kb-poc-undo-button'),
+            redoKey: const ValueKey('kb-poc-redo-button'),
           ),
           TextButton(
             key: const ValueKey<String>('kb-poc-bench-toggle'),
@@ -590,37 +597,41 @@ class _KbPocPageState extends State<KbPocPage> {
                 key: const ValueKey<String>('kb-poc-mode-switcher'),
                 selected: _controller.mode,
                 onChanged: _switchModePreservingAnchor,
-                options: const <({ViewMode value, String label, IconData? icon})>[
-                  (
-                    value: ViewMode.livePreview,
-                    label: '实时预览',
-                    icon: Icons.auto_awesome_outlined,
-                  ),
-                  (
-                    value: ViewMode.source,
-                    label: '源码',
-                    icon: Icons.code_rounded,
-                  ),
-                  (
-                    value: ViewMode.reading,
-                    label: '阅读',
-                    icon: Icons.menu_book_outlined,
-                  ),
-                ],
+                options:
+                    const <({ViewMode value, String label, IconData? icon})>[
+                      (
+                        value: ViewMode.livePreview,
+                        label: '实时预览',
+                        icon: Icons.auto_awesome_outlined,
+                      ),
+                      (
+                        value: ViewMode.source,
+                        label: '源码',
+                        icon: Icons.code_rounded,
+                      ),
+                      (
+                        value: ViewMode.reading,
+                        label: '阅读',
+                        icon: Icons.menu_book_outlined,
+                      ),
+                    ],
               ),
             ),
             // Compact Gate 0 telemetry strip (helpful in bench & debug verification).
-            _TelemetryStrip(
-              colors: colors,
-              blockCount: doc.blockCount,
-              mountedCount: _registry.mountedBlockCount,
-              connOpens: _inputBridge.connectionOpenCount,
-              connCloses: _inputBridge.connectionCloseCount,
-              parseMs: _parseMs,
-              editMs: _controller.lastEditLatencyUs / 1000.0,
-              isBenchMode: _isBenchMode,
-              benchStats: _benchStats,
-              lastNavigatedLink: _controller.lastNavigatedLink,
+            ListenableBuilder(
+              listenable: _telemetry,
+              builder: (_, _) => _TelemetryStrip(
+                colors: colors,
+                blockCount: doc.blockCount,
+                mountedCount: _registry.mountedBlockCount,
+                connOpens: _inputBridge.connectionOpenCount,
+                connCloses: _inputBridge.connectionCloseCount,
+                parseMs: _parseMs,
+                editMs: _controller.lastEditLatencyUs / 1000.0,
+                isBenchMode: _isBenchMode,
+                benchStats: _benchStats,
+                lastNavigatedLink: _controller.lastNavigatedLink,
+              ),
             ),
             const PigcodeHairline(),
             Expanded(
@@ -644,16 +655,16 @@ class _KbPocPageState extends State<KbPocPage> {
                         ),
                       SliverPadding(
                         padding: const EdgeInsets.fromLTRB(16, 12, 16, 96),
-                        sliver: SliverList.builder(
-                          itemCount: doc.blockCount,
-                          itemBuilder: (context, index) {
-                            final block = doc.blockAt(index);
+                        sliver: KbBlockSliver(
+                          controller: _controller,
+                          caretVisible: _caretVisible,
+                          builder: (context, block, visible) {
                             return KbBlockItemWidget(
                               block: block,
                               controller: _controller,
                               registry: _registry,
                               isEditorFocused: _focusNode.hasFocus,
-                              caretVisible: _caretVisible,
+                              caretVisible: visible,
                               onTapPosition: _handleBlockTap,
                               onLongPressPosition: _handleBlockLongPress,
                               onEditTableCell: _handleEditTableCell,
@@ -744,7 +755,7 @@ class _TelemetryStrip extends StatelessWidget {
   Widget build(BuildContext context) {
     final parts = <String>[
       if (isBenchMode && benchStats != null) '${benchStats!.lineCount} 行',
-      '$blockCount 块',
+      '$blockCount 块 · 挂载 $mountedCount',
       'IME 连接 open:$connOpens close:$connCloses',
       if (parseMs > 0) '解析 ${parseMs.toStringAsFixed(1)}ms',
       if (editMs > 0) '编辑 ${editMs.toStringAsFixed(2)}ms',
@@ -886,15 +897,18 @@ class _FrontmatterHeader extends StatelessWidget {
               children: <Widget>[
                 Icon(Icons.tune_rounded, size: 14, color: colors.textMuted),
                 const SizedBox(width: 6),
-                Text(
-                  '属性 (${fields.length}) · YAML Frontmatter 隔离区',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w500,
-                    color: colors.textSecondary,
+                Expanded(
+                  child: Text(
+                    '属性 (${fields.length}) · YAML Frontmatter 隔离区',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                      color: colors.textSecondary,
+                    ),
                   ),
                 ),
-                const Spacer(),
                 Icon(
                   expanded
                       ? Icons.expand_less_rounded

@@ -359,7 +359,7 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
   @override
   Widget build(BuildContext context) {
     final colors = PigcodeColors.of(context);
-    final kbState = ref.watch(kbProvider);
+    final kbState = ref.watchKbPanels();
 
     if (widget.searchActive) {
       return _buildSearchSection(colors, kbState);

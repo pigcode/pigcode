@@ -1,4 +1,6 @@
+import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:path_provider/path_provider.dart';
@@ -22,6 +24,35 @@ abstract interface class KbLocalStore {
   Future<void> deleteBinary(String bucket, String fileName);
 
   Future<void> clearBucket(String bucket);
+}
+
+/// Keep JSON serialization and UTF-8 encoding of large notes off the editor
+/// isolate. The caller already serializes writes per file and awaits commit.
+extension KbSnapshotWrites on KbLocalStore {
+  Future<void> writeSnapshot(
+    String key,
+    Object data, {
+    required int textLength,
+  }) {
+    final disk = this;
+    if (textLength >= 64 * 1024 && disk is FileSystemKbLocalStore) {
+      return disk._write(key, (path) => _encodeOnWorker(path, data));
+    }
+    return writeJsonString(key, jsonEncode(data));
+  }
+}
+
+// Pass just a path and the immutable JSON payload to the worker, never
+// the store (which also owns path-provider futures on the root isolate).
+Future<void> _encodeOnWorker(String path, Object payload) => Isolate.run(
+  () => _replaceJson(path, jsonEncode(payload)),
+  debugName: 'kb-json',
+);
+
+Future<void> _replaceJson(String path, String value) async {
+  final tmp = File('$path.tmp');
+  await tmp.writeAsString(value, flush: true);
+  await tmp.rename(path);
 }
 
 /// Deterministic zero-I/O [KbLocalStore] for unit/widget tests and fallback.
@@ -168,12 +199,16 @@ final class FileSystemKbLocalStore implements KbLocalStore {
   }
 
   @override
-  Future<void> writeJsonString(String key, String value) async {
+  Future<void> writeJsonString(String key, String value) =>
+      _write(key, (path) => _replaceJson(path, value));
+
+  Future<void> _write(
+    String key,
+    Future<void> Function(String path) write,
+  ) async {
     try {
       final file = await _jsonFile(key);
-      final tmp = File('${file.path}.tmp');
-      await tmp.writeAsString(value, flush: true);
-      await tmp.rename(file.path);
+      await write(file.path);
     } catch (_) {
       // A draft may be the only remaining copy. Its caller must keep the
       // editor open if durable storage is unavailable.

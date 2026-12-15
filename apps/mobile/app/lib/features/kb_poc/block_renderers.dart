@@ -2,27 +2,22 @@ import 'package:flutter/material.dart';
 
 import '../../app/theme.dart';
 import 'block_layout_registry.dart';
+import 'block_paragraph.dart';
 import 'document_model.dart';
 import 'editor_controller.dart';
 import 'projection.dart';
 
 /// Callback invoked when a user taps a textual block at a resolved [DocPos].
-typedef BlockTapCallback = void Function(
-  BlockNode block,
-  DocPos pos,
-  ProjectedLink? hitLink,
-);
+typedef BlockTapCallback =
+    void Function(BlockNode block, DocPos pos, ProjectedLink? hitLink);
 
 /// Callback invoked when the user taps a GFM table cell to edit its value.
-typedef TableCellEditCallback = void Function(
-  BlockNode block,
-  int row,
-  int col,
-  String currentValue,
-);
+typedef TableCellEditCallback =
+    void Function(BlockNode block, int row, int col, String currentValue);
 
 /// Optional builder rendering a real chunked-loaded image embed preview.
-typedef EmbedImageBuilder = Widget Function(BuildContext context, String target);
+typedef EmbedImageBuilder =
+    Widget Function(BuildContext context, String target);
 
 /// Top-level virtualized item widget rendering any [BlockNode] inside the
 /// `CustomScrollView + SliverList` block stream.
@@ -39,6 +34,8 @@ class KbBlockItemWidget extends StatefulWidget {
     required this.onEditTableCell,
     this.embedImageBuilder,
     this.onOpenEmbedNote,
+    this.findRanges = const [],
+    this.activeFind,
   });
 
   final BlockNode block;
@@ -51,15 +48,31 @@ class KbBlockItemWidget extends StatefulWidget {
   final TableCellEditCallback onEditTableCell;
   final EmbedImageBuilder? embedImageBuilder;
   final ValueChanged<String>? onOpenEmbedNote;
+  final List<TextRange> findRanges;
+  final TextRange? activeFind;
 
   @override
   State<KbBlockItemWidget> createState() => _KbBlockItemState();
 
   Widget _render(BuildContext context) {
     final colors = PigcodeColors.of(context);
-    final projection = block.isTaskItem && !isEditorFocused && controller.selection.isCollapsed
-        ? projectBlock(block,null,controller.mode)
+    var projection = !isEditorFocused && controller.selection.isCollapsed
+        ? projectBlock(block, null, controller.mode)
         : controller.projectionForBlock(block);
+    // The match can be a concealed path behind an alias, a folded section
+    // or a table cell. Only expose source where preview conceals the hit.
+    if (findRanges.isNotEmpty && controller.mode != ViewMode.source) {
+      bool covered(SourceRange range) => findRanges.any(
+        (hit) => hit.start < range.end && range.start < hit.end,
+      );
+      if (projection.widgetKind != WidgetBlockKind.text ||
+          block.isMultilineBlock ||
+          block.kind == BlockKind.embedBlock ||
+          projection.concealed.any(covered) ||
+          projection.replacements.any((r) => covered(r.range))) {
+        projection = projectBlock(block, null, ViewMode.source);
+      }
+    }
     final activeSelection = controller.document.selectionRangeInBlock(block.id);
     final isBlockActive = activeSelection != null;
     final sel = controller.selection;
@@ -184,6 +197,7 @@ class KbBlockItemWidget extends StatefulWidget {
 
       case WidgetBlockKind.text:
         if (block.kind == BlockKind.codeFence &&
+            findRanges.isEmpty &&
             controller.mode != ViewMode.source) {
           child = _KbCodeFenceBlockWidget(
             block: block,
@@ -200,6 +214,7 @@ class KbBlockItemWidget extends StatefulWidget {
             onLongPressPosition: onLongPressPosition,
           );
         } else if (block.kind == BlockKind.embedBlock &&
+            findRanges.isEmpty &&
             controller.mode != ViewMode.source) {
           child = _KbEmbedBlockWidget(
             block: block,
@@ -220,6 +235,7 @@ class KbBlockItemWidget extends StatefulWidget {
             onOpenEmbedNote: onOpenEmbedNote,
           );
         } else if (block.kind == BlockKind.mathBlock &&
+            findRanges.isEmpty &&
             controller.mode != ViewMode.source) {
           child = _KbMathBlockWidget(
             block: block,
@@ -237,6 +253,7 @@ class KbBlockItemWidget extends StatefulWidget {
             onLongPressPosition: onLongPressPosition,
           );
         } else if (block.kind == BlockKind.mermaidBlock &&
+            findRanges.isEmpty &&
             controller.mode != ViewMode.source) {
           child = _KbMermaidBlockWidget(
             block: block,
@@ -255,6 +272,8 @@ class KbBlockItemWidget extends StatefulWidget {
           );
         } else {
           child = _KbTextBlockWidget(
+            findRanges: findRanges,
+            activeFind: activeFind,
             block: block,
             projection: projection,
             controller: controller,
@@ -275,9 +294,10 @@ class KbBlockItemWidget extends StatefulWidget {
     final verticalPad = switch (block.kind) {
       BlockKind.heading => const EdgeInsets.only(top: 12, bottom: 4),
       BlockKind.listItem => const EdgeInsets.symmetric(vertical: 2.5),
-      _ => block.source.isEmpty
-          ? const EdgeInsets.symmetric(vertical: 2)
-          : const EdgeInsets.symmetric(vertical: 4),
+      _ =>
+        block.source.isEmpty
+            ? const EdgeInsets.symmetric(vertical: 2)
+            : const EdgeInsets.symmetric(vertical: 4),
     };
 
     return Padding(
@@ -300,6 +320,8 @@ class _KbBlockItemState extends State<KbBlockItemWidget> {
     if (!identical(oldWidget.block, widget.block) ||
         !identical(oldWidget.controller, widget.controller) ||
         !identical(oldWidget.registry, widget.registry) ||
+        oldWidget.findRanges != widget.findRanges ||
+        oldWidget.activeFind != widget.activeFind ||
         oldWidget.onTapPosition != widget.onTapPosition ||
         oldWidget.onLongPressPosition != widget.onLongPressPosition) {
       _inactive = null;
@@ -334,8 +356,7 @@ class _KbBlockItemState extends State<KbBlockItemWidget> {
   }
 }
 
-/// Core pure-Dart textual block widget rendering `RichText` + `OffsetMap` +
-/// `CustomPainter` caret and continuous cross-block selection highlights.
+/// Maps source offsets to the visible paragraph and its interactive regions.
 class _KbTextBlockWidget extends StatefulWidget {
   const _KbTextBlockWidget({
     required this.block,
@@ -352,6 +373,8 @@ class _KbTextBlockWidget extends StatefulWidget {
     required this.onTapPosition,
     required this.onLongPressPosition,
     this.showTaskCheckboxControl = true,
+    this.findRanges = const [],
+    this.activeFind,
   });
 
   final BlockNode block;
@@ -368,6 +391,8 @@ class _KbTextBlockWidget extends StatefulWidget {
   final BlockTapCallback onTapPosition;
   final void Function(BlockNode block, DocPos pos) onLongPressPosition;
   final bool showTaskCheckboxControl;
+  final List<TextRange> findRanges;
+  final TextRange? activeFind;
 
   @override
   State<_KbTextBlockWidget> createState() => _KbTextBlockWidgetState();
@@ -391,6 +416,29 @@ class _KbTextBlockWidgetState extends State<_KbTextBlockWidget> {
           r.kind == ReplacementKind.taskChecked,
     );
   }
+
+  // Mirror a tap at the centre for assistive services that don't supply
+  // pointer coordinates. Keep link activation available to those users.
+  DocPos _semanticPosition() {
+    final rect = _handle.globalBlockRect();
+    if (rect != null) return _handle.hitTestGlobal(rect.center, widget.block);
+    return DocPos(
+      blockId: widget.block.id,
+      utf16Offset: widget.block.source.length,
+    );
+  }
+
+  void _onSemanticTap() {
+    final pos = _semanticPosition();
+    widget.onTapPosition(
+      widget.block,
+      pos,
+      _handle.hitTestLinkAtSource(pos.utf16Offset),
+    );
+  }
+
+  void _onSemanticLongPress() =>
+      widget.onLongPressPosition(widget.block, _semanticPosition());
 
   void _rebuildDisplay() {
     _display = buildDisplayProjection(
@@ -459,6 +507,7 @@ class _KbTextBlockWidgetState extends State<_KbTextBlockWidget> {
         : null;
 
     final richContent = GestureDetector(
+      excludeFromSemantics: true,
       behavior: HitTestBehavior.opaque,
       onTapUp: (details) {
         final pos = _handle.hitTestGlobal(details.globalPosition, widget.block);
@@ -469,34 +518,20 @@ class _KbTextBlockWidgetState extends State<_KbTextBlockWidget> {
         final pos = _handle.hitTestGlobal(details.globalPosition, widget.block);
         widget.onLongPressPosition(widget.block, pos);
       },
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 24),
-        child: CustomPaint(
-          painter: _BlockSelectionPainter(
-            textSpan: _display.textSpan,
-            displaySelection: displaySelection,
-            continuesAfter: widget.continuesAfter,
-            selectionColor: widget.colors.selectionHighlight,
-            textDirection: Directionality.of(context),
-          ),
-          foregroundPainter: _BlockCaretPainter(
-            textSpan: _display.textSpan,
-            displayCaretOffset: displayCaretOffset,
-            showCaret:
-                widget.isEditorFocused &&
-                widget.caretVisible &&
-                displayCaretOffset != null,
-            caretColor: widget.colors.primaryBg,
-            textDirection: Directionality.of(context),
-          ),
-          child: SizedBox(
-            width: double.infinity,
-            child: RichText(
-              key: _textKey,
-              text: _display.textSpan,
-            ),
-          ),
-        ),
+      child: BlockParagraph(
+        key: _textKey,
+        display: _display,
+        colors: widget.colors,
+        caret: widget.isEditorFocused && widget.caretVisible
+            ? displayCaretOffset
+            : null,
+        selection: displaySelection,
+        continuesAfter: widget.continuesAfter,
+        headingLevel: widget.block.metadata.headingLevel,
+        hits: widget.findRanges,
+        activeHit: widget.activeFind,
+        onTap: _onSemanticTap,
+        onLongPress: _onSemanticLongPress,
       ),
     );
 
@@ -509,9 +544,11 @@ class _KbTextBlockWidgetState extends State<_KbTextBlockWidget> {
           GestureDetector(
             key: ValueKey<String>('kb-task-checkbox-${widget.block.id}'),
             behavior: HitTestBehavior.opaque,
-            onTap: widget.controller?.mode==ViewMode.reading?null:() => widget.controller?.toggleTaskCheckbox(widget.block.id),
+            onTap: widget.controller?.mode == ViewMode.reading
+                ? null
+                : () => widget.controller?.toggleTaskCheckbox(widget.block.id),
             child: Padding(
-              padding: const EdgeInsets.only(top: 3, right: 10,bottom:5),
+              padding: const EdgeInsets.only(top: 3, right: 10, bottom: 5),
               child: Container(
                 width: 18,
                 height: 18,
@@ -561,109 +598,6 @@ class _KbTextBlockWidgetState extends State<_KbTextBlockWidget> {
     }
 
     return KeyedSubtree(key: _blockBoxKey, child: content);
-  }
-}
-
-class _BlockSelectionPainter extends CustomPainter {
-  _BlockSelectionPainter({
-    required this.textSpan,
-    required this.displaySelection,
-    required this.continuesAfter,
-    required this.selectionColor,
-    required this.textDirection,
-  });
-
-  final TextSpan textSpan;
-  final TextRange? displaySelection;
-  final bool continuesAfter;
-  final Color selectionColor;
-  final TextDirection textDirection;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final sel = displaySelection;
-    if (sel == null || sel.isCollapsed) {
-      return;
-    }
-    final painter = TextPainter(text: textSpan, textDirection: textDirection)
-      ..layout(maxWidth: size.width);
-    final boxes = painter.getBoxesForSelection(
-      TextSelection(baseOffset: sel.start, extentOffset: sel.end),
-    );
-    final paint = Paint()..color = selectionColor;
-    if (boxes.isEmpty) {
-      canvas.drawRect(Rect.fromLTWH(0, 0, size.width, size.height), paint);
-      return;
-    }
-    for (final b in boxes) {
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(b.toRect(), const Radius.circular(2)),
-        paint,
-      );
-    }
-    if (continuesAfter && boxes.isNotEmpty) {
-      final last = boxes.last;
-      if (last.right < size.width) {
-        canvas.drawRect(
-          Rect.fromLTRB(last.right, last.top, size.width, last.bottom),
-          paint,
-        );
-      }
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _BlockSelectionPainter oldDelegate) {
-    return oldDelegate.displaySelection != displaySelection ||
-        oldDelegate.continuesAfter != continuesAfter ||
-        oldDelegate.selectionColor != selectionColor ||
-        oldDelegate.textSpan != textSpan;
-  }
-}
-
-class _BlockCaretPainter extends CustomPainter {
-  _BlockCaretPainter({
-    required this.textSpan,
-    required this.displayCaretOffset,
-    required this.showCaret,
-    required this.caretColor,
-    required this.textDirection,
-  });
-
-  final TextSpan textSpan;
-  final int? displayCaretOffset;
-  final bool showCaret;
-  final Color caretColor;
-  final TextDirection textDirection;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (!showCaret || displayCaretOffset == null) {
-      return;
-    }
-    final painter = TextPainter(text: textSpan, textDirection: textDirection)
-      ..layout(maxWidth: size.width);
-    final pos = TextPosition(offset: displayCaretOffset!);
-    final offset = painter.getOffsetForCaret(pos, Rect.zero);
-    final height = painter.getFullHeightForCaret(pos, Rect.zero);
-    final paint = Paint()
-      ..color = caretColor
-      ..style = PaintingStyle.fill;
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(
-        Rect.fromLTWH(offset.dx, offset.dy + 1, 1.8, (height - 2).clamp(14, 40)),
-        const Radius.circular(1),
-      ),
-      paint,
-    );
-  }
-
-  @override
-  bool shouldRepaint(covariant _BlockCaretPainter oldDelegate) {
-    return oldDelegate.showCaret != showCaret ||
-        oldDelegate.displayCaretOffset != displayCaretOffset ||
-        oldDelegate.caretColor != caretColor ||
-        oldDelegate.textSpan != textSpan;
   }
 }
 
@@ -856,7 +790,11 @@ class _KbTableBlockWidget extends StatelessWidget {
             ),
             child: Row(
               children: <Widget>[
-                Icon(Icons.table_chart_outlined, size: 14, color: colors.textMuted),
+                Icon(
+                  Icons.table_chart_outlined,
+                  size: 14,
+                  color: colors.textMuted,
+                ),
                 const SizedBox(width: 6),
                 Text(
                   'GFM 表格 · ${rows.length}×$colCount',
@@ -1106,7 +1044,10 @@ class _KbEmbedBlockWidget extends StatelessWidget {
                       const SizedBox(height: 6),
                       Text(
                         '图片资源嵌入 · 点击编辑源码',
-                        style: TextStyle(fontSize: 11.5, color: colors.textMuted),
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: colors.textMuted,
+                        ),
                       ),
                     ],
                   )
@@ -1497,7 +1438,9 @@ class _KbMermaidBlockWidget extends StatelessWidget {
 
   List<(String, String)> _extractMermaidEdges(String source) {
     final edges = <(String, String)>[];
-    final edgeRegex = RegExp(r'([A-Za-z0-9_\u4e00-\u9fff]+)\s*[-=.]+>\s*([A-Za-z0-9_\u4e00-\u9fff]+)');
+    final edgeRegex = RegExp(
+      r'([A-Za-z0-9_\u4e00-\u9fff]+)\s*[-=.]+>\s*([A-Za-z0-9_\u4e00-\u9fff]+)',
+    );
     for (final m in edgeRegex.allMatches(source)) {
       edges.add((m.group(1)!, m.group(2)!));
       if (edges.length >= 6) {

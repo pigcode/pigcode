@@ -511,7 +511,10 @@ final class KbOfflineCache {
           entry.key: entry.value.map((n) => n.toJson()).toList(),
       },
     };
-    final encoded = jsonEncode(payload);
+    final length = _files.recent.values.fold<int>(
+      0,
+      (total, note) => total + note.detail.rawContent.length,
+    );
     final preceding = _files.cacheWrites;
     Future<void> persist() async {
       if (preceding != null) {
@@ -521,7 +524,7 @@ final class KbOfflineCache {
           /* a fresh snapshot supersedes it */
         }
       }
-      await store.writeJsonString(_cacheKey, encoded);
+      await store.writeSnapshot(_cacheKey, payload, textLength: length);
     }
 
     final write = persist();
@@ -546,9 +549,16 @@ final class KbOfflineCache {
           next.entries.every((e) => identical(e.value, _files.drafts[e.key]))) {
         return;
       }
-      await store.writeJsonString(
+      await store.writeSnapshot(
         _draftsKey,
-        jsonEncode([...next.values, ..._files.unreadableRecords]),
+        [
+          ...next.values.map((draft) => draft.toJson()),
+          ..._files.unreadableRecords,
+        ],
+        textLength: next.values.fold<int>(
+          0,
+          (n, draft) => n + (draft.rawContent?.length ?? 0),
+        ),
       );
       _files.drafts
         ..clear()

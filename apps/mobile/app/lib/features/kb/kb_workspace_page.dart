@@ -307,7 +307,7 @@ class _KbWorkspacePageState extends ConsumerState<KbWorkspacePage> {
   @override
   Widget build(BuildContext context) {
     final colors = PigcodeColors.of(context);
-    final kbState = ref.watch(kbProvider);
+    final kbState = ref.watchKbPanels();
     final notifier = ref.read(kbProvider.notifier);
 
     ref.listen<KbState>(kbProvider, (prev, next) {

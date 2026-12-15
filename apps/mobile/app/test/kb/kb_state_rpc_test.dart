@@ -573,6 +573,37 @@ void main() {
       },
     );
 
+    test('离线慢盘连打只追加最后一版，关页等待最新万行正文写入', () async {
+      final disk = _SlowNoteCache();
+      final h = await createConnectedHarness(testStorage: disk);
+      addTearDown(h.container.dispose);
+      final notifier = h.container.read(kbProvider.notifier);
+      const path = 'engineering/架构决策.md';
+      final tab = (await notifier.openNote(path))!;
+      await h.container.read(connectionProvider.notifier).disconnect();
+      disk.holdDraft = true;
+      final body = '今天的进展 🌿\n' * 9999;
+      notifier.editTabContent(tab.key, '$body第 1 稿');
+      await disk.started.future;
+      for (var i = 2; i <= 80; i++) {
+        notifier.editTabContent(tab.key, '$body第 $i 稿');
+      }
+      final close = notifier.closeTab(tab.key);
+      await Future<void>.delayed(Duration.zero);
+      expect(h.container.read(kbProvider).activeTab, isNotNull);
+      expect(disk.draftWrites, 1);
+      disk.release.complete();
+      expect(await close, isTrue);
+      expect(h.container.read(kbProvider).openTabs, isEmpty);
+      final cache = KbOfflineCache(store: disk).forHost(h.hostId);
+      await cache.hydrate();
+      expect(
+        cache.getDraft(tab.kbId, path)?.rawContent == '$body第 80 稿',
+        isTrue,
+      );
+      expect(disk.draftWrites, 2);
+    });
+
     test(
       'closing an offline tab persists the latest edit without resurrecting it',
       () async {
@@ -2071,8 +2102,17 @@ final class _SlowNoteCache implements KbLocalStore {
   final inner = InMemoryKbLocalStore();
   final started = Completer<void>(), release = Completer<void>();
   bool hold = false;
+  bool holdDraft = false;
+  int draftWrites = 0;
   @override
   Future<void> writeJsonString(String key, String value) async {
+    if (holdDraft && key == kbPendingDraftsStorageKey) {
+      draftWrites++;
+      if (!started.isCompleted) {
+        started.complete();
+        await release.future;
+      }
+    }
     if (hold && key == 'kb_offline_cache_v1' && !started.isCompleted) {
       started.complete();
       await release.future;

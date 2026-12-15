@@ -1,16 +1,13 @@
-import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
+import 'block_paragraph.dart';
 import 'document_model.dart';
 import 'projection.dart';
 
 /// Measured caret endpoint in global viewport coordinates.
 @immutable
 class CaretGeometry {
-  const CaretGeometry({
-    required this.globalTopLeft,
-    required this.lineHeight,
-  });
+  const CaretGeometry({required this.globalTopLeft, required this.lineHeight});
 
   final Offset globalTopLeft;
   final double lineHeight;
@@ -52,9 +49,9 @@ class BlockLayoutHandle {
     return ro is RenderBox && ro.attached && ro.hasSize ? ro : null;
   }
 
-  RenderParagraph? get renderParagraph {
+  RenderBlockParagraph? get renderParagraph {
     final ro = textKey.currentContext?.findRenderObject();
-    return ro is RenderParagraph && ro.attached && ro.hasSize ? ro : null;
+    return ro is RenderBlockParagraph && ro.attached && ro.hasSize ? ro : null;
   }
 
   Rect? globalBlockRect() {
@@ -66,7 +63,7 @@ class BlockLayoutHandle {
     return topLeft & box.size;
   }
 
-  /// Hit-tests [globalPosition] against this block's `RenderParagraph` and
+  /// Hit-tests [globalPosition] against this block's `RenderBlockParagraph` and
   /// maps the display offset back through [OffsetMap] to exact UTF-16 source.
   DocPos hitTestGlobal(Offset globalPosition, BlockNode block) {
     final rp = renderParagraph;
@@ -214,7 +211,9 @@ class BlockLayoutRegistry {
     final targetX = preferredVisualX ?? curGeom?.globalTopLeft.dx ?? 24.0;
 
     // 1. Try moving to an adjacent visual line inside the current block first.
-    if (curHandle != null && curGeom != null && curHandle.renderParagraph != null) {
+    if (curHandle != null &&
+        curGeom != null &&
+        curHandle.renderParagraph != null) {
       final probeY = direction < 0
           ? curGeom.globalTopLeft.dy - curGeom.lineHeight * 0.6
           : curGeom.globalTopLeft.dy + curGeom.lineHeight * 1.4;
@@ -260,6 +259,24 @@ class BlockLayoutRegistry {
       ),
       visualX: targetX,
     );
+  }
+
+  /// A jump intentionally leaves some context above the destination.
+  /// Prefer a heading near the top over text left from the previous section.
+  int? headingNearTop(RenderBox viewport, DocumentBuffer doc) {
+    final top = viewport.localToGlobal(Offset.zero).dy;
+    var limit = top + viewport.size.height * .3;
+    int? index;
+    for (final entry in _handles.values) {
+      final block = doc.blockById(entry.blockId);
+      if (block?.kind != BlockKind.heading) continue;
+      final rect = entry.globalBlockRect();
+      if (rect != null && rect.bottom > top && rect.top <= limit) {
+        limit = rect.top;
+        index = doc.indexOfBlock(entry.blockId);
+      }
+    }
+    return index;
   }
 
   /// Captures the topmost visible block relative to [viewportBox] before a mode

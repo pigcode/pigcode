@@ -172,7 +172,7 @@ class KbFrontmatterSheet extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final colors = PigcodeColors.of(context);
-    final kbState = ref.watch(kbProvider);
+    final kbState = ref.watchKbPanels();
     KbOpenTab? tab;
     for (final candidate in kbState.openTabs) {
       if (candidate.key == tabKey) {
@@ -331,7 +331,7 @@ class _KbFrontmatterEditorState extends State<KbFrontmatterEditor> {
     Object? currentValue, {
     String? label,
   }) async {
-    final tabKey=widget.tab.key;
+    final tabKey = widget.tab.key;
     final result = await showDialog<String?>(
       context: context,
       builder: (_) => _EditScalarPropertyDialog(
@@ -340,34 +340,44 @@ class _KbFrontmatterEditorState extends State<KbFrontmatterEditor> {
         initialValue: currentValue == null ? '' : _stringifyValue(currentValue),
       ),
     );
-    if (result == null || !mounted || widget.tab.key!=tabKey) return;
-    if (result==kbPropertyText(currentValue)) return;
-    await _saveText(key,result,currentValue);
+    if (result == null || !mounted || widget.tab.key != tabKey) return;
+    if (result == kbPropertyText(currentValue)) return;
+    await _saveText(key, result, currentValue);
   }
 
-  Future<void> _saveText(String key,String raw,Object? original) async {
+  Future<void> _saveText(String key, String raw, Object? original) async {
     try {
-      final next=kbPropertyFromText(key,raw,original:original,field:_findSchemaField(_activeTypeDef,key));
-      await widget.onSaveProperties(<String, Object?>{key:next});
-    } on FormatException catch(e) {
-      if(mounted) {
-        ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content:Text(e.message)));
+      final next = kbPropertyFromText(
+        key,
+        raw,
+        original: original,
+        field: _findSchemaField(_activeTypeDef, key),
+      );
+      await widget.onSaveProperties(<String, Object?>{key: next});
+    } on FormatException catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.maybeOf(
+          context,
+        )?.showSnackBar(SnackBar(content: Text(e.message)));
       }
     }
   }
 
   Future<void> _addProperty() async {
-    final tabKey=widget.tab.key;
+    final tabKey = widget.tab.key;
     final submitted = await showDialog<({String key, String value})?>(
       context: context,
       builder: (_) => const _AddPropertyDialog(),
     );
-    if (submitted == null || !mounted || widget.tab.key!=tabKey) return;
-    if (kbInternalPropertyKeys.contains(submitted.key)||widget.tab.workingProperties.containsKey(submitted.key)) {
-      ScaffoldMessenger.maybeOf(context)?.showSnackBar(const SnackBar(content:Text('属性名已存在或属于系统保留字段。')));
+    if (submitted == null || !mounted || widget.tab.key != tabKey) return;
+    if (kbInternalPropertyKeys.contains(submitted.key) ||
+        widget.tab.workingProperties.containsKey(submitted.key)) {
+      ScaffoldMessenger.maybeOf(
+        context,
+      )?.showSnackBar(const SnackBar(content: Text('属性名已存在或属于系统保留字段。')));
       return;
     }
-    await _saveText(submitted.key,submitted.value,null);
+    await _saveText(submitted.key, submitted.value, null);
   }
 
   @override
@@ -472,18 +482,15 @@ class _KbFrontmatterEditorState extends State<KbFrontmatterEditor> {
                 children: <Widget>[
                   // Note type selector row (guarded against unknown soft-schema slugs).
                   if (widget.noteTypes.isNotEmpty ||
-                      (widget.tab.workingNoteType?.isNotEmpty ?? false)) ...<Widget>[
+                      (widget.tab.workingNoteType?.isNotEmpty ??
+                          false)) ...<Widget>[
                     _buildNoteTypeRow(colors),
                     const SizedBox(height: 8),
                   ],
                   // Schema-defined typed fields first.
                   if (activeType != null)
                     for (final field in activeType.fields)
-                      _buildTypedFieldRow(
-                        colors,
-                        field,
-                        props[field.key],
-                      ),
+                      _buildTypedFieldRow(colors, field, props[field.key]),
                   // Additional / freeform user properties (excluding internal system metadata).
                   for (final entry in props.entries)
                     if (!_isSchemaField(activeType, entry.key) &&
@@ -550,16 +557,11 @@ class _KbFrontmatterEditorState extends State<KbFrontmatterEditor> {
     final currentSlug = widget.tab.workingNoteType ?? '';
     final seenSlugs = <String>{''};
     final items = <DropdownMenuItem<String>>[
-      const DropdownMenuItem<String>(
-        value: '',
-        child: Text('自由笔记（无类型）'),
-      ),
+      const DropdownMenuItem<String>(value: '', child: Text('自由笔记（无类型）')),
     ];
     for (final t in widget.noteTypes) {
       if (seenSlugs.add(t.slug)) {
-        items.add(
-          DropdownMenuItem<String>(value: t.slug, child: Text(t.name)),
-        );
+        items.add(DropdownMenuItem<String>(value: t.slug, child: Text(t.name)));
       }
     }
     if (currentSlug.isNotEmpty && seenSlugs.add(currentSlug)) {
@@ -652,9 +654,8 @@ class _KbFrontmatterEditorState extends State<KbFrontmatterEditor> {
           value: boolVal,
           onChanged: widget.readOnly
               ? null
-              : (next) => widget.onSaveProperties(<String, Object?>{
-                  field.key: next,
-                }),
+              : (next) =>
+                    widget.onSaveProperties(<String, Object?>{field.key: next}),
         ),
       );
     } else if (field.kind == KbFieldKind.select && field.options.isNotEmpty) {
@@ -817,10 +818,7 @@ class _DiagnosticRow extends StatelessWidget {
                   const SizedBox(height: 2),
                   Text(
                     '建议：$hint',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: colors.textSecondary,
-                    ),
+                    style: TextStyle(fontSize: 11, color: colors.textSecondary),
                   ),
                 ],
               ],
