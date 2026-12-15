@@ -408,3 +408,80 @@ fn completion_trigger_detection_wikilink_and_slash() {
         "code fence must not trigger completion"
     );
 }
+
+#[test]
+fn indexed_long_document_preserves_offsets_after_editing_moving_and_undo() {
+    fn verify(doc: &DocumentBuffer) {
+        let mut expected = 0;
+        let mut headings = Vec::new();
+        let mut embeds = Vec::new();
+        for (i, block) in doc.blocks().iter().enumerate() {
+            assert_eq!(doc.block_index(block.id), Some(i));
+            assert_eq!(doc.block(block.id).unwrap().raw, block.raw);
+            if matches!(block.kind, BlockKind::Heading { .. }) {
+                headings.push(i);
+            }
+            if matches!(block.kind, BlockKind::EmbedBlock { .. }) {
+                embeds.push(i);
+            }
+            for off in [0, block.raw.len() / 2, block.raw.len()] {
+                let offset = clamp_to_char_boundary(&block.raw, off);
+                let pos = DocPos::new(block.id, offset);
+                assert_eq!(doc.doc_pos_to_body_offset(pos), Some(expected + offset));
+                assert_eq!(doc.body_offset_to_doc_pos(expected + off), pos);
+            }
+            expected += block.raw.len() + 1;
+        }
+        assert_eq!(doc.heading_indices(), headings);
+        assert_eq!(doc.embed_indices(), embeds);
+        assert_eq!(doc.body_byte_len(), expected - 1);
+        assert_eq!(doc.body_offset_to_doc_pos(usize::MAX), doc.last_pos());
+    }
+    let markdown = (0..10_000)
+        .map(|i| {
+            if i % 50 == 0 {
+                format!("## 章节 {i}")
+            } else if i % 71 == 0 {
+                "![[图片.png]]".to_string()
+            } else {
+                format!("段落 {i} 📝")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut doc = DocumentBuffer::from_markdown(&markdown);
+    verify(&doc);
+    for i in [1, 63, 64, 127, 128, 255, 256, 5013, 9999] {
+        let version = doc.version();
+        let id = doc.blocks()[i].id;
+        doc.replace_block_raw(id, "简短", None).unwrap();
+        assert_eq!(doc.single_block_edit_since(version), Some(i));
+        assert_eq!(doc.single_block_edit_since(version - 1), None);
+    }
+    verify(&doc);
+    let version = doc.version();
+    let id = doc.blocks()[5013].id;
+    doc.replace_block_raw(id, "## 新标题", None).unwrap();
+    assert_eq!(doc.single_block_edit_since(version), None);
+    let version = doc.version();
+    doc.replace_block_raw(id, "## 新标题和新的内容", None)
+        .unwrap();
+    assert_eq!(doc.single_block_edit_since(version), Some(5013));
+    verify(&doc);
+    let id = doc.blocks()[3000].id;
+    doc.replace_block_raw(id, "# 拆成标题\n\n![[新图.png]]\n尾行", None)
+        .unwrap();
+    verify(&doc);
+    doc.undo();
+    verify(&doc);
+    doc.redo();
+    verify(&doc);
+    let selected = DocSelection::new(
+        DocPos::new(doc.blocks()[65].id, 0),
+        DocPos::new(doc.blocks()[8265].id, 0),
+    );
+    doc.replace_selection(selected, "重排\n\n新段落").unwrap();
+    verify(&doc);
+    doc.undo();
+    verify(&doc);
+}

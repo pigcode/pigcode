@@ -1,6 +1,8 @@
 //! `DocumentBuffer`: block-stream document model, incremental re-parsing, lossless Markdown
 //! serialization, cross-block editing, and unified Undo/Redo command stack.
 
+mod lookup;
+use lookup::{CHUNK, Lookup};
 use unicode_width::UnicodeWidthStr;
 
 use crate::model::{
@@ -138,6 +140,7 @@ pub struct DocumentBuffer {
     /// Exact newline / blank-line separator between `frontmatter.raw` and `blocks[0]`.
     frontmatter_separator: String,
     blocks: Vec<BlockNode>,
+    lookup: Box<Lookup>,
     next_block_id: u64,
     version: u64,
     undo_stack: UndoStack,
@@ -165,7 +168,7 @@ impl DocumentBuffer {
 
         let parsed = parse_body_blocks(body);
         let mut next_block_id = 1u64;
-        let blocks = parsed
+        let blocks: Vec<_> = parsed
             .into_iter()
             .map(|pb| {
                 let id = BlockId(next_block_id);
@@ -183,6 +186,7 @@ impl DocumentBuffer {
         Self {
             frontmatter,
             frontmatter_separator,
+            lookup: Box::new(Lookup::build(&blocks)),
             blocks,
             next_block_id,
             version: 1,
@@ -225,11 +229,23 @@ impl DocumentBuffer {
 
     /// Total UTF-8 byte length of the serialized body (`blocks.join("\n")`).
     pub fn body_byte_len(&self) -> usize {
-        if self.blocks.is_empty() {
-            return 0;
+        self.lookup.len
+    }
+    pub fn heading_indices(&self) -> &[usize] {
+        &self.lookup.headings
+    }
+    pub fn embed_indices(&self) -> &[usize] {
+        &self.lookup.embeds
+    }
+
+    /// Only report an exact, consecutive edit. If the reader skipped a
+    /// version or the edit changed document structure, recompute the view.
+    pub fn single_block_edit_since(&self, version: u64) -> Option<usize> {
+        if self.version.checked_sub(version) == Some(1) {
+            self.lookup.edited
+        } else {
+            None
         }
-        let content: usize = self.blocks.iter().map(|b| b.raw.len()).sum();
-        content + (self.blocks.len() - 1)
     }
 
     /// Refresh metadata acknowledged by the host while keeping the body,
@@ -261,11 +277,11 @@ impl DocumentBuffer {
     }
 
     pub fn block(&self, id: BlockId) -> Option<&BlockNode> {
-        self.blocks.iter().find(|b| b.id == id)
+        self.block_index(id).map(|i| &self.blocks[i])
     }
 
     pub fn block_index(&self, id: BlockId) -> Option<usize> {
-        self.blocks.iter().position(|b| b.id == id)
+        self.lookup.positions.get(&id).copied()
     }
 
     pub fn block_by_index(&self, index: usize) -> Option<&BlockNode> {
@@ -304,15 +320,11 @@ impl DocumentBuffer {
 
     /// Converts a logical `DocPos` into a body UTF-8 byte offset.
     pub fn doc_pos_to_body_offset(&self, pos: DocPos) -> Option<usize> {
-        let mut acc = 0usize;
-        for block in &self.blocks {
-            if block.id == pos.block_id {
-                let clamped = clamp_to_char_boundary(&block.raw, pos.utf8_offset);
-                return Some(acc + clamped);
-            }
-            acc += block.raw.len() + 1;
-        }
-        None
+        let idx = self.block_index(pos.block_id)?;
+        Some(
+            self.block_body_start(idx)
+                + clamp_to_char_boundary(&self.blocks[idx].raw, pos.utf8_offset),
+        )
     }
 
     /// Converts a body UTF-8 byte offset back into a valid `DocPos`.
@@ -322,9 +334,14 @@ impl DocumentBuffer {
     }
 
     fn body_offset_to_block_loc(&self, body_offset: usize) -> (usize, usize) {
-        let mut acc = 0usize;
+        let group = self
+            .lookup
+            .starts
+            .partition_point(|&start| start <= body_offset)
+            .saturating_sub(1);
+        let mut acc = self.lookup.starts[group];
         let last_idx = self.blocks.len() - 1;
-        for (idx, block) in self.blocks.iter().enumerate() {
+        for (idx, block) in self.blocks.iter().enumerate().skip(group * CHUNK) {
             let block_end = acc + block.raw.len();
             if body_offset <= block_end || idx == last_idx {
                 let rel = body_offset.saturating_sub(acc).min(block.raw.len());
@@ -779,10 +796,12 @@ impl DocumentBuffer {
     }
 
     fn block_body_start(&self, target_idx: usize) -> usize {
-        self.blocks[..target_idx]
-            .iter()
-            .map(|b| b.raw.len() + 1)
-            .sum()
+        let group = target_idx / CHUNK;
+        self.lookup.starts[group]
+            + self.blocks[group * CHUNK..target_idx]
+                .iter()
+                .map(|b| b.raw.len() + 1)
+                .sum::<usize>()
     }
 
     fn apply_splice(&mut self, splice: &TextSplice) {
@@ -948,8 +967,20 @@ impl DocumentBuffer {
             });
         }
 
+        if old_mid_count == 1
+            && replacement_nodes.len() == 1
+            && self.lookup.update_one(
+                replace_start,
+                &self.blocks[replace_start],
+                &replacement_nodes[0],
+            )
+        {
+            self.blocks[replace_start] = replacement_nodes.pop().expect("one replacement");
+            return;
+        }
         self.blocks
             .splice(replace_start..replace_end_excl, replacement_nodes);
+        *self.lookup = Lookup::build(&self.blocks);
     }
 }
 
