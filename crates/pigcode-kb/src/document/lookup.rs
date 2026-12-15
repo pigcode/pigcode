@@ -9,6 +9,10 @@ pub(super) const CHUNK: usize = 128;
 pub(super) struct Lookup {
     pub positions: HashMap<BlockId, usize>,
     pub starts: Vec<usize>,
+    /// One-based offsets within the body, including internal fence/table lines.
+    pub lines: Vec<usize>,
+    pub last_line: usize,
+    pub change: Option<(usize, usize, usize)>,
     pub headings: Vec<usize>,
     pub embeds: Vec<usize>,
     pub len: usize,
@@ -19,6 +23,7 @@ impl Lookup {
         let mut result = Self {
             positions: HashMap::with_capacity(blocks.len()),
             starts: Vec::with_capacity(blocks.len().div_ceil(CHUNK)),
+            lines: Vec::with_capacity(blocks.len()),
             ..Self::default()
         };
         let mut bytes = 0usize;
@@ -26,6 +31,8 @@ impl Lookup {
             if i % CHUNK == 0 {
                 result.starts.push(bytes);
             }
+            result.lines.push(result.last_line + 1);
+            result.last_line += block_lines(&b.raw);
             result.positions.insert(b.id, i);
             match b.kind {
                 BlockKind::Heading { .. } => result.headings.push(i),
@@ -53,7 +60,23 @@ impl Lookup {
                 *pos = pos.saturating_add_signed(delta);
             }
         }
+        let line_delta = block_lines(&new.raw) as isize - block_lines(&old.raw) as isize;
+        if line_delta != 0 {
+            for line in &mut self.lines[index + 1..] {
+                *line = line.saturating_add_signed(line_delta);
+            }
+            self.last_line = self.last_line.saturating_add_signed(line_delta);
+        }
+        self.change = Some((index, 1, 1));
         self.edited = Some(index);
         true
+    }
+}
+
+fn block_lines(source: &str) -> usize {
+    if source.contains('\n') {
+        source.matches('\n').count() + 1
+    } else {
+        1
     }
 }

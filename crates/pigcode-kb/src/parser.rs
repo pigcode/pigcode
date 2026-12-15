@@ -87,32 +87,31 @@ fn is_frontmatter_close(line: &str) -> bool {
 
 /// Extracts isolated YAML frontmatter if the document starts with a closed `---` block.
 pub fn extract_frontmatter(markdown: &str) -> Option<ExtractedFrontmatter> {
-    let lines = split_lines_with_ranges(markdown);
-    if lines.len() < 2 {
+    // Also called on every save acknowledgement. A body can contain
+    // thousands of paragraphs and is irrelevant to the header scan.
+    let mut lines = markdown.split('\n');
+    let first = lines.next()?;
+    if !is_frontmatter_open(first) {
         return None;
     }
-    let first_line = &markdown[lines[0].0..lines[0].1];
-    if !is_frontmatter_open(first_line) {
-        return None;
-    }
-
-    let mut close_idx = None;
-    for (idx, &(start, end)) in lines.iter().enumerate().skip(1) {
-        if is_frontmatter_close(&markdown[start..end]) {
-            close_idx = Some(idx);
-            break;
+    let start = first.len() + 1;
+    let mut close = start;
+    let mut line_count = 1;
+    let closing = lines.find(|line| {
+        line_count += 1;
+        if is_frontmatter_close(line) {
+            true
+        } else {
+            close += line.len() + 1;
+            false
         }
-    }
-    let close_idx = close_idx?;
-
-    let raw_end = lines[close_idx].1;
-    let raw = markdown[0..raw_end].to_string();
-    let yaml = if close_idx == 1 {
-        String::new()
-    } else {
-        markdown[lines[1].0..lines[close_idx - 1].1].to_string()
-    };
-    let line_count = close_idx + 1;
+    })?;
+    let raw_end = close + closing.len();
+    let raw = markdown[..raw_end].to_owned();
+    let yaml = markdown[start..close]
+        .strip_suffix('\n')
+        .unwrap_or_default()
+        .to_owned();
 
     // Consume only the single newline terminating the closing fence so incremental body edits
     // never alter frontmatter boundaries and Rust/Dart implementations stay trivially identical.

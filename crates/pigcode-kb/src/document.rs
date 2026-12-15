@@ -11,7 +11,7 @@ use crate::model::{
 };
 use crate::parser::{
     ParsedBlock, contains_unescaped_pipe, escape_table_pipes, extract_frontmatter, is_quote_line,
-    parse_body_blocks, parse_fence_open,
+    parse_body_blocks,
 };
 use crate::projection::{BlockProjection, project_block};
 
@@ -197,14 +197,21 @@ impl DocumentBuffer {
     /// Serializes the full document (including YAML frontmatter) back to exact Markdown.
     pub fn to_markdown(&self) -> String {
         let body_len = self.body_byte_len();
+        // A property-only file need not end in a newline. A separator
+        // becomes necessary while it has a body, and disappears on undo.
+        let separator = if self.frontmatter_separator.is_empty() && body_len > 0 {
+            "\n"
+        } else {
+            &self.frontmatter_separator
+        };
         let fm_len = self
             .frontmatter
             .as_ref()
-            .map_or(0, |fm| fm.raw.len() + self.frontmatter_separator.len());
+            .map_or(0, |fm| fm.raw.len() + separator.len());
         let mut out = String::with_capacity(fm_len + body_len);
         if let Some(fm) = &self.frontmatter {
             out.push_str(&fm.raw);
-            out.push_str(&self.frontmatter_separator);
+            out.push_str(separator);
         }
         for (idx, block) in self.blocks.iter().enumerate() {
             if idx > 0 {
@@ -238,6 +245,64 @@ impl DocumentBuffer {
         &self.lookup.embeds
     }
 
+    /// First editable Markdown line (one-based). The YAML header is not a body block.
+    pub fn first_body_line(&self) -> usize {
+        self.frontmatter.as_ref().map_or(1, |m| m.line_count + 1)
+    }
+
+    pub fn source_line_count(&self) -> usize {
+        if self.frontmatter.is_some()
+            && self.frontmatter_separator.is_empty()
+            && self.lookup.len == 0
+        {
+            return self.first_body_line() - 1;
+        }
+        self.first_body_line() - 1 + self.lookup.last_line
+    }
+
+    /// Markdown source line at a byte position, independent of visual wrapping.
+    pub fn source_line(&self, pos: DocPos) -> Option<usize> {
+        let index = self.block_index(pos.block_id)?;
+        let line = self.first_body_line() - 1 + self.lookup.lines[index];
+        let raw = &self.blocks[index].raw;
+        let end = clamp_to_char_boundary(raw, pos.utf8_offset);
+        Some(line + raw[..end].matches('\n').count())
+    }
+
+    /// The line starts of tables and fenced code can fall inside a block.
+    pub fn source_line_start(&self, line: usize) -> Option<DocPos> {
+        if line < self.first_body_line() || line > self.source_line_count() {
+            return None;
+        }
+        let relative = line - self.first_body_line() + 1;
+        let index = self
+            .lookup
+            .lines
+            .partition_point(|&s| s <= relative)
+            .checked_sub(1)?;
+        let block = &self.blocks[index];
+        let inside = relative - self.lookup.lines[index];
+        let offset = if inside == 0 {
+            0
+        } else {
+            block.raw.match_indices('\n').nth(inside - 1)?.0 + 1
+        };
+        Some(DocPos::new(block.id, offset))
+    }
+
+    /// Old and new block ranges of exactly one change. Readers that missed
+    /// multiple edits must refresh from the current document.
+    pub fn changed_blocks_since(
+        &self,
+        version: u64,
+    ) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+        if self.version.checked_sub(version) != Some(1) {
+            return None;
+        }
+        let (first, before, after) = self.lookup.change?;
+        Some((first..first + before, first..first + after))
+    }
+
     /// Only report an exact, consecutive edit. If the reader skipped a
     /// version or the edit changed document structure, recompute the view.
     pub fn single_block_edit_since(&self, version: u64) -> Option<usize> {
@@ -252,8 +317,13 @@ impl DocumentBuffer {
     /// selection offsets, block IDs, and both undo stacks intact.
     pub fn sync_frontmatter(&mut self, markdown: &str) {
         if let Some(header) = extract_frontmatter(markdown) {
+            let ack_of_first_write = self.frontmatter_separator.is_empty()
+                && header.body_start < markdown.len()
+                && self.frontmatter.as_ref() == Some(&header.frontmatter);
             self.frontmatter = Some(header.frontmatter);
-            self.frontmatter_separator = header.separator;
+            if !ack_of_first_write {
+                self.frontmatter_separator = header.separator;
+            }
         } else {
             self.frontmatter = None;
             self.frontmatter_separator.clear();
@@ -422,6 +492,25 @@ impl DocumentBuffer {
         selection: DocSelection,
         replacement: &str,
     ) -> Result<DocPos, KbError> {
+        self.replace_with_history(selection, replacement, false)
+    }
+
+    /// Apply a find operation as one edit. Undo returns the caret to the
+    /// first match instead of selecting the whole intervening document.
+    pub fn replace_found_range(
+        &mut self,
+        range: DocSelection,
+        replacement: &str,
+    ) -> Result<DocPos, KbError> {
+        self.replace_with_history(range, replacement, true)
+    }
+
+    fn replace_with_history(
+        &mut self,
+        selection: DocSelection,
+        replacement: &str,
+        collapse_undo: bool,
+    ) -> Result<DocPos, KbError> {
         let anchor_off = self
             .doc_pos_to_body_offset(selection.anchor)
             .ok_or(KbError::BlockNotFound(selection.anchor.block_id))?;
@@ -437,14 +526,6 @@ impl DocumentBuffer {
             return Ok(self.body_offset_to_doc_pos(body_start + replacement.len()));
         }
 
-        // Prevent corrupting a frontmatter fence if body transitions from empty with `""` sep.
-        if self.frontmatter.is_some()
-            && self.frontmatter_separator.is_empty()
-            && !replacement.is_empty()
-        {
-            self.frontmatter_separator.push('\n');
-        }
-
         let splice = TextSplice {
             body_start,
             deleted,
@@ -455,7 +536,11 @@ impl DocumentBuffer {
         self.undo_stack.record(
             "replace",
             splice,
-            Some((anchor_off, focus_off)),
+            Some(if collapse_undo {
+                (body_start, body_start)
+            } else {
+                (anchor_off, focus_off)
+            }),
             Some((new_body_pos, new_body_pos)),
         );
         Ok(self.body_offset_to_doc_pos(new_body_pos))
@@ -494,13 +579,6 @@ impl DocumentBuffer {
         let sel_before_off = block_body_start + old_mid_end;
         let sel_after_off =
             block_body_start + clamp_to_char_boundary(new_raw, caret_utf8.unwrap_or(new_mid_end));
-
-        if self.frontmatter.is_some()
-            && self.frontmatter_separator.is_empty()
-            && !new_raw.is_empty()
-        {
-            self.frontmatter_separator.push('\n');
-        }
 
         self.apply_splice(&splice);
         self.undo_stack.record(
@@ -809,94 +887,72 @@ impl DocumentBuffer {
         let (end_idx, end_off) =
             self.body_offset_to_block_loc(splice.body_start + splice.deleted.len());
 
-        // Check whether the edit touches any fence/math structure that can cascade forward.
-        let mut touches_fence_or_math = self.blocks[start_idx..=end_idx]
-            .iter()
-            .any(block_may_affect_fences)
-            || text_may_affect_fences(&splice.deleted)
-            || text_may_affect_fences(&splice.inserted);
-
-        let mut reparse_start = start_idx;
-        let mut reparse_end = end_idx;
-
-        // Expand backward to capture adjacent table/quote/callout or unclosed fence context.
-        while reparse_start > 0 {
-            let prev = &self.blocks[reparse_start - 1];
-            if block_is_unclosed_fence_or_math(prev) {
-                reparse_start -= 1;
-                touches_fence_or_math = true;
-            } else if block_is_local_multiline_neighbor(prev) {
-                reparse_start -= 1;
-            } else {
-                break;
-            }
+        // An unchanged paragraph cannot acquire a table delimiter more
+        // than one block ahead. Quotes and tables already store all their
+        // lines in the same block. Keep a guard on each side, not an entire
+        // run of paragraphs containing the "|" in [[target|label]].
+        let mut first = start_idx;
+        if first > 0 && block_is_local_multiline_neighbor(&self.blocks[first - 1]) {
+            first -= 1;
         }
-
-        // Expand forward: full tail if a fence/math block was affected, else only local neighbors.
-        if touches_fence_or_math {
-            reparse_end = self.blocks.len() - 1;
-        } else {
-            while reparse_end + 1 < self.blocks.len() {
-                let next = &self.blocks[reparse_end + 1];
-                if block_is_local_multiline_neighbor(next) {
-                    reparse_end += 1;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        // Build exact combined string for `blocks[reparse_start..=reparse_end]` after applying splice.
-        let mut combined = String::new();
-        for (idx, block) in self
+        let mut last = end_idx;
+        if self
             .blocks
-            .iter()
-            .enumerate()
-            .take(reparse_end + 1)
-            .skip(reparse_start)
+            .get(last + 1)
+            .is_some_and(block_is_local_multiline_neighbor)
         {
-            if idx > reparse_start {
-                combined.push('\n');
-            }
-            if idx < start_idx || idx > end_idx {
-                combined.push_str(&block.raw);
-            } else if idx == start_idx && idx == end_idx {
-                let raw = &block.raw;
-                combined.push_str(&raw[..start_off]);
-                combined.push_str(&splice.inserted);
-                combined.push_str(&raw[end_off..]);
-            } else if idx == start_idx {
-                combined.push_str(&block.raw[..start_off]);
-                combined.push_str(&splice.inserted);
-            } else if idx == end_idx {
-                // Skip intermediate newline between start_idx..end_idx; suffix appends directly.
-                combined.pop(); // remove the '\n' we pushed for idx > reparse_start
-                combined.push_str(&block.raw[end_off..]);
-            } else {
-                // Strictly inside deleted cross-block span: undo the '\n' we just pushed.
-                combined.pop();
-            }
+            last += 1;
         }
 
-        let new_parsed = parse_body_blocks(&combined);
-
-        // If the newly parsed region opened/closed a fence that wasn't detected before, re-parse
-        // cleanly to EOF so incremental state NEVER diverges from `from_markdown`.
-        if !touches_fence_or_math
-            && reparse_end + 1 < self.blocks.len()
-            && new_parsed.iter().any(parsed_block_may_affect_fences)
-        {
-            for block in &self.blocks[(reparse_end + 1)..] {
-                combined.push('\n');
-                combined.push_str(&block.raw);
-            }
-            reparse_end = self.blocks.len() - 1;
-            let full_tail = parse_body_blocks(&combined);
-            self.splice_reparse_window(reparse_start, reparse_end, full_tail);
-        } else {
-            self.splice_reparse_window(reparse_start, reparse_end, new_parsed);
+        let prefix = &self.blocks[start_idx].raw[..start_off];
+        let suffix = &self.blocks[end_idx].raw[end_off..];
+        let mut window = String::with_capacity(prefix.len() + splice.inserted.len() + suffix.len());
+        if first < start_idx {
+            window.push_str(&self.blocks[first].raw);
+            window.push('\n');
+        }
+        window.push_str(prefix);
+        window.push_str(&splice.inserted);
+        window.push_str(suffix);
+        if last > end_idx {
+            window.push('\n');
+            window.push_str(&self.blocks[last].raw);
         }
 
+        let mut parsed = parse_body_blocks(&window);
+        // Extending a table or merging quotes can absorb the right-hand
+        // guard. Only in that case can the next contiguous run join in.
+        if last > end_idx
+            && parsed
+                .last()
+                .is_none_or(|b| b.raw != self.blocks[last].raw || b.kind != self.blocks[last].kind)
+        {
+            let guard = last;
+            while self
+                .blocks
+                .get(last + 1)
+                .is_some_and(block_is_local_multiline_neighbor)
+            {
+                last += 1;
+                window.push('\n');
+                window.push_str(&self.blocks[last].raw);
+            }
+            if last != guard {
+                parsed = parse_body_blocks(&window);
+            }
+        }
+        // A closed code, Mermaid or math block cannot change any following
+        // block. Removing its closing marker (or adding a new unmatched
+        // opener) can, so reparse to EOF only for an actual open fence.
+        if last + 1 < self.blocks.len() && parsed.last().is_some_and(|b| unclosed(&b.kind)) {
+            for block in &self.blocks[last + 1..] {
+                window.push('\n');
+                window.push_str(&block.raw);
+            }
+            last = self.blocks.len() - 1;
+            parsed = parse_body_blocks(&window);
+        }
+        self.splice_reparse_window(first, last, parsed);
         self.version += 1;
     }
 
@@ -978,38 +1034,17 @@ impl DocumentBuffer {
             self.blocks[replace_start] = replacement_nodes.pop().expect("one replacement");
             return;
         }
+        let count = replacement_nodes.len();
         self.blocks
             .splice(replace_start..replace_end_excl, replacement_nodes);
         *self.lookup = Lookup::build(&self.blocks);
+        self.lookup.change = Some((replace_start, old_mid_count, count));
     }
 }
 
-fn block_may_affect_fences(block: &BlockNode) -> bool {
+fn unclosed(kind: &BlockKind) -> bool {
     matches!(
-        block.kind,
-        BlockKind::CodeFence { .. } | BlockKind::MermaidBlock { .. } | BlockKind::MathBlock { .. }
-    ) || text_may_affect_fences(&block.raw)
-}
-
-fn parsed_block_may_affect_fences(block: &ParsedBlock) -> bool {
-    matches!(
-        block.kind,
-        BlockKind::CodeFence { .. } | BlockKind::MermaidBlock { .. } | BlockKind::MathBlock { .. }
-    ) || text_may_affect_fences(&block.raw)
-}
-
-fn text_may_affect_fences(text: &str) -> bool {
-    text.lines().any(|line| {
-        parse_fence_open(line).is_some()
-            || line.trim_start_matches(' ').starts_with("```")
-            || line.trim_start_matches(' ').starts_with("~~~")
-            || line.trim_start_matches(' ').starts_with("$$")
-    })
-}
-
-fn block_is_unclosed_fence_or_math(block: &BlockNode) -> bool {
-    matches!(
-        block.kind,
+        kind,
         BlockKind::CodeFence { closed: false, .. }
             | BlockKind::MermaidBlock { closed: false, .. }
             | BlockKind::MathBlock { closed: false, .. }

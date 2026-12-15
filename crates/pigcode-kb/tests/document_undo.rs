@@ -485,3 +485,149 @@ fn indexed_long_document_preserves_offsets_after_editing_moving_and_undo() {
     doc.undo();
     verify(&doc);
 }
+
+#[test]
+fn source_lines_match_real_markdown_before_and_after_nested_edits() {
+    fn verify(doc: &DocumentBuffer) {
+        let source = doc.to_markdown();
+        let lines = source.split('\n').collect::<Vec<_>>();
+        assert_eq!(doc.source_line_count(), lines.len());
+        for (index, line) in lines.iter().enumerate() {
+            let pos = doc.source_line_start(index + 1);
+            if index + 1 < doc.first_body_line() {
+                assert!(pos.is_none());
+                continue;
+            }
+            let pos = pos.unwrap();
+            assert_eq!(doc.source_line(pos), Some(index + 1));
+            assert_eq!(
+                doc.block(pos.block_id).unwrap().raw[pos.utf8_offset..]
+                    .split('\n')
+                    .next(),
+                Some(*line)
+            );
+        }
+        assert!(doc.source_line_start(0).is_none());
+        assert!(doc.source_line_start(lines.len() + 1).is_none());
+    }
+    let mut doc = DocumentBuffer::from_markdown(
+        "---\nowner: 林\n---\n\n## 标题\n\n~~~rs\nfn main() {}\n~~~\n| 字 | 值 |\n|---|---|\n| x | 1 |\n\n结尾 🚀\n",
+    );
+    verify(&doc);
+    let fence = doc
+        .blocks()
+        .iter()
+        .find(|b| matches!(b.kind, BlockKind::CodeFence { .. }))
+        .unwrap()
+        .id;
+    let before = doc.version();
+    doc.replace_block_raw(fence, "~~~rs\n// ☁️\nfn main() {}\n~~~", None)
+        .unwrap();
+    verify(&doc);
+    let (old, new) = doc.changed_blocks_since(before).unwrap();
+    assert_eq!(old, new);
+    let first = doc.blocks()[0].id;
+    doc.replace_block_raw(first, "## 新章\n新段落", None)
+        .unwrap();
+    assert!(doc.changed_blocks_since(before).is_none());
+    verify(&doc);
+    doc.undo();
+    verify(&doc);
+    doc.undo();
+    verify(&doc);
+    doc.redo();
+    verify(&doc);
+    for source in [
+        "",
+        "---\nid: a\n---",
+        "---\nid: a\n---\n",
+        "正文\n\n",
+        "文\n\n最后一行",
+    ] {
+        verify(&DocumentBuffer::from_markdown(source));
+    }
+}
+
+#[test]
+fn undoing_the_first_body_edit_restores_a_header_without_a_trailing_newline() {
+    for header in ["---\nowner: 林\n---", "---\nowner: 林\n---\n"] {
+        let mut doc = DocumentBuffer::from_markdown(header);
+        let start = doc.blocks()[0].id;
+        let lines = header.split('\n').count();
+        assert_eq!(doc.source_line_count(), lines);
+        let body = "正文 🌿";
+        doc.replace_block_raw(start, body, None).unwrap();
+        let written = format!("{}\n{body}", header.trim_end());
+        assert_eq!(doc.to_markdown(), written);
+        assert_eq!(doc.source_line_count(), 4);
+        doc.sync_frontmatter(&written);
+        doc.undo();
+        assert_eq!(doc.to_markdown(), header);
+        assert_eq!(doc.source_line_count(), lines);
+        doc.redo();
+        assert_eq!(doc.to_markdown(), written);
+        doc.undo();
+        doc.replace_selection(
+            DocSelection::collapsed(DocPos::new(start, 0)),
+            "第一段\n第二段",
+        )
+        .unwrap();
+        assert_eq!(doc.source_line_count(), 5);
+        doc.undo();
+        assert_eq!(doc.to_markdown(), header);
+    }
+}
+
+#[test]
+fn reparsing_agrees_at_table_quote_alias_and_fence_boundaries() {
+    // Each replacement is local. Repeated delimiters can turn a paragraph
+    // into a table, or move the end of a code block past several neighbours.
+    let pieces = [
+        "普通文字",
+        "|a|b|",
+        "|---|---|",
+        "|12|34|",
+        "> 引用",
+        "> [!note] 说明",
+        "[[发布|记录]]",
+        "~~~",
+        "~~~md",
+        "~~~mermaid",
+        "$$",
+        "$$x|y$$",
+        "## 标题",
+        "",
+    ];
+    for seed in 1..=24 {
+        let mut rng = Rng::new(seed);
+        let mut lines = vec!["前言"];
+        lines.extend((0..24).map(|_| pieces[rng.gen_range(pieces.len())]));
+        lines.push("结尾");
+        let original = lines.join("\n");
+        let mut doc = DocumentBuffer::from_markdown(&original);
+        for _ in 0..32 {
+            let start = 1 + rng.gen_range(lines.len() - 2);
+            let offset = lines[..start]
+                .iter()
+                .map(|line| line.len() + 1)
+                .sum::<usize>();
+            let a = doc.body_offset_to_doc_pos(offset);
+            let b = doc.body_offset_to_doc_pos(offset + lines[start].len());
+            let next = pieces[rng.gen_range(pieces.len())];
+            doc.replace_selection(DocSelection::new(a, b), next)
+                .unwrap();
+            lines[start] = next;
+            assert_eq!(doc.to_markdown(), lines.join("\n"));
+            assert_eq!(doc.source_line_count(), lines.len());
+            assert_incremental_matches_full_reparse(&doc);
+        }
+        while doc.undo().is_some() {
+            assert_incremental_matches_full_reparse(&doc);
+        }
+        assert_eq!(doc.to_markdown(), original);
+        while doc.redo().is_some() {
+            assert_incremental_matches_full_reparse(&doc);
+        }
+        assert_eq!(doc.to_markdown(), lines.join("\n"));
+    }
+}
