@@ -481,3 +481,186 @@ fn a_visible_graph_tracks_link_changes_without_resetting_zoom_for_plain_text_edi
         1.8
     );
 }
+
+#[test]
+fn find_previews_are_selectable_case_aware_and_keep_the_original_markdown() {
+    let root = tempfile::tempdir().unwrap();
+    let doc = format!(
+        "# 发布 API\n\n🌱 小写 api\n\n{}\n\n## 历史 API\n\n使用 API 或 Api 说明。",
+        "背景信息\n\n".repeat(90)
+    );
+    let (_profile, mut rt, id) = super::writing::live_note(root.path(), "长文.md", &doc);
+    rt.update(|s, tx| {
+        assert!(s.kb_open_find(0, tx));
+    });
+    settle(&mut rt);
+    rt.paste("API");
+    settle(&mut rt);
+    assert!(rt.accessibility_json().to_string().contains("1 / 5"));
+    assert!(rt.find("kb-find-list-0").is_some());
+    rt.click("kb-find-case-0");
+    settle(&mut rt);
+    assert!(rt.accessibility_json().to_string().contains("1 / 3"));
+    rt.click("kb-find-heading-0");
+    settle(&mut rt);
+    assert!(rt.accessibility_json().to_string().contains("1 / 2"));
+    rt.click("kb-find-list-0");
+    settle(&mut rt);
+    assert!(rt.find("kb-find-hit-0-1").is_some());
+    rt.click("kb-find-hit-0-1");
+    settle(&mut rt);
+    assert!(rt.accessibility_json().to_string().contains("2 / 2"));
+    assert!(
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .scroll_y_cell
+            .get()
+            > 1000.
+    );
+    assert!(rt.find("kb-find-hit-0-1").is_none());
+    rt.click("kb-find-clear-0");
+    settle(&mut rt);
+    assert!(
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .find
+            .query
+            .text
+            .is_empty()
+    );
+    rt.paste("发布");
+    settle(&mut rt);
+    rt.click("kb-find-close-0");
+    settle(&mut rt);
+    assert_eq!(
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .current_raw_markdown(),
+        doc
+    );
+    assert!(!rt.state.kb.tab_by_id(&id).unwrap().dirty);
+}
+
+#[test]
+fn outline_filters_by_heading_and_enter_jumps_without_reordering() {
+    let root = tempfile::tempdir().unwrap();
+    let body = (1..=200)
+        .map(|n| format!("## 第 {n} 章\n\n正文 {n}\n\n"))
+        .collect::<String>();
+    let (_profile, mut rt, id) = super::writing::live_note(root.path(), "工作记录.md", &body);
+    rt.update(|s, tx| {
+        assert!(s.kb_open_outline_search(tx));
+    });
+    settle(&mut rt);
+    assert!(rt.find("kb-outline-filter").is_some());
+    rt.paste("第 196 章");
+    settle(&mut rt);
+    assert!(rt.find("kb-outline-jump-195").is_some());
+    assert!(rt.find("kb-outline-jump-19").is_none());
+    assert!(rt.find("kb-outline-up-195").is_none());
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    let tab = rt.state.kb.tab_by_id(&id).unwrap();
+    assert!(tab.editor.scroll_y_cell.get() > 10000.);
+    assert!(!tab.dirty);
+    assert_eq!(tab.editor.current_raw_markdown(), body);
+    assert!(rt.find(&format!("kb-outline-current-{id}-195")).is_some());
+    rt.click("kb-outline-filter");
+    rt.paste("不存在的章节");
+    settle(&mut rt);
+    assert!(rt.find("kb-outline-empty").is_some());
+    rt.click("kb-outline-clear");
+    settle(&mut rt);
+    assert!(rt.find("kb-outline-empty").is_none());
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    assert!(rt.find(&format!("kb-outline-current-{id}-196")).is_some());
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    assert!(rt.find(&format!("kb-outline-current-{id}-196")).is_some());
+    assert_eq!(
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .current_raw_markdown(),
+        body
+    );
+}
+
+#[test]
+fn find_reveals_the_matching_line_inside_one_tall_block_and_hidden_alias() {
+    let root = tempfile::tempdir().unwrap();
+    let source = format!(
+        "标题\n\n看看 [[资料/交接手册|手册]]。\n\n河畔 {} 河畔\n\n结束",
+        "段落中间的说明文字。".repeat(240)
+    );
+    let (_profile, mut rt, id) = super::writing::live_note(root.path(), "段内定位.md", &source);
+    rt.update(|s, tx| {
+        s.kb_open_find(0, tx);
+    });
+    settle(&mut rt);
+    rt.paste("河畔");
+    settle(&mut rt);
+    let at = |rt: &Desk| {
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .scroll_y_cell
+            .get()
+    };
+    let y = at(&rt);
+    rt.click("kb-find-next-0");
+    settle(&mut rt);
+    assert!(
+        at(&rt) > y + 300.,
+        "next hit is at the other end of a tall paragraph: {y} -> {}",
+        at(&rt)
+    );
+    rt.click("kb-find-previous-0");
+    settle(&mut rt);
+    assert!(at(&rt) < y + 300.);
+    rt.click("kb-find-clear-0");
+    settle(&mut rt);
+    rt.paste("资料/交接");
+    settle(&mut rt);
+    let hidden = |rt: &Desk| {
+        let ed = &rt.state.kb.tab_by_id(&id).unwrap().editor;
+        let block = ed
+            .doc
+            .blocks()
+            .iter()
+            .find(|b| b.raw.contains("资料/"))
+            .unwrap();
+        let proj = ed.effective_projection(block);
+        !proj.concealed.is_empty() || !proj.replacements.is_empty()
+    };
+    assert!(!hidden(&rt));
+    rt.click("kb-find-close-0");
+    settle(&mut rt);
+    assert!(hidden(&rt));
+    let tab = rt.state.kb.tab_by_id(&id).unwrap();
+    assert_eq!(tab.editor.current_raw_markdown(), source);
+    assert!(!tab.dirty);
+}

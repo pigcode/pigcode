@@ -14,9 +14,9 @@ use pigcode_kb::{
     ViewMode, clamp_to_char_boundary,
 };
 use pigcode_protocol::kb::{
-    KbAgentPolicy, KbAnchor, KbAssetStrategy, KbBacklinkItem, KbBookmarkItem, KbConflictDetail,
-    KbDataView, KbDistillDraft, KbFieldKind, KbGraphResult, KbHistoryDiffResult, KbId,
-    KbImportReport, KbImportSourceKind, KbNoteDetail, KbNoteSummary, KbNoteType, KbOutlinkItem,
+    KbAgentPolicy, KbAssetStrategy, KbBacklinkItem, KbBookmarkItem, KbConflictDetail, KbDataView,
+    KbDistillDraft, KbFieldKind, KbGraphResult, KbHistoryDiffResult, KbId, KbImportReport,
+    KbImportSourceKind, KbNoteDetail, KbNoteSummary, KbNoteType, KbOutlinkItem,
     KbPropertyDiagnostic, KbSearchHit, KbSnapshotSummary, KbSummary, KbTemplateSummary,
     KbTrashItem, KbTreeNode, KbViewLayout, KbViewQueryResult,
 };
@@ -464,6 +464,9 @@ pub struct KbNoteEditorState {
     pub(super) resume_row: Option<(BlockId, f32)>,
     pub(super) resume_typing: bool,
     pub(crate) find: super::find::NoteFind,
+    pub(super) derived_version: u64,
+    pub(super) outline_query: TextEdit,
+    pub(super) outline_choice: Option<usize>,
     pub doc: DocumentBuffer,
     pub view_mode: ViewMode,
     pub frontmatter_expanded: bool,
@@ -512,6 +515,42 @@ pub struct KbNoteEditorState {
 }
 
 impl KbNoteEditorState {
+    /// Capture a row on the current screen before the width or split
+    /// hierarchy changes. The old pixel offset is unreliable after wrapping.
+    pub(super) fn reading_anchor(&self) -> Option<(BlockId, f32)> {
+        if self.scroll_y_cell.get() <= 0. || self.pending_anchor.is_some() {
+            return None;
+        }
+        let mut clipped = None;
+        for index in self.visible_block_range.clone() {
+            let block = self.doc.block_by_index(index)?;
+            if block.raw.is_empty() {
+                continue;
+            }
+            let Some(rect) = self.block_rects.get(&block.id) else {
+                continue;
+            };
+            let top = rect[1] - self.viewport_rect[1];
+            if top + rect[3] <= 0. || top >= self.viewport_rect[3] {
+                continue;
+            }
+            if top >= -0.5 {
+                return Some((block.id, top));
+            }
+            clipped = Some((block.id, top));
+        }
+        clipped
+    }
+
+    pub(super) fn outline_position(&self) -> usize {
+        // Near the end of a document the target cannot scroll to the top.
+        // Prefer the active visible destination over a preceding heading.
+        self.active_block
+            .and_then(|id| self.doc.block_index(id))
+            .filter(|i| self.visible_block_range.contains(i))
+            .unwrap_or_else(|| self.first_visible_content())
+    }
+
     pub(super) fn first_visible_content(&self) -> usize {
         self.visible_block_range
             .clone()
@@ -551,6 +590,9 @@ impl KbNoteEditorState {
             .collect();
         Self {
             find: Default::default(),
+            derived_version: doc.version(),
+            outline_query: TextEdit::default(),
+            outline_choice: None,
             pending_anchor: None,
             reveal_mark: None,
             resume_row: None,
@@ -607,6 +649,10 @@ impl KbNoteEditorState {
             }
         }
         self.doc = doc;
+        self.block_rects.clear();
+        self.drag_active = false;
+        self.drag_anchor = None;
+        self.derived_version = self.doc.version();
         self.pending_anchor = None;
         self.reveal_mark = None;
         self.resume_row = None;
@@ -701,7 +747,15 @@ impl KbNoteEditorState {
         } else {
             self.doc.selection_in_block(block.id, self.selection)
         };
-        pigcode_kb::project_block(block, active_sel, self.view_mode)
+        let projection = pigcode_kb::project_block(block, active_sel, self.view_mode);
+        if self.find.open
+            && self.view_mode != ViewMode::Source
+            && let Some(index) = self.doc.block_index(block.id)
+            && self.find.hit_is_hidden(index, &projection)
+        {
+            return pigcode_kb::project_block(block, active_sel, ViewMode::Source);
+        }
+        projection
     }
 
     /// Updates preedit-freeze snapshot whenever not composing.
@@ -773,7 +827,6 @@ pub struct KbTabState {
     pub tags: Vec<String>,
     pub aliases: Vec<String>,
     pub diagnostics: Vec<KbPropertyDiagnostic>,
-    pub anchors: Vec<KbAnchor>,
     pub dirty: bool,
     pub dirty_since: Option<Instant>,
     pub save_in_flight_seq: Option<u64>,
@@ -824,7 +877,6 @@ impl KbTabState {
             tags: detail.summary.tags,
             aliases: detail.summary.aliases,
             diagnostics: detail.diagnostics,
-            anchors: detail.anchors,
             dirty: false,
             dirty_since: None,
             save_in_flight_seq: None,
@@ -873,7 +925,6 @@ impl KbTabState {
             tags: Vec::new(),
             aliases: Vec::new(),
             diagnostics: Vec::new(),
-            anchors: Vec::new(),
             dirty: false,
             dirty_since: None,
             save_in_flight_seq: None,
@@ -993,7 +1044,6 @@ impl KbTabState {
         self.tags = detail.summary.tags;
         self.aliases = detail.summary.aliases;
         self.diagnostics = detail.diagnostics;
-        self.anchors = detail.anchors;
         self.last_saved_at = Some(detail.summary.updated_at);
         self.save_error = None;
         self.source_missing = false;

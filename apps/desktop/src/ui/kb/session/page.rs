@@ -1,7 +1,6 @@
 //! Only locators and UI state cross the preferences boundary. Files and
 //! named views are re-read through the host, including on "reopen closed".
 use super::*;
-use crate::ui::kb::editor::extract_anchors_from_doc;
 use pigcode_kb::ViewMode;
 use pigcode_protocol::kb::KbViewLayout;
 
@@ -168,9 +167,6 @@ impl SavedTab {
                 }
                 let mut tab = KbTabState::from_detail(id, self.host, self.library, *detail);
                 let ed = &mut tab.editor;
-                if tab.anchors.is_empty() {
-                    tab.anchors = extract_anchors_from_doc(&ed.doc);
-                }
                 ed.view_mode = mode;
                 ed.frontmatter_expanded = expanded;
                 ed.scroll_y_cell.set(y as f32);

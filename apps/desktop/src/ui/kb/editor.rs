@@ -17,7 +17,7 @@ use std::hash::{Hash, Hasher};
 
 use pigcode_kb::{
     BlockId, BlockKind, BlockNode, ColumnAlign, CompletionKind, CompletionTrigger, DocPos,
-    DocSelection, DocumentBuffer, EmbedKind, GfmTable, ViewMode, clamp_to_char_boundary,
+    DocSelection, EmbedKind, GfmTable, ViewMode, clamp_to_char_boundary,
 };
 use pigcode_protocol::kb::KbId;
 use rune::{
@@ -304,7 +304,12 @@ pub fn build_live_editor_body(
                 .and_then(|tb| tb.editor.row_heights_cache.get(i).copied())
         })
         .virtual_rows_version(list_version)
-        .virtual_overscan(1.0, 0.5)
+        // Long articles have many short paragraphs and few heavy rows.
+        // Keep a smaller buffer for scroll continuity around the viewport.
+        .virtual_overscan(
+            if block_count > 512 { 0.32 } else { 1.0 },
+            if block_count > 512 { 0.12 } else { 0.5 },
+        )
         .on_visible_rows(move |s: &mut DesktopState, range| {
             let track = s.kb.inspector.open
                 && s.kb.inspector.tab == super::state::KbInspectorTab::Outline
@@ -313,29 +318,22 @@ pub fn build_live_editor_body(
                 return false;
             };
             let old = if track {
-                tb.editor.first_visible_content()
+                tb.editor.outline_position()
             } else {
                 0
             };
             tb.editor.visible_block_range = range;
             let new = if track {
-                tb.editor.first_visible_content()
+                tb.editor.outline_position()
             } else {
                 0
             };
-            // Repaint the outline only when crossing a heading.
-            track
-                && old != new
-                && tb
-                    .editor
-                    .doc
-                    .blocks()
-                    .get(old.min(new) + 1..=old.max(new))
-                    .is_some_and(|blocks| {
-                        blocks
-                            .iter()
-                            .any(|b| matches!(b.kind, BlockKind::Heading { .. }))
-                    })
+            // Visiting a distant section must not walk through every block.
+            if !track || old == new {
+                return false;
+            }
+            let headings = tb.editor.doc.heading_indices();
+            headings.partition_point(|&i| i <= old) != headings.partition_point(|&i| i <= new)
         });
 
     page = page.child(blocks_list);
@@ -395,12 +393,14 @@ pub fn build_live_editor_body(
 
     let tid_layout = tab_id.clone();
     let tid_move = tab_id.clone();
+    let tid_gesture = tab_id.clone();
     let tid_drop = tab_id.clone();
     let tid_click_bg = tab_id.clone();
     let viewport = format!("kb-p{pane_idx}-{tab_id}-viewport");
     let resume_id = tab_id.clone();
     let restore_y = ed.scroll_y_cell.get();
     let restoring = ed.pending_anchor.is_none() && restore_y > 0.;
+    let place = ed.reading_anchor();
 
     col()
         .key(viewport.clone())
@@ -412,7 +412,7 @@ pub fn build_live_editor_body(
             let Some(tab) = s.kb.tab_by_id_mut(&resume_id) else {
                 return;
             };
-            let anchor = tab.editor.resume_row.take();
+            let anchor = tab.editor.resume_row.take().or(place);
             if std::mem::take(&mut tab.editor.resume_typing) && active {
                 if tab.editor.view_mode != ViewMode::Reading
                     && let Some(bid) = tab.editor.active_block
@@ -458,14 +458,46 @@ pub fn build_live_editor_body(
                     || (tb.editor.viewport_rect[2] - rect[2]).abs() > 0.5
                     || (tb.editor.viewport_rect[3] - rect[3]).abs() > 0.5)
             {
+                if (tb.editor.viewport_rect[2] - rect[2]).abs() > 0.5
+                    && let Some((id, top)) = place
+                    && tb.editor.pending_anchor.is_none()
+                {
+                    tx.scroll_key_to(block_row_key(pane_idx, &tid_layout, id), top);
+                }
                 tb.editor.viewport_rect = rect;
+            }
+            tx.live_only();
+        })
+        .on_any_press(move |s: &mut DesktopState, button, p, tx| {
+            // PointerEvent::pressing is true even for a divider dragged in
+            // from another panel. Only start text selection inside this
+            // editor. Inactive text rows install their own anchor on Down.
+            let eligible = button == rune::PointerButton::Primary
+                && p.x >= 0.
+                && p.x < p.w
+                && p.y >= 0.
+                && p.y < p.h
+                && !s.kb.has_open_overlay();
+            if let Some(tab) = s.kb.tab_by_id_mut(&tid_gesture) {
+                let ed = &mut tab.editor;
+                ed.drag_anchor = None;
+                ed.drag_active = eligible
+                    && ed
+                        .active_block
+                        .and_then(|id| ed.block_rects.get(&id))
+                        .is_some_and(|r| {
+                            p.window_x >= r[0]
+                                && p.window_x < r[0] + r[2]
+                                && p.window_y >= r[1]
+                                && p.window_y < r[1] + r[3]
+                        });
             }
             tx.live_only();
         })
         .on_pointer_move_local(move |s: &mut DesktopState, p: PointerEvent, tx: &mut Tx| {
             let needs_drag =
                 s.kb.tab_by_id(&tid_move)
-                    .is_some_and(|tb| p.pressing || tb.editor.drag_active);
+                    .is_some_and(|tb| tb.editor.drag_active);
             if !needs_drag {
                 tx.live_only();
                 return;
@@ -858,7 +890,11 @@ fn build_textual_block(
                         mods.cmd || mods.ctrl,
                         tx,
                     );
+                // Activating a paragraph replaces this preview with an input.
+                // Rune cancels the old row's gesture during that remount. The
+                // original press still belongs to the document until release.
                 } else if d.phase == Phase::Up
+                    && !d.cancelled()
                     && let Some(tb) = s.kb.tab_by_id_mut(&tid_down)
                 {
                     tb.editor.drag_active = false;
@@ -1016,7 +1052,9 @@ fn wrap_block_chrome(
         }
     }
     if cross_selected {
-        wrapper = wrapper.radius(4.0).fill(t.selection_bg.alpha(0.35));
+        wrapper = wrapper
+            .radius(4.0)
+            .fill(t.selection_bg.alpha(t.selection_bg.a * 0.35));
     }
     wrapper.child(content)
 }
@@ -1148,7 +1186,7 @@ fn build_callout_card(
         .radius(8.0)
         .clip_rounded(8.0)
         .fill(if cross_selected {
-            t.selection_bg.alpha(0.35)
+            t.selection_bg.alpha(t.selection_bg.a * 0.35)
         } else {
             bg_color
         })
@@ -1270,7 +1308,7 @@ fn build_gfm_table_block(
         .radius(8.0)
         .clip_rounded(8.0)
         .fill(if cross_selected {
-            t.selection_bg.alpha(0.30)
+            t.selection_bg.alpha(t.selection_bg.a * 0.35)
         } else {
             t.page_bg
         })
@@ -1689,7 +1727,9 @@ fn build_dual_source_and_preview_block(
     }
     let mut card_wrap = col().w_full();
     if cross_selected {
-        card_wrap = card_wrap.radius(8.0).fill(t.selection_bg.alpha(0.30));
+        card_wrap = card_wrap
+            .radius(8.0)
+            .fill(t.selection_bg.alpha(t.selection_bg.a * 0.35));
     }
     if !is_active && tab.editor.view_mode != ViewMode::Reading {
         card_wrap =
@@ -2007,12 +2047,17 @@ impl DesktopState {
         self.kb.pending_exit = None;
         if let Some(tb) = self.kb.tab_by_id_mut(tab_id) {
             tb.dirty = true;
-            tb.editor.find.refresh(&tb.editor.doc);
             tb.close_after_ack = None;
             tb.dirty_since = Some(std::time::Instant::now());
             tb.save_error = None;
-            // Re-extract live heading anchors from DocumentBuffer so Outline stays live!
-            tb.anchors = extract_anchors_from_doc(&tb.editor.doc);
+            let ed = &mut tb.editor;
+            let change = ed.doc.single_block_edit_since(ed.derived_version);
+            ed.derived_version = ed.doc.version();
+            if let Some(block) = change {
+                ed.find.update_block(&ed.doc, block);
+                return;
+            }
+            ed.find.refresh(&ed.doc);
         }
         self.kb_ensure_tab_embeds_loaded(tab_id);
     }
@@ -3420,44 +3465,16 @@ impl DesktopState {
     }
 }
 
-/// Extracts live heading anchors from a `DocumentBuffer` so Outline updates instantaneously while editing.
-#[must_use]
-pub fn extract_anchors_from_doc(doc: &DocumentBuffer) -> Vec<pigcode_protocol::kb::KbAnchor> {
-    let mut out = Vec::new();
-    let mut line_no = 1u32;
-    for b in doc.blocks() {
-        if let BlockKind::Heading {
-            level,
-            marker_range,
-            ..
-        } = &b.kind
-        {
-            let label = b
-                .raw
-                .get(marker_range.end..)
-                .unwrap_or(&b.raw)
-                .trim()
-                .to_owned();
-            if !label.is_empty() {
-                let anchor_id = label.to_lowercase().replace(' ', "-");
-                out.push(pigcode_protocol::kb::KbAnchor {
-                    kind: pigcode_protocol::kb::KbAnchorKind::Heading,
-                    anchor_id,
-                    label,
-                    level: Some(*level),
-                    line_no,
-                });
-            }
-        }
-        line_no = line_no.saturating_add(b.raw.lines().count().max(1) as u32 + 1);
-    }
-    out
-}
-
 fn find_block_at_y(ed: &KbNoteEditorState, wy: f32) -> Option<BlockId> {
     let mut best_inside: Option<BlockId> = None;
     let mut best_nearest: Option<(BlockId, f32)> = None;
-    for (&id, &r) in &ed.block_rects {
+    for index in ed.visible_block_range.clone() {
+        let Some(id) = ed.doc.block_by_index(index).map(|b| b.id) else {
+            continue;
+        };
+        let Some(&r) = ed.block_rects.get(&id) else {
+            continue;
+        };
         let top = r[1];
         let bot = r[1] + r[3];
         if wy >= top && wy <= bot {

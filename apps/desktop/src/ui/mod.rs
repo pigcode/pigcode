@@ -101,7 +101,12 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         .h_full()
         .clip_rounded(0.0)
         .opacity(if show_sidebar { 1.0 } else { 0.0 })
-        .child(sidebar::build_sidebar(state, &t, &mut layer));
+        // The knowledge workspace owns its own tree. Keep the shell for
+        // window layout while avoiding work on invisible project controls.
+        .children(
+            (state.nav != PrimaryNav::KnowledgeBase)
+                .then(|| sidebar::build_sidebar(state, &t, &mut layer)),
+        );
 
     let sidebar_divider = build_vertical_divider(SplitterId::Sidebar, show_sidebar, state, &t);
 
@@ -145,7 +150,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         .h_full()
         .clip_rounded(0.0)
         .opacity(if show_workbench { 1.0 } else { 0.0 });
-    if state.nav != PrimaryNav::Bots || show_workbench {
+    if !matches!(state.nav, PrimaryNav::Bots | PrimaryNav::KnowledgeBase) || show_workbench {
         workbench_shell = workbench_shell.child(workbench::build_workbench(state, &t, &mut layer));
     }
     workbench_shell = if maximized || compact_bot_workbench {
@@ -1292,6 +1297,11 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
                 } else {
                     state.open_new_thread(tx);
                 }
+                return true;
+            }
+            ('o', true)
+                if state.nav == PrimaryNav::KnowledgeBase && state.kb_open_outline_search(tx) =>
+            {
                 return true;
             }
             ('o', false) => {

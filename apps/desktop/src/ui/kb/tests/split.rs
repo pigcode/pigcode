@@ -656,3 +656,125 @@ fn merged_task_pages_keep_different_filters_but_identical_lists_only_appear_once
         assert_eq!(s.kb.tabs.iter().filter(|t| t.tasks.is_some()).count(), 2);
     });
 }
+
+fn editing_note(mode: KbSplitMode) -> Desk {
+    let mut s = DesktopState::default();
+    s.load_kb_workspace_scene_fixture(false);
+    s.kb.inspector.open = true;
+    s.kb.inspector.tab = KbInspectorTab::Outline;
+    s.kb.split_mode = mode;
+    let text=(0..200).map(|i|format!("## 第 {i} 节\n\n{}","检查这份长文的阅读位置，在另一侧打开笔记并且调整宽度时应该仍能看到原来的段落。\n\n".repeat(24))).collect::<String>();
+    let ed = &mut s.kb.tab_by_id_mut("kbtab-1").unwrap().editor;
+    ed.reload_markdown(&text);
+    ed.frontmatter_expanded = false;
+    let mut rt = Runtime::new(s, view, (1360., 860.), Env::new(false, 1.));
+    settle(&mut rt);
+    rt.update(|s, tx| s.kb_jump_to_heading(198, tx));
+    settle(&mut rt);
+    rt
+}
+
+#[test]
+fn long_reading_place_survives_split_reflow_and_inspector_changes() {
+    let mut rt = editing_note(KbSplitMode::Single);
+    let check = |rt: &Desk| {
+        let ed = &rt.state.kb.tab_by_id("kbtab-1").unwrap().editor;
+        let index = ed.doc.heading_indices()[198];
+        let bid = ed.doc.blocks()[index].id;
+        let y = ed.block_rects.get(&bid).map(|r| r[1] - ed.viewport_rect[1]);
+        assert!(
+            ed.visible_block_range.contains(&index),
+            "the reading location should still be on screen"
+        );
+        assert!(
+            y.is_some_and(|dy| (-2.0..96.).contains(&dy)),
+            "unexpected heading position {y:?}"
+        );
+        assert!(!ed.is_cross_block_selection());
+    };
+    check(&rt);
+    rt.update(|s, _| s.kb_set_split_mode(KbSplitMode::Horizontal));
+    settle(&mut rt);
+    check(&rt);
+    move_divider(&mut rt, -78., 0.);
+    check(&rt);
+    rt.click("kb-btn-toggle-inspector");
+    settle(&mut rt);
+    check(&rt);
+    rt.update(|s, _| s.kb_set_split_mode(KbSplitMode::Vertical));
+    settle(&mut rt);
+    check(&rt);
+    rt.update(|s, _| s.kb_set_split_mode(KbSplitMode::Single));
+    settle(&mut rt);
+    check(&rt);
+}
+
+#[test]
+fn dragging_a_divider_through_an_editor_does_not_select_or_replace_text() {
+    let mut rt = editing_note(KbSplitMode::Horizontal);
+    let initial = rt.state.kb.tab_by_id("kbtab-1").unwrap().editor.selection;
+    let (x, y) = rt.find("kb-splitter-center").unwrap();
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x - 94., y + 88.);
+    rt.frame(0.016);
+    rt.pointer_move(x - 145., y + 102.);
+    rt.frame(0.016);
+    rt.pointer_up(x - 145., y + 102.);
+    settle(&mut rt);
+    let ed = &rt.state.kb.tab_by_id("kbtab-1").unwrap().editor;
+    assert_eq!(ed.selection, initial);
+    assert!(!ed.is_cross_block_selection());
+}
+
+#[test]
+fn editing_a_note_never_mounts_a_hidden_file_preview() {
+    let mut rt = editing_note(KbSplitMode::Single);
+    assert!(rt.find("kb-workspace-root").is_some());
+    let hidden = rt
+        .elements()
+        .into_iter()
+        .filter_map(|el| el.key)
+        .filter(|k| {
+            matches!(k.as_str(), "work-sidebar" | "right-workbench") || k.starts_with("wb-files-")
+        })
+        .collect::<Vec<_>>();
+    assert!(hidden.is_empty(), "hidden file controls {hidden:?}");
+    let selected = rt.state.kb.focused_tab().unwrap().id.clone();
+    rt.update(|s, _| {
+        s.nav = PrimaryNav::Home;
+        s.workbench.open = true;
+        s.sidebar_open = true;
+    });
+    settle(&mut rt);
+    for key in ["work-sidebar", "right-workbench"] {
+        assert!(element_rect(&rt, key).is_some(), "restore {key}");
+    }
+    rt.update(|s, _| s.nav = PrimaryNav::KnowledgeBase);
+    settle(&mut rt);
+    assert_eq!(rt.state.kb.focused_tab().unwrap().id, selected);
+    assert!(rt.state.workbench.open && rt.state.sidebar_open);
+}
+
+#[test]
+fn real_text_drag_in_both_active_and_inactive_rows_still_selects_the_intended_range() {
+    for (origin, from, to) in [("input", 9901, 9903), ("text", 9903, 9905)] {
+        let mut rt = editing_note(KbSplitMode::Single);
+        let start = element_rect(&rt, &format!("kb-p0-kbtab-1-{origin}-{from}")).unwrap();
+        let end = element_rect(&rt, &format!("kb-p0-kbtab-1-text-{to}")).unwrap();
+        let (x, y) = (start[0] + 8., start[1] + start[3] / 2.);
+        let (x1, y1) = (end[0] + 45., end[1] + end[3] / 2.);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(0.016);
+        rt.pointer_move(x1, y1);
+        rt.frame(0.016);
+        rt.pointer_up(x1, y1);
+        settle(&mut rt);
+        let ed = &rt.state.kb.tab_by_id("kbtab-1").unwrap().editor;
+        let selected = ed.selection.expect("text selection");
+        assert_eq!(selected.anchor.block_id.0, from);
+        assert_eq!(selected.focus.block_id.0, to);
+        assert!(ed.is_cross_block_selection());
+    }
+}

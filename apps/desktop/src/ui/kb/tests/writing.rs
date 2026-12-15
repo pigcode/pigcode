@@ -629,6 +629,58 @@ fn templates_use_the_entered_title_as_filename_and_keep_slash_commands_out_of_th
 }
 
 #[test]
+fn closing_find_after_a_long_jump_keeps_the_hit_visible_and_the_filename_safe() {
+    let body = format!("起点\n\n{}最后一行 星河归档", "普通正文\n\n".repeat(4998));
+    for by_button in [false, true] {
+        let (mut rt, id) = writing_scene(&body);
+        let original = rt
+            .state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .inline_title_edit
+            .text
+            .clone();
+        cmd(&mut rt, 'f', false);
+        rt.frame(0.);
+        rt.paste("星河归档");
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        let last = rt.state.kb.tab_by_id(&id).unwrap().editor.doc.block_count() - 1;
+        let at_end = |rt: &Runtime<DesktopState>| {
+            rt.state
+                .kb
+                .tab_by_id(&id)
+                .unwrap()
+                .editor
+                .visible_block_range
+                .contains(&last)
+        };
+        assert!(at_end(&rt));
+        if by_button {
+            rt.click("kb-find-close-0");
+        } else {
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        assert_eq!(rt.presented_focus_key(), Some("kb-workspace-root"));
+        assert!(at_end(&rt));
+        rt.ime(rune::Ime::Commit("意外输入".into()));
+        rt.frame(0.);
+        let tab = rt.state.kb.tab_by_id(&id).unwrap();
+        assert_eq!(tab.inline_title_edit.text, original);
+        assert!(tab.editor.current_raw_markdown() == body);
+        assert!(!tab.dirty);
+    }
+}
+
+#[test]
 fn closing_find_returns_typing_to_the_paragraph_instead_of_the_filename() {
     for by_button in [false, true] {
         let (mut rt, id) = writing_scene("光标在这里\n\n另外一段");

@@ -48,6 +48,15 @@ pub fn build_kb_right_inspector(state: &DesktopState, t: &PigcodeTheme) -> El {
         )
         .role("tab")
         .checked(active)
+        .help(if tab == KbInspectorTab::Outline {
+            if cfg!(target_os = "macos") {
+                "大纲 · 查找章节 (⌘⇧O)"
+            } else {
+                "大纲 · 查找章节 (Ctrl+Shift+O)"
+            }
+        } else {
+            tab.label()
+        })
         .on_press_tx(move |s: &mut DesktopState, tx| {
             tx.instant();
             s.kb.inspector.tab = tab;
@@ -94,6 +103,7 @@ pub fn build_kb_right_inspector(state: &DesktopState, t: &PigcodeTheme) -> El {
     };
     let count = note
         .and(match inspector.tab {
+            KbInspectorTab::Outline => note.map(|tab| tab.editor.doc.heading_indices().len()),
             KbInspectorTab::Backlinks => Some(backlinks.len()),
             KbInspectorTab::Outlinks => Some(outbound.len()),
             KbInspectorTab::History if !inspector.history_loading => Some(inspector.history.len()),
@@ -110,7 +120,7 @@ pub fn build_kb_right_inspector(state: &DesktopState, t: &PigcodeTheme) -> El {
         match state.kb.inspector.tab {
             KbInspectorTab::Backlinks => build_backlinks_view(state, &backlinks, t),
             KbInspectorTab::Outlinks => build_outlinks_view(state, &outbound, t),
-            KbInspectorTab::Outline => build_outline_view(state, t),
+            KbInspectorTab::Outline => outline::view(state, t),
             KbInspectorTab::History => build_history_view(state, t),
             KbInspectorTab::Graph => build_local_graph_inspector_view(state, t),
         }
@@ -518,199 +528,7 @@ fn build_outlinks_view(state: &DesktopState, groups: &[(usize, usize)], t: &Pigc
 // 3. Interactive Outline (click to jump + up/down section reorder)
 // ============================================================================
 
-fn build_outline_view(state: &DesktopState, t: &PigcodeTheme) -> El {
-    let Some(tab) = state.kb.focused_tab() else {
-        return el();
-    };
-    let ed = &tab.editor;
-    let headings: Vec<_> = ed
-        .doc
-        .blocks()
-        .iter()
-        .enumerate()
-        .filter_map(|(index, b)| {
-            let pigcode_kb::BlockKind::Heading {
-                level,
-                marker_range,
-                ..
-            } = &b.kind
-            else {
-                return None;
-            };
-            let title = b.raw.get(marker_range.end..).unwrap_or(&b.raw).trim();
-            Some((
-                index,
-                *level,
-                pigcode_kb::split_trailing_block_id(title).map_or(title, |(name, _)| name),
-            ))
-        })
-        .collect();
-
-    if headings.is_empty() {
-        return inspector_empty(
-            "暂无大纲标题",
-            "在正文中使用 `# ` ~ `###### ` 标题后，可在此快速跳转并上下调整章节顺序。",
-            t,
-        );
-    }
-
-    let cursor = t.interactive_cursor();
-    let editable = ed.view_mode != pigcode_kb::ViewMode::Reading;
-    let top = ed.first_visible_content();
-    let current = headings
-        .partition_point(|(index, _, _)| *index <= top)
-        .saturating_sub(1);
-    let base_level = headings
-        .iter()
-        .map(|(_, level, _)| *level)
-        .min()
-        .unwrap_or(1);
-    let mut list = col()
-        .key("kb-inspector-outline")
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .padding(8.0)
-        .gap(2.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        });
-
-    for (ord, &(_, level, label)) in headings.iter().enumerate() {
-        let indent = 7. + f32::from(level.saturating_sub(base_level)) * 12.;
-        let can_up = editable
-            && headings[..ord]
-                .iter()
-                .rev()
-                .find(|(_, lv, _)| *lv <= level)
-                .is_some_and(|(_, lv, _)| *lv == level);
-        let can_down = editable
-            && headings[ord + 1..]
-                .iter()
-                .find(|(_, lv, _)| *lv <= level)
-                .is_some_and(|(_, lv, _)| *lv == level);
-        let selected = current == ord;
-        list = list.child(
-            row()
-                .key(format!("kb-outline-item-{ord}"))
-                .hover_group()
-                .hover_motion_within(rune::Anim::INSTANT, rune::Anim::INSTANT)
-                .fill(if selected {
-                    t.selected
-                } else {
-                    Color::TRANSPARENT
-                })
-                .w_full()
-                .h(28.0)
-                .pl(indent)
-                .pr(4.0)
-                .gap(4.0)
-                .center_y()
-                .radius(6.0)
-                .child(instant_interactive(
-                    row()
-                        .key(format!("kb-outline-jump-{ord}"))
-                        .role("button")
-                        .label(format!("跳转到标题 {label}"))
-                        .checked(selected)
-                        .cursor(cursor)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .h_full()
-                        .gap(5.0)
-                        .center_y()
-                        .radius(5.0)
-                        .hover(if selected {
-                            Color::TRANSPARENT
-                        } else {
-                            t.hover
-                        })
-                        .press(if selected {
-                            Color::TRANSPARENT
-                        } else {
-                            t.selected
-                        })
-                        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
-                            s.kb_jump_to_heading(ord, tx);
-                        })
-                        .children(selected.then(|| {
-                            el().key(format!("kb-outline-current-{}-{ord}", tab.id))
-                                .absolute(0., 0.)
-                                .size(0., 0.)
-                                .a11y_hidden()
-                                .on_mount(move |_: &mut DesktopState, tx| {
-                                    tx.scroll_into_view_in(
-                                        "kb-inspector-outline",
-                                        format!("kb-outline-item-{ord}"),
-                                    );
-                                })
-                        }))
-                        .child(
-                            text(label.to_owned())
-                                .help_when_truncated(label.to_owned())
-                                .font(t.ty_ui)
-                                .color(if selected {
-                                    t.text_primary
-                                } else {
-                                    t.text_secondary
-                                })
-                                .truncate()
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0),
-                        ),
-                ))
-                .children(can_up.then(|| {
-                    instant_interactive(
-                        el().key(format!("kb-outline-up-{ord}"))
-                            .group_opacity(0., 1.)
-                            .role("button")
-                            .label(format!("上移章节 {label}"))
-                            .help("上移章节")
-                            .cursor(cursor)
-                            .size(20.0, 20.0)
-                            .radius(4.0)
-                            .center()
-                            .hover(t.hover)
-                            .on_press(move |s: &mut DesktopState| {
-                                s.kb_reorder_heading(ord, true);
-                            })
-                            .child(
-                                icon(&icons::ARROW_UP, 11.0)
-                                    .color(t.text_muted)
-                                    .a11y_hidden(),
-                            ),
-                    )
-                }))
-                .children(can_down.then(|| {
-                    instant_interactive(
-                        el().key(format!("kb-outline-down-{ord}"))
-                            .group_opacity(0., 1.)
-                            .role("button")
-                            .label(format!("下移章节 {label}"))
-                            .help("下移章节")
-                            .cursor(cursor)
-                            .size(20.0, 20.0)
-                            .radius(4.0)
-                            .center()
-                            .hover(t.hover)
-                            .on_press(move |s: &mut DesktopState| {
-                                s.kb_reorder_heading(ord, false);
-                            })
-                            .child(
-                                icon(&icons::ARROW_DOWN, 11.0)
-                                    .color(t.text_muted)
-                                    .a11y_hidden(),
-                            ),
-                    )
-                })),
-        );
-    }
-
-    list
-}
+mod outline;
 
 // ============================================================================
 // 4. Version History Timeline (`kb.history.{list,diff,restore}`)

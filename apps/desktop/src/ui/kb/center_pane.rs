@@ -115,7 +115,7 @@ fn build_editor_pane(
                 let mut pane_col = col().grow(1.0).shrink().min_w(0.0).min_h(0.0).w_full();
                 pane_col = pane_col.children(super::images::status(tab, pane_idx, t));
                 if tab.editor.find.open {
-                    pane_col = pane_col.child(super::find::bar(pane_idx, tab, t));
+                    pane_col = pane_col.child(super::find::bar(pane_idx, tab, pane_width, t));
                 }
                 if let Some(banner) = conflict_banner {
                     pane_col = pane_col
@@ -169,7 +169,13 @@ fn build_editor_pane(
     .on_any_press(move |s: &mut DesktopState, _, p, _| {
         // This is a passive window-wide observer. Toolbar actions (especially
         // "close split") must keep the previously focused side.
-        if p.x >= 0. && p.x < p.w && p.y >= BAR_HEIGHT && p.y < p.h && !s.kb.has_open_overlay() {
+        let pad = crate::ui::divider::PAD;
+        if p.x >= pad
+            && p.x < p.w - pad
+            && p.y >= BAR_HEIGHT
+            && p.y < p.h - pad
+            && !s.kb.has_open_overlay()
+        {
             s.kb_focus_pane(pane_idx);
         }
     })

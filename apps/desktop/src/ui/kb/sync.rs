@@ -36,7 +36,7 @@ use crate::host_bridge::{
 };
 use crate::state::{DesktopState, PrimaryNav};
 use crate::ui::kb::approval_card::encode_kb_batch_approval_reason;
-use crate::ui::kb::editor::{block_row_key, extract_anchors_from_doc, strip_md_ext};
+use crate::ui::kb::editor::{block_row_key, strip_md_ext};
 use crate::ui::kb::graph_view::{compute_force_directed_layout, fit_graph_camera};
 use crate::ui::kb::state::{
     KB_AUTOSAVE_DEBOUNCE_MS, KbCachedAsset, KbDataViewTabState, KbDistillInputs,
@@ -3712,13 +3712,8 @@ impl DesktopState {
     pub fn kb_jump_to_heading(&mut self, heading_ordinal: usize, tx: &mut Tx) {
         let pane_idx = self.kb.active_pane;
         let target = self.kb.focused_tab().and_then(|tb| {
-            let block = tb
-                .editor
-                .doc
-                .blocks()
-                .iter()
-                .filter(|b| matches!(b.kind, BlockKind::Heading { .. }))
-                .nth(heading_ordinal)?;
+            let index = *tb.editor.doc.heading_indices().get(heading_ordinal)?;
+            let block = tb.editor.doc.block_by_index(index)?;
             Some((tb.id.clone(), block.id))
         });
         if let Some((tab_id, bid)) = target {
@@ -3884,12 +3879,11 @@ impl DesktopState {
             return;
         }
         let embeds = self.kb.tab_by_id(tab_id).map(|tb| {
-            let list: Vec<(EmbedKind, String)> = tb
-                .editor
-                .doc
-                .blocks()
+            let doc = &tb.editor.doc;
+            let list: Vec<(EmbedKind, String)> = doc
+                .embed_indices()
                 .iter()
-                .filter_map(|b| match &b.kind {
+                .filter_map(|&i| match &doc.blocks()[i].kind {
                     BlockKind::EmbedBlock {
                         target, embed_kind, ..
                     } => Some((*embed_kind, target.clone())),
@@ -4717,7 +4711,6 @@ impl DesktopState {
                     self.kb_continue_rename(&tab_id);
                 } else if tb.dirty {
                     tb.close_after_ack = closing;
-                    tb.anchors = extract_anchors_from_doc(&tb.editor.doc);
                     if resave {
                         self.kb_save_tab_now(&tab_id);
                     }
@@ -5555,10 +5548,7 @@ impl DesktopState {
         let _ = open_in_new_tab;
         let tab_id = format!("kbtab-{}", self.kb.next_tab_seq);
         self.kb.next_tab_seq = self.kb.next_tab_seq.saturating_add(1);
-        let mut tab = KbTabState::from_detail(tab_id.clone(), host_id, kb_id, detail);
-        if tab.anchors.is_empty() {
-            tab.anchors = extract_anchors_from_doc(&tab.editor.doc);
-        }
+        let tab = KbTabState::from_detail(tab_id.clone(), host_id, kb_id, detail);
         self.kb.tabs.push(tab);
         self.kb.panes[pane_idx].tab_ids.push(tab_id.clone());
         self.kb.activate(pane_idx, &tab_id);
