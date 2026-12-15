@@ -709,10 +709,11 @@ pub fn unified_diff(
     }
 
     let mut out = format!("--- {old_label}\n+++ {new_label}\n");
+    // Hunks are ordered and disjoint. Advance both line numbers only
+    // over the gap since the previous start, even for sparse edits.
+    let (mut cursor, mut old_start, mut new_start) = (0, 1usize, 1usize);
     for (hs, he) in hunks {
-        let mut old_start = 1usize;
-        let mut new_start = 1usize;
-        for op in &ops[..hs] {
+        for op in &ops[cursor..hs] {
             match op {
                 DiffOp::Equal(_) => {
                     old_start += 1;
@@ -722,6 +723,7 @@ pub fn unified_diff(
                 DiffOp::Add(_) => new_start += 1,
             }
         }
+        cursor = hs;
         let mut old_count = 0usize;
         let mut new_count = 0usize;
         for op in &ops[hs..he] {

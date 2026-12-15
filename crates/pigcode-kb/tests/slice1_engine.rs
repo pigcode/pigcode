@@ -2255,3 +2255,22 @@ fn edited_yaml_keeps_inline_comments_without_mistaking_quoted_hashes() {
     assert_eq!(next.get("tags"), Some(&json!(["one", "three"])));
     assert_eq!(new_body, body);
 }
+
+#[test]
+fn isolated_edits_keep_both_hunk_line_numbers_after_insertions_and_deletions() {
+    let (patch, added, removed) = pigcode_kb::snapshots::unified_diff(
+        "原文",
+        "一\n二\n三\n四\n五\n六\n七\n八",
+        "改后",
+        "一\n甲\n乙\n二\n三\n五\n六\n丁\n八",
+        0,
+    );
+    assert_eq!((added, removed), (3, 2));
+    assert_eq!(
+        patch
+            .lines()
+            .filter(|s| s.starts_with("@@"))
+            .collect::<Vec<_>>(),
+        vec!["@@ -2,0 +2,2 @@", "@@ -4,1 +6,0 @@", "@@ -7,1 +8,1 @@",]
+    );
+}
