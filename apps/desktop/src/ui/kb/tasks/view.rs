@@ -8,7 +8,7 @@ use crate::ui::kb::{
     state::{KbTabState, filename_stem_from_rel_path},
 };
 use crate::ui::{icons, settings::instant_interactive, theme::PigcodeTheme};
-use pigcode_protocol::kb::{KbTaskItem, KbTaskSetCheckedParams};
+use pigcode_protocol::kb::{KbTaskItem, KbTaskListResult, KbTaskSetCheckedParams};
 use rune::{Anim, El, Icon, Key, ScrollSpec, Tx, col, el, hairline, icon, row, text};
 use rune_kit::TextInput;
 
@@ -105,6 +105,21 @@ fn search(tab: &KbTabState, list: &TaskList, pane: usize, t: &PigcodeTheme) -> E
         }))
 }
 
+fn switch_filter(s: &mut DesktopState, id: &str, pane: usize, value: Filter, tx: &mut Tx) {
+    s.kb_focus_pane(pane);
+    if let Some(list) = s.tasks_mut(id)
+        && list.filter != value
+    {
+        list.filter = value;
+        list.offsets.clear();
+        list.error = None;
+        list.page = None;
+        s.kb_load_tasks(id);
+        tx.scroll_to_instant(scroll_key(pane, id), 0., 0.);
+        tx.instant();
+    }
+}
+
 fn filters(tab: &KbTabState, list: &TaskList, pane: usize, compact: bool, t: &PigcodeTheme) -> El {
     let mut group = row()
         .key(format!("kb-task-filters-p{pane}"))
@@ -135,18 +150,7 @@ fn filters(tab: &KbTabState, list: &TaskList, pane: usize, compact: bool, t: &Pi
                 .gap(6.)
                 .center_y()
                 .on_press_tx(move |s: &mut DesktopState, tx| {
-                    s.kb_focus_pane(pane);
-                    if let Some(list) = s.tasks_mut(&id)
-                        && list.filter != value
-                    {
-                        list.filter = value;
-                        list.offsets.clear();
-                        list.error = None;
-                        list.page = None;
-                        s.kb_load_tasks(&id);
-                        tx.scroll_to_instant(scroll_key(pane, &id), 0., 0.);
-                        tx.instant();
-                    }
+                    switch_filter(s, &id, pane, value, tx);
                 })
                 .child(text(title).font(t.ty_caption).color(if active {
                     t.text_primary
@@ -161,6 +165,109 @@ fn filters(tab: &KbTabState, list: &TaskList, pane: usize, compact: bool, t: &Pi
         ));
     }
     group
+}
+
+/// Counts on the page cover the search and source directory, before
+/// applying the status tab. Distinguish zero results from no open tasks.
+fn empty(
+    tab: &KbTabState,
+    list: &TaskList,
+    page: &KbTaskListResult,
+    pane: usize,
+    t: &PigcodeTheme,
+) -> El {
+    let scoped = !list.joined_query().is_empty();
+    let (label, next) = if page.total == 0 {
+        (
+            if scoped {
+                "没有匹配的待办"
+            } else {
+                "还没有待办"
+            }
+            .into(),
+            None,
+        )
+    } else {
+        let message = match list.filter {
+            Filter::Today => "今天没有到期的待办".into(),
+            Filter::Overdue => "没有逾期的待办".into(),
+            Filter::Done => "还没有完成的待办".into(),
+            Filter::Open if scoped => format!("匹配的 {} 项待办均已完成", page.total),
+            Filter::Open => "待办已全部完成".into(),
+            Filter::All => "当前页没有待办".into(),
+        };
+        (
+            message,
+            Some(if page.remaining > 0 {
+                Filter::Open
+            } else {
+                Filter::Done
+            }),
+        )
+    };
+    let key = match list.filter {
+        Filter::Today => "today",
+        Filter::Overdue => "overdue",
+        _ => "other",
+    };
+    let mut content = col()
+        .py(34.)
+        .w_full()
+        .gap(10.)
+        .items_center()
+        .child(icon(&ICON_TASK, 24.).color(t.text_muted).a11y_hidden())
+        .child(
+            text(label)
+                .key(format!("kb-task-empty-{key}-p{pane}"))
+                .font(t.ty_ui_medium)
+                .wrap_anywhere()
+                .color(t.text_primary),
+        );
+    if page.total == 0 && !scoped {
+        return content.child(
+            text("在任意笔记中输入「- [ ] 任务内容」，保存后即可在这里查看。")
+                .font(t.ty_caption)
+                .color(t.text_secondary)
+                .wrap_anywhere(),
+        );
+    }
+    if !list.loading && list.pending.is_none() && list.read_error.is_none() {
+        let id = tab.id.clone();
+        let action = next.map_or_else(
+            || "清除搜索和目录筛选".to_owned(),
+            |filter| format!("查看{}（{}）", filter.title(), filter.total(page)),
+        );
+        content = content.child(instant_interactive(
+            row()
+                .key(format!("kb-task-empty-action-p{pane}"))
+                .role("button")
+                .label(action.clone())
+                .h(28.)
+                .px(10.)
+                .center_y()
+                .radius(6.)
+                .fill(t.field_bg)
+                .hover(t.hover)
+                .press(t.selected)
+                .cursor(t.interactive_cursor())
+                .on_press_tx(move |s: &mut DesktopState, tx| {
+                    if let Some(filter) = next {
+                        switch_filter(s, &id, pane, filter, tx);
+                    } else {
+                        s.kb_focus_pane(pane);
+                        if let Some(list) = s.tasks_mut(&id) {
+                            list.folder = None;
+                            list.picking = false;
+                            list.query.replace_text("");
+                            s.kb_task_query_changed(pane, &id, tx);
+                            tx.focus(format!("kb-task-search-p{pane}"), false);
+                        }
+                    }
+                })
+                .child(text(action).font(t.ty_caption).color(t.text_primary)),
+        ));
+    }
+    content
 }
 
 pub(crate) fn build(
@@ -189,7 +296,11 @@ pub(crate) fn build(
                 page.total
             )
         } else {
-            format!("匹配 {} 项", list.filter.total(page))
+            format!(
+                "匹配 {} 项 · 已完成 {} 项",
+                page.total,
+                Filter::Done.total(page)
+            )
         }
     } else {
         String::new()
@@ -342,48 +453,7 @@ pub(crate) fn build(
             .key(format!("kb-task-match-p{pane}-{}", page.total))
             .w_full();
         if page.items.is_empty() {
-            let label = if !list.joined_query().is_empty() {
-                "没有匹配的待办"
-            } else if page.total == 0 {
-                "还没有待办"
-            } else if list.filter == Filter::Today {
-                "今天没有到期的待办"
-            } else if list.filter == Filter::Overdue {
-                "没有逾期的待办"
-            } else if list.filter == Filter::Done {
-                "还没有完成的待办"
-            } else {
-                "待办已全部完成"
-            };
-            items = items.child(
-                col()
-                    .py(34.)
-                    .w_full()
-                    .gap(10.)
-                    .items_center()
-                    .child(icon(&ICON_TASK, 24.).color(t.text_muted).a11y_hidden())
-                    .child(
-                        text(label)
-                            .key(format!(
-                                "kb-task-empty-{}-p{pane}",
-                                match list.filter {
-                                    Filter::Today => "today",
-                                    Filter::Overdue => "overdue",
-                                    _ => "other",
-                                }
-                            ))
-                            .font(t.ty_ui_medium)
-                            .color(t.text_primary),
-                    )
-                    .children(
-                        (page.total == 0 && list.joined_query().is_empty()).then(|| {
-                            text("在任意笔记中输入「- [ ] 任务内容」，保存后即可在这里查看。")
-                                .font(t.ty_caption)
-                                .color(t.text_secondary)
-                                .wrap_anywhere()
-                        }),
-                    ),
-            );
+            items = items.child(empty(tab, list, page, pane, t));
         }
         for (index, item) in page.items.iter().enumerate() {
             let path = &item.rel_path;

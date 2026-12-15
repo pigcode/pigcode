@@ -280,3 +280,47 @@ fn choose_a_source_folder_without_typing_search_syntax() {
     assert!(wait_for(&mut rt, "kb-task-match-p0-2"));
     assert!(rt.accessibility_json().to_string().contains("核实分组"));
 }
+
+#[test]
+fn last_match_can_be_followed_to_done_and_back_without_resetting_search() {
+    let root = tempfile::tempdir().unwrap();
+    let body = "- [ ] 新建草稿\n- [ ] 归档续写证据\n";
+    let (_p, mut rt, _) = writing::live_note(root.path(), "交接.md", body);
+    paint(&mut rt);
+    rt.click("kb-nav-tasks");
+    assert!(wait_for(&mut rt, "kb-task-toggle-p0-1"));
+    rt.click("kb-task-search-p0");
+    rt.paste("归档");
+    assert!(wait_for(&mut rt, "kb-task-match-p0-1"));
+    rt.click("kb-task-toggle-p0-0");
+    assert!(wait_for(&mut rt, "kb-task-empty-other-p0"));
+    let ax = rt.accessibility_json().to_string();
+    assert!(ax.contains("匹配的 1 项待办均已完成"));
+    assert!(!ax.contains("没有匹配的待办"));
+    rt.click("kb-task-empty-action-p0");
+    assert!(wait_for(&mut rt, "kb-task-toggle-p0-0"));
+    assert!(
+        rt.accessibility_json()
+            .to_string()
+            .contains("重新打开 归档续写证据")
+    );
+    rt.click("kb-task-undo-p0");
+    assert!(wait_for(&mut rt, "kb-task-empty-action-p0"));
+    rt.click("kb-task-empty-action-p0");
+    assert!(wait_for(&mut rt, "kb-task-toggle-p0-0"));
+    assert!(rt.find("kb-task-toggle-p0-1").is_none());
+    rt.click("kb-task-search-p0");
+    rt.paste("无匹配");
+    assert!(wait_for(&mut rt, "kb-task-match-p0-0"));
+    assert!(
+        rt.accessibility_json()
+            .to_string()
+            .contains("没有匹配的待办")
+    );
+    rt.click("kb-task-empty-action-p0");
+    assert!(wait_for(&mut rt, "kb-task-toggle-p0-1"));
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("交接.md")).unwrap(),
+        body
+    );
+}
