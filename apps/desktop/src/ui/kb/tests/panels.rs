@@ -1,4 +1,5 @@
 //! Keyboard workflows, visible composition and bounded side-panel work.
+mod typing;
 use super::*;
 use crate::ui::kb::editor::{active_input_key, block_row_key};
 

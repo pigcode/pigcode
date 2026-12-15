@@ -16,6 +16,7 @@ import zlib
 ROOT = Path(__file__).resolve().parents[1]
 DESKTOP_TEST = "kb_long_input_release_benchmark"
 PANELS_TEST = "kb_expanded_sidebar_input_benchmark"
+BURSTS_TEST = "kb_keyboard_burst_benchmark"
 SUSTAINED_TESTS = {16: "kb_sustained_input_benchmark", 64: "kb_endurance_input_benchmark"}
 MARKDOWN_TEST = "kb_markdown_boundaries_benchmark"
 
@@ -125,6 +126,7 @@ def main() -> int:
     scene.add_argument("--markdown", action="store_true", help="只测文档模型中的代码块与连续双链编辑，不含界面")
     scene.add_argument("--sustained", type=int, nargs="?", const=16, default=0, choices=SUSTAINED_TESTS,
                        help="万行笔记每秒输入 15 次，含系统排队，默认 16 秒，可指定 64 秒")
+    scene.add_argument("--bursts", action="store_true", help="多面板开启查找，每一帧投递 8 次文本按键，共 960 次")
     scene.add_argument("--panels", action="store_true", help="运行桌面端同时展开千个标签和五千个章节的场景")
     parser.add_argument("--workers", type=int, choices=range(max_workers + 1), default=0)
     parser.add_argument("--runs", type=int, choices=range(1, 11), default=1)
@@ -139,15 +141,17 @@ def main() -> int:
                 "--test", "markdown_pressure", MARKDOWN_TEST, "--", "--ignored", "--nocapture",
             ]
             batch = desktop_rows(ROOT, command, opts.workers, payload)
-        elif opts.desktop or opts.panels or opts.sustained:
-            test = SUSTAINED_TESTS.get(opts.sustained, PANELS_TEST if opts.panels else DESKTOP_TEST)
+        elif opts.desktop or opts.panels or opts.bursts or opts.sustained:
+            test = SUSTAINED_TESTS.get(opts.sustained, DESKTOP_TEST)
+            if opts.panels or opts.bursts:
+                test = BURSTS_TEST if opts.bursts else PANELS_TEST
             command = [
                 "cargo", "test", "--release", "--locked", "-p", "pigcode-desktop",
                 "--bin", "pigcode-desktop", test,
                 "--", "--ignored", "--nocapture",
             ]
             batch = desktop_rows(
-                ROOT, command, opts.workers, payload, panels=opts.panels, sustained=opts.sustained
+                ROOT, command, opts.workers, payload, panels=opts.panels or opts.bursts, sustained=opts.sustained
             )
         else:
             mobile, _ = run(ROOT / "apps/mobile/app", opts.workers, payload)
@@ -157,8 +161,9 @@ def main() -> int:
             seek = f" · 跳转 {row['seekUs']/1000:.2f} ms" if "seekUs" in row else ""
             peak = f" · 最长 {duration(row['maxUs'])}" if "maxUs" in row else ""
             phase = "文档模型 · " if "editUs" in row else "含排队 · " if opts.sustained else ""
+            count = f"{row['n']} 组 × {row['keysPerFrame']} 次按键" if opts.bursts else f"{row['n']} 次输入"
             print(
-                f"轮次 {i + 1} · {phase}{row.get('phase','手机正文')} · {row['n']} 次输入"
+                f"轮次 {i + 1} · {phase}{row.get('phase','手机正文')} · {count}"
                 f" · P50 {duration(row['p50Us'])} · P99 {duration(row['p99Us'])}{seek}"
                 f"{peak} · 达到或超过 50 ms 共 {row['over50']} 次",
                 flush=True,

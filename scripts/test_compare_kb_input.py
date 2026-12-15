@@ -72,6 +72,15 @@ class FrameComparison(unittest.TestCase):
         self.assertFalse(passes(uniform, variable))
         self.assertTrue(passes(variable, uniform))
 
+    def test_keyboard_bursts_require_eight_keys_and_a_visible_commit(self):
+        rows = [r | dict(phase="连续按键", keysPerFrame=8, commits=[2] * 120) for r in panels()]
+        self.assertTrue(passes(rows, rows))
+        for patch in (dict(keysPerFrame=1), dict(commits=[0]*120), dict(commits=None)):
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                read([rows[0] | patch])
+        with self.assertRaises(ValueError):
+            passes(rows, panels())
+
     def test_sustained_checks_peak_including_queue_in_each_phase(self):
         for k, _ in enumerate(bench.SUSTAINED):
             rows = sustained()

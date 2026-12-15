@@ -246,6 +246,7 @@ cargo run -p pigcode-desktop -- --snap /tmp/pigcode-desktop.png
 ```bash
 python3 scripts/benchmark_kb_input.py --desktop --runs 3
 python3 scripts/benchmark_kb_input.py --panels --runs 3
+python3 scripts/benchmark_kb_input.py --bursts --runs 3
 python3 scripts/benchmark_kb_input.py --sustained --runs 3
 python3 scripts/benchmark_kb_input.py --markdown --runs 3
 (cd apps/mobile/app && flutter pub get)
@@ -257,6 +258,8 @@ python3 scripts/benchmark_kb_input.py --runs 3
 启动时，桌面端会先采样整机 CPU 占用率。若 CPU 使用率达到 85%，侧栏的本机额度自动查询会暂缓，单由 CPU 引起的等待最多 10 秒。如果还在知识库连续输入或查找，即使已过 10 秒，也会等停笔约 1 秒再启动。手动刷新用量可以直接查询。正文编辑、查找和保存均无需等待额度查询。
 
 使用 `--panels` 可以单独测桌面端的重负载界面。该场景展开含 1000 个子标签的侧栏和 5000 个章节的大纲，在第 5002 行连续输入 120 次，检查整篇内存中的 Markdown。输出中的 `layoutNodes` 记录每帧布局节点数。此场景使用模拟目录，落盘校验由普通输入基准覆盖。
+
+使用 `--bursts` 在上述规模的多面板里同时开启文内查找，每次更新前连续发送 8 个普通文本按键，共 120 组。每组计一次耗时，`commits` 记录每组界面更新次数。测试核验正文并要求保留全部 960 步撤销历史。输入法选词与提交仍走原有路径。
 
 使用 `--sustained` 在一万行正文中每秒输入 15 次。先写 8 秒，再打开查找续写 8 秒，最后比对主机上的完整文件。改用 `--sustained 64` 可以把两个阶段分别延长到 32 秒，共输入 960 次。`readyUs` 是每次计划输入到实际开始的等待，`frameUs` 是从开始输入到本帧更新完成的时间。比较时使用包含两部分的 `responseUs`，高负载下排队的时间也会计入。
 

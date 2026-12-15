@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""比较两份同场景的桌面输入记录，支持 --desktop、--panels 和 --sustained。"""
+"""比较两份同场景的桌面输入记录，支持 --desktop、--panels、--bursts 和 --sustained。"""
 from __future__ import annotations
 
 import argparse
@@ -11,6 +11,7 @@ from typing import NamedTuple
 
 PHASES = ("正文", "同时查找")
 PANELS = ("展开标签与大纲",)
+BURSTS = ("连续按键",)
 SUSTAINED = ("先写", "续写")
 LIMIT_US = 50_000
 
@@ -31,7 +32,7 @@ def read_run(path: Path) -> Run:
     rows = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
         raise ValueError(f"{path} 缺少完整的桌面端测量轮次")
-    groups = next((g for g in (PHASES, PANELS, SUSTAINED) if rows[0].get("phase") == g[0]), None)
+    groups = next((g for g in (PHASES, PANELS, BURSTS, SUSTAINED) if rows[0].get("phase") == g[0]), None)
     if not groups or len(rows) % len(groups):
         raise ValueError(f"{path} 没有识别到完整的桌面输入场景")
     phases: dict[str, list[list[int]]] = {phase: [] for phase in groups}
@@ -49,6 +50,11 @@ def read_run(path: Path) -> Run:
         ):
             raise ValueError(f"{path} 第 {i + 1} 项的帧数、耗时或测量条件无效")
         rate = 0
+        if groups == BURSTS and (
+            type(row.get("keysPerFrame")) is not int or row["keysPerFrame"] != 8
+            or not samples_ok(row.get("commits"), size) or min(row["commits"]) == 0
+        ):
+            raise ValueError(f"{path} 第 {i + 1} 项的按键批次或界面提交计数无效")
         if groups == SUSTAINED:
             rate = row.get("rate")
             wait, elapsed = row.get("readyUs"), row.get("responseUs")
@@ -96,7 +102,7 @@ def compare(before: Run, after: Run) -> bool:
         for name, q in (("P50", 0.50), ("P95", 0.95), ("P99", 0.99), ("最长", 1.0)):
             a, b = percentile(old, q), percentile(new, q)
             print(f"  {name}  {a / 1000:.3f} → {b / 1000:.3f} ms")
-        if groups == PANELS:
+        if groups in (PANELS, BURSTS):
             deviations = [
                 statistics.pstdev(percentile(sorted(r), .99) for r in run.phases[phase])
                 for run in (before, after)
