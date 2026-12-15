@@ -404,3 +404,92 @@ fn deleting_a_temporary_pair_closes_the_reader_and_protects_edits_after_dispatch
     assert!(writer.dirty && writer.source_missing);
     assert_eq!(writer.editor.current_raw_markdown(), "还没有写入的最后一句");
 }
+
+#[test]
+fn restoring_while_the_delete_was_in_flight_keeps_typing_and_can_save_again() {
+    let wait = Duration::from_secs(9);
+    let root = tempfile::tempdir().unwrap();
+    let name = "交接.md";
+    let (_profile, mut rt, id) = writing::live_note(root.path(), name, "未完成");
+    let kb = rt.state.kb.focused_tab().unwrap().kb_id.clone();
+    rt.update(|s, _| s.kb_delete_note(kb.clone(), name.into()));
+    // The host has not been polled for the reply yet.
+    rt.ime(rune::Ime::Commit("的验收".into()));
+    rt.frame(0.);
+    assert!(poll_until(&mut rt, wait, |s| !s.kb.caches[&kb]
+        .trash
+        .is_empty()));
+    let writer = rt.state.kb.tab_by_id(&id).unwrap();
+    assert!(writer.dirty && writer.source_missing);
+    let trash = rt.state.kb.caches[&kb].trash[0].id.clone();
+    rt.update(|s, _| s.kb_restore_trash_item(kb.clone(), trash));
+    assert!(poll_until(&mut rt, wait, |s| s.kb.caches[&kb]
+        .trash
+        .is_empty()
+        && s.toast_message
+            .as_ref()
+            .is_some_and(|m| m.contains("已从回收站恢复"))));
+    let tab = rt.state.kb.tab_by_id(&id).unwrap();
+    assert!(
+        !tab.source_missing,
+        "restored original is still marked missing"
+    );
+    assert_eq!(tab.editor.current_raw_markdown(), "未完成的验收");
+    assert_eq!(tab.editor.doc.undo_len(), 1);
+    rt.update(|s, _| s.kb_save_tab_now(&id));
+    assert!(poll_until(&mut rt, wait, |s| s
+        .kb
+        .tab_by_id(&id)
+        .is_some_and(|t| !t.dirty
+            && t.save_in_flight_seq.is_none()
+            && t.conflict.is_none())));
+    assert_eq!(
+        std::fs::read_to_string(root.path().join(name)).unwrap(),
+        "未完成的验收"
+    );
+}
+
+#[test]
+fn a_different_restore_cannot_claim_a_pending_draft_at_the_same_path() {
+    use pigcode_protocol::kb::KbNoteDetail;
+    let mut s = DesktopState::default();
+    s.load_kb_workspace_scene_fixture(false);
+    let tab = s.kb.focused_tab().unwrap();
+    let (host, kb, id, rev) = (
+        tab.host_id.clone(),
+        tab.kb_id.clone(),
+        tab.id.clone(),
+        tab.revision,
+    );
+    let mut summary = s.kb.caches[&kb]
+        .note_summaries
+        .iter()
+        .find(|n| n.rel_path == tab.rel_path)
+        .unwrap()
+        .clone();
+    summary.revision = rev + 1;
+    let mut detail = KbNoteDetail {
+        summary,
+        raw_content: "同名的另一个版本".into(),
+        body: "同名的另一个版本".into(),
+        content_sha256: "other-content".into(),
+        properties: Default::default(),
+        source: None,
+        diagnostics: Vec::new(),
+        anchors: Vec::new(),
+    };
+    let tab = s.kb.tab_by_id_mut(&id).unwrap();
+    tab.editor.reload_markdown("本地修改");
+    tab.dirty = true;
+    tab.source_missing = true;
+    tab.content_sha256 = "saved-base".into();
+    s.kb.reconnect_restored(&host, &kb, &detail);
+    assert!(s.kb.tab_by_id(&id).unwrap().source_missing);
+    detail.content_sha256 = "saved-base".into();
+    detail.summary.note_key = "other-note".into();
+    s.kb.reconnect_restored(&host, &kb, &detail);
+    let tab = s.kb.tab_by_id(&id).unwrap();
+    assert!(tab.source_missing && tab.dirty);
+    assert_eq!(tab.revision, rev);
+    assert_eq!(tab.editor.current_raw_markdown(), "本地修改");
+}

@@ -4499,10 +4499,8 @@ impl DesktopState {
                                 && tb.kb_id == kb_id
                                 && (tb.rel_path == detail.summary.rel_path
                                     || tb.note_key == detail.summary.note_key)
-                                && !tb.dirty
-                                && !tb.has_property_draft()
+                                && !tb.has_pending_changes()
                                 && tb.revision <= detail.summary.revision
-                                && tb.save_in_flight_seq.is_none()
                         })
                         .map(|tb| tb.id.clone())
                         .collect();
@@ -4918,11 +4916,14 @@ impl DesktopState {
                 result,
             } => {
                 let res = *result;
-                if let Some(note) = res.note
-                    && self.kb.active_kb_id.as_ref() == Some(&kb_id)
-                {
-                    let pane = self.kb.active_pane;
-                    self.kb_mount_note_in_pane(host_id, kb_id.clone(), note, pane, true);
+                if let Some(note) = res.note {
+                    self.kb.reconnect_restored(&host_id, &kb_id, &note);
+                    if self.kb.active_kb_id.as_ref() == Some(&kb_id)
+                        && self.kb.active_host_id.as_ref() == Some(&host_id)
+                    {
+                        let pane = self.kb.active_pane;
+                        self.kb_mount_note_in_pane(host_id, kb_id.clone(), note, pane, true);
+                    }
                 }
                 self.kb_refresh_kb_contents(&kb_id);
                 self.show_toast(format!("已从回收站恢复「{}」", res.rel_path));
@@ -5573,9 +5574,11 @@ impl DesktopState {
             .cloned()
         {
             if let Some(tb) = self.kb.tab_by_id_mut(&existing_tid)
-                && !tb.dirty
+                && !tb.has_pending_changes()
+                && (tb.source_missing || tb.revision <= detail.summary.revision)
             {
-                tb.apply_saved_detail(detail, true);
+                let changed = tb.content_sha256 != detail.content_sha256;
+                tb.apply_saved_detail(detail, changed);
             }
             self.kb.activate(pane_idx, &existing_tid);
             self.kb.active_pane = pane_idx;

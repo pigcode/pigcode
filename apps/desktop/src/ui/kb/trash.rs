@@ -5,7 +5,7 @@ use crate::state::{DesktopState, PrimaryNav};
 use crate::ui::{settings::instant_interactive, theme::PigcodeTheme};
 use pigcode_protocol::{
     HostId,
-    kb::{KbId, KbTrashId, KbTrashItem},
+    kb::{KbId, KbNoteDetail, KbTrashId, KbTrashItem},
 };
 use rune::{El, row, text};
 use std::{
@@ -14,6 +14,37 @@ use std::{
 };
 
 impl KbWorkspaceState {
+    /// A delete and its undo can straddle input from another pane or an
+    /// IME. Reattach only the exact saved base. Never replace a draft with
+    /// the restored file or let a different version become its save base.
+    pub(super) fn reconnect_restored(
+        &mut self,
+        host: &HostId,
+        library: &KbId,
+        note: &KbNoteDetail,
+    ) {
+        for tab in &mut self.tabs {
+            if tab.source_missing
+                && tab.kind == KbTabKind::Note
+                && &tab.host_id == host
+                && &tab.kb_id == library
+                && tab.rel_path == note.summary.rel_path
+                && tab.note_key == note.summary.note_key
+                && !tab.content_sha256.is_empty()
+                && tab.content_sha256 == note.content_sha256
+                && tab.conflict.is_none()
+            {
+                tab.revision = note.summary.revision;
+                tab.last_saved_at = Some(note.summary.updated_at.clone());
+                tab.source_missing = false;
+                tab.save_error = None;
+                if tab.dirty {
+                    tab.dirty_since = Some(Instant::now());
+                }
+            }
+        }
+    }
+
     pub(super) fn detach_deleted(&mut self, library: &KbId, path: &str) {
         let mut gone = HashSet::new();
         for tab in self.tabs.iter_mut().filter(|tab| {
