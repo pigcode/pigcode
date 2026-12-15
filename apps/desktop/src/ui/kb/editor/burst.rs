@@ -1,14 +1,15 @@
 //! A display-paced window may deliver several text keys in one turn.
 //! Rune normally rebuilds the view before routing each subsequent key.
-//! Retain native caret following on the first key and publish the rest of
-//! a plain append at the same frame's follow-up poll. There is no input
-//! queue here: save, undo and the next key always see the current document.
-use super::{BlockId, BlockKind, DesktopState, Key, KeyEvent, Tx, ViewMode};
+//! Let the native field handle every key (including its caret following).
+//! After each confirmed plain append, publish the layout at the follow-up
+//! poll of this same frame. Save and undo always see the current document.
+use super::{BlockId, BlockKind, DesktopState, KbNoteEditorState, Key, KeyEvent, Tx, ViewMode};
 
 #[derive(Default)]
 pub(in crate::ui::kb) struct TextFrame {
     polling: bool,
     field: Option<(String, BlockId)>,
+    expecting_text: bool,
     redraw: bool,
 }
 
@@ -17,6 +18,7 @@ impl TextFrame {
         // Runtimes without a same-frame poll keep Rune's default path.
         self.polling = tx.input_waiting();
         self.field = None;
+        self.expecting_text = false;
         if std::mem::take(&mut self.redraw) {
             tx.instant();
             return true;
@@ -25,8 +27,26 @@ impl TextFrame {
     }
 }
 
+/// Check before and after native input. A space can turn plain text into
+/// a heading or list, and composition or completion can take over the field.
+fn plain_tail(ed: &KbNoteEditorState, id: BlockId) -> bool {
+    let edit = &ed.active_edit;
+    ed.active_block == Some(id)
+        && ed.view_mode != ViewMode::Reading
+        && ed.active_table_cell.is_none()
+        && !ed.popup_armed
+        && edit.focused
+        && edit.preedit().is_none()
+        && !edit.has_extra_carets()
+        && edit.anchor == edit.focus
+        && edit.focus == edit.text.len()
+        && ed.doc.block(id).is_some_and(|b| {
+            matches!(b.kind, BlockKind::Paragraph) && b.inline.is_empty() && b.raw == edit.text
+        })
+}
+
 impl DesktopState {
-    pub(super) fn kb_append_in_frame(
+    pub(super) fn kb_prepare_text_key(
         &mut self,
         pane: usize,
         tab_id: &str,
@@ -38,8 +58,9 @@ impl DesktopState {
             return false;
         }
         let frame = &mut self.kb.text_frame;
+        frame.expecting_text = false;
         let previous = frame.field.take();
-        let text = matches!(&ev.key, Key::Text(s) if !s.is_empty() && s.chars().all(char::is_alphanumeric))
+        let text = matches!(&ev.key, Key::Text(s) if !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || " ,.!?，。！？、；：".contains(c)))
             && !ev.mods.cmd
             && !ev.mods.ctrl
             && !ev.mods.alt;
@@ -64,70 +85,77 @@ impl DesktopState {
         let Some(id) = ed.active_block else {
             return false;
         };
+        if !plain_tail(ed, id) {
+            return false;
+        }
+        if text {
+            // A change event immediately follows a key accepted by the
+            // field. A paste or IME update does not arm this path.
+            let frame = &mut self.kb.text_frame;
+            frame.field = Some(
+                previous
+                    .filter(|(owner, bid)| owner == tab_id && *bid == id)
+                    .unwrap_or_else(|| (tab_id.to_owned(), id)),
+            );
+            frame.expecting_text = true;
+            return false;
+        }
+        if !previous.is_some_and(|(owner, bid)| owner == tab_id && bid == id) {
+            return false;
+        }
+        // A visual move can directly precede a paste or an IME commit.
+        // Resolve it synchronously with the updated row, never replay it
+        // later into a different selection or field.
+        let Some(rect) = ed.block_rects.get(&id) else {
+            return false;
+        };
         let edit = &mut ed.active_edit;
-        if ed.view_mode == ViewMode::Reading
-            || ed.active_table_cell.is_some()
-            || ed.popup_armed
-            || !edit.focused
-            || edit.preedit().is_some()
-            || edit.has_extra_carets()
-            || edit.anchor != edit.focus
-            || edit.focus != edit.text.len()
-            || !ed.doc.block(id).is_some_and(|b| {
-                matches!(b.kind, BlockKind::Paragraph) && b.inline.is_empty() && b.raw == edit.text
-            })
-        {
+        let scale = tx.scale();
+        let fonts = crate::ui::theme::BUNDLED_FONTS;
+        let families = (
+            crate::ui::theme::BUNDLED_FONT_FAMILIES.0,
+            self.applied_mono_slot,
+        );
+        let _scope = rune::text::with_fonts(fonts, families);
+        let mut measure = rune::text::TextSystem::new(fonts, families);
+        let layout = measure.layout_rich_with(
+            &edit.text,
+            &[],
+            style,
+            scale,
+            Some(rect[2] * scale),
+            rune::text::RichLayoutOptions::new().wrap_anywhere(),
+        );
+        if ev.key == Key::Up && layout.len() <= 1 {
             return false;
         }
-        if !previous
-            .as_ref()
-            .is_some_and(|(source, bid)| source == tab_id && *bid == id)
-        {
-            if text {
-                self.kb.text_frame.field = Some((tab_id.to_owned(), id));
-            }
-            return false;
+        let _ = edit.key(ev, Some(&layout));
+        self.kb_editor_on_input_selection(pane, tab_id, tx);
+        tx.instant();
+        true
+    }
+
+    pub(super) fn kb_finish_append(&mut self, pane: usize, tab_id: &str, tx: &mut Tx) {
+        let frame = &mut self.kb.text_frame;
+        if !std::mem::take(&mut frame.expecting_text) {
+            frame.field = None;
+            return;
         }
-        if motion {
-            // A visual move can directly precede a paste or an IME commit.
-            // Resolve it synchronously with the updated row, never replay it
-            // later into a different selection or field.
-            let Some(rect) = ed.block_rects.get(&id) else {
-                return false;
-            };
-            let scale = tx.scale();
-            let fonts = crate::ui::theme::BUNDLED_FONTS;
-            let families = (
-                crate::ui::theme::BUNDLED_FONT_FAMILIES.0,
-                self.applied_mono_slot,
-            );
-            let _scope = rune::text::with_fonts(fonts, families);
-            let mut measure = rune::text::TextSystem::new(fonts, families);
-            let layout = measure.layout_rich_with(
-                &edit.text,
-                &[],
-                style,
-                scale,
-                Some(rect[2] * scale),
-                rune::text::RichLayoutOptions::new().wrap_anywhere(),
-            );
-            if ev.key == Key::Up && layout.len() <= 1 {
-                return false;
-            }
-            let _ = edit.key(ev, Some(&layout));
-            self.kb_editor_on_input_selection(pane, tab_id, tx);
-            tx.instant();
-            return true;
+        let Some((owner, id)) = frame.field.take() else {
+            return;
+        };
+        if owner != tab_id || self.kb.active_pane != pane {
+            return;
         }
-        // Use the field's own editing rules and ordinary document sync for
-        // each event. Never wait for a timer to apply input or mark it dirty.
-        let _ = edit.key(ev, None);
-        edit.mark_edited();
-        self.kb_editor_on_input_change(pane, tab_id, tx);
-        self.kb.text_frame.field = previous;
+        let Some(tab) = self.kb.pane_active_tab(pane).filter(|tab| tab.id == owner) else {
+            return;
+        };
+        if !plain_tail(&tab.editor, id) {
+            return;
+        }
+        self.kb.text_frame.field = Some((owner, id));
         self.kb.text_frame.redraw = true;
         tx.request_poll();
         tx.live_only();
-        true
     }
 }

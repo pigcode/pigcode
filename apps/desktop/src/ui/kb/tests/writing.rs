@@ -1030,7 +1030,7 @@ fn a_burst_updates_the_document_per_key_but_lays_out_only_the_last_visible_text(
     rt.frame(0.);
     let focus = rt.presented_focus_key().unwrap().to_owned();
     let before = rt.stats.commits;
-    let added = "a1234文本6789z";
+    let added = "a1234 文本，6789。Ready! z";
     queue_text(&mut rt, added);
     rt.frame(0.016);
     let ed = &rt.state.kb.tab_by_id(&id).unwrap().editor;
@@ -1041,7 +1041,10 @@ fn a_burst_updates_the_document_per_key_but_lays_out_only_the_last_visible_text(
     assert_eq!(rt.presented_focus_key(), Some(focus.as_str()));
     assert!(rt.accessibility_json().to_string().contains(&expected));
     let count = rt.stats.commits - before;
-    assert!(count <= 3, "{count} commits for one keyboard burst");
+    assert_eq!(
+        count, 1,
+        "intermediate keyboard layouts are not visible to the user"
+    );
     cmd(&mut rt, 'z', false);
     assert_eq!(
         rt.state
@@ -1192,5 +1195,36 @@ fn closing_immediately_after_a_shared_frame_waits_for_all_the_text() {
     assert_eq!(
         std::fs::read_to_string(root.path().join("确认写入.md")).unwrap(),
         format!("{body}{edits}")
+    );
+}
+
+#[test]
+fn a_single_key_never_needs_a_second_frame_or_steals_the_following_composition() {
+    let (mut rt, id) = writing_scene("记录");
+    rt.poll = Some(|s, _, tx| s.kb_poll_write_deadlines(tx));
+    rt.frame(0.);
+    queue_text(&mut rt, "Z");
+    rt.frame(0.016);
+    assert!(rt.accessibility_json().to_string().contains("记录Z"));
+    let editor = &rt.state.kb.tab_by_id(&id).unwrap().editor;
+    assert_eq!(editor.doc.body_markdown(), "记录Z");
+    assert_eq!(editor.doc.undo_len(), 1);
+    queue_text(&mut rt, "P");
+    rt.ime(rune::Ime::Preedit("shi".into(), Some((0, 3)), Vec::new()));
+    rt.frame(0.016);
+    let ed = &rt.state.kb.tab_by_id(&id).unwrap().editor;
+    assert!(ed.active_edit.preedit().is_some());
+    assert_eq!(ed.doc.body_markdown(), "记录ZP");
+    rt.ime(rune::Ime::Commit("事".into()));
+    rt.frame(0.016);
+    assert_eq!(
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .doc
+            .body_markdown(),
+        "记录ZP事"
     );
 }
