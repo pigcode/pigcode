@@ -537,7 +537,12 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
     });
     assert!(
         poll_until(&mut rt, Duration::from_secs(10), |s| {
-            !s.kb.inspector.history.is_empty()
+            !s.kb.inspector.history_loading
+                && s.kb.inspector.history.iter().any(|snap| {
+                    snap.reason == pigcode_protocol::kb::KbSnapshotReason::Manual
+                        && snap.rel_path == "adr/alpha-renamed.md"
+                        && snap.revision == alpha_rev_pre_snap
+                })
         }),
         "history timeline must populate with real snapshots (focused={:?}, active_pane={}, loading={})",
         rt.state
@@ -548,6 +553,12 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
         rt.state.kb.inspector.history_loading,
     );
     let first_snap = rt.state.kb.inspector.history[0].clone();
+    assert_eq!(
+        first_snap.reason,
+        pigcode_protocol::kb::KbSnapshotReason::Manual
+    );
+    assert_eq!(first_snap.revision, alpha_rev_pre_snap);
+    assert_eq!(first_snap.rel_path, "adr/alpha-renamed.md");
     rt.update(|s, _| {
         s.kb_load_history_diff(kb_id.clone(), first_snap.id.clone());
     });
@@ -557,14 +568,31 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
         }),
         "history diff must load unified diff payload"
     );
+    let restored = rt
+        .state
+        .kb
+        .inspector
+        .selected_snapshot_diff
+        .as_ref()
+        .unwrap()
+        .snapshot_content
+        .clone();
+    assert!(!restored.contains("历史回滚前手动保存版本 v2"));
     rt.update(|s, _| {
         s.kb_restore_history_snapshot(kb_id.clone(), Some(first_snap.id.clone()), None);
     });
     assert!(
         poll_until(&mut rt, Duration::from_secs(10), |s| {
             s.kb.inspector.selected_snapshot_diff.is_none()
+                && s.kb.tab_by_id(&alpha_tab_id).is_some_and(|t| {
+                    t.rel_path == first_snap.rel_path && t.editor.current_raw_markdown() == restored
+                })
         }),
-        "1-click history rollback should complete cleanly"
+        "history rollback must restore the selected snapshot in the original tab"
+    );
+    assert_eq!(
+        std::fs::read_to_string(kb_path.join(&first_snap.rel_path)).unwrap(),
+        restored
     );
 
     // Also verify `beta.md` exposes the atomic `RenameRefactor` batch snapshot from Step 8!

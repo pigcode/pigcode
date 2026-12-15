@@ -41,6 +41,10 @@ pub(in crate::ui::kb) fn count_tags(notes: &[pigcode_protocol::kb::KbNoteSummary
 }
 
 impl TagCatalog {
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     fn matching(&self, query: &str) -> Rc<Vec<usize>> {
         if let Some((old, rows)) = &*self.visible.borrow()
             && old == query
@@ -300,7 +304,7 @@ pub(super) fn build_tags_section(
     t: &PigcodeTheme,
 ) -> El {
     let cache = state.kb.caches.get(kb_id);
-    let total = cache.map_or(0, |c| c.tag_counts.entries.len());
+    let total = cache.map_or(0, |c| c.tag_counts.len());
     let expanded = state.kb.sidebar_tags_open;
     let mut section =
         col()

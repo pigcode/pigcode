@@ -40,6 +40,10 @@ pub(crate) struct NoteFind {
 }
 
 impl NoteFind {
+    pub(super) fn is_live(&self) -> bool {
+        self.open && self.jump.is_none() && !self.query.text.is_empty()
+    }
+
     fn composing(&self) -> bool {
         self.query.preedit().is_some()
             || self
@@ -225,8 +229,7 @@ impl DesktopState {
         let Some(tab) = self.kb.pane_active_tab_mut(pane) else {
             return false;
         };
-        if !tab.editor.find.open
-            || tab.editor.find.jump.is_some()
+        if !tab.editor.find.is_live()
             || tab.editor.find.composing()
             || tab.editor.active_edit.preedit().is_some()
             || tab

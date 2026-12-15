@@ -13,7 +13,7 @@
 //! - Every user edit marks the owning tab dirty (`dirty_since = Some(Instant::now())`) for 500ms autosave.
 
 use std::borrow::Cow;
-use std::hash::{Hash, Hasher};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use pigcode_kb::{
     BlockId, BlockKind, BlockNode, ColumnAlign, CompletionKind, CompletionTrigger, DocPos,
@@ -22,8 +22,7 @@ use pigcode_kb::{
 use pigcode_protocol::kb::KbId;
 use rune::{
     Anim, Cursor, Drag, El, GrowthSpec, Key, KeyEvent, Phase, PointerEvent, ScrollSpec, TextEdit,
-    TextHighlight, Transition, Tx, col, edit_access, el, hairline, icon, memo, row, text,
-    text_input,
+    TextHighlight, Transition, Tx, col, edit_access, el, hairline, icon, row, text, text_input,
 };
 
 use crate::kb_poc::catalog::{KbPopupItem, SLASH_TEMPLATES};
@@ -235,10 +234,6 @@ pub fn build_live_editor_body(
     let tab_id = tab.id.clone();
     let ed = &tab.editor;
     let block_count = ed.doc.block_count();
-    #[cfg(target_os = "macos")]
-    if state.kb.active_pane == pane_idx {
-        state.kb.edit_frames.built();
-    }
     let scroll_y_cell = ed.scroll_y_cell.clone();
 
     let mut page = col()
@@ -267,6 +262,35 @@ pub fn build_live_editor_body(
     }
 
     let list_version = ed.structure_version;
+    // A paragraph's height, inline marks and handlers still depend on
+    // the entire style, but that part of the key is shared by all rows.
+    let mut row_style = DefaultHasher::new();
+    (
+        t.dark,
+        pt.pointer_cursor,
+        pt.warning,
+        t.text_body,
+        t.text_primary,
+        t.text_secondary,
+        t.text_muted,
+        t.selection_bg,
+        t.hairline,
+        t.control_border,
+        t.code_bg,
+        t.quote_bar,
+    )
+        .hash(&mut row_style);
+    (
+        t.ty_body,
+        t.ty_source,
+        t.ty_code,
+        t.ty_ui_medium,
+        t.ty_caption,
+        t.ty_small,
+        t.wikilink_fg,
+        t.external_link_fg,
+    )
+        .hash(&mut row_style);
     let t_for_rows = t.clone();
     let pt_for_rows = pt.clone();
     let tid_for_key = tab_id.clone();
@@ -294,10 +318,10 @@ pub fn build_live_editor_body(
             move |s: &DesktopState, i| {
                 build_block_row(
                     s,
-                    pane_idx,
+                    (pane_idx, pane_width),
                     &tid_for_build,
                     i,
-                    pane_width,
+                    &row_style,
                     &t_for_rows,
                     &pt_for_rows,
                 )
@@ -306,6 +330,13 @@ pub fn build_live_editor_body(
     // Rune consults the known-height callback for *every* row on each
     // layout pass. On long notes use a steady document estimate and let
     // the virtualizer refine it as it measures each visible row.
+    // Keep the same small offscreen margin while finding, typing and
+    // saving. Changing the margin on focus moves the virtual scroll anchor.
+    let (overscan, edge) = if block_count > 512 {
+        (0.18, 0.08)
+    } else {
+        (1., 0.5)
+    };
     let blocks_list = if block_count > 512 {
         blocks_list
     } else {
@@ -315,12 +346,7 @@ pub fn build_live_editor_body(
         })
     }
     .virtual_rows_version(list_version)
-    // Long articles have many short paragraphs and few heavy rows.
-    // Keep a smaller buffer for scroll continuity around the viewport.
-    .virtual_overscan(
-        if block_count > 512 { 0.32 } else { 1.0 },
-        if block_count > 512 { 0.12 } else { 0.5 },
-    )
+    .virtual_overscan(overscan, edge)
     .on_visible_rows(move |s: &mut DesktopState, range| {
         let track = s.kb.inspector.open
             && s.kb.inspector.tab == super::state::KbInspectorTab::Outline
@@ -600,10 +626,10 @@ fn popup_layout_for_block(
 
 fn build_block_row(
     state: &DesktopState,
-    pane_idx: usize,
+    (pane_idx, pane_width): (usize, f32),
     tab_id: &str,
     idx: usize,
-    pane_width: f32,
+    row_style: &DefaultHasher,
     t: &KbTheme,
     pt: &PigcodeTheme,
 ) -> El {
@@ -661,27 +687,13 @@ fn build_block_row(
         // and `block.revision` to `0`) on external FS hot-reload, rename backlink auto-refactor,
         // conflict "采用远端", and history restore.
         let key = block_row_key(pane_idx, tab_id, bid);
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut hasher = row_style.clone();
         ed.structure_version.hash(&mut hasher);
         tab.revision.hash(&mut hasher);
         block.revision.hash(&mut hasher);
         block.raw.hash(&mut hasher);
         ed.view_mode.hash(&mut hasher);
-        (
-            t.dark,
-            pt.pointer_cursor,
-            t.text_body,
-            t.text_primary,
-            t.text_secondary,
-            t.text_muted,
-            t.ty_ui_medium,
-            t.ty_caption,
-            t.ty_small,
-            t.selection_bg,
-            pt.warning,
-            marked,
-        )
-            .hash(&mut hasher);
+        marked.hash(&mut hasher);
         cross_sel_range.hash(&mut hasher);
         for hit in ed.find.ranges(index) {
             hit.hash(&mut hasher);
@@ -690,7 +702,7 @@ fn build_block_row(
 
         // Memoize the complete virtual row, including its geometry callback.
         // A live text input retains a separate, focusable key.
-        memo(key, memo_rev, render)
+        rune::memo::memo_with_hash(key, memo_rev, render)
     };
 
     // A rich table or callout may hide its Markdown. Show the matching
@@ -2494,19 +2506,13 @@ impl DesktopState {
 
     pub fn kb_editor_on_input_change(&mut self, pane_idx: usize, tab_id: &str, tx: &mut Tx) {
         self.kb.active_pane = pane_idx;
-        let is_preedit = self
-            .kb
-            .tab_by_id(tab_id)
-            .is_some_and(|tb| tb.editor.active_edit.preedit().is_some());
-        if is_preedit {
+        let Some(tab) = self.kb.tab_by_id(tab_id) else {
+            return;
+        };
+        if tab.editor.active_edit.preedit().is_some() {
             return;
         }
-        #[cfg(target_os = "macos")]
-        self.kb.edit_frames.pace_burst(tx.input_time());
-        let prev_block = self
-            .kb
-            .tab_by_id(tab_id)
-            .and_then(|tb| tb.editor.active_block);
+        let prev_block = tab.editor.active_block;
         if let Some(tb) = self.kb.tab_by_id_mut(tab_id) {
             tb.editor.preferred_visual_x = None;
             tb.editor.preferred_visual_col = None;

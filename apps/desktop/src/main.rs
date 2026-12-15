@@ -4299,15 +4299,6 @@ fn main() {
         .on_reopen(handle_app_reopen)
         .on_ime(DesktopState::on_ime);
 
-    #[cfg(target_os = "macos")]
-    {
-        app = app.on_frame_drawn(|rt| {
-            if rt.state.nav == state::PrimaryNav::KnowledgeBase {
-                rt.state.kb.note_frame_drawn();
-            }
-        });
-    }
-
     // Enable native transparent window surface on macOS (for `NSVisualEffectView(.sidebar)`)
     // and Windows 11 (for `WindowBackdrop::Mica`).
     if cfg!(target_os = "macos") || cfg!(target_os = "windows") {

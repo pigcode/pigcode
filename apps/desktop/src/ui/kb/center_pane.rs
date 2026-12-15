@@ -20,7 +20,6 @@ use crate::ui::icons;
 use crate::ui::kb::data_view::build_data_view_center;
 use crate::ui::kb::editor::build_live_editor_body;
 use crate::ui::kb::graph_view::build_global_graph_center_view;
-use crate::ui::kb::inspector::build_unified_diff_block;
 use crate::ui::kb::state::{
     KbInspectorTab, KbSplitMode, KbTabKind, KbTabState, filename_stem_from_rel_path,
     is_internal_kb_property,
@@ -979,7 +978,11 @@ fn build_conflict_resolution_banner(
                     .wrap(),
                 ),
         )
-        .child(build_unified_diff_block(&conflict.unified_diff, t))
+        .child(super::diff::preview(
+            format!("kb-diff-conflict-{tab_id}"),
+            &conflict.unified_diff,
+            t,
+        ))
         .child(
             row()
                 .w_full()

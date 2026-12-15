@@ -146,6 +146,57 @@ fn hover_is_subtle_and_selected_tabs_keep_their_background() {
 }
 
 #[test]
+fn navigation_reacts_to_index_and_library_changes_after_reusing_collapsed_sections() {
+    use pigcode_protocol::kb::KbTaskListResult;
+    let mut s = DesktopState::default();
+    s.load_kb_workspace_scene_fixture(false);
+    s.kb.sidebar_bookmarks_open = false;
+    s.kb.sidebar_tags_open = false;
+    s.kb.sidebar_views_open = false;
+    s.kb.sidebar_trash_open = false;
+    let mut rt = Runtime::new(s, view, (1240., 800.), Env::new(false, 1.));
+    settle(&mut rt);
+    let count = |rt: &Runtime<DesktopState>, n: &str| {
+        rt.elements().iter().any(|e| e.text.as_deref() == Some(n))
+    };
+    for (name, remaining) in [("实验室", 237), ("产品草案", 154)] {
+        rt.update(|s, _| {
+            let id = s.kb.active_kb_id.clone().unwrap();
+            s.kb.kbs.iter_mut().find(|k| k.id == id).unwrap().name = name.into();
+            s.kb.caches.get_mut(&id).unwrap().task_overview = Some(KbTaskListResult {
+                kb_id: id.clone(),
+                due_today: None,
+                overdue: None,
+                items: Vec::new(),
+                remaining,
+                total: remaining,
+                next_offset: None,
+            });
+        });
+        settle(&mut rt);
+        let label = format!("切换知识库：{name}");
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.label.as_deref() == Some(label.as_str()))
+        );
+        assert!(count(&rt, &remaining.to_string()));
+    }
+    assert!(!count(&rt, "237"));
+    for _ in 0..2 {
+        rt.click("kb-section-views");
+        settle(&mut rt);
+        assert!(rt.find("kb-view-item-all").is_some());
+        rt.click("kb-section-views");
+        settle(&mut rt);
+        assert!(rt.find("kb-view-item-all").is_none());
+    }
+    rt.click("kb-left-more-btn");
+    settle(&mut rt);
+    assert!(rt.find("kb-menu-new-folder").is_some());
+}
+
+#[test]
 fn collapsed_tags_open_a_scoped_search_without_mutating_the_note() {
     let mut state = DesktopState::default();
     state.load_kb_workspace_scene_fixture(false);

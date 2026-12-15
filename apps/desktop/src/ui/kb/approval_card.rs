@@ -15,7 +15,6 @@ use serde_json::{Value, json};
 use crate::state::DesktopState;
 use crate::ui::icons;
 use crate::ui::kb::ICON_BOOK_OPEN;
-use crate::ui::kb::inspector::build_unified_diff_block;
 use crate::ui::settings::{instant_interactive, pill_primary_btn, pill_secondary_btn};
 use crate::ui::theme::PigcodeTheme;
 
@@ -606,7 +605,11 @@ pub fn build_kb_batch_approval_card(
                 el().pb(8.0)
                     .pl(if data.is_batch { 24.0 } else { 0.0 })
                     .w_full()
-                    .child(build_unified_diff_block(&item.unified_diff, t)),
+                    .child(super::diff::preview(
+                        format!("kb-diff-approval-{req_id_str}-{idx}"),
+                        &item.unified_diff,
+                        t,
+                    )),
             );
         }
 

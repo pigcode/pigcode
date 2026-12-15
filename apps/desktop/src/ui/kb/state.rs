@@ -17,8 +17,8 @@ use pigcode_protocol::kb::{
     KbAgentPolicy, KbAssetStrategy, KbBacklinkItem, KbBookmarkItem, KbConflictDetail, KbDataView,
     KbDistillDraft, KbFieldKind, KbGraphResult, KbHistoryDiffResult, KbId, KbImportReport,
     KbImportSourceKind, KbNoteDetail, KbNoteSummary, KbNoteType, KbOutlinkItem,
-    KbPropertyDiagnostic, KbSearchHit, KbSnapshotSummary, KbSummary, KbTemplateSummary,
-    KbTrashItem, KbTreeNode, KbViewLayout, KbViewQueryResult,
+    KbPropertyDiagnostic, KbSearchHit, KbSnapshotId, KbSnapshotSummary, KbSummary,
+    KbTemplateSummary, KbTrashItem, KbTreeNode, KbViewLayout, KbViewQueryResult,
 };
 use pigcode_protocol::{HostId, RunId, ThreadId};
 use rune::{Image, PointerPress, TextEdit};
@@ -1327,6 +1327,9 @@ pub struct KbInspectorState {
     pub history: Vec<KbSnapshotSummary>,
     pub selected_snapshot_diff: Option<KbHistoryDiffResult>,
     pub history_loading: bool,
+    pub(super) history_failed: bool,
+    pub(super) history_revision: Option<u64>,
+    pub(super) pending_diff: Option<KbSnapshotId>,
     pub local_graph: KbGraphCanvasState,
 }
 
@@ -1344,8 +1347,6 @@ pub const KB_ASSET_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Root state for the entire Desktop Knowledge Base (`PrimaryNav::KnowledgeBase`) workspace.
 pub struct KbWorkspaceState {
-    #[cfg(target_os = "macos")]
-    pub(super) edit_frames: super::edit_frames::EditFrames,
     /// All known Knowledge Bases across local + connected remote hosts.
     pub kbs: Vec<KbSummary>,
     /// Do not offer to create a library until the first local response arrives.
@@ -1434,8 +1435,6 @@ pub struct KbWorkspaceState {
 impl Default for KbWorkspaceState {
     fn default() -> Self {
         Self {
-            #[cfg(target_os = "macos")]
-            edit_frames: Default::default(),
             kbs: Vec::new(),
             registry_loaded: false,
             registry_error: None,

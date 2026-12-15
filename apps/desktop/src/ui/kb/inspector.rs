@@ -543,7 +543,25 @@ fn build_history_view(state: &DesktopState, t: &PigcodeTheme) -> El {
     let snaps = &state.kb.inspector.history;
     let selected_diff = state.kb.inspector.selected_snapshot_diff.as_ref();
 
+    if state.kb.inspector.history_failed {
+        return inspector_empty("暂时无法读取历史版本", "请检查主机连接后重试。", t).child(
+            crate::ui::settings::quiet_text_btn(
+                "kb-history-retry",
+                "重新加载",
+                t.text_primary,
+                t,
+                DesktopState::kb_refresh_inspector_for_focused,
+            ),
+        );
+    }
     if snaps.is_empty() {
+        if state.kb.inspector.history_loading {
+            return text("正在读取历史版本…")
+                .font(t.ty_caption)
+                .color(t.text_muted)
+                .px(18.)
+                .py(12.);
+        }
         return inspector_empty(
             "暂无历史快照",
             "修改、重命名或删除前会保留历史版本，可查看差异并恢复。",
@@ -569,6 +587,14 @@ fn build_history_view(state: &DesktopState, t: &PigcodeTheme) -> El {
             list = list.child(hairline(t.hairline).w_full().a11y_hidden());
         }
         let is_selected = selected_diff.is_some_and(|d| d.snapshot.id == snap.id);
+        let loading = state.kb.inspector.pending_diff.as_ref() == Some(&snap.id);
+        let action = if loading {
+            "取消加载"
+        } else if is_selected {
+            "收起差异"
+        } else {
+            "看差异"
+        };
         let reason_label = match snap.reason {
             KbSnapshotReason::Periodic => "自动快照",
             KbSnapshotReason::Manual => "手动保存",
@@ -638,7 +664,8 @@ fn build_history_view(state: &DesktopState, t: &PigcodeTheme) -> El {
             .child(instant_interactive(
                 el().key(format!("kb-hist-diff-btn-{}", snap.id.0))
                     .role("button")
-                    .label(format!("查看版本 rev.{} 差异", snap.revision))
+                    .label(format!("版本 {} · {action}", snap.revision))
+                    .checked(is_selected)
                     .cursor(cursor)
                     .h(22.0)
                     .px(8.0)
@@ -649,12 +676,12 @@ fn build_history_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                     .on_press(move |s: &mut DesktopState| {
                         s.kb_load_history_diff(kid_diff.clone(), sid_diff.clone());
                     })
-                    .child(text("看差异").font(t.ty_small).color(t.text_secondary)),
+                    .child(text(action).font(t.ty_small).color(t.text_secondary)),
             ))
             .child(instant_interactive(
                 el().key(format!("kb-hist-restore-btn-{}", snap.id.0))
                     .role("button")
-                    .label(format!("回滚到版本 rev.{}", snap.revision))
+                    .label(format!("恢复版本 {}", snap.revision))
                     .cursor(cursor)
                     .h(22.0)
                     .px(8.0)
@@ -701,7 +728,20 @@ fn build_history_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                     .font(t.ty_caption)
                     .color(t.text_secondary)
             } else {
-                build_unified_diff_block(&diff_res.unified_diff, t)
+                col()
+                    .w_full()
+                    .gap(5.)
+                    .child(
+                        text("− 历史版本　+ 当前已保存版本")
+                            .font(t.ty_small)
+                            .color(t.text_secondary)
+                            .wrap(),
+                    )
+                    .child(super::diff::preview(
+                        format!("kb-diff-history-{}", snap.id.0),
+                        &diff_res.unified_diff,
+                        t,
+                    ))
             };
             row_block = row_block.child(el().pt(4.).w_full().child(preview));
         }
@@ -791,17 +831,19 @@ pub(super) fn restore_prompt(request: HistoryRestore, t: &PigcodeTheme) -> El {
             )
             .child(pill_primary_btn("kb-history-confirm", label, t, move |s| {
                 s.kb.manage_modal = None;
-                if !s.kb.focused_tab().is_some_and(|tab| {
-                    tab.id == request.tab_id
-                        && tab.kb_id == request.kb_id
-                        && tab.revision == request.revision
-                        && tab.rel_path == request.path
-                }) || !s
-                    .kb
-                    .inspector
-                    .history
-                    .iter()
-                    .any(|snap| snap.id == request.snapshot.id)
+                if s.kb.inspector.history_failed
+                    || !s.kb.focused_tab().is_some_and(|tab| {
+                        tab.id == request.tab_id
+                            && tab.kb_id == request.kb_id
+                            && tab.revision == request.revision
+                            && tab.rel_path == request.path
+                    })
+                    || !s
+                        .kb
+                        .inspector
+                        .history
+                        .iter()
+                        .any(|snap| snap.id == request.snapshot.id)
                 {
                     s.show_toast("笔记或历史版本已变更，请重新查看差异");
                     return;
@@ -833,51 +875,6 @@ pub(super) fn restore_prompt(request: HistoryRestore, t: &PigcodeTheme) -> El {
                 }
             })),
     )
-}
-
-/// Renders compact unified diff lines inside History Diff or Conflict Resolution banner.
-pub fn build_unified_diff_block(diff_text: &str, t: &PigcodeTheme) -> El {
-    let mut box_col = col()
-        .w_full()
-        .max_h(300.0)
-        .padding(8.0)
-        .gap(2.0)
-        .radius(6.0)
-        .fill(t.cv_code_block_bg)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        });
-
-    if diff_text.trim().is_empty() {
-        return box_col.child(
-            text("（与当前内容无差异）")
-                .font(t.ty_small)
-                .color(t.text_muted),
-        );
-    }
-
-    for line in diff_text.lines().take(120) {
-        let is_file_hdr = line.starts_with("--- ") || line.starts_with("+++ ");
-        let color = if line.starts_with('+') && !line.starts_with("+++") {
-            t.success
-        } else if line.starts_with('-') && !line.starts_with("---") {
-            t.danger
-        } else if line.starts_with("@@") {
-            t.text_secondary
-        } else {
-            t.text_muted
-        };
-        let row_txt = text(line.to_owned())
-            .font(t.ty_cv_mono_sm)
-            .color(color)
-            .w_full();
-        box_col = box_col.child(if is_file_hdr {
-            row_txt.truncate()
-        } else {
-            row_txt.wrap()
-        });
-    }
-    box_col
 }
 
 fn format_snapshot_actor(raw: &str) -> String {

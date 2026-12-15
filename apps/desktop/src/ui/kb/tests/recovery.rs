@@ -190,3 +190,98 @@ fn bookmark_feedback_follows_host_confirmation_even_with_a_collapsed_section() {
         "不改正文。"
     );
 }
+
+#[test]
+fn late_history_replies_do_not_reopen_a_closed_preview_or_replace_a_newer_revision() {
+    use crate::host_bridge::BridgeEvent;
+    use pigcode_protocol::kb::KbHistoryDiffResult;
+    let mut s = DesktopState::default();
+    s.load_kb_workspace_scene_fixture(false);
+    let tab = s.kb.focused_tab().unwrap();
+    let (kb, note, rev) = (tab.kb_id.clone(), tab.note_key.clone(), tab.revision);
+    let snap = s.kb.inspector.history[0].clone();
+    let result = || BridgeEvent::KbHistoryDiffLoaded {
+        revision: rev,
+        kb_id: kb.clone(),
+        snapshot_id: snap.id.clone(),
+        diff: Ok(Box::new(KbHistoryDiffResult {
+            snapshot: snap.clone(),
+            against_snapshot_id: None,
+            unified_diff: "+已更新".into(),
+            snapshot_content: String::new(),
+        })),
+    };
+    s.kb_load_history_diff(kb.clone(), snap.id.clone());
+    assert_eq!(s.kb.inspector.pending_diff.as_ref(), Some(&snap.id));
+    s.kb_load_history_diff(kb.clone(), snap.id.clone());
+    s.apply_bridge_event(result());
+    assert!(s.kb.inspector.selected_snapshot_diff.is_none());
+    s.kb_load_history_diff(kb.clone(), snap.id.clone());
+    s.apply_bridge_event(result());
+    assert!(s.kb.inspector.selected_snapshot_diff.is_some());
+    s.kb_load_history_diff(kb.clone(), snap.id.clone());
+    assert!(s.kb.inspector.selected_snapshot_diff.is_none());
+    let list = |revision, snapshots| BridgeEvent::KbHistoryLoaded {
+        kb_id: kb.clone(),
+        note_key: Some(note.clone()),
+        revision,
+        snapshots,
+    };
+    s.kb.inspector.history_loading = true;
+    s.apply_bridge_event(list(rev + 1, Ok(Vec::new())));
+    assert!(!s.kb.inspector.history.is_empty() && s.kb.inspector.history_loading);
+    s.apply_bridge_event(list(rev, Err("断开".into())));
+    assert!(s.kb.inspector.history_failed && !s.kb.inspector.history_loading);
+    s.kb.inspector.open = true;
+    s.kb.inspector.tab = KbInspectorTab::History;
+    let mut rt = Runtime::new(s, view, (1360., 860.), Env::new(false, 1.));
+    rt.frame(0.);
+    assert!(rt.find("kb-history-retry").is_some());
+    rt.update(|s, _| s.apply_bridge_event(list(rev, Ok(vec![snap.clone()]))));
+    rt.frame(0.);
+    assert!(rt.find("kb-history-retry").is_none());
+    assert!(rt.find(&format!("kb-hist-diff-btn-{}", snap.id)).is_some());
+}
+
+#[test]
+fn the_last_line_of_a_long_diff_is_reachable_and_the_user_can_collapse_it() {
+    let mut s = DesktopState::default();
+    s.load_kb_workspace_scene_fixture(false);
+    s.kb.inspector.open = true;
+    s.kb.inspector.tab = KbInspectorTab::History;
+    let snap = s.kb.inspector.history[0].clone();
+    let btn = format!("kb-hist-diff-btn-{}", snap.id);
+    let scroll = format!("kb-diff-history-{}-scroll", snap.id);
+    let raw = format!(
+        "--- 旧版\n+++ 现在\n@@ -1,0 +1,3001 @@\n{}+最后一处改动\n",
+        "+新增\n".repeat(3000)
+    );
+    s.kb.inspector.selected_snapshot_diff = Some(pigcode_protocol::kb::KbHistoryDiffResult {
+        snapshot: snap,
+        against_snapshot_id: None,
+        unified_diff: raw,
+        snapshot_content: String::new(),
+    });
+    let mut rt = Runtime::new(s, view, (1360., 860.), Env::new(false, 1.));
+    let settle = |rt: &mut Runtime<DesktopState>| {
+        rt.frame(0.);
+        rt.frame(0.1);
+        rt.settle_all();
+        rt.frame(0.);
+    };
+    settle(&mut rt);
+    assert!(rt.find(&scroll).is_some());
+    assert!(rt.elements().len() < 1000);
+    rt.update(|_, tx| tx.scroll_to_instant(scroll.clone(), 0., 200_000.));
+    settle(&mut rt);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("+最后一处改动"))
+    );
+    assert!(rt.elements().len() < 1000);
+    rt.click(&btn);
+    settle(&mut rt);
+    assert!(rt.state.kb.inspector.selected_snapshot_diff.is_none());
+    assert!(rt.find(&scroll).is_none());
+}

@@ -2176,7 +2176,7 @@ impl DesktopState {
         if !self.live_mode {
             return;
         }
-        let Some((host_id, kb_id, note_key, rel_path)) = self
+        let Some((host_id, kb_id, note_key, rel_path, revision)) = self
             .kb
             .focused_tab()
             .filter(|tb| tb.kind == KbTabKind::Note)
@@ -2186,6 +2186,7 @@ impl DesktopState {
                     tb.kb_id.clone(),
                     tb.note_key.clone(),
                     tb.rel_path.clone(),
+                    tb.revision,
                 )
             })
         else {
@@ -2197,13 +2198,22 @@ impl DesktopState {
             self.kb.inspector.backlinks.clear();
             self.kb.inspector.expanded_backlinks.clear();
             self.kb.inspector.outlinks.clear();
-            self.kb.inspector.history.clear();
-            self.kb.inspector.selected_snapshot_diff = None;
+            self.kb.inspector.history_revision = None;
             self.kb.inspector.local_graph.result = None;
             self.kb.inspector.loaded_for_kb_id = Some(kb_id.clone());
             self.kb.inspector.loaded_for_note_key = Some(note_key.clone());
         }
-        self.kb.inspector.history_loading = true;
+        // A save or a rename can keep the same note key. Old replies
+        // must not be interpreted as the latest version of that note.
+        let inspector = &mut self.kb.inspector;
+        if inspector.history_revision != Some(revision) {
+            inspector.history.clear();
+            inspector.selected_snapshot_diff = None;
+            inspector.pending_diff = None;
+            inspector.history_revision = Some(revision);
+        }
+        inspector.history_loading = true;
+        inspector.history_failed = false;
         self.send_bridge(BridgeCommand::KbLinksRefresh {
             host_id: host_id.clone(),
             kb_id: kb_id.clone(),
@@ -2211,6 +2221,7 @@ impl DesktopState {
             rel_path: Some(rel_path.clone()),
         });
         self.send_bridge(BridgeCommand::KbHistoryList {
+            revision,
             host_id,
             kb_id,
             note_key: Some(note_key),
@@ -3670,10 +3681,25 @@ impl DesktopState {
     }
 
     pub fn kb_load_history_diff(&mut self, kb_id: KbId, snapshot_id: KbSnapshotId) {
-        let Some(host_id) = self.kb.kb_by_id(&kb_id).map(|k| k.host_id.clone()) else {
+        let Some(tab) = self.kb.focused_tab().filter(|t| t.kb_id == kb_id) else {
             return;
         };
+        let host_id = tab.host_id.clone();
+        let revision = tab.revision;
+        let inspector = &mut self.kb.inspector;
+        let closing = inspector.pending_diff.as_ref() == Some(&snapshot_id)
+            || inspector
+                .selected_snapshot_diff
+                .as_ref()
+                .is_some_and(|d| d.snapshot.id == snapshot_id);
+        inspector.selected_snapshot_diff = None;
+        inspector.pending_diff = None;
+        if closing || !inspector.history.iter().any(|s| s.id == snapshot_id) {
+            return;
+        }
+        inspector.pending_diff = Some(snapshot_id.clone());
         self.send_bridge(BridgeCommand::KbHistoryDiff {
+            revision,
             host_id,
             kb_id,
             snapshot_id,
@@ -4940,28 +4966,49 @@ impl DesktopState {
                 None
             }
             BridgeEvent::KbHistoryLoaded {
+                revision,
                 kb_id,
                 note_key,
                 snapshots,
             } => {
                 if self.kb.focused_tab().is_some_and(|tab| {
-                    tab.kb_id == kb_id && note_key.as_ref() == Some(&tab.note_key)
+                    tab.kb_id == kb_id
+                        && note_key.as_ref() == Some(&tab.note_key)
+                        && tab.revision == revision
                 }) {
-                    self.kb.inspector.history = snapshots;
-                    self.kb.inspector.history_loading = false;
+                    let inspector = &mut self.kb.inspector;
+                    inspector.history_loading = false;
+                    inspector.history_failed = snapshots.is_err();
+                    if let Ok(rows) = snapshots {
+                        inspector.history = rows;
+                    }
                 }
                 None
             }
-            BridgeEvent::KbHistoryDiffLoaded { kb_id, diff } => {
-                if self.kb.focused_tab().is_some_and(|tab| tab.kb_id == kb_id)
-                    && self
-                        .kb
-                        .inspector
-                        .history
-                        .iter()
-                        .any(|snap| snap.id == diff.snapshot.id)
+            BridgeEvent::KbHistoryDiffLoaded {
+                kb_id,
+                revision,
+                snapshot_id,
+                diff,
+            } => {
+                if self
+                    .kb
+                    .focused_tab()
+                    .is_some_and(|tab| tab.kb_id == kb_id && tab.revision == revision)
+                    && self.kb.inspector.pending_diff.as_ref() == Some(&snapshot_id)
                 {
-                    self.kb.inspector.selected_snapshot_diff = Some(*diff);
+                    let inspector = &mut self.kb.inspector;
+                    inspector.pending_diff = None;
+                    match diff {
+                        Ok(data)
+                            if data.snapshot.id == snapshot_id
+                                && inspector.history.iter().any(|snap| snap.id == snapshot_id) =>
+                        {
+                            inspector.selected_snapshot_diff = Some(*data);
+                        }
+                        Err(err) => self.show_toast(format!("读取版本差异失败，{err}")),
+                        _ => {}
+                    }
                 }
                 None
             }
@@ -4977,10 +5024,22 @@ impl DesktopState {
                 {
                     return None;
                 }
+                // A restore can also move the file. The notification for
+                // the new path may arrive after the restore response.
                 if self.kb.focused_tab().is_some_and(|t| {
-                    t.kb_id == kb_id && result.restored_paths.contains(&t.rel_path)
+                    t.kb_id == kb_id
+                        && (result.restored_paths.contains(&t.rel_path)
+                            || self
+                                .kb
+                                .inspector
+                                .selected_snapshot_diff
+                                .as_ref()
+                                .is_some_and(|d| {
+                                    result.restored_paths.contains(&d.snapshot.rel_path)
+                                }))
                 }) {
                     self.kb.inspector.selected_snapshot_diff = None;
+                    self.kb.inspector.pending_diff = None;
                 }
                 self.kb_refresh_kb_contents(&kb_id);
                 self.kb_refresh_inspector_for_focused();

@@ -1038,12 +1038,14 @@ pub enum BridgeCommand {
         params: KbTrashPurgeParams,
     },
     KbHistoryList {
+        revision: u64,
         host_id: HostId,
         kb_id: KbId,
         note_key: Option<String>,
         rel_path: Option<String>,
     },
     KbHistoryDiff {
+        revision: u64,
         host_id: HostId,
         kb_id: KbId,
         snapshot_id: KbSnapshotId,
@@ -1931,13 +1933,16 @@ pub enum BridgeEvent {
         purged_count: u64,
     },
     KbHistoryLoaded {
+        revision: u64,
         kb_id: KbId,
         note_key: Option<String>,
-        snapshots: Vec<KbSnapshotSummary>,
+        snapshots: Result<Vec<KbSnapshotSummary>, String>,
     },
     KbHistoryDiffLoaded {
+        revision: u64,
         kb_id: KbId,
-        diff: Box<KbHistoryDiffResult>,
+        snapshot_id: KbSnapshotId,
+        diff: Result<Box<KbHistoryDiffResult>, String>,
     },
     KbHistoryRestored {
         host_id: HostId,
@@ -2340,36 +2345,15 @@ async fn run_bridge_actor(
         cmd_tx: internal_tx.clone(),
     };
 
-    // Hydrate local host immediately.
+    // Hydrate local host immediately. Speculative quota checks are
+    // independent of initial state and can start several CLI processes.
+    let mut warm_quota = false;
     match hydration::hydrate_host(RpcTarget::Local(ctx.local_rpc.clone()), &ctx.local_host_id).await
     {
         Ok(hydrated) => {
             ctx.emitter
                 .send(BridgeEvent::HostHydrated(Box::new(hydrated)));
-            // Non-blocking warm-up so the bottom-rail remaining-quota ring populates shortly after launch.
-            if !disable_ambient_cli_discovery {
-                let warm_rpc = ctx.local_rpc.clone();
-                let warm_host_id = ctx.local_host_id.clone();
-                let warm_emitter = ctx.emitter.clone();
-                drop(tokio::spawn(async move {
-                    let params = AgentUsageCheckParams {
-                        instance_id: None,
-                        force_refresh: false,
-                    };
-                    let result = local_call::<_, AgentUsageCheckResult>(
-                        &warm_rpc,
-                        desktop_only::AGENT_USAGE_CHECK,
-                        Some(&params),
-                    )
-                    .await;
-                    warm_emitter.send(BridgeEvent::AgentUsageChecked {
-                        force_refresh: false,
-                        host_id: warm_host_id,
-                        instance_id: None,
-                        result,
-                    });
-                }));
-            }
+            warm_quota = !disable_ambient_cli_discovery;
         }
         Err(err) => {
             warn!(error = %err, "initial local host hydration failed");
@@ -2386,7 +2370,11 @@ async fn run_bridge_actor(
         }
     }
 
-    // Main command + internal event loop.
+    // Poll the low-priority warm-up after commands and connection events.
+    // Explicit requests always go through immediately. Shutdown drops
+    // the timer, so it cannot start a probe after the window has closed.
+    let capacity = usage_warmup::wait_for_capacity();
+    tokio::pin!(capacity);
     loop {
         tokio::select! {
             biased;
@@ -2397,6 +2385,9 @@ async fn run_bridge_actor(
                 if matches!(cmd, BridgeCommand::Shutdown) {
                     break;
                 }
+                if usage_warmup::covers_local_quota(&cmd, &ctx.local_host_id) {
+                    warm_quota = false;
+                }
                 Box::pin(handle_command(&mut ctx, cmd)).await;
             }
             maybe_internal = internal_rx.recv() => {
@@ -2404,6 +2395,15 @@ async fn run_bridge_actor(
                     continue;
                 };
                 ctx.apply_connection_event(msg, !disable_ambient_cli_discovery);
+            }
+            () = &mut capacity, if warm_quota => {
+                warm_quota = false;
+                let cmd = BridgeCommand::AgentUsageCheck {
+                    host_id: ctx.local_host_id.clone(),
+                    instance_id: None,
+                    force_refresh: false,
+                };
+                Box::pin(handle_command(&mut ctx, cmd)).await;
             }
         }
     }
@@ -5547,6 +5547,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             }
         }
         BridgeCommand::KbHistoryList {
+            revision,
             host_id,
             kb_id,
             note_key,
@@ -5567,12 +5568,14 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             )
             .await;
             ctx.emitter.send(BridgeEvent::KbHistoryLoaded {
+                revision,
                 kb_id,
                 note_key: params.note_key,
-                snapshots: history.map(|res| res.snapshots).unwrap_or_default(),
+                snapshots: history.map(|res| res.snapshots),
             });
         }
         BridgeCommand::KbHistoryDiff {
+            revision,
             host_id,
             kb_id,
             snapshot_id,
@@ -5582,22 +5585,20 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 snapshot_id,
                 against_snapshot_id: None,
             };
-            match dispatch_typed::<_, KbHistoryDiffResult>(
+            let diff = dispatch_typed::<_, KbHistoryDiffResult>(
                 ctx,
                 &host_id,
                 shared::KB_HISTORY_DIFF,
                 Some(&params),
             )
             .await
-            {
-                Ok(res) => ctx.emitter.send(BridgeEvent::KbHistoryDiffLoaded {
-                    kb_id,
-                    diff: Box::new(res),
-                }),
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("加载历史差异失败: {err}"))),
-            }
+            .map(Box::new);
+            ctx.emitter.send(BridgeEvent::KbHistoryDiffLoaded {
+                revision,
+                kb_id,
+                snapshot_id: params.snapshot_id,
+                diff,
+            });
         }
         BridgeCommand::KbHistoryRestore {
             host_id,
@@ -6453,27 +6454,6 @@ async fn dispatch_typed<P: Serialize, R: serde::de::DeserializeOwned>(
         .await
 }
 
-async fn local_call<P: Serialize, R: serde::de::DeserializeOwned>(
-    rpc: &RoleRpcDispatcher,
-    method: &str,
-    params: Option<&P>,
-) -> Result<R, String> {
-    let val = match params {
-        Some(p) => Some(serde_json::to_value(p).map_err(|e| e.to_string())?),
-        None => None,
-    };
-    let req = RpcRequest::new(
-        format!("hydrate-{}", Uuid::new_v4().simple()),
-        method.to_owned(),
-        val,
-    );
-    match rpc.dispatch_local(req).await {
-        RpcMessage::Success(ok) => serde_json::from_value(ok.result).map_err(|e| e.to_string()),
-        RpcMessage::Failure(fail) => Err(fail.error.message),
-        _ => Err("unexpected JSON-RPC reply".into()),
-    }
-}
-
 fn spawn_agent_list_refresh(ctx: &BridgeContext, host_id: &HostId, notify_toast: bool) {
     if let Ok(target) = resolve_rpc_target(ctx, host_id) {
         let emitter = ctx.emitter.clone();
@@ -6821,4 +6801,5 @@ mod hydration;
 mod kb_images;
 mod remote_profiles;
 mod terminal;
+mod usage_warmup;
 mod workspace_git;

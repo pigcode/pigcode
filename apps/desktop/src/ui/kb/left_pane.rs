@@ -3,10 +3,12 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
-use pigcode_protocol::kb::{KbAgentPolicy, KbId, KbTreeNode, KbTreeNodeKind};
+use pigcode_protocol::kb::{KbAgentPolicy, KbId, KbSummary, KbTreeNode, KbTreeNodeKind};
 use rune::{
-    Color, El, Key, ScrollSpec, Tx, col, edit_access, el, hairline, icon, row, text, text_input,
+    Color, El, Key, ScrollSpec, Tx, col, edit_access, el, hairline, icon, memo, row, text,
+    text_input,
 };
 use rune_kit::{Menu, MenuItem, Placement, popover, scrim};
 
@@ -21,9 +23,52 @@ use crate::ui::kb::{ICON_GRAPH, ICON_MORE_HORIZONTAL, ICON_TABLE, ICON_TAG, ICON
 use crate::ui::settings::instant_interactive;
 use crate::ui::theme::{HostDotColor, PigcodeTheme};
 
+// Navigation is visible on every keystroke. Share a paint key for its
+// static controls. A menu, reminder, draft, search or expanded list
+// reads additional state and must build normally while visible.
+fn navigation_style(t: &PigcodeTheme) -> u64 {
+    let mut paint = DefaultHasher::new();
+    (
+        t.dark,
+        t.pointer_cursor,
+        t.ty_ui,
+        t.ty_ui_medium,
+        t.ty_caption,
+        t.ty_small,
+    )
+        .hash(&mut paint);
+    (
+        t.text_primary,
+        t.text_body,
+        t.text_secondary,
+        t.text_muted,
+        t.surface_active,
+        t.hover,
+        t.selected,
+        t.hairline,
+    )
+        .hash(&mut paint);
+    paint.finish()
+}
+
 pub fn build_kb_left_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
-    let header = build_left_header_row(state, t, layer);
-    let body = build_unified_sidebar_list(state, t);
+    let style = navigation_style(t);
+    let header = if state.kb.kb_switcher_open || state.kb.left_more_menu_open {
+        build_left_header_row(state, t, layer)
+    } else {
+        let library = state.kb.active_kb().map(|kb| {
+            let host = state.host_meta(&kb.host_id.0);
+            (
+                &kb.name,
+                agent_policy_label(kb.default_agent_policy),
+                host.map(|h| (&h.name, h.dot.color(t.dark))),
+            )
+        });
+        memo("kb-left-header", (style, library), || {
+            build_left_header_row(state, t, layer)
+        })
+    };
+    let body = build_unified_sidebar_list(state, t, style);
     mount_kb_tree_context_menu(state, t, layer);
 
     col()
@@ -35,7 +80,12 @@ pub fn build_kb_left_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
         .fill(t.content_bg)
         .child(header)
         .child(hairline(t.hairline).w_full().a11y_hidden())
-        .children(state.kb.active_kb().map(|kb| shortcuts(state, &kb.id, t)))
+        .children(
+            state
+                .kb
+                .active_kb()
+                .map(|kb| shortcuts(state, kb, t, style)),
+        )
         .children(
             (state.kb.active_kb().is_none() && !state.kb.local.drafts().is_empty())
                 .then(|| super::capture::draft_button(state, t)),
@@ -43,32 +93,44 @@ pub fn build_kb_left_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut Ve
         .child(body)
 }
 
-fn shortcuts(state: &DesktopState, kb_id: &KbId, t: &PigcodeTheme) -> El {
+fn shortcuts(state: &DesktopState, kb: &KbSummary, t: &PigcodeTheme, style: u64) -> El {
+    let kb_id = &kb.id;
     let active = state.kb.focused_tab();
+    let home = active.is_none() && !state.kb.settings_open;
+    let tasks = !state.kb.settings_open
+        && active.is_some_and(|tab| &tab.kb_id == kb_id && tab.kind == KbTabKind::Tasks);
     let count = state
         .kb
         .caches
         .get(kb_id)
         .and_then(|c| c.task_overview.as_ref())
         .map(|p| p.remaining);
+    let build = || shortcut_rows(state, t, home, tasks, count);
+    if state.kb.local.drafts().is_empty() && !state.kb.local.reminds(&kb.host_id, kb_id, None) {
+        memo("kb-library-tools", (style, home, tasks, count), build)
+    } else {
+        build()
+    }
+}
+
+fn shortcut_rows(
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    home: bool,
+    tasks: bool,
+    count: Option<u64>,
+) -> El {
     let mut links = col().key("kb-library-tools").w_full().px(6.).pt(6.).gap(1.);
     for (task, key, label, glyph, selected) in [
-        (
-            false,
-            "kb-nav-overview",
-            "知识库首页",
-            &icons::HOME,
-            active.is_none(),
-        ),
+        (false, "kb-nav-overview", "知识库首页", &icons::HOME, home),
         (
             true,
             "kb-nav-tasks",
             "待办事项",
             &super::tasks::ICON_TASK,
-            active.is_some_and(|tab| &tab.kb_id == kb_id && tab.kind == KbTabKind::Tasks),
+            tasks,
         ),
     ] {
-        let selected = selected && !state.kb.settings_open;
         links = links.child(super::chrome::control(
             row()
                 .key(key)
@@ -610,7 +672,7 @@ fn switcher_action_row(
 // Unified Obsidian Scroll List: Pure Flat File Tree + Quiet Collapsible Sections
 // ============================================================================
 
-fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme) -> El {
+fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme, style: u64) -> El {
     let Some(kb) = state.kb.active_kb() else {
         if state.live_mode && !state.kb.registry_loaded {
             return col().w_full().grow(1.);
@@ -684,26 +746,58 @@ fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme) -> El {
     // Keep the tree as the sole growth stack in its viewport. All library
     // tools stay reachable even when thousands of notes are expanded.
     let limit = ((state.window_size[1] - 185.) * 0.47).clamp(114., 355.);
-    let tools = col()
-        .key("kb-sections-scroll")
-        .w_full()
-        .px(6.)
-        .pt(5.)
-        .pb(8.)
-        .gap(1.)
-        .min_h(0.)
-        .max_h(limit)
-        .shrink()
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .children(super::saved_search::sidebar(state, t))
-        .child(build_bookmarks_section(state, &host_id, &kb_id, t))
-        .child(build_views_section(state, &kb_id, t))
-        .child(build_analysis_row(state, &kb_id, KbTabKind::GlobalGraph, t))
-        .child(build_analysis_row(state, &kb_id, KbTabKind::LinkCheck, t))
-        .child(build_tags_section(state, &host_id, &kb_id, t))
-        .child(build_trash_section(state, &kb_id, t));
+    let sections = || {
+        col()
+            .key("kb-sections-scroll")
+            .w_full()
+            .px(6.)
+            .pt(5.)
+            .pb(8.)
+            .gap(1.)
+            .min_h(0.)
+            .max_h(limit)
+            .shrink()
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .children(super::saved_search::sidebar(state, t))
+            .child(build_bookmarks_section(state, &host_id, &kb_id, t))
+            .child(build_views_section(state, &kb_id, t))
+            .child(build_analysis_row(state, &kb_id, KbTabKind::GlobalGraph, t))
+            .child(build_analysis_row(state, &kb_id, KbTabKind::LinkCheck, t))
+            .child(build_tags_section(state, &host_id, &kb_id, t))
+            .child(build_trash_section(state, &kb_id, t))
+    };
+    let tools = if state.kb.sidebar_bookmarks_open
+        || state.kb.sidebar_views_open
+        || state.kb.sidebar_tags_open
+        || state.kb.sidebar_trash_open
+        || !state.kb.local.searches().is_empty()
+    {
+        sections()
+    } else {
+        let counts = cache.map(|c| {
+            (
+                c.bookmarks.len(),
+                c.views.len(),
+                c.tag_counts.len(),
+                c.trash.len(),
+            )
+        });
+        let active = state
+            .kb
+            .focused_tab()
+            .filter(|tab| tab.kb_id == kb_id)
+            .map(|tab| &tab.kind);
+        let version = (
+            style,
+            limit.to_bits(),
+            counts,
+            active == Some(&KbTabKind::GlobalGraph),
+            active == Some(&KbTabKind::LinkCheck),
+        );
+        memo("kb-sections-scroll", version, sections)
+    };
 
     col()
         .w_full()
