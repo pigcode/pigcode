@@ -17,6 +17,7 @@ pub(super) struct Lookup {
     pub embeds: Vec<usize>,
     pub len: usize,
     pub edited: Option<usize>,
+    pub splice: Option<super::BlockSplice>,
 }
 impl Lookup {
     pub fn build(blocks: &[BlockNode]) -> Self {

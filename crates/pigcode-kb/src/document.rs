@@ -23,6 +23,16 @@ pub struct TextSplice {
     pub inserted: String,
 }
 
+/// An exact byte edit within one preserved block. Offsets and lengths
+/// refer to UTF-8 bytes of the block, excluding inter-block separators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockSplice {
+    pub index: usize,
+    pub start: usize,
+    pub removed: usize,
+    pub inserted: usize,
+}
+
 /// A single undoable/redoable document transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UndoEntry {
@@ -311,6 +321,13 @@ impl DocumentBuffer {
         } else {
             None
         }
+    }
+
+    /// A consecutive edit that both starts and ends within the same block.
+    /// Window reparses that change block boundaries have no byte shortcut.
+    pub fn single_block_splice_since(&self, version: u64) -> Option<BlockSplice> {
+        self.single_block_edit_since(version)?;
+        self.lookup.splice
     }
 
     /// Refresh metadata acknowledged by the host while keeping the body,
@@ -953,6 +970,13 @@ impl DocumentBuffer {
             parsed = parse_body_blocks(&window);
         }
         self.splice_reparse_window(first, last, parsed);
+        self.lookup.splice = (start_idx == end_idx && self.lookup.edited == Some(start_idx))
+            .then_some(BlockSplice {
+                index: start_idx,
+                start: start_off,
+                removed: splice.deleted.len(),
+                inserted: splice.inserted.len(),
+            });
         self.version += 1;
     }
 

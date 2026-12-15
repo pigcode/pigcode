@@ -631,3 +631,41 @@ fn reparsing_agrees_at_table_quote_alias_and_fence_boundaries() {
         assert_eq!(doc.to_markdown(), lines.join("\n"));
     }
 }
+
+#[test]
+fn block_splice_reports_only_adjacent_edits_and_survives_history() {
+    use pigcode_kb::document::BlockSplice;
+    let mut doc = DocumentBuffer::from_markdown("---\nowner: test\n---\n# 计划\n甲🌱乙\n尾行");
+    let block = doc.blocks()[1].id;
+    let before = doc.version();
+    doc.replace_block_raw(block, "甲核对乙", None).unwrap();
+    let change = BlockSplice {
+        index: 1,
+        start: "甲".len(),
+        removed: "🌱".len(),
+        inserted: "核对".len(),
+    };
+    assert_eq!(doc.single_block_splice_since(before), Some(change));
+    assert!(doc.single_block_splice_since(before + 1).is_none());
+    doc.undo();
+    assert_eq!(
+        doc.single_block_splice_since(before + 1),
+        Some(BlockSplice {
+            removed: change.inserted,
+            inserted: change.removed,
+            ..change
+        })
+    );
+    assert!(doc.single_block_splice_since(before).is_none());
+    doc.redo();
+    assert_eq!(doc.single_block_splice_since(before + 2), Some(change));
+    let v = doc.version();
+    doc.split_block(DocPos::new(block, "甲".len())).unwrap();
+    assert!(doc.single_block_splice_since(v).is_none());
+    let v = doc.version();
+    doc.undo();
+    assert!(doc.single_block_splice_since(v).is_none());
+    let v = doc.version();
+    doc.replace_block_raw(block, "## 改成标题", None).unwrap();
+    assert!(doc.single_block_splice_since(v).is_none());
+}
