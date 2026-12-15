@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""知识库万行输入基准。使用临时测试库，显式指定 --workers 才会增加 CPU 负载。"""
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import threading
+import time
+import zlib
+
+ROOT = Path(__file__).resolve().parents[1]
+DESKTOP_TEST = "kb_long_input_release_benchmark"
+
+
+def sample_notes() -> bytes:
+    return "\n".join(
+        f"## 版本 {i} · An example {i}\n- [ ] 知识库中的任务分组，跳转到 [[提交记录#{i % 19}]] #发布\n"
+        for i in range(3200)
+    ).encode()
+
+
+def compress_notes(payload: bytes, stop: threading.Event) -> None:
+    end = time.monotonic() + 35
+    while not stop.is_set() and time.monotonic() < end:
+        zlib.compress(payload, 4)
+
+
+def measure(
+    command: list[str], cwd: Path, workers: int, payload: bytes, *, desktop: bool
+) -> tuple[list[dict], bool]:
+    start = "running 1 test" if desktop else " +0: KB-INPUT:"
+    marker = "[KB-RUNE] " if desktop else "[KB-INPUT] "
+    expected = 2 if desktop else 1
+    stop = threading.Event()
+    jobs: list[threading.Thread] = []
+    rows = []
+    log: collections.deque[str] = collections.deque(maxlen=16)
+    with subprocess.Popen(
+        command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    ) as child:
+        try:
+            assert child.stdout
+            for line in child.stdout:
+                log.append(line)
+                if workers and not jobs and start in line:
+                    jobs = [
+                        threading.Thread(target=compress_notes, args=(payload, stop), daemon=True)
+                        for _ in range(workers)
+                    ]
+                    for job in jobs:
+                        job.start()
+                if marker in line:
+                    if len(jobs) != workers or not all(job.is_alive() for job in jobs):
+                        raise RuntimeError("后台负载没有覆盖整个测量区间，请重试。")
+                    rows.append(json.loads(line.partition(marker)[2]))
+                    if len(rows) == expected:
+                        stop.set()
+            code = child.wait()
+        finally:
+            stop.set()
+            for job in jobs:
+                job.join(timeout=0.2)
+    if len(rows) != expected or any(row["n"] != 120 for row in rows):
+        raise RuntimeError("未取得完整的测量结果。\n" + "".join(log))
+    return rows, code == 0
+
+
+def run(app: Path, workers: int, payload: bytes) -> tuple[dict, bool]:
+    command = ["flutter", "test", "--no-pub", "-r", "expanded", "test/kb/kb_input.dart"]
+    (row,), verified = measure(command, app, workers, payload, desktop=False)
+    passed = verified and row["verified"] and row["p99Us"] < 50000
+    return dict(row, workers=workers, passed=passed), passed
+
+
+def desktop_rows(root: Path, command: list[str], workers: int, payload: bytes) -> list[dict]:
+    rows, verified = measure(command, root, workers, payload, desktop=True)
+    if not verified:
+        raise RuntimeError("桌面端输入后的原文或文件校验失败。")
+    for row in rows:
+        values = sorted(row["frameUs"])
+        if len(values) != row["n"]:
+            raise RuntimeError("缺少帧测量值。")
+        for percentile in (50, 95, 99):
+            row[f"p{percentile}Us"] = values[math.ceil(percentile * len(values) / 100) - 1]
+        row.update(
+            verified=True, workers=workers, maxUs=values[-1],
+            over50=sum(value >= 50000 for value in values), passed=row["p99Us"] < 50000,
+        )
+    return rows
+
+
+def main() -> int:
+    max_workers = min(24, 2 * (os.cpu_count() or 1))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--desktop", action="store_true", help="测量 Rune Release 版，默认测手机编辑器")
+    parser.add_argument("--workers", type=int, choices=range(max_workers + 1), default=0)
+    parser.add_argument("--runs", type=int, choices=range(1, 11), default=1)
+    parser.add_argument("--output", type=Path, help="写入每次输入的微秒测量值")
+    opts = parser.parse_args()
+    payload = sample_notes()
+    rows = []
+    for i in range(opts.runs):
+        if opts.desktop:
+            command = [
+                "cargo", "test", "--release", "--locked", "-p", "pigcode-desktop",
+                "--bin", "pigcode-desktop", DESKTOP_TEST, "--", "--ignored", "--nocapture",
+            ]
+            batch = desktop_rows(ROOT, command, opts.workers, payload)
+        else:
+            mobile, _ = run(ROOT / "apps/mobile/app", opts.workers, payload)
+            batch = [mobile]
+        rows.extend(batch)
+        for row in batch:
+            seek = f" · 跳转 {row['seekUs']/1000:.2f} ms" if "seekUs" in row else ""
+            print(
+                f"轮次 {i + 1} · {row.get('phase','手机正文')} · {row['n']} 次输入"
+                f" · P50 {row['p50Us']/1000:.2f} ms · P99 {row['p99Us']/1000:.2f} ms{seek}"
+                f" · 达到或超过 50 ms 共 {row['over50']} 次",
+                flush=True,
+            )
+    if opts.output:
+        opts.output.write_text(json.dumps(rows, ensure_ascii=False, indent=2) + "\n")
+    return int(not all(row["passed"] for row in rows))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
