@@ -1214,8 +1214,40 @@ impl KbTabState {
         }
     }
 
+    // Only a temporary, unedited reference follows the saved paragraph
+    // incrementally. A structural change always takes the normal reload
+    // path, which also invalidates sections that may no longer exist.
+    fn refresh_reference(&mut self, markdown: &str) -> bool {
+        if self.reference.is_none()
+            || self.pinned
+            || self.editor.view_mode != ViewMode::Reading
+            || self.has_pending_changes()
+            || self.editor.active_block.is_some()
+            || self.editor.is_cross_block_selection()
+            || self.editor.active_table_cell.is_some()
+        {
+            return false;
+        }
+        let ed = &mut self.editor;
+        let previous = ed.doc.version();
+        let Some(id) = ed.doc.try_reload_paragraph(markdown) else {
+            return false;
+        };
+        ed.derived_version = ed.doc.version();
+        ed.update_row_height_for_block(id);
+        if let Some(row) = ed.doc.single_block_edit_since(previous) {
+            ed.outline_cache.edited_block(&ed.doc, previous, row);
+        }
+        ed.find.update(&ed.doc, previous);
+        ed.hovered_link = None;
+        true
+    }
+
     /// Updates tab metadata from a fresh `KbNoteDetail` after save or hot-reload.
     pub fn apply_saved_detail(&mut self, detail: KbNoteDetail, reload_editor: bool) {
+        let refresh = reload_editor
+            && self.note_key == detail.summary.note_key
+            && self.refresh_reference(&detail.raw_content);
         self.note_key = detail.summary.note_key;
         self.rel_path = detail.summary.rel_path;
         let stem = filename_stem_from_rel_path(&self.rel_path);
@@ -1234,7 +1266,7 @@ impl KbTabState {
         self.save_error = None;
         self.source_missing = false;
         self.conflict = None;
-        if reload_editor {
+        if reload_editor && !refresh {
             self.editor.reload_markdown(&detail.raw_content);
             if let Some(marker) = self.chapter_preview() {
                 self.mark_chapter(marker.ordinal, Some(marker.signature));

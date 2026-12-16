@@ -300,3 +300,53 @@ fn compare_rebuilds_the_section_and_case_on_the_saved_copy_and_reuses_it() {
     rt.update(|s, _| s.kb_set_split_mode(KbSplitMode::Single));
     assert!(rt.state.kb.panes[0].tab_ids.contains(&read_id));
 }
+
+#[test]
+fn a_body_save_does_not_break_a_scoped_reference_or_reset_its_match() {
+    let root = tempfile::tempdir().unwrap();
+    let body = "# 范围\n开工\n\n现场验收\n\n最后验收\n\n# 其他\n另一次验收";
+    let (_profile, mut rt, id) = writing::live_note(root.path(), "本节.md", body);
+    let block = rt.state.kb.focused_tab().unwrap().editor.doc.blocks()[1].id;
+    rt.update(|s, tx| s.kb_editor_focus_block_from_doc(0, &id, block, 0, 0, tx));
+    settle(&mut rt);
+    rt.update(|s, tx| assert!(s.kb_open_find(0, tx)));
+    settle(&mut rt);
+    rt.paste("验收");
+    settle(&mut rt);
+    for key in ["section", "next", "compare"] {
+        rt.click(&format!("kb-find-{key}-0"));
+        settle(&mut rt);
+    }
+    assert!(poll_until(&mut rt, Duration::from_secs(8), |s| s
+        .kb
+        .pane_active_tab(1)
+        .is_some()));
+    settle(&mut rt);
+    let reader = rt.state.kb.pane_active_tab(1).unwrap();
+    let revision = reader.revision;
+    assert_eq!(reader.editor.find.selected_block(), Some(5));
+    rt.ime(rune::Ime::Commit("验收准备，".into()));
+    settle(&mut rt);
+    rt.update(|s, _| s.kb_save_tab_now(&id));
+    assert!(poll_until(&mut rt, Duration::from_secs(10), |s| s
+        .kb
+        .pane_active_tab(1)
+        .is_some_and(|t| t.revision > revision)));
+    settle(&mut rt);
+    let reader = rt.state.kb.pane_active_tab(1).unwrap();
+    assert_eq!(
+        reader.editor.current_raw_markdown(),
+        body.replacen("开工", "验收准备，开工", 1)
+    );
+    assert_eq!(reader.editor.find.selected_block(), Some(5));
+    assert_eq!(reader.editor.doc.undo_len(), 0);
+    assert!(rt.accessibility_json().to_string().contains("3 / 3"));
+    assert_eq!(rt.state.kb.active_pane, 0);
+    assert!(
+        rt.presented_focus_key()
+            .is_some_and(|k| k.contains("-input-"))
+    );
+    rt.click("kb-btn-close-split-pane");
+    settle(&mut rt);
+    assert_eq!(rt.state.kb.panes[0].tab_ids, [id]);
+}

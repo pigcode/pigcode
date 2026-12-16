@@ -4705,7 +4705,7 @@ impl DesktopState {
                 }
                 // Compare against what was sent, byte-for-byte. A trailing
                 // Markdown hard break or a blank line is a real edit.
-                let newer_body = tb.editor.current_body_markdown() != sent_body
+                let newer_body = !tb.editor.doc.body_matches(&sent_body)
                     || tb.editor.active_edit.preedit().is_some();
                 let body_changed = note.body != sent_body;
                 if !body_changed {

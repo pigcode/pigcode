@@ -3,6 +3,7 @@
 
 mod lookup;
 mod move_section;
+mod saved;
 use lookup::{CHUNK, Lookup};
 use std::collections::VecDeque;
 use unicode_width::UnicodeWidthStr;
