@@ -8,6 +8,8 @@ use rune::{Drag, El, Phase, Tx, el};
 const KEY: &str = "kb-splitter-tools";
 const MIN_TREE: f32 = 96.;
 const MIN_TOOLS: f32 = 135.;
+// A tool header is 30px tall with a 1px gap to the next item.
+pub(super) const TOOL_ROW: f32 = 31.;
 
 #[derive(Default)]
 pub(in crate::ui::kb) struct LibrarySplit {
@@ -23,12 +25,13 @@ impl LibrarySplit {
         requested.clamp(MIN_TOOLS, max)
     }
     pub(super) fn limit(&self, window: f32, tags: bool) -> f32 {
-        // Leave room for the tag filter and five complete hits in a
-        // normal window without scrolling the other tool labels away.
+        // The review row below Link Check needs one 30px row and its 1px gap.
+        // Reserve that space in the automatic layout only. Keep five complete
+        // tag hits, every tool and the user's explicit divider position.
         let automatic = if tags {
-            ((window - 185.) * 0.57).clamp(MIN_TOOLS, 430.)
+            ((window - 185.) * 0.57 + TOOL_ROW).clamp(MIN_TOOLS, 430.)
         } else {
-            ((window - 185.) * 0.47).clamp(MIN_TOOLS, 355.)
+            ((window - 185.) * 0.47 + TOOL_ROW).clamp(MIN_TOOLS, 355.)
         };
         let height = self.preferred.map_or(automatic, f32::from);
         if self.space > 0. {

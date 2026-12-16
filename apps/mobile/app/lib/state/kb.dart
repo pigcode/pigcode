@@ -150,6 +150,11 @@ abstract interface class KbRpcClient {
   Future<KbManualReview> manualRevert(KbManualRevertParams params);
   Future<KbManualReleaseResult> manualRelease(KbManualKey params);
   Future<KbManualRefineResult> manualRefine(KbManualRefineParams params);
+  Future<KbReviewResult> reviewList(KbReviewListParams params);
+  Future<KbReviewResult> reviewVerify(KbReviewVerifyParams params);
+  Future<KbReviewResult> reviewRemove(KbReviewRemoveParams params);
+  Future<KbReviewResult> reviewCase(KbReviewCaseParams params);
+  Future<KbReviewFilesResult> reviewFiles(KbReviewFilesParams params);
 
   Future<KbDistillPreviewResult> distillPreview(KbDistillPreviewParams params);
 
@@ -612,6 +617,42 @@ final class PigcodeKbRpcClient implements KbRpcClient {
       );
 
   @override
+  Future<KbReviewResult> reviewList(KbReviewListParams params) => _invoke(
+    RpcMethods.kbReviewList,
+    params: params.toJson(),
+    fromJson: KbReviewResult.fromJson,
+  );
+
+  @override
+  Future<KbReviewResult> reviewVerify(KbReviewVerifyParams params) => _invoke(
+    RpcMethods.kbReviewVerify,
+    params: params.toJson(),
+    fromJson: KbReviewResult.fromJson,
+  );
+
+  @override
+  Future<KbReviewResult> reviewRemove(KbReviewRemoveParams params) => _invoke(
+    RpcMethods.kbReviewRemove,
+    params: params.toJson(),
+    fromJson: KbReviewResult.fromJson,
+  );
+
+  @override
+  Future<KbReviewResult> reviewCase(KbReviewCaseParams params) => _invoke(
+    RpcMethods.kbReviewCase,
+    params: params.toJson(),
+    fromJson: KbReviewResult.fromJson,
+  );
+
+  @override
+  Future<KbReviewFilesResult> reviewFiles(KbReviewFilesParams params) =>
+      _invoke(
+        RpcMethods.kbReviewFiles,
+        params: params.toJson(),
+        fromJson: KbReviewFilesResult.fromJson,
+      );
+
+  @override
   Future<KbDistillPreviewResult> distillPreview(
     KbDistillPreviewParams params,
   ) => _invoke(
@@ -644,6 +685,7 @@ KbSummary sanitizeKbSummaryForMobile(KbSummary kb) {
     hostId: kb.hostId,
     id: kb.id,
     mountedProjects: kb.mountedProjects,
+    reviewCounts: kb.reviewCounts,
     name: kb.name,
     noteCount: kb.noteCount,
     rootPath: null,
@@ -5343,7 +5385,28 @@ final class KbNotifier extends Notifier<KbState> {
     }
     switch (event) {
       case KbChangedEvent(:final params):
-        if (params.kind == KbChangeKind.updated && params.kb == null) {
+        final updated = params.kb;
+        // Review notifications carry a summary without index progress.
+        // Keep the active tree, tabs and pending edits intact.
+        if (params.kind == KbChangeKind.updated &&
+            updated != null &&
+            params.indexedNotes == null &&
+            params.totalNotes == null &&
+            updated.id == params.kbId &&
+            updated.hostId == state.hostId &&
+            state.kbs.any(
+              (kb) => kb.id == updated.id && kb.hostId == updated.hostId,
+            )) {
+          state = state.copyWith(
+            kbs: List<KbSummary>.unmodifiable([
+              for (final kb in state.kbs)
+                if (kb.id == updated.id && kb.hostId == updated.hostId)
+                  sanitizeKbSummaryForMobile(updated)
+                else
+                  kb,
+            ]),
+          );
+        } else if (params.kind == KbChangeKind.updated && params.kb == null) {
           if (state.activeKbId == params.kbId) {
             unawaited(loadBookmarks(kbId: params.kbId));
           }

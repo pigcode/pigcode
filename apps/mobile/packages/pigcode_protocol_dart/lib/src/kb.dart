@@ -428,6 +428,60 @@ enum KbReferenceKind {
   String toJson() => wireValue;
 }
 
+enum KbReviewCaseAction {
+  create('create'),
+  resolve('resolve'),
+  reopen('reopen'),
+  delete('delete'),
+  clear('clear'),
+  unknown('unknown');
+
+  const KbReviewCaseAction(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static KbReviewCaseAction fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+enum KbReviewCategory {
+  noResult('no_result'),
+  wrongCitation('wrong_citation'),
+  incorrect('incorrect'),
+  outdated('outdated'),
+  writeFailure('write_failure'),
+  unknown('unknown');
+
+  const KbReviewCategory(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static KbReviewCategory fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
 /// Category of `.pigcode-kb/` meta-layer change broadcast via `kb.schemaChanged`.
 enum KbSchemaChangeKind {
   manifest('manifest'),
@@ -1200,6 +1254,7 @@ final class KbAskSource {
     required this.excerpt,
     required this.hit,
     required this.kbName,
+    this.review,
     required this.sourceId,
     this.truncated = false,
     this.version,
@@ -1210,6 +1265,7 @@ final class KbAskSource {
       excerpt: readJsonString(json, 'excerpt'),
       hit: KbSearchHit.fromJson(readJsonObject(json, 'hit')),
       kbName: readJsonString(json, 'kbName'),
+      review: readOptionalJsonModel(json, 'review', KbReviewHint.fromJson),
       sourceId: readJsonString(json, 'sourceId'),
       truncated: readOptionalJsonBool(json, 'truncated') ?? false,
       version: readOptionalJsonString(json, 'version'),
@@ -1219,6 +1275,7 @@ final class KbAskSource {
   final String excerpt;
   final KbSearchHit hit;
   final String kbName;
+  final KbReviewHint? review;
   final String sourceId;
   final bool truncated;
   final String? version;
@@ -1227,6 +1284,7 @@ final class KbAskSource {
         'excerpt': excerpt,
         'hit': hit.toJson(),
         'kbName': kbName,
+        if (review case final value?) 'review': value.toJson(),
         'sourceId': sourceId,
         'truncated': truncated,
         if (version != null) 'version': version,
@@ -1239,6 +1297,7 @@ final class KbAskSource {
           excerpt == other.excerpt &&
           hit == other.hit &&
           kbName == other.kbName &&
+          review == other.review &&
           sourceId == other.sourceId &&
           truncated == other.truncated &&
           version == other.version);
@@ -1248,13 +1307,14 @@ final class KbAskSource {
         excerpt.hashCode,
         hit.hashCode,
         kbName.hashCode,
+        review.hashCode,
         sourceId.hashCode,
         truncated.hashCode,
         version.hashCode,
       );
 
   @override
-  String toString() => 'KbAskSource(excerpt: $excerpt, hit: $hit, kbName: $kbName, sourceId: $sourceId, truncated: $truncated, version: $version)';
+  String toString() => 'KbAskSource(excerpt: $excerpt, hit: $hit, kbName: $kbName, review: $review, sourceId: $sourceId, truncated: $truncated, version: $version)';
 }
 
 /// Asset storage policy stored in `.pigcode-kb/manifest.json`.
@@ -6505,6 +6565,739 @@ final class KbReindexResult {
   String toString() => 'KbReindexResult(durationMs: $durationMs, indexedAssets: $indexedAssets, indexedNotes: $indexedNotes, kbId: $kbId)';
 }
 
+final class KbReviewCase {
+  const KbReviewCase({
+    required this.createdAt,
+    required this.id,
+    required this.kind,
+    required this.label,
+    this.noteKey,
+    this.relPath,
+    this.resolvedAt,
+    required this.token,
+  });
+
+  factory KbReviewCase.fromJson(Map<String, Object?> json) {
+    return KbReviewCase(
+      createdAt: readJsonString(json, 'createdAt'),
+      id: readJsonString(json, 'id'),
+      kind: KbReviewCategory.fromJson(readJsonString(json, 'kind')),
+      label: readJsonString(json, 'label'),
+      noteKey: readOptionalJsonString(json, 'noteKey'),
+      relPath: readOptionalJsonString(json, 'relPath'),
+      resolvedAt: readOptionalJsonString(json, 'resolvedAt'),
+      token: readJsonString(json, 'token'),
+    );
+  }
+
+  final String createdAt;
+  final String id;
+  final KbReviewCategory kind;
+  final String label;
+  final String? noteKey;
+  final String? relPath;
+  final String? resolvedAt;
+  final String token;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'createdAt': createdAt,
+        'id': id,
+        'kind': kind.toJson(),
+        'label': label,
+        if (noteKey != null) 'noteKey': noteKey,
+        if (relPath != null) 'relPath': relPath,
+        if (resolvedAt != null) 'resolvedAt': resolvedAt,
+        'token': token,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbReviewCase &&
+          createdAt == other.createdAt &&
+          id == other.id &&
+          kind == other.kind &&
+          label == other.label &&
+          noteKey == other.noteKey &&
+          relPath == other.relPath &&
+          resolvedAt == other.resolvedAt &&
+          token == other.token);
+
+  @override
+  int get hashCode => Object.hash(
+        createdAt.hashCode,
+        id.hashCode,
+        kind.hashCode,
+        label.hashCode,
+        noteKey.hashCode,
+        relPath.hashCode,
+        resolvedAt.hashCode,
+        token.hashCode,
+      );
+
+  @override
+  String toString() => 'KbReviewCase(createdAt: $createdAt, id: $id, kind: $kind, label: $label, noteKey: $noteKey, relPath: $relPath, resolvedAt: $resolvedAt, token: $token)';
+}
+
+final class KbReviewCaseParams {
+  const KbReviewCaseParams({
+    required this.action,
+    required this.confirm,
+    this.id,
+    this.kind,
+    this.label,
+    required this.scope,
+    this.target,
+    this.token,
+  });
+
+  factory KbReviewCaseParams.fromJson(Map<String, Object?> json) {
+    return KbReviewCaseParams(
+      action: KbReviewCaseAction.fromJson(readJsonString(json, 'action')),
+      confirm: readJsonBool(json, 'confirm'),
+      id: readOptionalJsonString(json, 'id'),
+      kind: readOptionalJsonEnum(json, 'kind', KbReviewCategory.fromJson),
+      label: readOptionalJsonString(json, 'label'),
+      scope: KbReviewScope.fromJson(readJsonObject(json, 'scope')),
+      target: readOptionalJsonModel(json, 'target', KbManualTarget.fromJson),
+      token: readOptionalJsonString(json, 'token'),
+    );
+  }
+
+  final KbReviewCaseAction action;
+  final bool confirm;
+  final String? id;
+  final KbReviewCategory? kind;
+  final String? label;
+  final KbReviewScope scope;
+  final KbManualTarget? target;
+  final String? token;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'action': action.toJson(),
+        'confirm': confirm,
+        if (id != null) 'id': id,
+        if (kind case final value?) 'kind': value.toJson(),
+        if (label != null) 'label': label,
+        'scope': scope.toJson(),
+        if (target case final value?) 'target': value.toJson(),
+        if (token != null) 'token': token,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbReviewCaseParams &&
+          action == other.action &&
+          confirm == other.confirm &&
+          id == other.id &&
+          kind == other.kind &&
+          label == other.label &&
+          scope == other.scope &&
+          target == other.target &&
+          token == other.token);
+
+  @override
+  int get hashCode => Object.hash(
+        action.hashCode,
+        confirm.hashCode,
+        id.hashCode,
+        kind.hashCode,
+        label.hashCode,
+        scope.hashCode,
+        target.hashCode,
+        token.hashCode,
+      );
+
+  @override
+  String toString() => 'KbReviewCaseParams(action: $action, confirm: $confirm, id: $id, kind: $kind, label: $label, scope: $scope, target: $target, token: $token)';
+}
+
+final class KbReviewCount {
+  const KbReviewCount({
+    required this.openCases,
+    required this.pending,
+    this.projectId,
+  });
+
+  factory KbReviewCount.fromJson(Map<String, Object?> json) {
+    return KbReviewCount(
+      openCases: readJsonInt(json, 'openCases'),
+      pending: readJsonInt(json, 'pending'),
+      projectId: readOptionalJsonString(json, 'projectId'),
+    );
+  }
+
+  final int openCases;
+  final int pending;
+  final ProjectId? projectId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'openCases': openCases,
+        'pending': pending,
+        if (projectId != null) 'projectId': projectId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbReviewCount &&
+          openCases == other.openCases &&
+          pending == other.pending &&
+          projectId == other.projectId);
+
+  @override
+  int get hashCode => Object.hash(
+        openCases.hashCode,
+        pending.hashCode,
+        projectId.hashCode,
+      );
+
+  @override
+  String toString() => 'KbReviewCount(openCases: $openCases, pending: $pending, projectId: $projectId)';
+}
+
+/// Manual lookup. Only tracked names in the selected project are candidates.
+final class KbReviewFilesParams {
+  const KbReviewFilesParams({
+    required this.query,
+    required this.scope,
+  });
+
+  factory KbReviewFilesParams.fromJson(Map<String, Object?> json) {
+    return KbReviewFilesParams(
+      query: readJsonString(json, 'query'),
+      scope: KbReviewScope.fromJson(readJsonObject(json, 'scope')),
+    );
+  }
+
+  final String query;
+  final KbReviewScope scope;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'query': query,
+        'scope': scope.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbReviewFilesParams &&
+          query == other.query &&
+          scope == other.scope);
+
+  @override
+  int get hashCode => Object.hash(
+        query.hashCode,
+        scope.hashCode,
+      );
+
+  @override
+  String toString() => 'KbReviewFilesParams(query: $query, scope: $scope)';
+}
+
+final class KbReviewFilesResult {
+  const KbReviewFilesResult({
+    required this.more,
+    required this.paths,
+    required this.scope,
+  });
+
+  factory KbReviewFilesResult.fromJson(Map<String, Object?> json) {
+    return KbReviewFilesResult(
+      more: readJsonBool(json, 'more'),
+      paths: readJsonList<String>(json, 'paths', (item) => coerceJsonString(item, 'paths')),
+      scope: KbReviewScope.fromJson(readJsonObject(json, 'scope')),
+    );
+  }
+
+  final bool more;
+  final List<String> paths;
+  final KbReviewScope scope;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'more': more,
+        'paths': paths,
+        'scope': scope.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbReviewFilesResult &&
+          more == other.more &&
+          jsonDeepEquals(paths, other.paths) &&
+          scope == other.scope);
+
+  @override
+  int get hashCode => Object.hash(
+        more.hashCode,
+        jsonDeepHash(paths),
+        scope.hashCode,
+      );
+
+  @override
+  String toString() => 'KbReviewFilesResult(more: $more, paths: $paths, scope: $scope)';
+}
+
+final class KbReviewHint {
+  const KbReviewHint({
+    required this.pending,
+    required this.sourceChanged,
+    required this.token,
+    this.verifiedAt,
+    this.version,
+  });
+
+  factory KbReviewHint.fromJson(Map<String, Object?> json) {
+    return KbReviewHint(
+      pending: readJsonBool(json, 'pending'),
+      sourceChanged: readJsonBool(json, 'sourceChanged'),
+      token: readJsonString(json, 'token'),
+      verifiedAt: readOptionalJsonString(json, 'verifiedAt'),
+      version: readOptionalJsonString(json, 'version'),
+    );
+  }
+
+  final bool pending;
+  final bool sourceChanged;
+  final String token;
+  final String? verifiedAt;
+  final String? version;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'pending': pending,
+        'sourceChanged': sourceChanged,
+        'token': token,
+        if (verifiedAt != null) 'verifiedAt': verifiedAt,
+        if (version != null) 'version': version,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbReviewHint &&
+          pending == other.pending &&
+          sourceChanged == other.sourceChanged &&
+          token == other.token &&
+          verifiedAt == other.verifiedAt &&
+          version == other.version);
+
+  @override
+  int get hashCode => Object.hash(
+        pending.hashCode,
+        sourceChanged.hashCode,
+        token.hashCode,
+        verifiedAt.hashCode,
+        version.hashCode,
+      );
+
+  @override
+  String toString() => 'KbReviewHint(pending: $pending, sourceChanged: $sourceChanged, token: $token, verifiedAt: $verifiedAt, version: $version)';
+}
+
+final class KbReviewLink {
+  const KbReviewLink({
+    required this.changeCount,
+    this.changedAt,
+    required this.changedPaths,
+    required this.evidence,
+    required this.noteKey,
+    required this.paths,
+    required this.relPath,
+    required this.sourceChanged,
+    this.target,
+    required this.token,
+    required this.verifiedAt,
+    required this.version,
+  });
+
+  factory KbReviewLink.fromJson(Map<String, Object?> json) {
+    return KbReviewLink(
+      changeCount: readJsonInt(json, 'changeCount'),
+      changedAt: readOptionalJsonString(json, 'changedAt'),
+      changedPaths: readJsonList<String>(json, 'changedPaths', (item) => coerceJsonString(item, 'changedPaths')),
+      evidence: readJsonString(json, 'evidence'),
+      noteKey: readJsonString(json, 'noteKey'),
+      paths: readJsonList<String>(json, 'paths', (item) => coerceJsonString(item, 'paths')),
+      relPath: readJsonString(json, 'relPath'),
+      sourceChanged: readJsonBool(json, 'sourceChanged'),
+      target: readOptionalJsonModel(json, 'target', KbManualTarget.fromJson),
+      token: readJsonString(json, 'token'),
+      verifiedAt: readJsonString(json, 'verifiedAt'),
+      version: readJsonString(json, 'version'),
+    );
+  }
+
+  final int changeCount;
+  final String? changedAt;
+  final List<String> changedPaths;
+  final String evidence;
+  final String noteKey;
+  final List<String> paths;
+  final String relPath;
+  final bool sourceChanged;
+  final KbManualTarget? target;
+  final String token;
+  final String verifiedAt;
+  final String version;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'changeCount': changeCount,
+        if (changedAt != null) 'changedAt': changedAt,
+        'changedPaths': changedPaths,
+        'evidence': evidence,
+        'noteKey': noteKey,
+        'paths': paths,
+        'relPath': relPath,
+        'sourceChanged': sourceChanged,
+        if (target case final value?) 'target': value.toJson(),
+        'token': token,
+        'verifiedAt': verifiedAt,
+        'version': version,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbReviewLink &&
+          changeCount == other.changeCount &&
+          changedAt == other.changedAt &&
+          jsonDeepEquals(changedPaths, other.changedPaths) &&
+          evidence == other.evidence &&
+          noteKey == other.noteKey &&
+          jsonDeepEquals(paths, other.paths) &&
+          relPath == other.relPath &&
+          sourceChanged == other.sourceChanged &&
+          target == other.target &&
+          token == other.token &&
+          verifiedAt == other.verifiedAt &&
+          version == other.version);
+
+  @override
+  int get hashCode => Object.hash(
+        changeCount.hashCode,
+        changedAt.hashCode,
+        jsonDeepHash(changedPaths),
+        evidence.hashCode,
+        noteKey.hashCode,
+        jsonDeepHash(paths),
+        relPath.hashCode,
+        sourceChanged.hashCode,
+        target.hashCode,
+        token.hashCode,
+        verifiedAt.hashCode,
+        version.hashCode,
+      );
+
+  @override
+  String toString() => 'KbReviewLink(changeCount: $changeCount, changedAt: $changedAt, changedPaths: $changedPaths, evidence: $evidence, noteKey: $noteKey, paths: $paths, relPath: $relPath, sourceChanged: $sourceChanged, target: $target, token: $token, verifiedAt: $verifiedAt, version: $version)';
+}
+
+final class KbReviewListParams {
+  const KbReviewListParams({
+    this.caseOffset,
+    this.noteKey,
+    this.offset,
+    required this.scope,
+  });
+
+  factory KbReviewListParams.fromJson(Map<String, Object?> json) {
+    return KbReviewListParams(
+      caseOffset: readOptionalJsonInt(json, 'caseOffset'),
+      noteKey: readOptionalJsonString(json, 'noteKey'),
+      offset: readOptionalJsonInt(json, 'offset'),
+      scope: KbReviewScope.fromJson(readJsonObject(json, 'scope')),
+    );
+  }
+
+  final int? caseOffset;
+  final String? noteKey;
+  final int? offset;
+  final KbReviewScope scope;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (caseOffset != null) 'caseOffset': caseOffset,
+        if (noteKey != null) 'noteKey': noteKey,
+        if (offset != null) 'offset': offset,
+        'scope': scope.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbReviewListParams &&
+          caseOffset == other.caseOffset &&
+          noteKey == other.noteKey &&
+          offset == other.offset &&
+          scope == other.scope);
+
+  @override
+  int get hashCode => Object.hash(
+        caseOffset.hashCode,
+        noteKey.hashCode,
+        offset.hashCode,
+        scope.hashCode,
+      );
+
+  @override
+  String toString() => 'KbReviewListParams(caseOffset: $caseOffset, noteKey: $noteKey, offset: $offset, scope: $scope)';
+}
+
+final class KbReviewRemoveParams {
+  const KbReviewRemoveParams({
+    required this.confirm,
+    required this.noteKey,
+    required this.scope,
+    required this.token,
+  });
+
+  factory KbReviewRemoveParams.fromJson(Map<String, Object?> json) {
+    return KbReviewRemoveParams(
+      confirm: readJsonBool(json, 'confirm'),
+      noteKey: readJsonString(json, 'noteKey'),
+      scope: KbReviewScope.fromJson(readJsonObject(json, 'scope')),
+      token: readJsonString(json, 'token'),
+    );
+  }
+
+  final bool confirm;
+  final String noteKey;
+  final KbReviewScope scope;
+  final String token;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'confirm': confirm,
+        'noteKey': noteKey,
+        'scope': scope.toJson(),
+        'token': token,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbReviewRemoveParams &&
+          confirm == other.confirm &&
+          noteKey == other.noteKey &&
+          scope == other.scope &&
+          token == other.token);
+
+  @override
+  int get hashCode => Object.hash(
+        confirm.hashCode,
+        noteKey.hashCode,
+        scope.hashCode,
+        token.hashCode,
+      );
+
+  @override
+  String toString() => 'KbReviewRemoveParams(confirm: $confirm, noteKey: $noteKey, scope: $scope, token: $token)';
+}
+
+final class KbReviewResult {
+  const KbReviewResult({
+    required this.caseToken,
+    required this.cases,
+    required this.links,
+    this.nextCaseOffset,
+    this.nextOffset,
+    required this.openCases,
+    required this.pending,
+    required this.scope,
+    this.target,
+    required this.totalCases,
+    required this.totalLinks,
+  });
+
+  factory KbReviewResult.fromJson(Map<String, Object?> json) {
+    return KbReviewResult(
+      caseToken: readJsonString(json, 'caseToken'),
+      cases: readJsonList<KbReviewCase>(json, 'cases', (item) => KbReviewCase.fromJson(coerceJsonObject(item, 'cases'))),
+      links: readJsonList<KbReviewLink>(json, 'links', (item) => KbReviewLink.fromJson(coerceJsonObject(item, 'links'))),
+      nextCaseOffset: readOptionalJsonInt(json, 'nextCaseOffset'),
+      nextOffset: readOptionalJsonInt(json, 'nextOffset'),
+      openCases: readJsonInt(json, 'openCases'),
+      pending: readJsonInt(json, 'pending'),
+      scope: KbReviewScope.fromJson(readJsonObject(json, 'scope')),
+      target: readOptionalJsonModel(json, 'target', KbManualTarget.fromJson),
+      totalCases: readJsonInt(json, 'totalCases'),
+      totalLinks: readJsonInt(json, 'totalLinks'),
+    );
+  }
+
+  final String caseToken;
+  final List<KbReviewCase> cases;
+  final List<KbReviewLink> links;
+  final int? nextCaseOffset;
+  final int? nextOffset;
+  final int openCases;
+  final int pending;
+  final KbReviewScope scope;
+  final KbManualTarget? target;
+  final int totalCases;
+  final int totalLinks;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'caseToken': caseToken,
+        'cases': cases.map((item) => item.toJson()).toList(),
+        'links': links.map((item) => item.toJson()).toList(),
+        if (nextCaseOffset != null) 'nextCaseOffset': nextCaseOffset,
+        if (nextOffset != null) 'nextOffset': nextOffset,
+        'openCases': openCases,
+        'pending': pending,
+        'scope': scope.toJson(),
+        if (target case final value?) 'target': value.toJson(),
+        'totalCases': totalCases,
+        'totalLinks': totalLinks,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbReviewResult &&
+          caseToken == other.caseToken &&
+          jsonDeepEquals(cases, other.cases) &&
+          jsonDeepEquals(links, other.links) &&
+          nextCaseOffset == other.nextCaseOffset &&
+          nextOffset == other.nextOffset &&
+          openCases == other.openCases &&
+          pending == other.pending &&
+          scope == other.scope &&
+          target == other.target &&
+          totalCases == other.totalCases &&
+          totalLinks == other.totalLinks);
+
+  @override
+  int get hashCode => Object.hash(
+        caseToken.hashCode,
+        jsonDeepHash(cases),
+        jsonDeepHash(links),
+        nextCaseOffset.hashCode,
+        nextOffset.hashCode,
+        openCases.hashCode,
+        pending.hashCode,
+        scope.hashCode,
+        target.hashCode,
+        totalCases.hashCode,
+        totalLinks.hashCode,
+      );
+
+  @override
+  String toString() => 'KbReviewResult(caseToken: $caseToken, cases: $cases, links: $links, nextCaseOffset: $nextCaseOffset, nextOffset: $nextOffset, openCases: $openCases, pending: $pending, scope: $scope, target: $target, totalCases: $totalCases, totalLinks: $totalLinks)';
+}
+
+final class KbReviewScope {
+  const KbReviewScope({
+    required this.hostId,
+    required this.kbId,
+    this.projectId,
+  });
+
+  factory KbReviewScope.fromJson(Map<String, Object?> json) {
+    return KbReviewScope(
+      hostId: readJsonString(json, 'hostId'),
+      kbId: readJsonString(json, 'kbId'),
+      projectId: readOptionalJsonString(json, 'projectId'),
+    );
+  }
+
+  final HostId hostId;
+  final KbId kbId;
+  final ProjectId? projectId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'hostId': hostId,
+        'kbId': kbId,
+        if (projectId != null) 'projectId': projectId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbReviewScope &&
+          hostId == other.hostId &&
+          kbId == other.kbId &&
+          projectId == other.projectId);
+
+  @override
+  int get hashCode => Object.hash(
+        hostId.hashCode,
+        kbId.hashCode,
+        projectId.hashCode,
+      );
+
+  @override
+  String toString() => 'KbReviewScope(hostId: $hostId, kbId: $kbId, projectId: $projectId)';
+}
+
+final class KbReviewVerifyParams {
+  const KbReviewVerifyParams({
+    required this.confirm,
+    required this.evidence,
+    this.expectedToken,
+    required this.paths,
+    required this.scope,
+    required this.target,
+    required this.version,
+  });
+
+  factory KbReviewVerifyParams.fromJson(Map<String, Object?> json) {
+    return KbReviewVerifyParams(
+      confirm: readJsonBool(json, 'confirm'),
+      evidence: readJsonString(json, 'evidence'),
+      expectedToken: readOptionalJsonString(json, 'expectedToken'),
+      paths: readJsonList<String>(json, 'paths', (item) => coerceJsonString(item, 'paths')),
+      scope: KbReviewScope.fromJson(readJsonObject(json, 'scope')),
+      target: KbManualTarget.fromJson(readJsonObject(json, 'target')),
+      version: readJsonString(json, 'version'),
+    );
+  }
+
+  final bool confirm;
+  final String evidence;
+  final String? expectedToken;
+  final List<String> paths;
+  final KbReviewScope scope;
+  final KbManualTarget target;
+  final String version;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'confirm': confirm,
+        'evidence': evidence,
+        if (expectedToken != null) 'expectedToken': expectedToken,
+        'paths': paths,
+        'scope': scope.toJson(),
+        'target': target.toJson(),
+        'version': version,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbReviewVerifyParams &&
+          confirm == other.confirm &&
+          evidence == other.evidence &&
+          expectedToken == other.expectedToken &&
+          jsonDeepEquals(paths, other.paths) &&
+          scope == other.scope &&
+          target == other.target &&
+          version == other.version);
+
+  @override
+  int get hashCode => Object.hash(
+        confirm.hashCode,
+        evidence.hashCode,
+        expectedToken.hashCode,
+        jsonDeepHash(paths),
+        scope.hashCode,
+        target.hashCode,
+        version.hashCode,
+      );
+
+  @override
+  String toString() => 'KbReviewVerifyParams(confirm: $confirm, evidence: $evidence, expectedToken: $expectedToken, paths: $paths, scope: $scope, target: $target, version: $version)';
+}
+
 /// Payload for `kb.schemaChanged` notifications (manifest, note type, data view, or template updates).
 final class KbSchemaChangedParams {
   const KbSchemaChangedParams({
@@ -7112,6 +7905,7 @@ final class KbSummary {
     this.mountedProjects = const <KbProjectMount>[],
     required this.name,
     required this.noteCount,
+    this.reviewCounts = const <KbReviewCount>[],
     this.rootPath,
     required this.trashRetentionDays,
     required this.updatedAt,
@@ -7131,6 +7925,7 @@ final class KbSummary {
       mountedProjects: readOptionalJsonList<KbProjectMount>(json, 'mountedProjects', (item) => KbProjectMount.fromJson(coerceJsonObject(item, 'mountedProjects'))) ?? const <KbProjectMount>[],
       name: readJsonString(json, 'name'),
       noteCount: readJsonInt(json, 'noteCount'),
+      reviewCounts: readOptionalJsonList<KbReviewCount>(json, 'reviewCounts', (item) => KbReviewCount.fromJson(coerceJsonObject(item, 'reviewCounts'))) ?? const <KbReviewCount>[],
       rootPath: readOptionalJsonString(json, 'rootPath'),
       trashRetentionDays: readJsonInt(json, 'trashRetentionDays'),
       updatedAt: readJsonString(json, 'updatedAt'),
@@ -7149,6 +7944,7 @@ final class KbSummary {
   final List<KbProjectMount> mountedProjects;
   final String name;
   final int noteCount;
+  final List<KbReviewCount> reviewCounts;
   final String? rootPath;
   final int trashRetentionDays;
   final String updatedAt;
@@ -7166,6 +7962,7 @@ final class KbSummary {
         if (mountedProjects.isNotEmpty) 'mountedProjects': mountedProjects.map((item) => item.toJson()).toList(),
         'name': name,
         'noteCount': noteCount,
+        if (reviewCounts.isNotEmpty) 'reviewCounts': reviewCounts.map((item) => item.toJson()).toList(),
         if (rootPath != null) 'rootPath': rootPath,
         'trashRetentionDays': trashRetentionDays,
         'updatedAt': updatedAt,
@@ -7187,6 +7984,7 @@ final class KbSummary {
           jsonDeepEquals(mountedProjects, other.mountedProjects) &&
           name == other.name &&
           noteCount == other.noteCount &&
+          jsonDeepEquals(reviewCounts, other.reviewCounts) &&
           rootPath == other.rootPath &&
           trashRetentionDays == other.trashRetentionDays &&
           updatedAt == other.updatedAt);
@@ -7205,13 +8003,14 @@ final class KbSummary {
         jsonDeepHash(mountedProjects),
         name.hashCode,
         noteCount.hashCode,
+        jsonDeepHash(reviewCounts),
         rootPath.hashCode,
         trashRetentionDays.hashCode,
         updatedAt.hashCode,
       );
 
   @override
-  String toString() => 'KbSummary(createdAt: $createdAt, defaultAgentPolicy: $defaultAgentPolicy, description: $description, globalEnabled: $globalEnabled, hasMetaLayer: $hasMetaLayer, hostId: $hostId, id: $id, inboxDir: $inboxDir, manifest: $manifest, mountedProjects: $mountedProjects, name: $name, noteCount: $noteCount, rootPath: $rootPath, trashRetentionDays: $trashRetentionDays, updatedAt: $updatedAt)';
+  String toString() => 'KbSummary(createdAt: $createdAt, defaultAgentPolicy: $defaultAgentPolicy, description: $description, globalEnabled: $globalEnabled, hasMetaLayer: $hasMetaLayer, hostId: $hostId, id: $id, inboxDir: $inboxDir, manifest: $manifest, mountedProjects: $mountedProjects, name: $name, noteCount: $noteCount, reviewCounts: $reviewCounts, rootPath: $rootPath, trashRetentionDays: $trashRetentionDays, updatedAt: $updatedAt)';
 }
 
 /// A checkbox in a specific saved revision, identified by its source block.

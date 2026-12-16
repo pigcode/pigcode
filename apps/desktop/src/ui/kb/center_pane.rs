@@ -587,7 +587,8 @@ fn mount_pane_more_popover(
         .label("更多操作")
         .w(222.)
         .padding(6.)
-        .gap(2.);
+        // Keep 30px targets and fit the last action in small split windows.
+        .gap(if state.window_size[1] < 680. { 1. } else { 2. });
     if state.kb.session.can_reopen() {
         menu_col = menu_col.child(
             item("reopen", "重开关闭的标签页", &icons::CLOCK)
@@ -639,6 +640,7 @@ fn mount_pane_more_popover(
             .get("source")
             .and_then(|v| serde_json::from_value::<pigcode_kb::NoteSource>(v.clone()).ok());
         let owner = tab.host_id.clone();
+        let review = (tab.kb_id.clone(), tab.note_key.clone());
         menu_col = menu_col
             .child(item("rename", "重命名", &icons::PENCIL).on_press_tx(
                 move |s: &mut DesktopState, tx| {
@@ -698,6 +700,15 @@ fn mount_pane_more_popover(
                     s.kb.pane_more_menu_open = None;
                     s.kb_send_tab_to_thread(&send, tx);
                 }),
+            )
+            .child(
+                item("review", "知识复核与关联文件", &icons::LIST_CHECKS).on_press(
+                    move |s: &mut DesktopState| {
+                        s.kb.pane_more_menu_open = None;
+                        s.kb.active_pane = pane_idx;
+                        s.kb_review_start(review.0.clone(), None, Some(review.1.clone()));
+                    },
+                ),
             )
             .children(origin.and_then(|origin| {
                 let tid = pigcode_protocol::ThreadId(origin.thread_id?);

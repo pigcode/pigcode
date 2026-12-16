@@ -683,6 +683,40 @@ pub trait KbRpcExt: HostRpcCaller {
     ) -> ClientRpcFuture<'a, Result<kb::KbManualRefineResult, Self::Error>> {
         self.call_kb_typed(shared::KB_MANUAL_REFINE, params)
     }
+
+    fn kb_review_list<'a>(
+        &'a self,
+        params: &'a kb::KbReviewListParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbReviewResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_REVIEW_LIST, params)
+    }
+
+    fn kb_review_verify<'a>(
+        &'a self,
+        params: &'a kb::KbReviewVerifyParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbReviewResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_REVIEW_VERIFY, params)
+    }
+
+    fn kb_review_remove<'a>(
+        &'a self,
+        params: &'a kb::KbReviewRemoveParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbReviewResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_REVIEW_REMOVE, params)
+    }
+
+    fn kb_review_case<'a>(
+        &'a self,
+        params: &'a kb::KbReviewCaseParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbReviewResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_REVIEW_CASE, params)
+    }
+    fn kb_review_files<'a>(
+        &'a self,
+        params: &'a kb::KbReviewFilesParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbReviewFilesResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_REVIEW_FILES, params)
+    }
     fn kb_distill_preview<'a>(
         &'a self,
         params: &'a kb::KbDistillPreviewParams,
@@ -2124,6 +2158,7 @@ mod tests {
             inbox_dir: None,
             manifest: None,
             note_count: 2,
+            review_counts: Vec::new(),
             mounted_projects: Vec::new(),
             created_at: "2026-12-07T00:00:00Z".into(),
             updated_at: "2026-12-07T00:00:00Z".into(),

@@ -3061,6 +3061,7 @@ impl DesktopState {
             BridgeEvent::KbListLoaded { .. }
             | BridgeEvent::KbAskReturned { .. }
             | BridgeEvent::KbManualReturned { .. }
+            | BridgeEvent::KbReviewReturned { .. }
             | BridgeEvent::KbListFailed { .. }
             | BridgeEvent::KbTreeFailed { .. }
             | BridgeEvent::KbFolderPicked { .. }

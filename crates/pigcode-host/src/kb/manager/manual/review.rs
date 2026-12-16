@@ -205,7 +205,7 @@ impl KnowledgeBaseManager {
         let text = entry(&p)?;
         let scope = p.source.clone();
         let prep = self
-            .on_manual(&kb, move |e| {
+            .with_book(&kb, move |e| {
                 let note = read(e, &p.target.note_key)?;
                 let id = &p.target.kb_id;
                 if target(id, &note) != p.target {
@@ -277,7 +277,7 @@ impl KnowledgeBaseManager {
         let handle = tokio::runtime::Handle::current();
         let request = key.clone();
         let result = self
-            .on_manual(&key.kb_id, move |engine| {
+            .with_book(&key.kb_id, move |engine| {
                 let key = &request;
                 let kb = &key.kb_id;
                 // Serialise replay detection with the write. The caller may be
@@ -369,7 +369,7 @@ impl KnowledgeBaseManager {
         let who = owner.to_owned();
         let id = p.kb_id.clone();
         let prep = self
-            .on_manual(&p.kb_id, move |engine| {
+            .with_book(&p.kb_id, move |engine| {
                 let (plan, r) = engine
                     .review_manual_undo(&p.review_id, &who, &project.0)
                     .map_err(|err| from_engine(&id, err))?;

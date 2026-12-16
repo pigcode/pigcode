@@ -5180,6 +5180,14 @@ impl DesktopState {
                 self.kb_ask_receive(host_id, ticket, result);
                 None
             }
+            BridgeEvent::KbReviewReturned {
+                host_id,
+                ticket,
+                result,
+            } => {
+                self.kb_review_receive(host_id, ticket, result);
+                None
+            }
             BridgeEvent::KbManualReturned {
                 host_id,
                 ticket,
@@ -5554,6 +5562,9 @@ impl DesktopState {
                         self.kb_load_settings_draft(summary);
                     }
                 }
+                if *kind == KbChangeKind::Updated && kb.is_some() {
+                    self.kb_refresh_review_queue(host_id, kb_id);
+                }
                 self.kb_rebuild_composer_kb_mentions();
                 if *kind == KbChangeKind::ReindexCompleted
                     && self.kb.active_kb_id.as_ref() == Some(kb_id)
@@ -5809,6 +5820,7 @@ impl DesktopState {
             inbox_dir: None,
             manifest: None,
             note_count: 5,
+            review_counts: Vec::new(),
             mounted_projects: vec![KbProjectMount {
                 project_id: ProjectId("proj_pigcode".into()),
                 agent_policy_override: Some(KbAgentPolicy::AutoWrite),
@@ -5830,6 +5842,7 @@ impl DesktopState {
             inbox_dir: None,
             manifest: None,
             note_count: 3,
+            review_counts: Vec::new(),
             mounted_projects: Vec::new(),
             created_at: "2026-12-03T10:00:00Z".into(),
             updated_at: "2026-12-07T17:00:00Z".into(),
@@ -7066,6 +7079,7 @@ tags:
                 inbox_dir: None,
                 manifest: None,
                 note_count: 8,
+                review_counts: Vec::new(),
                 mounted_projects: Vec::new(),
                 created_at: "2026-12-01T00:00:00Z".into(),
                 updated_at: "2026-12-08T00:00:00Z".into(),
@@ -7116,6 +7130,7 @@ tags:
                 inbox_dir: None,
                 manifest: None,
                 note_count: 128,
+                review_counts: Vec::new(),
                 mounted_projects: Vec::new(),
                 created_at: "2026-12-08T13:20:00Z".into(),
                 updated_at: "2026-12-08T13:20:00Z".into(),

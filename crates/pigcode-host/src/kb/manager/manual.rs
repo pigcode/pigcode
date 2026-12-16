@@ -31,7 +31,7 @@ fn bad_source() -> Error {
     Error::InvalidParams("来源或会话已变化，请保留草稿并回到原会话重新选择。".into())
 }
 
-fn target(id: &KbId, note: &NoteDetail) -> KbManualTarget {
+pub(super) fn target(id: &KbId, note: &NoteDetail) -> KbManualTarget {
     KbManualTarget {
         kb_id: id.clone(),
         note_key: note.note_key.clone(),
@@ -41,7 +41,7 @@ fn target(id: &KbId, note: &NoteDetail) -> KbManualTarget {
     }
 }
 
-fn read(engine: &mut KbEngine, key: &str) -> Result<NoteDetail, Error> {
+pub(super) fn read(engine: &mut KbEngine, key: &str) -> Result<NoteDetail, Error> {
     let indexed = engine
         .index()
         .get_note_summary_by_key(key)
@@ -150,7 +150,7 @@ impl KnowledgeBaseManager {
         Ok((thread.clone(), project))
     }
 
-    async fn on_manual<T: Send + 'static>(
+    pub(super) async fn with_book<T: Send + 'static>(
         &self,
         id: &KbId,
         operation: impl FnOnce(&mut KbEngine) -> Result<T, Error> + Send + 'static,
@@ -237,7 +237,7 @@ impl KnowledgeBaseManager {
         let who = owner.to_owned();
         let scope = project.clone();
         let recent = self
-            .on_manual(&p.kb_id, move |e| {
+            .with_book(&p.kb_id, move |e| {
                 e.manual_recent(&who, &scope.0, 6)
                     .map_err(|err| map_engine_error(&id, None, err))?
                     .into_iter()
@@ -270,7 +270,7 @@ impl KnowledgeBaseManager {
         let (thread, project) = self.checked_source(&p.kb_id, &p.source).await?;
         let id = p.kb_id.clone();
         let outline = self
-            .on_manual(&p.kb_id, move |engine| {
+            .with_book(&p.kb_id, move |engine| {
                 let note = read(engine, &p.note_key)?;
                 let sections = note
                     .manual_sections()

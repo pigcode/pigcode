@@ -107,8 +107,11 @@ use crate::kb::{
     KbNoteRenameParams, KbNoteRenameResult, KbNoteRestoreParams, KbNoteRestoreResult, KbNoteSource,
     KbNoteSummary, KbNoteType, KbNoteUpdateParams, KbNoteUpdateResult, KbOutlinkItem,
     KbProjectMount, KbPropertyDiagnostic, KbRegisterParams, KbRegisterResult, KbReindexParams,
-    KbReindexResult, KbSchemaChangeKind, KbSchemaChangedParams, KbSearchHit, KbSearchParams,
-    KbSearchPassage, KbSearchQuery, KbSearchResult, KbSelectOption, KbSnapshotId, KbSnapshotReason,
+    KbReindexResult, KbReviewCase, KbReviewCaseAction, KbReviewCaseParams, KbReviewCategory,
+    KbReviewCount, KbReviewFilesParams, KbReviewFilesResult, KbReviewHint, KbReviewLink,
+    KbReviewListParams, KbReviewRemoveParams, KbReviewResult, KbReviewScope, KbReviewVerifyParams,
+    KbSchemaChangeKind, KbSchemaChangedParams, KbSearchHit, KbSearchParams, KbSearchPassage,
+    KbSearchQuery, KbSearchResult, KbSelectOption, KbSnapshotId, KbSnapshotReason,
     KbSnapshotSummary, KbSortDirection, KbSortRule, KbSubscribeParams, KbSubscribeResult,
     KbSummary, KbTaskItem, KbTaskListParams, KbTaskListResult, KbTaskSetCheckedParams,
     KbTaskSetCheckedResult, KbTaskSetDueParams, KbTemplateApplyParams, KbTemplateApplyResult,
@@ -929,6 +932,20 @@ struct ProtocolV1Schema {
     kb_manual_release_result: KbManualReleaseResult,
     kb_manual_refine_params: KbManualRefineParams,
     kb_manual_refine_result: KbManualRefineResult,
+    kb_review_scope: KbReviewScope,
+    kb_review_count: KbReviewCount,
+    kb_review_hint: KbReviewHint,
+    kb_review_link: KbReviewLink,
+    kb_review_case: KbReviewCase,
+    kb_review_list_params: KbReviewListParams,
+    kb_review_result: KbReviewResult,
+    kb_review_verify_params: KbReviewVerifyParams,
+    kb_review_remove_params: KbReviewRemoveParams,
+    kb_review_case_params: KbReviewCaseParams,
+    kb_review_files_params: KbReviewFilesParams,
+    kb_review_files_result: KbReviewFilesResult,
+    kb_review_category: KbReviewCategory,
+    kb_review_case_action: KbReviewCaseAction,
 }
 
 /// Builds the canonicalized Draft 2020-12 JSON Schema for all Pigcode v1 protocol types.
@@ -1849,6 +1866,20 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "KbManualReleaseResult"
         | "KbManualRefineParams"
         | "KbManualRefineResult"
+        | "KbReviewScope"
+        | "KbReviewCount"
+        | "KbReviewHint"
+        | "KbReviewLink"
+        | "KbReviewCase"
+        | "KbReviewListParams"
+        | "KbReviewResult"
+        | "KbReviewVerifyParams"
+        | "KbReviewRemoveParams"
+        | "KbReviewCaseParams"
+        | "KbReviewFilesParams"
+        | "KbReviewFilesResult"
+        | "KbReviewCategory"
+        | "KbReviewCaseAction"
         | "KbSchemaChangedParams" => DartModule::Kb,
 
         other => {
@@ -3257,6 +3288,11 @@ fn render_dart_constants() -> String {
         ("kbManualRevert", shared::KB_MANUAL_REVERT),
         ("kbManualRelease", shared::KB_MANUAL_RELEASE),
         ("kbManualRefine", shared::KB_MANUAL_REFINE),
+        ("kbReviewList", shared::KB_REVIEW_LIST),
+        ("kbReviewVerify", shared::KB_REVIEW_VERIFY),
+        ("kbReviewRemove", shared::KB_REVIEW_REMOVE),
+        ("kbReviewCase", shared::KB_REVIEW_CASE),
+        ("kbReviewFiles", shared::KB_REVIEW_FILES),
     ];
     writeln!(
         out,

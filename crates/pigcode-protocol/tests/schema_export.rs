@@ -864,8 +864,13 @@ fn kb_methods_role_authorization_and_mobile_redaction_are_strictly_enforced() {
         shared::KB_MANUAL_REVERT,
         shared::KB_MANUAL_RELEASE,
         shared::KB_MANUAL_REFINE,
+        shared::KB_REVIEW_LIST,
+        shared::KB_REVIEW_VERIFY,
+        shared::KB_REVIEW_REMOVE,
+        shared::KB_REVIEW_CASE,
+        shared::KB_REVIEW_FILES,
     ];
-    assert_eq!(kb_shared.len(), 52);
+    assert_eq!(kb_shared.len(), 57);
     let registered = MOBILE_ALLOWED_METHODS
         .iter()
         .copied()
@@ -903,6 +908,7 @@ fn kb_methods_role_authorization_and_mobile_redaction_are_strictly_enforced() {
         inbox_dir: None,
         manifest: None,
         note_count: 128,
+        review_counts: Vec::new(),
         mounted_projects: vec![KbProjectMount {
             project_id: ProjectId("proj_1".into()),
             agent_policy_override: Some(KbAgentPolicy::AutoWrite),
@@ -1018,6 +1024,7 @@ fn kb_all_dtos_enums_rpc_payloads_and_noise_chunk_budget_roundtrip() {
         inbox_dir: None,
         manifest: None,
         note_count: 10,
+        review_counts: Vec::new(),
         mounted_projects: vec![KbProjectMount {
             project_id: ProjectId("proj_1".into()),
             agent_policy_override: Some(KbAgentPolicy::ReadOnly),

@@ -37,6 +37,7 @@ mod navigation;
 mod pages;
 mod properties;
 pub mod quick_switcher;
+pub(crate) mod review;
 mod saved_search;
 mod search_filter;
 mod session;

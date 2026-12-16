@@ -1087,6 +1087,11 @@ pub enum BridgeCommand {
         ticket: Uuid,
         request: Box<kb_manual::ManualCommand>,
     },
+    KbReview {
+        host_id: HostId,
+        ticket: Uuid,
+        request: Box<kb_review::ReviewCommand>,
+    },
     KbLinksRefresh {
         host_id: HostId,
         kb_id: KbId,
@@ -1990,6 +1995,11 @@ pub enum BridgeEvent {
         host_id: HostId,
         ticket: Uuid,
         result: Result<kb_manual::ManualReply, kb_manual::ManualFailure>,
+    },
+    KbReviewReturned {
+        host_id: HostId,
+        ticket: Uuid,
+        result: Result<Box<kb_review::ReviewReply>, kb_review::ReviewFailure>,
     },
     KbLinksLoaded {
         kb_id: KbId,
@@ -5747,6 +5757,11 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             ticket,
             request,
         } => kb_manual::dispatch(ctx, host_id, ticket, *request),
+        BridgeCommand::KbReview {
+            host_id,
+            ticket,
+            request,
+        } => kb_review::dispatch(ctx, host_id, ticket, *request),
         BridgeCommand::KbSearch {
             host_id,
             params,
@@ -6917,6 +6932,7 @@ mod hydration;
 pub(crate) mod kb_ask;
 mod kb_images;
 pub(crate) mod kb_manual;
+pub(crate) mod kb_review;
 mod remote_profiles;
 mod terminal;
 mod usage_warmup;

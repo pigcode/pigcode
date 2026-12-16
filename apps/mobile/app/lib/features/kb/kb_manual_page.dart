@@ -9,6 +9,7 @@ import '../../core/formatters.dart';
 import '../../state/providers.dart';
 import '../thread/thread_page.dart';
 import 'kb_editor_view.dart';
+import 'kb_review_page.dart';
 
 enum _Step { notes, sections, edit, diff, saved }
 
@@ -940,6 +941,22 @@ class _KbManualPageState extends ConsumerState<KbManualPage> {
           label: const Text('打开手册'),
         ),
         if (r.action != KbManualAction.revert)
+          OutlinedButton.icon(
+            key: const ValueKey('kb-manual-link-code'),
+            icon: const Icon(Icons.account_tree_outlined, size: 16),
+            onPressed: _busy != null
+                ? null
+                : () => KbReviewPage.open(
+                    context,
+                    widget.library,
+                    projectId: r.source.projectId,
+                    noteKey: r.target.noteKey,
+                    version: _version.text,
+                    evidence: _evidence.text,
+                  ),
+            label: const Text('关联代码文件'),
+          ),
+        if (r.action != KbManualAction.revert)
           TextButton(
             key: const ValueKey('kb-manual-revert'),
             onPressed: _busy == null ? () => _undo(r) : null,
@@ -1003,6 +1020,22 @@ class _KbManualPageState extends ConsumerState<KbManualPage> {
                       Padding(
                         padding: const EdgeInsets.symmetric(vertical: 8),
                         child: Text(msg, style: TextStyle(color: c.danger)),
+                      ),
+                    if (_error != null &&
+                        allowed &&
+                        _busy == null &&
+                        _outline != null)
+                      TextButton.icon(
+                        key: const ValueKey('kb-manual-report'),
+                        icon: const Icon(Icons.flag_outlined, size: 16),
+                        onPressed: () => KbReviewPage.open(
+                          context,
+                          widget.library,
+                          projectId: _source.projectId,
+                          report: KbReviewCategory.writeFailure,
+                          caseTarget: _outline?.target,
+                        ),
+                        label: const Text('记录无法写回的案例'),
                       ),
                     if (!allowed)
                       _hint(

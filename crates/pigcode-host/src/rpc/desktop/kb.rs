@@ -1,4 +1,4 @@
-//! Desktop full-access `kb.*` JSON-RPC 2.0 handlers (9 `desktop_only` + 52 `shared`) and
+//! Desktop full-access `kb.*` JSON-RPC 2.0 handlers (9 `desktop_only` + 57 `shared`) and
 //! role-aware shared dispatch helper reused by `rpc/mobile/kb.rs`.
 
 use pigcode_protocol::domain::DeviceRole;
@@ -710,6 +710,56 @@ pub(crate) async fn dispatch_shared_kb_method(
                 Err(e) => return Some(Err(e)),
             };
             kb.manual_refine(&owner(), p)
+                .await
+                .map_err(map_err)
+                .and_then(|r| encode_result(&r))
+        }
+        shared::KB_REVIEW_LIST => {
+            let p = match decode_required_params(params) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            kb.review_list(p)
+                .await
+                .map_err(map_err)
+                .and_then(|r| encode_result(&r))
+        }
+        shared::KB_REVIEW_VERIFY => {
+            let p = match decode_required_params(params) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            kb.review_verify(p)
+                .await
+                .map_err(map_err)
+                .and_then(|r| encode_result(&r))
+        }
+        shared::KB_REVIEW_REMOVE => {
+            let p = match decode_required_params(params) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            kb.review_remove(p)
+                .await
+                .map_err(map_err)
+                .and_then(|r| encode_result(&r))
+        }
+        shared::KB_REVIEW_CASE => {
+            let p = match decode_required_params(params) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            kb.review_case(p)
+                .await
+                .map_err(map_err)
+                .and_then(|r| encode_result(&r))
+        }
+        shared::KB_REVIEW_FILES => {
+            let p = match decode_required_params(params) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            kb.review_files(p)
                 .await
                 .map_err(map_err)
                 .and_then(|r| encode_result(&r))

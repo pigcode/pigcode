@@ -72,6 +72,43 @@ CREATE TABLE IF NOT EXISTS manual_receipts(
 );
 CREATE INDEX IF NOT EXISTS idx_manual_receipts ON manual_receipts(owner,project);
 
+-- Explicit project links, never inferred from Markdown or indexed prose.
+-- No FK to the derived notes table: rebuilding it must preserve verification.
+CREATE TABLE IF NOT EXISTS review_links(
+    project TEXT NOT NULL,
+    note_key TEXT NOT NULL,
+    token TEXT NOT NULL,
+    data TEXT NOT NULL,
+    pending INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(project, note_key)
+);
+CREATE INDEX IF NOT EXISTS idx_review_note ON review_links(note_key, project);
+CREATE INDEX IF NOT EXISTS idx_review_pending ON review_links(project, pending DESC,note_key);
+-- Keep run completion proportional to changed files and actual matches.
+CREATE TABLE IF NOT EXISTS review_files(
+    project TEXT NOT NULL,
+    path TEXT NOT NULL,
+    note_key TEXT NOT NULL,
+    PRIMARY KEY(project,path,note_key),
+    FOREIGN KEY(project,note_key) REFERENCES review_links(project,note_key) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_review_file_note ON review_files(project,note_key);
+CREATE TABLE IF NOT EXISTS review_seen(
+    project TEXT NOT NULL,
+    run_digest TEXT NOT NULL,
+    PRIMARY KEY(project,run_digest)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS review_cases(
+    project TEXT NOT NULL,
+    id TEXT NOT NULL,
+    token TEXT NOT NULL,
+    data TEXT NOT NULL,
+    resolved INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(project,id)
+);
+CREATE INDEX IF NOT EXISTS idx_review_cases ON review_cases(resolved,project);
+
 CREATE TABLE IF NOT EXISTS projection_versions(
     name TEXT PRIMARY KEY,
     version INTEGER NOT NULL

@@ -13,6 +13,7 @@ import 'kb_data_view.dart';
 import 'kb_deadline.dart';
 import 'kb_graph_view.dart';
 import 'kb_query_controller.dart';
+import 'kb_review_page.dart';
 import 'kb_saved_search.dart';
 import 'kb_search_property.dart';
 import 'kb_tasks.dart';
@@ -475,6 +476,13 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
                   icon: Icons.question_answer_outlined,
                   label: '问当前库',
                   onTap: () => unawaited(_ask(library)),
+                ),
+                _buildQuietNavigationRow(
+                  key: const ValueKey('kb-section-review'),
+                  colors: colors,
+                  icon: Icons.fact_check_outlined,
+                  label: kbReviewTitle(library),
+                  onTap: () => unawaited(KbReviewPage.open(context, library)),
                 ),
                 _buildQuietNavigationRow(
                   key: const ValueKey('kb-section-tasks'),
@@ -1443,9 +1451,31 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
               ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
               : kbState.searchHits.isEmpty
               ? Center(
-                  child: Text(
-                    '暂无匹配笔记',
-                    style: TextStyle(fontSize: 13.5, color: colors.textMuted),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          '暂无匹配笔记',
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            color: colors.textMuted,
+                          ),
+                        ),
+                        if (kbState.isOnline &&
+                            kbState.activeKb != null &&
+                            _searchController.query.trim().isNotEmpty)
+                          TextButton(
+                            key: const ValueKey('kb-review-no-result'),
+                            onPressed: () => KbReviewPage.open(
+                              context,
+                              kbState.activeKb!,
+                              report: KbReviewCategory.noResult,
+                            ),
+                            child: const Text('记录没找到的资料'),
+                          ),
+                      ],
+                    ),
                   ),
                 )
               : ListView.separated(

@@ -129,6 +129,11 @@ pub mod shared {
     pub const KB_MANUAL_REVERT: &str = "kb.manual.revert";
     pub const KB_MANUAL_RELEASE: &str = "kb.manual.release";
     pub const KB_MANUAL_REFINE: &str = "kb.manual.refine";
+    pub const KB_REVIEW_LIST: &str = "kb.review.list";
+    pub const KB_REVIEW_VERIFY: &str = "kb.review.verify";
+    pub const KB_REVIEW_REMOVE: &str = "kb.review.remove";
+    pub const KB_REVIEW_CASE: &str = "kb.review.case";
+    pub const KB_REVIEW_FILES: &str = "kb.review.files";
 }
 
 /// Real-time server-to-client JSON-RPC notification method names.
@@ -360,6 +365,11 @@ pub const MOBILE_ALLOWED_METHODS: &[&str] = &[
     shared::KB_MANUAL_REVERT,
     shared::KB_MANUAL_RELEASE,
     shared::KB_MANUAL_REFINE,
+    shared::KB_REVIEW_LIST,
+    shared::KB_REVIEW_VERIFY,
+    shared::KB_REVIEW_REMOVE,
+    shared::KB_REVIEW_CASE,
+    shared::KB_REVIEW_FILES,
 ];
 
 /// Full list of Desktop-only methods forbidden to Mobile clients.

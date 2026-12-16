@@ -321,6 +321,7 @@ fn bottom_pane_actions_stay_on_their_menu_surface_in_a_small_window() {
     let [x, y, w, h] = element_rect(&rt, "kb-pane-more-popover-p1").unwrap();
     for key in [
         "kb-menu-rename-p1",
+        "kb-menu-review-p1",
         "kb-menu-zoom-p1",
         "kb-menu-swap-p1",
         "kb-menu-delete-p1",

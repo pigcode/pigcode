@@ -387,6 +387,27 @@ pub(super) async fn generate(
     preview: &KbAskPreview,
     selected: &[&KbAskSource],
 ) -> KbAskResult {
+    if let Some(r) = selected
+        .iter()
+        .filter_map(|s| s.review.as_ref())
+        .find(|r| r.pending || r.source_changed)
+    {
+        let previous = r.version.as_ref().map_or_else(
+            || "请在关联项目中核对验证版本。".into(),
+            |v| format!("上次验证版本为 {v}。"),
+        );
+        let why = if r.pending {
+            "关联文件有改动"
+        } else {
+            "原文已修改"
+        };
+        return outcome(
+            preview,
+            KbAskStatus::SourcesOnly,
+            &format!("{why}，资料待复核。{previous} 请打开原文核对，或取消勾选这份资料。"),
+            false,
+        );
+    }
     if selected.iter().any(|s| s.truncated) {
         return outcome(
             preview,

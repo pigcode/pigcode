@@ -551,6 +551,7 @@ pub(crate) fn scene(s: &mut DesktopState, conflict: bool) {
                 kb_name: kb.name.clone(),
                 excerpt: (*body).into(),
                 truncated: false,
+                review: None,
                 version: Some(format!("v{}.0", i + 1)),
                 hit: KbSearchHit {
                     kb_id: kb.id.clone(),

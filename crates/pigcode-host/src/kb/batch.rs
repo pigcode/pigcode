@@ -2480,6 +2480,10 @@ fn map_simple_engine_err(kb_id: &KbId, err: EngineError) -> KbManagerError {
             ),
             detail: None,
         },
+        EngineError::ReviewConflict(message) => KbManagerError::Conflict {
+            message: message.to_owned(),
+            detail: None,
+        },
         EngineError::InvalidQuery(msg) | EngineError::YamlError(msg) => {
             KbManagerError::InvalidParams(msg)
         }

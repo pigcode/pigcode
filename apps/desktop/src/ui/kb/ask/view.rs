@@ -346,6 +346,40 @@ fn source_row(p: &Panel, n: usize, source: &KbAskSource, t: &PigcodeTheme) -> El
             .wrap_anywhere()
             .max_lines(if expanded { 512 } else { 2 }),
         );
+    if let Some(hint) = &source.review {
+        let previous = hint.version.as_ref().map_or_else(
+            || "请在关联项目中核对".into(),
+            |v| {
+                format!(
+                    "上次验证 {v}   ·   {}",
+                    hint.verified_at
+                        .as_deref()
+                        .unwrap_or("")
+                        .split('T')
+                        .next()
+                        .unwrap_or_default()
+                )
+            },
+        );
+        let state = if hint.pending {
+            "待复核   ·   "
+        } else if hint.source_changed {
+            "原文已修改   ·   "
+        } else {
+            ""
+        };
+        result = result.child(
+            text(format!("{state}{previous}"))
+                .key(format!("kb-ask-review-{n}"))
+                .font(t.ty_caption)
+                .color(if state.is_empty() {
+                    t.text_secondary
+                } else {
+                    t.warning
+                })
+                .wrap_anywhere(),
+        );
+    }
     if let Some(review) = detail {
         result = result.child(
             text(review.notice.clone())
@@ -648,6 +682,64 @@ pub(crate) fn mount(s: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
     }
     if let Some(preview) = &p.preview {
         body = body.children(answer(p, preview, t));
+        if let Some(kb) = p
+            .library
+            .as_ref()
+            .filter(|k| preview.scope.kb_ids.contains(k))
+        {
+            let scope = KbReviewScope {
+                host_id: preview.scope.host_id.clone(),
+                kb_id: kb.clone(),
+                project_id: preview.scope.project_id.clone(),
+            };
+            let empty = preview.sources.is_empty();
+            let selected = preview
+                .sources
+                .iter()
+                .filter(|s| {
+                    s.hit.kb_id == *kb && !s.truncated && !p.excluded.contains(&s.source_id)
+                })
+                .collect::<Vec<_>>();
+            let target = if selected.len() == 1 {
+                let n = &selected[0].hit.note;
+                n.content_sha256.as_ref().map(|sha| KbManualTarget {
+                    kb_id: kb.clone(),
+                    note_key: n.note_key.clone(),
+                    rel_path: n.rel_path.clone(),
+                    revision: n.revision,
+                    content_sha256: sha.clone(),
+                })
+            } else {
+                None
+            };
+            let kind = if empty
+                || p.answer
+                    .as_ref()
+                    .is_some_and(|a| a.status == KbAskStatus::Insufficient)
+            {
+                KbReviewCategory::NoResult
+            } else if selected.iter().any(|s| {
+                s.review
+                    .as_ref()
+                    .is_some_and(|h| h.pending || h.source_changed)
+            }) {
+                KbReviewCategory::Outdated
+            } else {
+                KbReviewCategory::Incorrect
+            };
+            body = body.child(row().w_full().child(secondary(
+                "kb-ask-report",
+                if empty {
+                    "记录没找到的资料"
+                } else {
+                    "记录问题案例"
+                },
+                None,
+                false,
+                t,
+                move |s| s.kb_report_case(scope.clone(), kind, target.clone()),
+            )));
+        }
         body = body.child(
             row()
                 .w_full()

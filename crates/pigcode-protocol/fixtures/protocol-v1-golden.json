@@ -146,7 +146,12 @@
       "kb.manual.commit",
       "kb.manual.revert",
       "kb.manual.release",
-      "kb.manual.refine"
+      "kb.manual.refine",
+      "kb.review.list",
+      "kb.review.verify",
+      "kb.review.remove",
+      "kb.review.case",
+      "kb.review.files"
     ],
     "notifications": [
       "project.changed",

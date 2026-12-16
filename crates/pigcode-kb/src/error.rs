@@ -52,6 +52,11 @@ pub enum EngineError {
     #[error("optimistic concurrency conflict on '{0}' (revision mismatch)")]
     Conflict(Box<ConflictDetail>),
 
+    /// A concurrent check or a new run invalidated a private review token.
+    /// Unlike a note edit conflict, it must never carry the original document.
+    #[error("{0}")]
+    ReviewConflict(&'static str),
+
     #[error("invalid query or filter: {0}")]
     InvalidQuery(String),
 

@@ -29,7 +29,8 @@ class Lab {
   final List<KbAskPrepareParams> requests = [];
   final List<String> released = [];
   final List<void Function()> deferred = [];
-  var ready = true,
+  var pending = false,
+      ready = true,
       changed = false,
       forge = false,
       clipped = false,
@@ -68,6 +69,14 @@ class Lab {
       kbName: '测试资料',
       excerpt: quote,
       version: 'v1',
+      review: pending
+          ? const KbReviewHint(
+              version: 'v2.4',
+              pending: true,
+              sourceChanged: false,
+              token: 'seen',
+            )
+          : null,
       hit: KbSearchHit(
         kbId: 'kb_arch',
         note: file.toSummary(),
@@ -192,6 +201,23 @@ class Lab {
 }
 
 void main() {
+  testWidgets('问答显示上次验证版本，标记问题时不带入问句和回答', (t) async {
+    final lab = Lab()..pending = true;
+    await lab.launch(t);
+    await tap(t, 'kb-ask-find');
+    expect(find.textContaining('待复核 · 上次验证 v2.4'), findsOneWidget);
+    await tap(t, 'kb-ask-report');
+    expect(
+      t.widget<ChoiceChip>(by('kb-review-kind-outdated')).selected,
+      isTrue,
+    );
+    expect(
+      t.widget<TextField>(by('kb-review-label')).controller!.text,
+      isEmpty,
+    );
+    expect(lab.answers, isEmpty);
+  });
+
   testWidgets('先查资料，取消勾选后只提交对应证据标识，点引用回原段并能返回问题', (t) async {
     final lab = Lab();
     await lab.launch(t, search: true);

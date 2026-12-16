@@ -5,6 +5,8 @@ mod ask;
 pub use ask::*;
 mod manual;
 pub use manual::*;
+mod review;
+pub use review::*;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -308,6 +310,8 @@ pub struct KbSummary {
     pub note_count: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounted_projects: Vec<KbProjectMount>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_counts: Vec<KbReviewCount>,
     pub created_at: String,
     pub updated_at: String,
 }

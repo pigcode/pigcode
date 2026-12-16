@@ -170,6 +170,11 @@ abstract final class RpcMethods {
   static const String kbManualRevert = 'kb.manual.revert';
   static const String kbManualRelease = 'kb.manual.release';
   static const String kbManualRefine = 'kb.manual.refine';
+  static const String kbReviewList = 'kb.review.list';
+  static const String kbReviewVerify = 'kb.review.verify';
+  static const String kbReviewRemove = 'kb.review.remove';
+  static const String kbReviewCase = 'kb.review.case';
+  static const String kbReviewFiles = 'kb.review.files';
 
   /// Explicit Mobile RPC allowlist.
   static const List<String> mobileAllowed = <String>[
@@ -278,6 +283,11 @@ abstract final class RpcMethods {
     'kb.manual.revert',
     'kb.manual.release',
     'kb.manual.refine',
+    'kb.review.list',
+    'kb.review.verify',
+    'kb.review.remove',
+    'kb.review.case',
+    'kb.review.files',
   ];
 
   /// Extension namespaces reserved in `session.welcome` for M2+.

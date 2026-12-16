@@ -207,6 +207,17 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, width: f32, t: &Pigcode
                 s.kb_open_ask(String::new());
             },
         ));
+        actions = actions.child(pill_secondary_btn(
+            format!("kb-home-review-{pane}"),
+            super::review::title(kb),
+            Some(&icons::LIST_CHECKS),
+            false,
+            t,
+            move |s| {
+                s.kb.active_pane = pane;
+                s.kb_open_review();
+            },
+        ));
         if kb.manifest.as_ref().is_none_or(|m| m.daily_notes.enabled) {
             actions = actions.child(pill_secondary_btn(
                 format!("kb-empty-daily-{pane}"),

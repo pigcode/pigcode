@@ -14,7 +14,7 @@ async fn fresh_thread_answers_from_the_updated_manual() {
     replay(true).await;
 }
 
-async fn replay(model: bool) {
+async fn updated_manuals(s: &Scenario) -> Vec<Value> {
     let data = include_str!("../../../../fixtures/kb_manual/reuse.json");
     assert_eq!(
         sha256_hex(data.as_bytes()),
@@ -22,11 +22,6 @@ async fn replay(model: bool) {
     );
     let cases: Vec<Value> = serde_json::from_str(data).unwrap();
     assert_eq!(cases.len(), 10);
-    let mut s = Scenario::new().await;
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if model {
-        use_reader(&s)
-    }
     let kb = &s.libraries[0];
     let root = s.dir.path().join("甲库");
     for case in &cases {
@@ -38,7 +33,7 @@ async fn replay(model: bool) {
         .unwrap();
     }
     call(
-        &s,
+        s,
         desktop_only::KB_REINDEX,
         json!({"kbId":kb,"fullRebuild":true}),
     )
@@ -50,7 +45,7 @@ async fn replay(model: bool) {
         let source = &draft["source"];
         let pin = s.pin(0, &path).await;
         let outline = call(
-            &s,
+            s,
             "kb.manual.outline",
             json!({"source":source,"kbId":kb,"noteKey":pin["noteKey"]}),
         )
@@ -58,15 +53,27 @@ async fn replay(model: bool) {
         let edit = json!({"source":source,"target":outline["target"],"action":"replace","sectionId":outline["sections"][1]["id"],
             "body":case["conclusion"],"evidence":format!("{} · {}",case["path"].as_str().unwrap(),case["test"].as_str().unwrap()),
             "version":format!("修复提交 {}",case["fix"].as_str().unwrap()),"verification":case["steps"]});
-        let preview = call(&s, "kb.manual.review", edit).await;
+        let preview = call(s, "kb.manual.review", edit).await;
         let saved = call(
-            &s,
+            s,
             "kb.manual.commit",
             json!({"key":preview["key"],"confirm":true}),
         )
         .await;
         assert!(saved["receipt"]["current"].as_bool().unwrap());
     }
+    cases
+}
+
+async fn replay(model: bool) {
+    let mut s = Scenario::new().await;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if model {
+        use_reader(&s)
+    }
+    let cases = updated_manuals(&s).await;
+    let kb = &s.libraries[0];
+    let root = s.dir.path().join("甲库");
     let mut passes = 0;
     let project = s
         .host
@@ -138,4 +145,125 @@ async fn replay(model: bool) {
     s.host.shutdown().await;
     println!("REUSE_SCORE {passes}/10 model={model}");
     assert!(passes >= 8);
+}
+
+/// Re-use the same ten reviewed manuals. Three share one test file. First
+/// edit only that file, then edit the remaining files together in a second run.
+#[tokio::test]
+async fn project_changes_warn_only_the_linked_manuals_in_the_next_conversation() {
+    use super::super::review::{change_files, init_git};
+    use std::collections::BTreeSet;
+    let mut s = Scenario::new().await;
+    let cases = updated_manuals(&s).await;
+    let kb = &s.libraries[0];
+    let dir = s.dir.path();
+    let root = dir.join("甲库");
+    let before = snapshot_dir_sha256_tree(&root);
+    let mut files = cases
+        .iter()
+        .map(|c| c["path"].as_str().unwrap())
+        .collect::<BTreeSet<_>>();
+    for name in &files {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "before").unwrap();
+    }
+    init_git(&s);
+    let project = s
+        .host
+        .storage()
+        .unwrap()
+        .get_thread(s.thread.clone())
+        .await
+        .unwrap()
+        .unwrap()
+        .project_id;
+    let scope = json!({"hostId":s.host.host_id(),"kbId":kb,"projectId":project});
+    for c in &cases {
+        let path = format!("手册/{}.md", c["title"].as_str().unwrap());
+        let pin = s.pin(0, &path).await;
+        let plan = call(
+            &s,
+            shared::KB_REVIEW_LIST,
+            json!({"scope":scope,"noteKey":pin["noteKey"]}),
+        )
+        .await;
+        let p=call(&s,shared::KB_REVIEW_VERIFY,json!({"scope":scope,"target":plan["target"],"version":c["fix"],"evidence":c["test"],"paths":[c["path"]],"confirm":true})).await;
+        assert_eq!(p["pending"], 0);
+    }
+    let common = cases[0]["path"].as_str().unwrap();
+    assert!(files.remove(common));
+    let rest = files.into_iter().collect::<Vec<_>>();
+    let peer = make_mobile_peer("replay");
+    for (paths, expected) in [(&[common][..], 3), (rest.as_slice(), 10)] {
+        change_files(&s, paths, "after").await;
+        let page: Value = mobile_call(
+            &s.host,
+            &peer,
+            shared::KB_REVIEW_LIST,
+            &json!({"scope":scope}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page["pending"], expected);
+        assert!(
+            page["links"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|l| l["changeCount"].as_u64().unwrap() <= 1)
+        );
+        let thread = another_thread(&s).await;
+        let mut warned = 0;
+        for case in &cases {
+            let affected = expected == 10 || case["path"] == common;
+            let preview=call(&s,shared::KB_ASK_PREPARE,json!({"scope":{"hostId":s.host.host_id(),"kbIds":[kb],"projectId":project,"threadId":thread},"question":case["problem"]})).await;
+            let source = &preview["sources"][0];
+            assert_eq!(source["excerpt"], case["conclusion"]);
+            assert_eq!(source["review"]["version"], case["fix"]);
+            assert_eq!(source["review"]["pending"], affected);
+            if affected {
+                let decision = call(
+                    &s,
+                    shared::KB_ASK_ANSWER,
+                    json!({"askId":preview["askId"],"sourceIds":[source["sourceId"]]}),
+                )
+                .await;
+                assert_eq!(decision["status"], "sources_only");
+                assert_eq!(decision["modelUsed"], false);
+                assert!(
+                    decision["notice"]
+                        .as_str()
+                        .unwrap()
+                        .contains(case["fix"].as_str().unwrap())
+                );
+                warned += 1;
+            }
+            let r = call(
+                &s,
+                shared::KB_ASK_OPEN,
+                json!({"askId":preview["askId"],"sourceId":source["sourceId"]}),
+            )
+            .await;
+            assert!(
+                r["note"]["body"]
+                    .as_str()
+                    .unwrap()
+                    .contains(case["test"].as_str().unwrap())
+            );
+            call(
+                &s,
+                shared::KB_ASK_RELEASE,
+                json!({"askId":preview["askId"]}),
+            )
+            .await;
+        }
+        assert_eq!(warned, expected);
+        println!(
+            "REVIEW_REPLAY changed_files={} expected={expected} warned={warned} versions=10/10 original=10/10",
+            paths.len()
+        );
+    }
+    assert_eq!(before, snapshot_dir_sha256_tree(&root));
+    s.host.shutdown().await;
 }

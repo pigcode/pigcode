@@ -180,6 +180,7 @@ impl KnowledgeBaseManager {
                         hit,
                         excerpt: b.excerpt,
                         truncated: b.truncated,
+                        review: None,
                         version: None,
                     });
                 }
@@ -196,7 +197,8 @@ impl KnowledgeBaseManager {
             if source.hit.score < threshold {
                 break;
             }
-            let note = self.checked_ask_note(scope, &source).await?;
+            let (note, hint) = self.checked_ask_note(scope, &source).await?;
+            source.review = hint;
             if !same_block(&note, &source) {
                 return Err(stale());
             }
@@ -210,7 +212,7 @@ impl KnowledgeBaseManager {
         &self,
         scope: &KbAskScope,
         source: &KbAskSource,
-    ) -> Result<KbNoteDetail, Error> {
+    ) -> Result<(KbNoteDetail, Option<KbReviewHint>), Error> {
         self.check_ask_scope(scope).await?;
         let kb_id = &source.hit.kb_id;
         if !within(scope, kb_id, &source.hit.note) {
@@ -218,31 +220,79 @@ impl KnowledgeBaseManager {
         }
         let (_, managed) = self.resolve_managed(kb_id).await?;
         let key = source.hit.note.note_key.clone();
-        let note = tokio::task::spawn_blocking(move || -> Result<_, Error> {
-            let mut engine = managed
-                .engine
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let indexed = engine
-                .index()
-                .get_note_summary_by_key(&key)
-                .map_err(|_| stale())?
-                .ok_or_else(stale)?;
-            resolve_confined_existing_path(engine.kb_root(), &indexed.rel_path)
-                .map_err(|_| stale())?;
-            let detail = engine.read_note(&key).map_err(|_| stale())?;
-            if detail.note_key != key {
-                return Err(stale());
-            }
-            Ok(note_detail_to_wire(engine.index(), detail))
-        })
-        .await
-        .map_err(|_| stale())??;
+        let project = scope.project_id.clone();
+        let (note, mut hint, warnings) =
+            tokio::task::spawn_blocking(move || -> Result<_, Error> {
+                let mut engine = managed
+                    .engine
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let indexed = engine
+                    .index()
+                    .get_note_summary_by_key(&key)
+                    .map_err(|_| stale())?
+                    .ok_or_else(stale)?;
+                resolve_confined_existing_path(engine.kb_root(), &indexed.rel_path)
+                    .map_err(|_| stale())?;
+                let detail = engine.read_note(&key).map_err(|_| stale())?;
+                if detail.note_key != key {
+                    return Err(stale());
+                }
+                let (hint, warnings) = if let Some(id) = project {
+                    let hint = engine
+                        .review_link(&id.0, &key)
+                        .map_err(|_| stale())?
+                        .map(|r| KbReviewHint {
+                            pending: r.change_count > 0,
+                            version: Some(r.verification.version),
+                            verified_at: Some(r.verified_at),
+                            token: r.token,
+                            source_changed: r.verified_sha256 != detail.content_sha256,
+                        });
+                    (hint, vec![])
+                } else {
+                    (
+                        None,
+                        engine
+                            .unscoped_review_warnings(&key, &detail.content_sha256)
+                            .map_err(|_| stale())?,
+                    )
+                };
+                Ok((note_detail_to_wire(engine.index(), detail), hint, warnings))
+            })
+            .await
+            .map_err(|_| stale())??;
         self.check_ask_scope(scope).await?;
         if !within(scope, kb_id, &note.summary) {
             return Err(stale());
         }
-        Ok(note)
+        if !warnings.is_empty() {
+            use sha2::{Digest, Sha256};
+            let mut digest = Sha256::new();
+            let (mut pending, mut source_changed) = (false, false);
+            for (id, token, changed, edited) in warnings {
+                if self
+                    .storage()
+                    .get_project(pigcode_protocol::ProjectId(id))
+                    .await?
+                    .is_some_and(|p| p.archived_at.is_none())
+                {
+                    digest.update(token);
+                    pending |= changed;
+                    source_changed |= edited;
+                }
+            }
+            if pending || source_changed {
+                hint = Some(KbReviewHint {
+                    version: None,
+                    verified_at: None,
+                    pending,
+                    source_changed,
+                    token: format!("{:x}", digest.finalize()),
+                });
+            }
+        }
+        Ok((note, hint))
     }
 
     pub(super) async fn check_ask_sources(
@@ -251,8 +301,8 @@ impl KnowledgeBaseManager {
         selected: &[&KbAskSource],
     ) -> Result<(), Error> {
         for source in selected {
-            let note = self.checked_ask_note(scope, source).await?;
-            if !same_block(&note, source) {
+            let (note, hint) = self.checked_ask_note(scope, source).await?;
+            if source.review != hint || !same_block(&note, source) {
                 return Err(stale());
             }
         }
@@ -279,14 +329,18 @@ impl KnowledgeBaseManager {
             latest: None,
             notice: "原文不可用或已撤销访问，请重新选择范围。".into(),
         };
-        let Ok(note) = self.checked_ask_note(&preview.scope, original).await else {
+        let Ok((note, hint)) = self.checked_ask_note(&preview.scope, original).await else {
             return Ok(result);
         };
         self.inner.ask.get(&result.ask_id, owner)?;
         if same_block(&note, original) {
             result.state = KbAskSourceState::Current;
             result.note = Some(note);
-            result.notice.clear();
+            result.notice = if original.review != hint {
+                "复核状态已有变化，请重新查找资料。".into()
+            } else {
+                String::new()
+            };
         } else {
             result.state = KbAskSourceState::Changed;
             result.notice = "原文已更新，当前回答依据的是旧版。请重新查找资料。".into();
@@ -300,6 +354,7 @@ impl KnowledgeBaseManager {
                 )
             {
                 let mut newer = original.clone();
+                newer.review = hint;
                 newer.hit.note = note.summary.clone();
                 newer.hit.matched_anchor = Some(pos.anchor.clone());
                 newer.hit.passage = Some(position(pos));

@@ -8,10 +8,19 @@
 
 默认测试直接检查第一条候选。另一个可选测试使用本地模型，要求模型实际选出正确结论且引用可重开。两个测试都要求至少 8 道题在 120 秒内通过。自动结果可用于发现排序、误引和回执问题。评估真人能否复用经验，还需要未参与原故障处理的人独立计时，并选用其未见过的故障。
 
+## 关联文件与复核提醒
+
+同一题集还用于核对[知识复核](../../README.md#复核关联代码的笔记)。测试在临时 Git 项目中按题集给定的相对路径创建样例文件，把十篇更新后的手册分别关联到对应文件。第一次运行只修改三篇手册共用的文件，第二次运行一起修改其余文件。每次都从另一会话提问，检查命中原段、修复提交和提醒范围。待复核资料应只显示原文，不启动模型。最后比较全部笔记的文件名和字节内容。
+
+`REVIEW_REPLAY` 输出本次变化的文件数、预期待复核数和实际提醒数。这里使用模拟 Agent 产生文件变化，主机调度、Git 快照、手机端角色和问答接口均经过实际调用。测试不会修改题集引用的源码。
+
 在端侧仓库根目录运行以下命令。
 
 ```sh
-cargo test --locked -p pigcode-kb --test manual
+cargo test --locked -p pigcode-kb --test manual --test review
+cargo test --locked -p pigcode-host --test kb_e2e_loop turns::review
+cargo test --locked -p pigcode-desktop ui::kb::tests::review
+(cd apps/mobile/app && flutter test --no-pub test/kb/kb_review_test.dart)
 cargo test --locked -p pigcode-host --test kb_e2e_loop turns::manual -- --nocapture
 cargo test --locked -p pigcode-desktop ui::kb::tests::manual
 (cd apps/mobile/app && flutter test --no-pub test/kb/kb_manual_test.dart)

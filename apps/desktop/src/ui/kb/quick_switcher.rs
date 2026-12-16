@@ -651,6 +651,23 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                 .color(t.text_muted),
             ),
         );
+        if !busy
+            && !failed
+            && !qs.query.text.trim().is_empty()
+            && state.kb.active_kb().is_some()
+            && (qs.filter.field.is_none() || qs.filter.condition().is_some())
+        {
+            list = list.child(row().w_full().center().pb(14.).child(
+                crate::ui::settings::pill_secondary_btn(
+                    "kb-review-no-result",
+                    "记录没找到的资料",
+                    None,
+                    false,
+                    t,
+                    DesktopState::kb_report_miss,
+                ),
+            ));
+        }
     } else {
         let mut related = false;
         for (idx, entry) in entries.into_iter().enumerate() {

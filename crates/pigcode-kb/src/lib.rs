@@ -39,6 +39,7 @@ pub mod preview;
 pub mod projection;
 pub mod refactor;
 mod retrieval;
+pub mod review;
 pub mod snapshots;
 pub mod tasks;
 pub mod ulid;

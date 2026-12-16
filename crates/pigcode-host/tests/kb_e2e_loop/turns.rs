@@ -8,6 +8,8 @@ use pigcode_protocol::kb::KbId;
 mod ask;
 #[path = "manual.rs"]
 mod manual;
+#[path = "review.rs"]
+mod review;
 #[path = "search.rs"]
 mod search;
 

@@ -773,6 +773,7 @@ fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme, style: u64
             .child(build_views_section(state, &kb_id, t))
             .child(build_analysis_row(state, &kb_id, KbTabKind::GlobalGraph, t))
             .child(build_analysis_row(state, &kb_id, KbTabKind::LinkCheck, t))
+            .child(super::review::entry(kb, t))
             .child(build_tags_section(state, &host_id, &kb_id, t))
             .child(build_trash_section(state, &kb_id, t))
     };
@@ -816,6 +817,7 @@ fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme, style: u64
             counts,
             active == Some(&KbTabKind::GlobalGraph),
             active == Some(&KbTabKind::LinkCheck),
+            super::review::title(kb),
         );
         memo("kb-sections-scroll", version, sections)
     };

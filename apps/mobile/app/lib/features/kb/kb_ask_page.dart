@@ -8,6 +8,7 @@ import '../../app/theme.dart';
 import '../../core/formatters.dart';
 import '../../state/providers.dart';
 import 'kb_editor_view.dart';
+import 'kb_review_page.dart';
 
 /// An ephemeral reader. It never creates a coding thread or writes a draft.
 class KbAskPage extends ConsumerStatefulWidget {
@@ -317,6 +318,32 @@ class _KbAskPageState extends ConsumerState<KbAskPage> {
     }
   }
 
+  Future<void> _report(KbAskPreview p) async {
+    final hits = p.sources.where(
+      (s) => s.hit.kbId == widget.library.id && _selected.contains(s.sourceId),
+    );
+    final n = hits.length == 1 ? hits.single.hit.note : null;
+    await KbReviewPage.open(
+      context,
+      widget.library,
+      projectId: p.scope.projectId,
+      report: p.sources.isEmpty || _answer?.status == KbAskStatus.insufficient
+          ? KbReviewCategory.noResult
+          : hits.any((s) => s.review?.pending == true)
+          ? KbReviewCategory.outdated
+          : KbReviewCategory.incorrect,
+      caseTarget: n?.contentSha256 == null
+          ? null
+          : KbManualTarget(
+              kbId: widget.library.id,
+              noteKey: n!.noteKey,
+              relPath: n.relPath,
+              revision: n.revision,
+              contentSha256: n.contentSha256!,
+            ),
+    );
+  }
+
   String _sourceTitle(KbAskSource s) =>
       [s.hit.note.title, ...?s.hit.passage?.headings].join(' › ');
   String _info(KbAskSource s) => [
@@ -380,6 +407,15 @@ class _KbAskPageState extends ConsumerState<KbAskPage> {
           ],
         ),
         Text(_info(s), style: TextStyle(fontSize: 12, color: c.textMuted)),
+        if (s.review case final hint?)
+          Text(
+            kbReviewHint(hint),
+            key: ValueKey('kb-ask-review-$n'),
+            style: TextStyle(
+              fontSize: 13,
+              color: hint.pending || hint.sourceChanged ? c.warning : c.success,
+            ),
+          ),
         const SizedBox(height: 5),
         Text(
           expanded ? s.excerpt : s.hit.snippet ?? s.excerpt,
@@ -696,6 +732,20 @@ class _KbAskPageState extends ConsumerState<KbAskPage> {
                         ),
                       ),
                     if (answer != null) _answerView(answer, preview, c),
+                    if (preview.scope.kbIds.contains(widget.library.id))
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: TextButton.icon(
+                          key: const ValueKey('kb-ask-report'),
+                          icon: const Icon(Icons.flag_outlined, size: 16),
+                          onPressed: _busy == null
+                              ? () => _report(preview)
+                              : null,
+                          label: Text(
+                            preview.sources.isEmpty ? '记录没找到的资料' : '记录问题案例',
+                          ),
+                        ),
+                      ),
                     const SizedBox(height: 16),
                     Text(
                       '备选资料 · 已选 ${_selected.length} / ${preview.sources.length}',

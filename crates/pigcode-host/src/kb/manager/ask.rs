@@ -145,6 +145,12 @@ impl KnowledgeBaseManager {
         self.check_ask_scope(&p.scope).await?;
         let notice = if sources.is_empty() {
             "资料不足，所选范围内未找到能支持回答的原文。请更换关键词或调整范围。"
+        } else if sources.iter().any(|s| {
+            s.review
+                .as_ref()
+                .is_some_and(|r| r.pending || r.source_changed)
+        }) {
+            "有资料待复核。选中这些资料时只显示原文，请先核对上次验证的版本。"
         } else if sources.iter().all(|s| s.truncated) {
             "仅找到长段落节选。为避免遗漏条件，请打开原文核对。"
         } else {

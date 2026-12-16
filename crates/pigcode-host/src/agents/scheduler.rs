@@ -3119,6 +3119,11 @@ impl RunScheduler {
             error_message,
         };
 
+        if let Some(kb) = self.kb_manager() {
+            kb.review_run_changes(&job.project_id, &job.workspace_path, &report)
+                .await;
+        }
+
         // 8. Release pool slot, publish completion report, and immediately dispatch next eligible queued run(s).
         {
             let mut guard = self

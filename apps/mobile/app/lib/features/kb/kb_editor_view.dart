@@ -25,6 +25,7 @@ import 'kb_browser_pane.dart';
 import 'kb_editor_viewport.dart';
 import 'kb_frontmatter_editor.dart';
 import 'kb_note_find.dart';
+import 'kb_review_page.dart';
 import 'kb_sheets.dart';
 import 'kb_template_sheet.dart';
 
@@ -1437,6 +1438,29 @@ class _KbEditorViewState extends ConsumerState<KbEditorView>
                 },
               ),
               const PigcodeHairline(indent: 52),
+              if (kbState.kbs.where((k) => k.id == tab.kbId).firstOrNull
+                  case final library?) ...[
+                _MoreMenuRow(
+                  key: const ValueKey('kb-menu-review'),
+                  icon: Icons.fact_check_outlined,
+                  label: '知识复核与关联文件',
+                  enabled:
+                      kbState.isOnline &&
+                      !tab.isDirty &&
+                      tab.activeConflict == null,
+                  onTap: () {
+                    Navigator.of(sheetCtx).pop();
+                    unawaited(
+                      KbReviewPage.open(
+                        context,
+                        library,
+                        noteKey: tab.note.summary.noteKey,
+                      ),
+                    );
+                  },
+                ),
+                const PigcodeHairline(indent: 52),
+              ],
               _MoreMenuRow(
                 key: const ValueKey<String>('kb-menu-history'),
                 icon: Icons.history_rounded,

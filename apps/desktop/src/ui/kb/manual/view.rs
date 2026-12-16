@@ -605,6 +605,26 @@ fn result(m: &Panel, t: &PigcodeTheme) -> El {
                         DesktopState::manual_open,
                     ))
                     .children((r.action != KbManualAction::Revert).then(|| {
+                        let id = r.target.kb_id.clone();
+                        let project = r.source.project_id.clone();
+                        let key = r.target.note_key.clone();
+                        let fields =
+                            (!m.recent).then(|| (m.version.text.clone(), m.evidence.text.clone()));
+                        secondary(
+                            "kb-manual-link-code",
+                            "关联代码文件",
+                            Some(&icons::LINK),
+                            false,
+                            t,
+                            move |s| {
+                                s.kb_review_start(id.clone(), project.clone(), Some(key.clone()));
+                                if let Some((version, evidence)) = &fields {
+                                    s.kb.review.prefill(version, evidence);
+                                }
+                            },
+                        )
+                    }))
+                    .children((r.action != KbManualAction::Revert).then(|| {
                         secondary(
                             "kb-manual-revert",
                             "查看撤销差异",
@@ -660,6 +680,32 @@ pub(in crate::ui::kb) fn mount(s: &DesktopState, t: &PigcodeTheme, layer: &mut V
                 .color(t.danger)
                 .wrap_anywhere(),
         );
+    }
+    if m.error.is_some()
+        && allowed
+        && let Some(o) = &m.outline
+        && let Some(host_id) = d.host_id.clone()
+    {
+        let scope = KbReviewScope {
+            host_id,
+            kb_id: o.target.kb_id.clone(),
+            project_id: draft.source.project_id.clone(),
+        };
+        let target = o.target.clone();
+        body = body.child(row().child(secondary(
+            "kb-manual-report",
+            "记录无法写回的案例",
+            None,
+            false,
+            t,
+            move |s| {
+                s.kb_report_case(
+                    scope.clone(),
+                    KbReviewCategory::WriteFailure,
+                    Some(target.clone()),
+                )
+            },
+        )));
     }
     if m.discard {
         body = body

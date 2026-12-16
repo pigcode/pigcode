@@ -665,6 +665,7 @@ fn opening_tags_at_desktop_size_keeps_the_other_tools_visible() {
     let (outer, _) = rt.presented("kb-sections-scroll").unwrap();
     for key in [
         "kb-section-bookmarks",
+        "kb-section-review",
         "kb-tag-search",
         "kb-tag-list",
         "kb-section-trash",
@@ -868,6 +869,7 @@ fn overflowing_sidebar_tools_scroll_instead_of_squeezing_adjacent_controls() {
             "kb-section-views",
             "kb-section-graph",
             "kb-section-link-check",
+            "kb-section-review",
             "kb-section-tags",
             "kb-section-trash",
         ] {
@@ -886,10 +888,11 @@ fn overflowing_sidebar_tools_scroll_instead_of_squeezing_adjacent_controls() {
         settle(&mut rt);
         let g = element_rect(&rt, "kb-section-graph").unwrap();
         let l = element_rect(&rt, "kb-section-link-check").unwrap();
+        let r = element_rect(&rt, "kb-section-review").unwrap();
         let t = element_rect(&rt, "kb-section-tags").unwrap();
         assert!(
-            g[1] + g[3] <= l[1] + 0.5 && l[1] + l[3] <= t[1] + 0.5,
-            "{g:?} {l:?} {t:?}"
+            g[1] + g[3] <= l[1] + 0.5 && l[1] + l[3] <= r[1] + 0.5 && r[1] + r[3] <= t[1] + 0.5,
+            "{g:?} {l:?} {r:?} {t:?}"
         );
     }
 }

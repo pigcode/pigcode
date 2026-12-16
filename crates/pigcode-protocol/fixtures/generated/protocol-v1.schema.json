@@ -7868,6 +7868,16 @@
         "kbName": {
           "type": "string"
         },
+        "review": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbReviewHint"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "sourceId": {
           "type": "string"
         },
@@ -11219,6 +11229,497 @@
       ],
       "type": "object"
     },
+    "KbReviewCase": {
+      "properties": {
+        "createdAt": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/KbReviewCategory"
+        },
+        "label": {
+          "type": "string"
+        },
+        "noteKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resolvedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "token": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "createdAt",
+        "id",
+        "kind",
+        "label",
+        "token"
+      ],
+      "type": "object"
+    },
+    "KbReviewCaseAction": {
+      "enum": [
+        "create",
+        "resolve",
+        "reopen",
+        "delete",
+        "clear"
+      ],
+      "type": "string"
+    },
+    "KbReviewCaseParams": {
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/KbReviewCaseAction"
+        },
+        "confirm": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbReviewCategory"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "$ref": "#/$defs/KbReviewScope"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbManualTarget"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "token": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "action",
+        "confirm",
+        "scope"
+      ],
+      "type": "object"
+    },
+    "KbReviewCategory": {
+      "enum": [
+        "no_result",
+        "wrong_citation",
+        "incorrect",
+        "outdated",
+        "write_failure"
+      ],
+      "type": "string"
+    },
+    "KbReviewCount": {
+      "properties": {
+        "openCases": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pending": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "projectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "openCases",
+        "pending"
+      ],
+      "type": "object"
+    },
+    "KbReviewFilesParams": {
+      "description": "Manual lookup. Only tracked names in the selected project are candidates.",
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/KbReviewScope"
+        }
+      },
+      "required": [
+        "query",
+        "scope"
+      ],
+      "type": "object"
+    },
+    "KbReviewFilesResult": {
+      "properties": {
+        "more": {
+          "type": "boolean"
+        },
+        "paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "scope": {
+          "$ref": "#/$defs/KbReviewScope"
+        }
+      },
+      "required": [
+        "more",
+        "paths",
+        "scope"
+      ],
+      "type": "object"
+    },
+    "KbReviewHint": {
+      "properties": {
+        "pending": {
+          "type": "boolean"
+        },
+        "sourceChanged": {
+          "type": "boolean"
+        },
+        "token": {
+          "type": "string"
+        },
+        "verifiedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "pending",
+        "sourceChanged",
+        "token"
+      ],
+      "type": "object"
+    },
+    "KbReviewLink": {
+      "properties": {
+        "changeCount": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "changedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changedPaths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "evidence": {
+          "type": "string"
+        },
+        "noteKey": {
+          "type": "string"
+        },
+        "paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "relPath": {
+          "type": "string"
+        },
+        "sourceChanged": {
+          "type": "boolean"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbManualTarget"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "token": {
+          "type": "string"
+        },
+        "verifiedAt": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "changeCount",
+        "changedPaths",
+        "evidence",
+        "noteKey",
+        "paths",
+        "relPath",
+        "sourceChanged",
+        "token",
+        "verifiedAt",
+        "version"
+      ],
+      "type": "object"
+    },
+    "KbReviewListParams": {
+      "properties": {
+        "caseOffset": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "noteKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "offset": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "scope": {
+          "$ref": "#/$defs/KbReviewScope"
+        }
+      },
+      "required": [
+        "scope"
+      ],
+      "type": "object"
+    },
+    "KbReviewRemoveParams": {
+      "properties": {
+        "confirm": {
+          "type": "boolean"
+        },
+        "noteKey": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/KbReviewScope"
+        },
+        "token": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "confirm",
+        "noteKey",
+        "scope",
+        "token"
+      ],
+      "type": "object"
+    },
+    "KbReviewResult": {
+      "properties": {
+        "caseToken": {
+          "type": "string"
+        },
+        "cases": {
+          "items": {
+            "$ref": "#/$defs/KbReviewCase"
+          },
+          "type": "array"
+        },
+        "links": {
+          "items": {
+            "$ref": "#/$defs/KbReviewLink"
+          },
+          "type": "array"
+        },
+        "nextCaseOffset": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "nextOffset": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "openCases": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pending": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "scope": {
+          "$ref": "#/$defs/KbReviewScope"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbManualTarget"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "totalCases": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "totalLinks": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "caseToken",
+        "cases",
+        "links",
+        "openCases",
+        "pending",
+        "scope",
+        "totalCases",
+        "totalLinks"
+      ],
+      "type": "object"
+    },
+    "KbReviewScope": {
+      "properties": {
+        "hostId": {
+          "$ref": "#/$defs/HostId"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "projectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "hostId",
+        "kbId"
+      ],
+      "type": "object"
+    },
+    "KbReviewVerifyParams": {
+      "properties": {
+        "confirm": {
+          "type": "boolean"
+        },
+        "evidence": {
+          "type": "string"
+        },
+        "expectedToken": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "scope": {
+          "$ref": "#/$defs/KbReviewScope"
+        },
+        "target": {
+          "$ref": "#/$defs/KbManualTarget"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "confirm",
+        "evidence",
+        "paths",
+        "scope",
+        "target",
+        "version"
+      ],
+      "type": "object"
+    },
     "KbSchemaChangeKind": {
       "description": "Category of `.pigcode-kb/` meta-layer change broadcast via `kb.schemaChanged`.",
       "enum": [
@@ -11670,6 +12171,12 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "reviewCounts": {
+          "items": {
+            "$ref": "#/$defs/KbReviewCount"
+          },
+          "type": "array"
         },
         "rootPath": {
           "description": "Host-local absolute root directory path (strictly redacted to `None` for Mobile clients).",
@@ -19704,6 +20211,48 @@
     "kbReindexResult": {
       "$ref": "#/$defs/KbReindexResult"
     },
+    "kbReviewCase": {
+      "$ref": "#/$defs/KbReviewCase"
+    },
+    "kbReviewCaseAction": {
+      "$ref": "#/$defs/KbReviewCaseAction"
+    },
+    "kbReviewCaseParams": {
+      "$ref": "#/$defs/KbReviewCaseParams"
+    },
+    "kbReviewCategory": {
+      "$ref": "#/$defs/KbReviewCategory"
+    },
+    "kbReviewCount": {
+      "$ref": "#/$defs/KbReviewCount"
+    },
+    "kbReviewFilesParams": {
+      "$ref": "#/$defs/KbReviewFilesParams"
+    },
+    "kbReviewFilesResult": {
+      "$ref": "#/$defs/KbReviewFilesResult"
+    },
+    "kbReviewHint": {
+      "$ref": "#/$defs/KbReviewHint"
+    },
+    "kbReviewLink": {
+      "$ref": "#/$defs/KbReviewLink"
+    },
+    "kbReviewListParams": {
+      "$ref": "#/$defs/KbReviewListParams"
+    },
+    "kbReviewRemoveParams": {
+      "$ref": "#/$defs/KbReviewRemoveParams"
+    },
+    "kbReviewResult": {
+      "$ref": "#/$defs/KbReviewResult"
+    },
+    "kbReviewScope": {
+      "$ref": "#/$defs/KbReviewScope"
+    },
+    "kbReviewVerifyParams": {
+      "$ref": "#/$defs/KbReviewVerifyParams"
+    },
     "kbSchemaChangeKind": {
       "$ref": "#/$defs/KbSchemaChangeKind"
     },
@@ -20824,6 +21373,20 @@
     "kbRegisterResult",
     "kbReindexParams",
     "kbReindexResult",
+    "kbReviewCase",
+    "kbReviewCaseAction",
+    "kbReviewCaseParams",
+    "kbReviewCategory",
+    "kbReviewCount",
+    "kbReviewFilesParams",
+    "kbReviewFilesResult",
+    "kbReviewHint",
+    "kbReviewLink",
+    "kbReviewListParams",
+    "kbReviewRemoveParams",
+    "kbReviewResult",
+    "kbReviewScope",
+    "kbReviewVerifyParams",
     "kbSchemaChangeKind",
     "kbSchemaChangedParams",
     "kbSearchHit",

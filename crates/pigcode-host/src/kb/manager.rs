@@ -6,6 +6,7 @@ mod ask;
 mod capture;
 mod manual;
 mod references;
+mod review;
 mod tasks;
 
 use std::collections::{HashMap, HashSet};
@@ -320,6 +321,10 @@ fn map_engine_error(
                 detail: wire_detail,
             }
         }
+        EngineError::ReviewConflict(message) => KbManagerError::Conflict {
+            message: message.to_owned(),
+            detail: None,
+        },
         EngineError::InvalidQuery(msg) => KbManagerError::InvalidParams(msg),
         EngineError::YamlError(msg) => {
             KbManagerError::InvalidParams(format!("invalid YAML frontmatter: {msg}"))
@@ -763,7 +768,7 @@ impl KnowledgeBaseManager {
             .map(|m| m.to_wire())
             .collect();
 
-        let (has_meta_layer, note_count, manifest) =
+        let (has_meta_layer, note_count, manifest, counts) =
             match self.ensure_engine_for_record(record).await {
                 Ok(managed) => {
                     let engine_arc = Arc::clone(&managed.engine);
@@ -777,18 +782,24 @@ impl KnowledgeBaseManager {
                             .manifest()
                             .ok()
                             .map(|m| Box::new(manifest_to_wire(&m)));
-                        (has_meta, count, manifest)
+                        (
+                            has_meta,
+                            count,
+                            manifest,
+                            guard.review_counts().unwrap_or_default(),
+                        )
                     })
                     .await
-                    .unwrap_or((false, 0, None))
+                    .unwrap_or_default()
                 }
                 Err(_) => (
                     Path::new(&record.root_path).join(".pigcode-kb").is_dir(),
                     0,
                     None,
+                    Vec::new(),
                 ),
             };
-
+        let review_counts = self.visible_review_counts(record, &mounts, counts).await?;
         Ok(KbSummary {
             id: KbId(record.id.clone()),
             host_id: self.inner.host_id.clone(),
@@ -812,6 +823,7 @@ impl KnowledgeBaseManager {
             }),
             manifest,
             note_count,
+            review_counts,
             mounted_projects: mounts,
             created_at: record.created_at.clone(),
             updated_at: record.updated_at.clone(),
@@ -1581,7 +1593,7 @@ impl KnowledgeBaseManager {
         params: KbListParams,
         role: DeviceRole,
     ) -> Result<KbListResult, KbManagerError> {
-        let records = match params.project_id {
+        let records = match params.project_id.clone() {
             Some(pid) => self
                 .inner
                 .storage
@@ -1595,7 +1607,12 @@ impl KnowledgeBaseManager {
 
         let mut kbs = Vec::with_capacity(records.len());
         for rec in &records {
-            let summary = self.build_summary(rec).await?;
+            let mut summary = self.build_summary(rec).await?;
+            if params.project_id.is_some() {
+                summary
+                    .review_counts
+                    .retain(|c| c.project_id == params.project_id);
+            }
             kbs.push(summary.for_role(role));
         }
 

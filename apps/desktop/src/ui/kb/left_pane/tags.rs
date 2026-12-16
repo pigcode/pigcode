@@ -626,9 +626,9 @@ pub(super) fn build_tags_section(
     };
     // Keep both the filter and keyboard selection visible when the
     // library tools share their own scroll viewport on short windows.
-    // Six headers (30 + 1 gap), filter and outer padding. When the
+    // Seven headers, including review, plus filter and padding. When the
     // user deliberately shrinks the tools, let the outer list scroll.
-    let reserve = 6. * 31. + 35. + 13. + if selected.is_some() { 30. } else { 0. };
+    let reserve = 7. * resize::TOOL_ROW + 35. + 13. + if selected.is_some() { 30. } else { 0. };
     let limit = section_limit(state);
     let min_rows = if selected.is_some() && limit < 155. {
         1.

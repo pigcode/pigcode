@@ -185,6 +185,11 @@ fn review_a_replacement_in_a_duplicate_heading_then_undo_with_a_second_diff() {
     until(&mut rt, "kb-manual-revert");
     let expected = ORIGINAL.replace("桌面旧文。", "两个版本都需要保留。\n\n- 适用版本　v3.1");
     assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+    click(&mut rt, "kb-manual-link-code");
+    until(&mut rt, "kb-review-version");
+    assert!(rt.accessibility_json().to_string().contains("v3.1"));
+    click(&mut rt, "kb-review-close");
+    assert_eq!(fs::read_to_string(&file).unwrap(), expected);
     click(&mut rt, "kb-manual-revert");
     until(&mut rt, "kb-manual-commit");
     assert!(rt.accessibility_json().to_string().contains("+桌面旧文。"));
