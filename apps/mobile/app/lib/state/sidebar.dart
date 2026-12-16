@@ -658,12 +658,13 @@ final class SidebarNotifier extends Notifier<SidebarState> {
     required PermissionMode permissionMode,
     required bool planMode,
     required String text,
+    List<KbTurnRef> kbRefs = const [],
     List<AttachmentId> attachmentIds = const <AttachmentId>[],
   }) async {
     final trimmed = text.trim();
     if (_disposed ||
         state.isCreatingThread ||
-        (trimmed.isEmpty && attachmentIds.isEmpty)) {
+        (trimmed.isEmpty && attachmentIds.isEmpty && kbRefs.isEmpty)) {
       return null;
     }
     final rpc = ref.read(connectionProvider.notifier).rpcClient;
@@ -682,6 +683,7 @@ final class SidebarNotifier extends Notifier<SidebarState> {
       final commandId = ref.read(uuidGeneratorProvider)();
       final result = await rpc.threadCreate(
         ThreadCreateParams(
+          kbRefs: kbRefs,
           attachmentIds: attachmentIds,
           commandId: commandId,
           projectId: projectId,

@@ -859,13 +859,13 @@ impl KbReadNoteTool {
 
     async fn execute(
         &self,
-        thread_id: Option<&ThreadId>,
+        context: Option<&ToolCallContext>,
         arguments: Value,
     ) -> Result<McpToolOutput, McpBridgeError> {
         let kb_id = required_kb_id(&arguments)?;
         if let Err(err) = self
             .manager
-            .require_kb_visible_for_thread(thread_id, &kb_id)
+            .require_kb_visible_for_thread(context.map(|ctx| &ctx.thread_id), &kb_id)
             .await
         {
             return map_manager_err_to_mcp(err);
@@ -880,16 +880,21 @@ impl KbReadNoteTool {
         }
         let anchor = optional_non_empty_str(&arguments, "anchor");
 
-        match self
-            .manager
-            .read_note(KbNoteReadParams {
-                kb_id,
-                rel_path,
-                note_key,
-                anchor,
-            })
-            .await
-        {
+        let request = KbNoteReadParams {
+            kb_id,
+            rel_path,
+            note_key,
+            anchor,
+        };
+        let result = match context {
+            Some(ctx) => {
+                self.manager
+                    .read_for_run(&ctx.thread_id, &ctx.run_id, request)
+                    .await
+            }
+            None => self.manager.read_note(request).await,
+        };
+        match result {
             Ok(result) => serialize_tool_ok(&result),
             Err(err) => map_manager_err_to_mcp(err),
         }
@@ -930,7 +935,7 @@ impl McpToolHandler for KbReadNoteTool {
         ctx: &'a ToolCallContext,
         arguments: Value,
     ) -> BoxFuture<'a, Result<McpToolOutput, McpBridgeError>> {
-        Box::pin(async move { self.execute(Some(&ctx.thread_id), arguments).await })
+        Box::pin(async move { self.execute(Some(ctx), arguments).await })
     }
 }
 

@@ -3392,6 +3392,7 @@ pub enum RunningSendMode {
 /// A follow-up message queued locally for a specific thread while an Agent turn is running.
 #[derive(Debug, Clone)]
 pub struct QueuedFollowUp {
+    pub kb_mentions: Vec<crate::composer::KbMentionRef>,
     pub id: u64,
     pub text: String,
     pub attachments: Vec<ComposerImageDraft>,
@@ -4828,6 +4829,7 @@ impl SettingsState {
 /// matching `anomalyco/opencode-rune` (`apps/desktop/src/session/inbox/send.rs`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OptimisticUserMessage {
+    pub kb_mentions: Vec<crate::composer::KbMentionRef>,
     pub id: u64,
     pub thread_id: Option<String>,
     pub text: String,

@@ -1553,6 +1553,7 @@ fn configure_wave13_nav_docked_scene(s: &mut DesktopState) {
     // Add two follow-up user messages below Turn 2 so the left minimap shows a 4-turn fisheye
     // staircase while Turn 1 (with FileSummary) and read-only Turn 2 (no FileSummary) sit on screen.
     s.composer.messages.push(crate::composer::SentMessage {
+        kb_mentions: Vec::new(),
         id: 2,
         text: "顺便检查下工作台最后标签页关闭后的面板状态".into(),
         pills: Vec::new(),
@@ -1560,6 +1561,7 @@ fn configure_wave13_nav_docked_scene(s: &mut DesktopState) {
         skill_refs: Vec::new(),
     });
     s.composer.messages.push(crate::composer::SentMessage {
+        kb_mentions: Vec::new(),
         id: 3,
         text: "把新标签页启动器的网格间距再收紧一点".into(),
         pills: Vec::new(),
@@ -3189,6 +3191,7 @@ fn scene_p0_1_queue_plan_running_light(s: &mut DesktopState) {
     s.enqueue_follow_up(
         "th_p0_1_queue",
         crate::state::QueuedFollowUp {
+            kb_mentions: Vec::new(),
             id: 1,
             text: "顺便给设置 → 通用加上默认排队 / 立即插话选项".into(),
             attachments: Vec::new(),
@@ -3203,6 +3206,7 @@ fn scene_p0_1_queue_plan_running_light(s: &mut DesktopState) {
     s.enqueue_follow_up(
         "th_p0_1_queue",
         crate::state::QueuedFollowUp {
+            kb_mentions: Vec::new(),
             id: 2,
             text: "改完后顺便跑一下 clippy 和全量单测".into(),
             attachments: Vec::new(),
@@ -3426,6 +3430,59 @@ fn scene_kb_dataview_table_light(s: &mut DesktopState) {
 fn scene_kb_approval_diff_light(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Light;
     s.load_kb_approval_diff_scene_fixture();
+}
+
+fn scene_kb_distill(s: &mut DesktopState) {
+    scene_kb_workspace_light(s);
+    let thread = pigcode_protocol::ThreadId("kb-release".into());
+    let run = pigcode_protocol::RunId("kb-verify".into());
+    let body = "## 本次运行最后回复 · #33\n\n暂停发布，等待离线恢复核验。\n\n## 所选回答（后续有回复） · #2\n\n初步判断可以发布。";
+    s.kb_open_distill_replies(
+        thread.clone(),
+        Some(run.clone()),
+        body.into(),
+        vec![
+            (2, "初步判断可以发布。".into()),
+            (33, "暂停发布，等待离线恢复核验。".into()),
+        ],
+    );
+    let d = &mut s.kb.distill;
+    d.selected_seq = Some(2);
+    d.loading = false;
+    d.apply_preview(pigcode_protocol::KbDistillDraft {
+        kb_id: d.kb_id.clone().unwrap(),
+        title: "离线恢复验收".into(),
+        suggested_rel_path: "复盘/离线恢复验收.md".into(),
+        note_type: None,
+        tags: vec!["发布".into(), "离线".into()],
+        body: body.into(),
+        source: pigcode_protocol::KbNoteSource {
+            host_id: d.host_id.clone(),
+            thread_id: Some(thread),
+            run_id: Some(run),
+            selected_seq: Some(2),
+            final_seq: Some(33),
+            ..Default::default()
+        },
+        properties: Default::default(),
+        diagnostics: vec![],
+        extraction: Some(pigcode_protocol::KbDistillExtraction {
+            omitted_items: 0,
+            truncated_items: 0,
+            run_status: Some(pigcode_protocol::RunStatus::Completed),
+            applied_template: None,
+        }),
+    });
+}
+
+fn scene_kb_distill_review(s: &mut DesktopState) {
+    scene_kb_distill(s);
+    s.theme_mode = ThemeMode::Dark;
+    s.appearance.full_width_page = true;
+    s.kb.distill.kept_body = true;
+    s.kb.distill.body_edit.replace_text(
+        "## 发布前检查\n\n请在两台设备上分别修改同一条便签，重连后逐字核对两份内容。",
+    );
 }
 
 fn scene_kb_import_light(s: &mut DesktopState) {
@@ -4225,6 +4282,8 @@ fn main() {
         ("kb-dataview-board-light", scene_kb_dataview_board_light),
         ("kb-dataview-table-light", scene_kb_dataview_table_light),
         ("kb-approval-diff-light", scene_kb_approval_diff_light),
+        ("kb-distill-light", scene_kb_distill),
+        ("kb-distill-review-dark", scene_kb_distill_review),
         ("kb-import-light", scene_kb_import_light),
         ("kb-import-dark", scene_kb_import_dark),
         ("kb-import-report-light", scene_kb_import_report_light),
@@ -10333,6 +10392,7 @@ mod tests {
         };
         s.workbench.open = false;
         s.composer.messages.push(crate::composer::SentMessage {
+            kb_mentions: Vec::new(),
             id: 2,
             text: "第三个问题：检查导航预览".into(),
             pills: Vec::new(),
@@ -12649,6 +12709,7 @@ new file mode 100644
             };
             s.pending_live_sends
                 .push(crate::state::OptimisticUserMessage {
+                    kb_mentions: Vec::new(),
                     id: 777,
                     thread_id: Some(active_id.clone()),
                     text: "失败自动恢复的文案".into(),
@@ -12801,6 +12862,7 @@ new file mode 100644
             // and we can verify Turn 0's `"1 张图片"` preview card fallback directly in the UI tree!
             s.pending_live_sends
                 .push(crate::state::OptimisticUserMessage {
+                    kb_mentions: Vec::new(),
                     id: 999,
                     thread_id: Some(thread_id.0.clone()),
                     text: "顺便帮我确认按钮圆角".into(),
@@ -22064,6 +22126,7 @@ new file mode 100644
             s.home_view = HomeView::PendingThread(99);
             s.pending_live_sends
                 .push(crate::state::OptimisticUserMessage {
+                    kb_mentions: Vec::new(),
                     id: 99,
                     thread_id: None,
                     text: "使用 $computer-use 失败重试".into(),

@@ -232,6 +232,7 @@ final class PigcodeKbRpcClient implements KbRpcClient {
     );
     // Defensively guarantee rootPath is always null in Mobile client memory.
     return KbListResult(
+      supportsTurnRefs: res.supportsTurnRefs,
       kbs: res.kbs.map(sanitizeKbSummaryForMobile).toList(growable: false),
     );
   }
@@ -626,6 +627,10 @@ final class KbMentionRef {
     required this.kbId,
     required this.value,
     required this.label,
+    this.hostId,
+    this.kbName,
+    this.noteKey,
+    this.contentSha256,
   });
 
   factory KbMentionRef.kb({required KbId kbId, required String name}) =>
@@ -640,7 +645,11 @@ final class KbMentionRef {
     required KbId kbId,
     required String relPath,
     String? label,
+    String? noteKey,
+    String? contentSha256,
   }) => KbMentionRef(
+    noteKey: noteKey,
+    contentSha256: contentSha256,
     kind: KbMentionKind.note,
     kbId: kbId,
     value: relPath,
@@ -682,6 +691,37 @@ final class KbMentionRef {
   final KbId kbId;
   final String value;
   final String label;
+  final HostId? hostId;
+  final String? kbName;
+  final String? noteKey;
+  final String? contentSha256;
+
+  KbMentionRef inLibrary(KbSummary kb) {
+    if (kb.id != kbId || (hostId != null && hostId != kb.hostId)) {
+      throw ArgumentError('引用和知识库来源不一致');
+    }
+    return KbMentionRef(
+      kind: kind,
+      kbId: kbId,
+      value: value,
+      label: label,
+      hostId: kb.hostId,
+      kbName: kb.name,
+      noteKey: noteKey,
+      contentSha256: contentSha256,
+    );
+  }
+
+  KbTurnRef toWire() => KbTurnRef(
+    hostId: hostId!,
+    kbId: kbId,
+    kind: KbReferenceKind.fromJson(kind.name),
+    value: value,
+    noteKey: noteKey,
+    contentSha256: contentSha256,
+  );
+
+  String get location => kbName == null ? token : '$kbName · $value';
 
   /// Canonical structured prefix token embedded in outgoing prompts so the
   /// host prompt assembler (`parse_kb_prompt_mentions`) can resolve the
@@ -717,21 +757,24 @@ final class KbMentionRef {
       KbMentionKind.tag => '@tag:',
       KbMentionKind.type => '@type:',
     };
-    return '$prefix$label';
+    return kbName != null && kind != KbMentionKind.kb
+        ? '$kbName · $prefix$label'
+        : '$prefix$label';
   }
 
-  String get uniqueKey => '$kbId::$token';
+  String get uniqueKey => '$hostId::$kbId::${kind.name}::$value';
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is KbMentionRef &&
           kind == other.kind &&
+          hostId == other.hostId &&
           kbId == other.kbId &&
           value == other.value;
 
   @override
-  int get hashCode => Object.hash(kind, kbId, value);
+  int get hashCode => Object.hash(hostId, kind, kbId, value);
 }
 
 /// Formats staged [mentions] together with the user's [prompt] so structured
@@ -746,6 +789,14 @@ String composePromptWithKbMentions(String prompt, List<KbMentionRef> mentions) {
     return tokens;
   }
   return '$tokens\n$trimmed';
+}
+
+/// Caption for the transcript. The agent uses only the separately encoded
+/// bindings. Do not parse this text to reconstruct selected notes.
+String kbTurnCaption(String text, List<KbMentionRef> mentions) {
+  if (mentions.isEmpty) return text.trim();
+  final labels = mentions.map((m) => m.location).join('，');
+  return '[知识库引用: $labels] 请使用内置知识库工具按需读取上述引用内容。\n${text.trim()}'.trimRight();
 }
 
 /// Result returned when fetching an asset via chunked RPC or SHA-256 LRU cache.
@@ -4645,12 +4696,39 @@ final class KbNotifier extends Notifier<KbState> {
     }
   }
 
+  /// A picker can inspect another visible library without switching the
+  /// active workspace or discarding its drafts, search or scroll position.
+  Future<List<KbTreeNode>> mentionTree(
+    KbId id,
+    HostId? host,
+    ProjectId? project,
+  ) async {
+    final client = _activeClient;
+    if (client == null || !state.canMention(id, host, project)) return const [];
+    final result = await client.tree(
+      KbTreeParams(kbId: id, includeAssets: false),
+    );
+    if (!_currentClient(client) ||
+        result.kbId != id ||
+        !state.canMention(id, host, project)) {
+      return const [];
+    }
+    return result.root;
+  }
+
   /// Stages a KB reference chip (`@note:`, `@kb:`, etc.) to be picked up by
   /// the active Thread Composer (e.g. from KB Editor「发送到会话」).
   void stageThreadMention(KbMentionRef refItem) {
     if (_disposed) {
       return;
     }
+    final kb = state.kbs
+        .where((k) => k.id == refItem.kbId && k.hostId == state.hostId)
+        .firstOrNull;
+    if (kb == null || (refItem.hostId != null && refItem.hostId != kb.hostId)) {
+      return;
+    }
+    refItem = refItem.inLibrary(kb);
     if (state.stagedThreadMentions.any(
       (m) => m.uniqueKey == refItem.uniqueKey,
     )) {

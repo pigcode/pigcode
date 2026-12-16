@@ -1088,12 +1088,17 @@ fn kb_all_dtos_enums_rpc_payloads_and_noise_chunk_budget_roundtrip() {
         suggested_fix: Some("Use 'proposed'".into()),
     };
     let source = KbNoteSource {
+        selected_seq: None,
+        final_seq: None,
+        item_seqs: Vec::new(),
+        partial: None,
         host_id: Some(HostId("local".into())),
         project_id: Some(ProjectId("proj_1".into())),
         thread_id: Some(ThreadId("th_1".into())),
         run_id: Some(RunId("run_1".into())),
     };
     let note_summary = KbNoteSummary {
+        content_sha256: None,
         note_key: "nt_01JXYZ9A8B7C6D5E4F3G2H1J0K".into(),
         note_id: Some("nt_01JXYZ9A8B7C6D5E4F3G2H1J0K".into()),
         rel_path: "adr/0003.md".into(),
@@ -1140,6 +1145,7 @@ fn kb_all_dtos_enums_rpc_payloads_and_noise_chunk_budget_roundtrip() {
     rt(&conflict);
 
     let tree_node = KbTreeNode {
+        content_sha256: None,
         kind: KbTreeNodeKind::Folder,
         name: "adr".into(),
         rel_path: "adr".into(),
@@ -1151,6 +1157,7 @@ fn kb_all_dtos_enums_rpc_payloads_and_noise_chunk_budget_roundtrip() {
         byte_size: None,
         updated_at: None,
         children: vec![KbTreeNode {
+            content_sha256: None,
             kind: KbTreeNodeKind::Note,
             name: "0003.md".into(),
             rel_path: "adr/0003.md".into(),
@@ -1289,6 +1296,7 @@ fn kb_all_dtos_enums_rpc_payloads_and_noise_chunk_budget_roundtrip() {
         sha256: "b".repeat(64),
     };
     let distill_draft = KbDistillDraft {
+        extraction: None,
         kb_id: kb_id.clone(),
         suggested_rel_path: "inbox/distilled.md".into(),
         title: "Distilled Note".into(),
@@ -1396,6 +1404,7 @@ fn kb_all_dtos_enums_rpc_payloads_and_noise_chunk_budget_roundtrip() {
         project_id: Some(ProjectId("proj_1".into())),
     });
     rt(&KbListResult {
+        supports_turn_refs: true,
         kbs: vec![summary.clone()],
     });
     rt(&KbTreeParams {
@@ -1796,6 +1805,9 @@ fn kb_all_dtos_enums_rpc_payloads_and_noise_chunk_budget_roundtrip() {
         items: vec![bm],
     });
     rt(&KbDistillPreviewParams {
+        selected_seq: None,
+        plain: false,
+        full_text: false,
         kb_id: kb_id.clone(),
         thread_id: ThreadId("th_1".into()),
         run_id: Some(RunId("run_1".into())),
@@ -1808,6 +1820,7 @@ fn kb_all_dtos_enums_rpc_payloads_and_noise_chunk_budget_roundtrip() {
         draft: distill_draft,
     });
     rt(&KbDistillCommitParams {
+        confirm_partial: false,
         kb_id: kb_id.clone(),
         rel_path: "inbox/distilled.md".into(),
         title: "Distilled".into(),

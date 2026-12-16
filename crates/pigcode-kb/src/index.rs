@@ -690,6 +690,33 @@ impl KbIndex {
             .map_err(EngineError::Sqlite)
     }
 
+    /// Metadata only. A prompt mention must be unique across all visible
+    /// libraries, regardless of full-text rank or the current search page.
+    pub fn exact_note_matches(&self, target: &str) -> Result<Vec<NoteSummary>, EngineError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT note_key, note_id, rel_path, folder, title, note_type, revision,
+                    content_sha256, byte_size, word_count, has_frontmatter, created_at, updated_at
+             FROM notes WHERE note_key = ?1 OR rel_path = ?1 COLLATE NOCASE
+                OR (?1 NOT LIKE '%.md' AND (
+                    rel_path = ?1 || '.md' COLLATE NOCASE OR title = ?1 COLLATE NOCASE
+                    OR EXISTS (SELECT 1 FROM json_each(frontmatter_json, '$.aliases')
+                               WHERE value = ?1 COLLATE NOCASE)))
+             ORDER BY rel_path LIMIT 8",
+        )?;
+        Ok(stmt
+            .query_map([target], row_to_note_summary)?
+            .collect::<Result<_, _>>()?)
+    }
+
+    pub fn contains_tag(&self, tag: &str) -> Result<bool, EngineError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM note_tags
+            WHERE tag = ?1 COLLATE NOCASE OR instr(lower(tag),lower(?1)||'/') = 1)",
+            [tag],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Count indexed notes without materializing each summary for a registry refresh.
     pub fn note_count(&self) -> Result<u64, EngineError> {
         self.conn

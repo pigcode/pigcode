@@ -1063,6 +1063,13 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             return true;
         }
         if state.kb.distill.open {
+            if state.kb.distill.picker.take().is_some() {
+                return true;
+            }
+            if state.kb.distill.reviewing {
+                state.kb.distill.reviewing = false;
+                return true;
+            }
             state.kb_close_distill_modal();
             return true;
         }

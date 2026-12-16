@@ -2433,6 +2433,7 @@ fn note_summary_from_detail(engine: &KbEngine, detail: &pigcode_kb::NoteDetail) 
         note_summary_to_wire(engine.index(), &sum)
     } else {
         KbNoteSummary {
+            content_sha256: None,
             note_key: detail.note_key.clone(),
             note_id: detail.note_id.clone(),
             rel_path: detail.rel_path.clone(),

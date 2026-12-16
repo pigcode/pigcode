@@ -8315,6 +8315,10 @@
         "body": {
           "type": "string"
         },
+        "confirmPartial": {
+          "default": false,
+          "type": "boolean"
+        },
         "kbId": {
           "$ref": "#/$defs/KbId"
         },
@@ -8379,6 +8383,17 @@
           },
           "type": "array"
         },
+        "extraction": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbDistillExtraction"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Absent on hosts that do not support scoped extraction."
+        },
         "kbId": {
           "$ref": "#/$defs/KbId"
         },
@@ -8419,8 +8434,48 @@
       ],
       "type": "object"
     },
+    "KbDistillExtraction": {
+      "properties": {
+        "appliedTemplate": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "omittedItems": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "runStatus": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "truncatedItems": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "omittedItems",
+        "truncatedItems"
+      ],
+      "type": "object"
+    },
     "KbDistillPreviewParams": {
       "properties": {
+        "fullText": {
+          "default": false,
+          "description": "Request all eligible excerpts, without the compact preview budget.",
+          "type": "boolean"
+        },
         "instructions": {
           "type": [
             "string",
@@ -8436,6 +8491,11 @@
             "null"
           ]
         },
+        "plain": {
+          "default": false,
+          "description": "Bypass a note type's default template.",
+          "type": "boolean"
+        },
         "runId": {
           "anyOf": [
             {
@@ -8444,6 +8504,15 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "selectedSeq": {
+          "description": "The main assistant message the user chose. It pins its own run.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
           ]
         },
         "templateSlug": {
@@ -9298,6 +9367,11 @@
             "$ref": "#/$defs/KbSummary"
           },
           "type": "array"
+        },
+        "supportsTurnRefs": {
+          "default": false,
+          "description": "False on older hosts that would silently discard kbRefs.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -9773,6 +9847,14 @@
     "KbNoteSource": {
       "description": "Provenance metadata linking a distilled note back to its originating thread/run.",
       "properties": {
+        "finalSeq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "hostId": {
           "anyOf": [
             {
@@ -9781,6 +9863,21 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "itemSeqs": {
+          "description": "Actual excerpts, in display order. A multi-run note has no single runId.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "partial": {
+          "type": [
+            "boolean",
+            "null"
           ]
         },
         "projectId": {
@@ -9801,6 +9898,15 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "selectedSeq": {
+          "description": "Event sequences are scoped to this host and thread, never list indices.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
           ]
         },
         "threadId": {
@@ -9834,6 +9940,12 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "contentSha256": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "createdAt": {
           "type": "string"
@@ -10164,6 +10276,16 @@
         "message"
       ],
       "type": "object"
+    },
+    "KbReferenceKind": {
+      "enum": [
+        "kb",
+        "note",
+        "folder",
+        "tag",
+        "type"
+      ],
+      "type": "string"
     },
     "KbRegisterParams": {
       "properties": {
@@ -11190,6 +11312,12 @@
           },
           "type": "array"
         },
+        "contentSha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "kind": {
           "$ref": "#/$defs/KbTreeNodeKind"
         },
@@ -11296,6 +11424,49 @@
         "kbId",
         "root",
         "totalNotes"
+      ],
+      "type": "object"
+    },
+    "KbTurnRef": {
+      "description": "A selected reference belongs to exactly one host and library. Its value\nis the note path, folder, tag, type slug or library name seen on selection.",
+      "properties": {
+        "anchor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "contentSha256": {
+          "description": "Required for a selected path-only note. Never inferred from a reused path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hostId": {
+          "$ref": "#/$defs/HostId"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "kind": {
+          "$ref": "#/$defs/KbReferenceKind"
+        },
+        "noteKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "hostId",
+        "kbId",
+        "kind",
+        "value"
       ],
       "type": "object"
     },
@@ -14025,6 +14196,12 @@
             "null"
           ]
         },
+        "kbRefs": {
+          "items": {
+            "$ref": "#/$defs/KbTurnRef"
+          },
+          "type": "array"
+        },
         "modelId": {
           "type": [
             "string",
@@ -14104,6 +14281,12 @@
         "attachmentIds": {
           "items": {
             "$ref": "#/$defs/AttachmentId"
+          },
+          "type": "array"
+        },
+        "kbRefs": {
+          "items": {
+            "$ref": "#/$defs/KbTurnRef"
           },
           "type": "array"
         },
@@ -15289,6 +15472,12 @@
         },
         "instanceId": {
           "type": "string"
+        },
+        "kbRefs": {
+          "items": {
+            "$ref": "#/$defs/KbTurnRef"
+          },
+          "type": "array"
         },
         "modelId": {
           "type": [

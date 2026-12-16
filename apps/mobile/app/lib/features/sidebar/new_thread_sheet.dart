@@ -9,6 +9,7 @@ import '../../core/agent_accent_badge.dart';
 import '../../core/formatters.dart';
 import '../../core/image_attachment_picker.dart';
 import '../../state/providers.dart';
+import '../kb/kb_mention_picker.dart';
 import '../thread/attachment_widgets.dart';
 import '../thread/composer_images.dart';
 
@@ -29,6 +30,7 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet>
   ThreadId? get imageThreadId => null;
 
   final TextEditingController _promptController = TextEditingController();
+  final _kbMentions = <KbMentionRef>[];
   ProjectId? _selectedProjectId;
   String? _selectedInstanceId;
   String? _selectedModelId;
@@ -54,6 +56,10 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet>
         widget.initialProjectId ??
         (projects.isNotEmpty ? projects.first.id : null);
 
+    if (ref.read(kbFeatureEnabledProvider) &&
+        ref.read(kbProvider).hostId == composerHost) {
+      _kbMentions.addAll(ref.read(kbProvider).stagedThreadMentions);
+    }
     unawaited(Future<void>.microtask(_loadProjectDraftOptions));
   }
 
@@ -89,7 +95,9 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet>
       // unavailable until a later, successful response for this project.
       if (loaded == null) return;
       final hasContent =
-          _promptController.text.trim().isNotEmpty || stagedImages.isNotEmpty;
+          _promptController.text.trim().isNotEmpty ||
+          _kbMentions.isNotEmpty ||
+          stagedImages.isNotEmpty;
       final keepAccount =
           _selectedInstanceId != null && (_pickedInstance || hasContent);
       final unavailable = _currentInstance(loaded) == null;
@@ -296,10 +304,38 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet>
     return null;
   }
 
+  Future<void> _pickNote() async {
+    final picked = await showKbMentionPickerSheet(
+      context,
+      hostId: composerHost,
+      projectId: _selectedProjectId,
+    );
+    if (!mounted ||
+        !targetReady ||
+        picked == null ||
+        _kbMentions.contains(picked) ||
+        !ref
+            .read(kbProvider)
+            .canMention(picked.kbId, composerHost, _selectedProjectId)) {
+      return;
+    }
+    setState(() => _kbMentions.add(picked));
+  }
+
   Future<void> _submit() async {
     final projectId = _selectedProjectId;
     final instanceId = _selectedInstanceId;
-    final text = _promptController.text.trim();
+    final text = kbTurnCaption(_promptController.text, _kbMentions);
+    if (_kbMentions.any(
+      (m) =>
+          m.hostId != composerHost ||
+          !ref.read(kbProvider).canMention(m.kbId, composerHost, projectId),
+    )) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('当前项目无法读取所选知识库，请切换项目或移除引用。')),
+      );
+      return;
+    }
     final uploadedIds = readyImageIds;
     if (projectId == null ||
         instanceId == null ||
@@ -326,6 +362,7 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet>
           permissionMode: _permissionMode,
           planMode: _planMode,
           text: text,
+          kbRefs: _kbMentions.map((m) => m.toWire()).toList(growable: false),
           attachmentIds: uploadedIds,
         );
     if (result != null &&
@@ -334,6 +371,9 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet>
         session == ref.read(connectionProvider).rpcSessionId &&
         result.thread.hostId == composerHost &&
         ModalRoute.of(context)?.isCurrent == true) {
+      for (final m in _kbMentions) {
+        ref.read(kbProvider.notifier).removeStagedThreadMention(m.uniqueKey);
+      }
       Navigator.of(context).pop<ThreadCreateResult>(result);
     }
   }
@@ -386,7 +426,9 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet>
         imageIds != null &&
         projects.any((p) => p.id == _selectedProjectId) &&
         currentInstance != null &&
-        (_promptController.text.trim().isNotEmpty || hasReadyAttachments);
+        (_promptController.text.trim().isNotEmpty ||
+            _kbMentions.isNotEmpty ||
+            hasReadyAttachments);
 
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
 
@@ -685,6 +727,19 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet>
                               color: c.textSecondary,
                             ),
                           ),
+                          if (ref.watch(kbFeatureEnabledProvider))
+                            TextButton.icon(
+                              key: const ValueKey('new-thread-kb-mention'),
+                              onPressed:
+                                  targetReady && !sidebar.isCreatingThread
+                                  ? _pickNote
+                                  : null,
+                              icon: const Icon(
+                                Icons.alternate_email_rounded,
+                                size: 16,
+                              ),
+                              label: const Text('引用笔记'),
+                            ),
                           TextButton.icon(
                             key: const ValueKey<String>(
                               'new-thread-attach-image-button',
@@ -718,6 +773,22 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet>
                           ),
                         ],
                       ),
+                      if (_kbMentions.isNotEmpty)
+                        StagedKbMentionsStrip(
+                          mentions: _kbMentions,
+                          onRemove: (m) {
+                            if (sidebar.isCreatingThread) return;
+                            ref
+                                .read(kbProvider.notifier)
+                                .removeStagedThreadMention(m.uniqueKey);
+                            setState(() => _kbMentions.remove(m));
+                          },
+                        ),
+                      if (sidebar.errorMessage case final error?)
+                        Text(
+                          error,
+                          style: TextStyle(color: c.danger, fontSize: 12),
+                        ),
                       if (imageError != null) ...<Widget>[
                         const SizedBox(height: 6),
                         Text(

@@ -13,6 +13,8 @@ Future<KbNoteDetail?> showKbDistillSheet(
   BuildContext context, {
   required ThreadId threadId,
   RunId? runId,
+  int? selectedSeq,
+  Map<int, String> answers = const {},
   String? defaultTitle,
 }) {
   return showModalBottomSheet<KbNoteDetail?>(
@@ -22,6 +24,8 @@ Future<KbNoteDetail?> showKbDistillSheet(
     builder: (_) => KbDistillSheet(
       threadId: threadId,
       runId: runId,
+      selectedSeq: selectedSeq,
+      answers: answers,
       defaultTitle: defaultTitle,
     ),
   );
@@ -35,11 +39,15 @@ class KbDistillSheet extends ConsumerStatefulWidget {
     super.key,
     required this.threadId,
     this.runId,
+    this.selectedSeq,
+    this.answers = const {},
     this.defaultTitle,
   });
 
   final ThreadId threadId;
   final RunId? runId;
+  final int? selectedSeq;
+  final Map<int, String> answers;
   final String? defaultTitle;
 
   @override
@@ -52,7 +60,27 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
   String? _selectedTemplateSlug;
   List<KbNoteType> _kbNoteTypes = const <KbNoteType>[];
   List<KbTemplateSummary> _kbTemplates = const <KbTemplateSummary>[];
+  static const _plain = ':plain';
   int _kbSelectionSeq = 0;
+  int _request = 0;
+  late final HostId? _sourceHost;
+  late int? _selectedSeq;
+  bool _full = false;
+  bool _confirmed = false;
+  bool _keptBody = false;
+  bool _keptPath = false;
+  bool _valid = false;
+  String _lastNote = '';
+
+  bool get _needsReview =>
+      _draft?.source.partial == true || _keptBody || _keptPath;
+  bool get _hasPreedit => [
+    _titleController,
+    _bodyController,
+    _relPathController,
+    _instructionsController,
+  ].any((c) => c.value.isComposingRangeValid && !c.value.composing.isCollapsed);
+
   KbDistillDraft? _draft;
   bool _loadingPreview = false;
   bool _committing = false;
@@ -66,6 +94,8 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
   @override
   void initState() {
     super.initState();
+    _selectedSeq = widget.selectedSeq;
+    _sourceHost = ref.read(kbProvider).hostId;
     Future<void>.microtask(_bootstrap);
   }
 
@@ -79,10 +109,12 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
   }
 
   Future<void> _bootstrap() async {
+    if (!mounted) return;
     final notifier = ref.read(kbProvider.notifier);
     var kbState = ref.read(kbProvider);
     if (kbState.kbs.isEmpty && kbState.isOnline) {
       await notifier.refreshKbs();
+      if (!mounted) return;
       kbState = ref.read(kbProvider);
     }
     if (!mounted) {
@@ -91,13 +123,15 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
     final initialKb =
         kbState.activeKbId ??
         (kbState.kbs.isNotEmpty ? kbState.kbs.first.id : null);
-    if (initialKb != null) {
+    if (initialKb != null && _selectedKbId == null) {
       await _selectTargetKb(initialKb);
     }
   }
 
   Future<void> _selectTargetKb(KbId kbId) async {
+    if (_committing) return;
     final seq = ++_kbSelectionSeq;
+    ++_request;
     final notifier = ref.read(kbProvider.notifier);
     setState(() {
       _selectedKbId = kbId;
@@ -105,7 +139,7 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
       _selectedTemplateSlug = null;
       _kbNoteTypes = const <KbNoteType>[];
       _kbTemplates = const <KbTemplateSummary>[];
-      _draft = null;
+      _valid = false;
       _loadingPreview = true;
       _localError = null;
     });
@@ -120,18 +154,32 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
       _kbNoteTypes = results[0] as List<KbNoteType>;
       _kbTemplates = results[1] as List<KbTemplateSummary>;
     });
-    await _loadPreview(expectedSeq: seq);
+    await _loadPreview();
   }
 
-  Future<void> _loadPreview({int? expectedSeq}) async {
-    final kbId = _selectedKbId;
-    if (kbId == null) {
-      return;
+  /// Update suggestions independently. A user edit or composing range
+  /// belongs to the user even if the response was requested earlier.
+  bool _suggest(TextEditingController controller, String before, String next) {
+    final value = controller.value;
+    if (value.isComposingRangeValid && !value.composing.isCollapsed) {
+      return false;
     }
-    final seq = expectedSeq ?? _kbSelectionSeq;
+    if (value.text != before) return value.text == next;
+    if (value.text != next) controller.text = next;
+    return true;
+  }
+
+  Future<void> _loadPreview() async {
+    if (!mounted || _committing) return;
+    final kbId = _selectedKbId;
+    if (kbId == null) return;
+    final request = ++_request;
+    final note = _instructionsController.text.trim();
     setState(() {
       _loadingPreview = true;
       _localError = null;
+      _valid = false;
+      _confirmed = false;
     });
     final draft = await ref
         .read(kbProvider.notifier)
@@ -140,40 +188,128 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
             kbId: kbId,
             threadId: widget.threadId,
             runId: widget.runId,
+            selectedSeq: _selectedSeq,
             title: _titleController.text.trim().isNotEmpty
                 ? _titleController.text.trim()
                 : widget.defaultTitle,
             noteType: _selectedNoteType,
-            templateSlug: _selectedTemplateSlug,
-            instructions: _instructionsController.text.trim().isNotEmpty
-                ? _instructionsController.text.trim()
-                : null,
+            templateSlug: _selectedTemplateSlug == _plain
+                ? null
+                : _selectedTemplateSlug,
+            plain: _selectedTemplateSlug == _plain,
+            fullText: _full,
+            instructions: note.isEmpty ? null : note,
           ),
         );
-    if (!mounted || seq != _kbSelectionSeq) {
-      return;
-    }
-    if (draft == null) {
-      setState(() {
-        _loadingPreview = false;
-        _localError =
-            ref.read(kbProvider).errorMessage ?? '生成沉淀草稿失败，请重试。';
-      });
-      return;
-    }
+    if (!mounted || request != _request || kbId != _selectedKbId) return;
+    final state = ref.read(kbProvider);
     setState(() {
-      _draft = draft;
       _loadingPreview = false;
-      _relPathController.text = draft.suggestedRelPath;
-      _titleController.text = draft.title;
-      _bodyController.text = draft.body;
+      if (draft == null) {
+        _localError = state.errorMessage ?? '无法生成摘录，请重试。';
+        return;
+      }
+      if (_sourceHost != state.hostId ||
+          draft.source.hostId != _sourceHost ||
+          draft.kbId != kbId ||
+          draft.source.threadId != widget.threadId ||
+          (widget.runId != null && draft.source.runId != widget.runId)) {
+        _localError = '来源或主机已变化，请返回原会话重新选择。';
+        return;
+      }
+      if (draft.extraction == null &&
+              (_selectedSeq != null ||
+                  _selectedTemplateSlug != null ||
+                  _full) ||
+          (_selectedSeq != null && draft.source.selectedSeq != _selectedSeq)) {
+        _localError = '当前主机无法核对所选回复或模板，请升级主机。';
+        return;
+      }
+      final old = _draft;
+      final pathOk = _suggest(
+        _relPathController,
+        old?.suggestedRelPath ?? '',
+        draft.suggestedRelPath,
+      );
+      _keptPath =
+          !pathOk &&
+          (_keptPath ||
+              old?.kbId != kbId ||
+              old?.suggestedRelPath != draft.suggestedRelPath);
+      _suggest(_titleController, old?.title ?? '', draft.title);
+      final bodyOk = _suggest(_bodyController, old?.body ?? '', draft.body);
+      _keptBody =
+          !bodyOk &&
+          (_keptBody || old?.body != draft.body || old?.source != draft.source);
+      _lastNote = note;
+      _draft = draft;
+      _valid = true;
     });
+  }
+
+  Future<void> _reviewBody() async {
+    final draft = _draft;
+    if (draft == null || _hasPreedit) return;
+    final replace = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: const Text('主机返回的摘录'),
+        content: SingleChildScrollView(child: SelectableText(draft.body)),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog, false),
+            child: const Text('保留我的编辑'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialog, true),
+            child: const Text('替换正文'),
+          ),
+        ],
+      ),
+    );
+    if (mounted && _draft == draft && replace == true && !_hasPreedit) {
+      setState(() {
+        _bodyController.text = draft.body;
+        _keptBody = false;
+        _confirmed = false;
+      });
+    }
   }
 
   Future<void> _commit() async {
     final kbId = _selectedKbId;
     final draft = _draft;
-    if (kbId == null || draft == null || _committing) {
+    if (kbId == null ||
+        draft == null ||
+        !_valid ||
+        _loadingPreview ||
+        _committing ||
+        draft.kbId != kbId ||
+        ref.read(kbProvider).hostId != _sourceHost) {
+      return;
+    }
+    if (_hasPreedit) {
+      setState(() => _localError = '请先完成输入法选词。');
+      return;
+    }
+    final updatePath =
+        _titleController.text.trim().isNotEmpty &&
+        _titleController.text.trim() != draft.title &&
+        _relPathController.text == draft.suggestedRelPath;
+    if (updatePath || _instructionsController.text.trim() != _lastNote) {
+      await _loadPreview();
+      if (mounted && _valid) {
+        setState(
+          () => _localError = updatePath
+              ? '已按新标题更新建议路径，请核对后保存。'
+              : '备注已更新，请核对摘录后保存。',
+        );
+      }
+      return;
+    }
+    if (_needsReview && !_confirmed) return;
+    if (_bodyController.text.trim().isEmpty) {
+      setState(() => _localError = '请先填写摘录内容。');
       return;
     }
     var relPath = _relPathController.text.trim();
@@ -203,6 +339,7 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
             properties: draft.properties,
             tags: draft.tags,
             source: draft.source,
+            confirmPartial: _confirmed,
           ),
         );
     if (!mounted) {
@@ -213,8 +350,7 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
     } else {
       setState(() {
         _committing = false;
-        _localError =
-            ref.read(kbProvider).errorMessage ?? '保存到知识库失败，请检查路径后重试。';
+        _localError = ref.read(kbProvider).errorMessage ?? '保存到知识库失败，请检查路径后重试。';
       });
     }
   }
@@ -223,6 +359,24 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
   Widget build(BuildContext context) {
     final colors = PigcodeColors.of(context);
     final kbState = ref.watch(kbProvider);
+    // On a cold launch the initial online state can precede the first
+    // connected library list. Never replace a selection made in the meantime.
+    ref.listen(kbProvider.select((s) => s.activeKbId), (_, id) {
+      if (id != null && _selectedKbId == null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted &&
+              _selectedKbId == null &&
+              ref.read(kbProvider).hostId == _sourceHost) {
+            unawaited(_selectTargetKb(id));
+          }
+        });
+      }
+    });
+    final attached =
+        kbState.hostId == _sourceHost &&
+        kbState.kbs.any((k) => k.id == _selectedKbId);
+    final draft = _draft;
+    final info = draft?.extraction;
 
     return Padding(
       key: const ValueKey<String>('kb-distill-sheet'),
@@ -252,13 +406,15 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
                   if (_selectedKbId != null)
                     TextButton(
                       key: const ValueKey<String>('kb-distill-refresh-preview'),
-                      onPressed: _loadingPreview
+                      onPressed: _loadingPreview || _committing || !attached
                           ? null
                           : () => unawaited(_loadPreview()),
-                      child: const Text('重新生成'),
+                      child: const Text('刷新预览'),
                     ),
                   IconButton(
-                    onPressed: () => Navigator.of(context).pop(),
+                    onPressed: _committing
+                        ? null
+                        : () => Navigator.of(context).pop(),
                     icon: Icon(
                       Icons.close_rounded,
                       size: 19,
@@ -276,7 +432,9 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: <Widget>[
-                    if (kbState.kbs.isEmpty)
+                    if (kbState.hostId != _sourceHost)
+                      const Text('主机已切换，不能将摘录写入另一台主机。')
+                    else if (kbState.kbs.isEmpty)
                       Padding(
                         padding: const EdgeInsets.symmetric(vertical: 24),
                         child: Text(
@@ -291,7 +449,8 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
                     else ...<Widget>[
                       DropdownButtonFormField<KbId>(
                         key: const ValueKey<String>('kb-distill-kb-dropdown'),
-                        initialValue: _selectedKbId,
+                        initialValue: attached ? _selectedKbId : null,
+                        isExpanded: true,
                         decoration: const InputDecoration(
                           labelText: '目标知识库',
                           isDense: true,
@@ -303,12 +462,43 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
                               child: Text(kb.name),
                             ),
                         ],
-                        onChanged: (next) {
-                          if (next != null && next != _selectedKbId) {
-                            unawaited(_selectTargetKb(next));
-                          }
-                        },
+                        onChanged: _committing
+                            ? null
+                            : (next) {
+                                if (next != null && next != _selectedKbId) {
+                                  unawaited(_selectTargetKb(next));
+                                }
+                              },
                       ),
+                      if (widget.answers.length > 1) ...[
+                        const SizedBox(height: 10),
+                        DropdownButtonFormField<int>(
+                          key: const ValueKey('kb-distill-answer'),
+                          initialValue: _selectedSeq,
+                          isExpanded: true,
+                          decoration: const InputDecoration(
+                            labelText: '所选回答',
+                            isDense: true,
+                          ),
+                          items: [
+                            for (final answer in widget.answers.entries)
+                              DropdownMenuItem(
+                                value: answer.key,
+                                child: Text(
+                                  '#${answer.key} · ${answer.value.trim().replaceAll('\n', ' ')}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                          ],
+                          onChanged: _committing
+                              ? null
+                              : (seq) {
+                                  setState(() => _selectedSeq = seq);
+                                  unawaited(_loadPreview());
+                                },
+                        ),
+                      ],
                       if (_kbNoteTypes.isNotEmpty) ...<Widget>[
                         const SizedBox(height: 10),
                         KeyedSubtree(
@@ -320,6 +510,7 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
                               'kb-distill-type-dropdown',
                             ),
                             initialValue: _selectedNoteType,
+                            isExpanded: true,
                             decoration: const InputDecoration(
                               labelText: '笔记类型（可选）',
                               isDense: true,
@@ -335,14 +526,17 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
                                   child: Text(t.name),
                                 ),
                             ],
-                            onChanged: (next) {
-                              setState(() => _selectedNoteType = next);
-                              unawaited(_loadPreview());
-                            },
+                            onChanged: _committing
+                                ? null
+                                : (next) {
+                                    setState(() => _selectedNoteType = next);
+                                    unawaited(_loadPreview());
+                                  },
                           ),
                         ),
                       ],
-                      if (_kbTemplates.isNotEmpty) ...<Widget>[
+                      if (_kbTemplates.isNotEmpty ||
+                          _selectedNoteType != null) ...<Widget>[
                         const SizedBox(height: 10),
                         KeyedSubtree(
                           key: ValueKey<String>(
@@ -353,6 +547,7 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
                               'kb-distill-template-dropdown',
                             ),
                             initialValue: _selectedTemplateSlug,
+                            isExpanded: true,
                             decoration: const InputDecoration(
                               labelText: '套用模板（可选）',
                               isDense: true,
@@ -360,7 +555,11 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
                             items: <DropdownMenuItem<String?>>[
                               const DropdownMenuItem<String?>(
                                 value: null,
-                                child: Text('默认结构'),
+                                child: Text('使用类型默认模板'),
+                              ),
+                              const DropdownMenuItem<String?>(
+                                value: _plain,
+                                child: Text('普通摘录（不套模板）'),
                               ),
                               for (final tpl in _kbTemplates)
                                 DropdownMenuItem<String?>(
@@ -368,10 +567,14 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
                                   child: Text(tpl.name),
                                 ),
                             ],
-                            onChanged: (next) {
-                              setState(() => _selectedTemplateSlug = next);
-                              unawaited(_loadPreview());
-                            },
+                            onChanged: _committing
+                                ? null
+                                : (next) {
+                                    setState(
+                                      () => _selectedTemplateSlug = next,
+                                    );
+                                    unawaited(_loadPreview());
+                                  },
                           ),
                         ),
                       ],
@@ -381,9 +584,10 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
                           'kb-distill-instructions-input',
                         ),
                         controller: _instructionsController,
+                        readOnly: _committing,
                         decoration: const InputDecoration(
-                          labelText: '提炼重点（可选）',
-                          hintText: '例如：提炼核心决策与待办事项',
+                          labelText: '摘录备注（可选）',
+                          hintText: '备注将出现在摘录开头',
                           isDense: true,
                         ),
                         onSubmitted: (_) => unawaited(_loadPreview()),
@@ -406,10 +610,12 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
                           child: Center(
                             child: CircularProgressIndicator(strokeWidth: 2),
                           ),
-                        )
-                      else if (_draft != null) ...<Widget>[
+                        ),
+                      if (draft != null) ...<Widget>[
                         Container(
-                          key: const ValueKey<String>('kb-distill-source-badge'),
+                          key: const ValueKey<String>(
+                            'kb-distill-source-badge',
+                          ),
                           padding: const EdgeInsets.symmetric(
                             horizontal: 10,
                             vertical: 7,
@@ -432,8 +638,7 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
                               const SizedBox(width: 6),
                               Expanded(
                                 child: Text(
-                                  '自动附带溯源 · 会话 ${_draft!.source.threadId ?? widget.threadId}'
-                                  '${_draft!.source.runId != null ? ' · 运行 ${_draft!.source.runId}' : ''}',
+                                  '${draft.source.finalSeq == null ? '会话摘录' : '最后回复 #${draft.source.finalSeq}'} · ${draft.source.threadId ?? widget.threadId}',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
@@ -445,10 +650,57 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
                             ],
                           ),
                         ),
+                        if (_valid &&
+                            info != null &&
+                            draft.source.partial == true)
+                          Wrap(
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              Text(
+                                '省略 ${info.omittedItems} 项，截短 ${info.truncatedItems} 项',
+                              ),
+                              TextButton(
+                                key: const ValueKey('kb-distill-full'),
+                                onPressed: _committing
+                                    ? null
+                                    : () {
+                                        _full = true;
+                                        unawaited(_loadPreview());
+                                      },
+                                child: const Text('展开完整内容'),
+                              ),
+                            ],
+                          ),
+                        if (_valid && _keptBody)
+                          TextButton(
+                            key: const ValueKey('kb-distill-review'),
+                            onPressed: _committing ? null : _reviewBody,
+                            child: const Text('已保留手工修改，查看新预览'),
+                          ),
+                        if (_valid && _keptPath)
+                          const Text('已保留手动路径，请核对目标知识库与相对路径。'),
+                        if (_valid && _needsReview)
+                          CheckboxListTile(
+                            key: const ValueKey('kb-distill-confirm'),
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            controlAffinity: ListTileControlAffinity.leading,
+                            title: const Text('已核对来源与路径，仅保存当前内容'),
+                            value: _confirmed,
+                            onChanged: _committing
+                                ? null
+                                : (v) =>
+                                      setState(() => _confirmed = v ?? false),
+                          ),
+                        if (_valid && draft.diagnostics.isNotEmpty)
+                          Text(
+                            '请检查属性　${draft.diagnostics.map((d) => d.fieldKey).join('、')}',
+                          ),
                         const SizedBox(height: 10),
                         TextField(
                           key: const ValueKey<String>('kb-distill-title-input'),
                           controller: _titleController,
+                          readOnly: _committing,
                           decoration: const InputDecoration(
                             labelText: '笔记标题',
                             isDense: true,
@@ -460,6 +712,7 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
                             'kb-distill-relpath-input',
                           ),
                           controller: _relPathController,
+                          readOnly: _committing,
                           decoration: const InputDecoration(
                             labelText: '保存路径',
                             isDense: true,
@@ -469,6 +722,7 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
                         TextField(
                           key: const ValueKey<String>('kb-distill-body-input'),
                           controller: _bodyController,
+                          readOnly: _committing,
                           minLines: 6,
                           maxLines: 14,
                           style: TextStyle(
@@ -494,7 +748,12 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
                 padding: const EdgeInsets.fromLTRB(20, 10, 20, 12),
                 child: FilledButton(
                   key: const ValueKey<String>('kb-distill-commit-button'),
-                  onPressed: (_draft != null && !_loadingPreview && !_committing)
+                  onPressed:
+                      (attached &&
+                          _valid &&
+                          (!_needsReview || _confirmed) &&
+                          !_loadingPreview &&
+                          !_committing)
                       ? () => unawaited(_commit())
                       : null,
                   child: Text(_committing ? '正在写入知识库…' : '保存到知识库'),

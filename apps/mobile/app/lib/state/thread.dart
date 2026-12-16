@@ -657,12 +657,13 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
     String? effort,
     PermissionMode? permissionMode,
     bool? planMode,
+    List<KbTurnRef> kbRefs = const [],
     List<AttachmentId> attachmentIds = const <AttachmentId>[],
   }) async {
     final threadId = state.threadId;
     final trimmed = text.trim();
     if (threadId == null ||
-        (trimmed.isEmpty && attachmentIds.isEmpty) ||
+        (trimmed.isEmpty && attachmentIds.isEmpty && kbRefs.isEmpty) ||
         state.isSending) {
       return null;
     }
@@ -679,6 +680,7 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
       final commandId = ref.read(uuidGeneratorProvider)();
       final result = await rpc.runStart(
         RunStartParams(
+          kbRefs: kbRefs,
           attachmentIds: attachmentIds,
           commandId: commandId,
           threadId: threadId,

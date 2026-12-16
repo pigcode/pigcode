@@ -15,11 +15,11 @@ use pigcode_protocol::kb::{
     KbGraphEdge, KbGraphGlobalParams, KbGraphLocalParams, KbGraphNode, KbGraphResult,
     KbHistoryRestoreParams, KbId, KbImportExternalParams, KbImportReport, KbImportSourceKind,
     KbInboxConfig, KbLinkKind, KbLinksConfig, KbManifest, KbMountProjectParams, KbNoteChangeKind,
-    KbNoteCreateParams, KbNoteDeleteParams, KbNoteDetail, KbNoteRestoreParams, KbNoteSource,
-    KbNoteSummary, KbNoteType, KbNoteUpdateParams, KbPropertyDiagnostic, KbRegisterParams,
-    KbReindexParams, KbSearchParams, KbSearchQuery, KbSelectOption, KbSnapshotId, KbSnapshotReason,
-    KbSortDirection, KbSortRule, KbSummary, KbTemplateApplyParams, KbTrashPurgeParams, KbTreeNode,
-    KbTreeNodeKind, KbTreeParams, KbTypeDeleteParams, KbTypeUpsertParams, KbUnmountProjectParams,
+    KbNoteCreateParams, KbNoteDeleteParams, KbNoteDetail, KbNoteRestoreParams, KbNoteSummary,
+    KbNoteType, KbNoteUpdateParams, KbPropertyDiagnostic, KbRegisterParams, KbReindexParams,
+    KbSearchParams, KbSearchQuery, KbSelectOption, KbSnapshotId, KbSnapshotReason, KbSortDirection,
+    KbSortRule, KbSummary, KbTemplateApplyParams, KbTrashPurgeParams, KbTreeNode, KbTreeNodeKind,
+    KbTreeParams, KbTypeDeleteParams, KbTypeUpsertParams, KbUnmountProjectParams,
     KbUnregisterParams, KbViewDeleteParams, KbViewGroup, KbViewLayout, KbViewQueryResult,
     KbViewRow, KbViewSource, KbViewUpsertParams,
 };
@@ -63,7 +63,7 @@ impl DesktopState {
             self.kb_rebuild_composer_kb_mentions();
         } else {
             self.composer.available_kb_mentions.clear();
-            self.composer.pending_kb_mentions.clear();
+            // Staged chips remain removable. Do not silently change a draft.
             if self.nav == PrimaryNav::KnowledgeBase {
                 self.nav = PrimaryNav::Home;
             }
@@ -1047,6 +1047,7 @@ impl DesktopState {
             let stem = filename_stem_from_rel_path(&rel_path);
             let detail = KbNoteDetail {
                 summary: pigcode_protocol::kb::KbNoteSummary {
+                    content_sha256: None,
                     note_key: format!("nt_offline_{}", self.kb.next_tab_seq),
                     note_id: None,
                     rel_path: rel_path.clone(),
@@ -3261,11 +3262,12 @@ impl DesktopState {
             .iter()
             .chain(pending)
             .find(|mention| {
-                !self
-                    .kb
-                    .kbs
-                    .iter()
-                    .any(|kb| kb.id.0 == mention.kb_id && self.kb_visible_to_composer(kb))
+                !self.kb_feature_enabled()
+                    || !self.kb.kbs.iter().any(|kb| {
+                        kb.host_id.0 == mention.host_id
+                            && kb.id.0 == mention.kb_id
+                            && self.kb_visible_to_composer(kb)
+                    })
             })
         {
             self.show_toast(format!(
@@ -3289,7 +3291,15 @@ impl DesktopState {
                 continue;
             }
             let kid_str = kb.id.0.clone();
+            let host = self
+                .host_meta(&kb.host_id.0)
+                .map(|h| h.name.as_str())
+                .unwrap_or(&kb.host_id.0);
+            let location = format!("{host} · {}", kb.name);
             out.push(KbMentionRef {
+                host_id: kb.host_id.0.clone(),
+                note_key: None,
+                content_sha256: None,
                 id: format!("kb:{kid_str}"),
                 kind: KbMentionKind::Kb,
                 kb_id: kid_str.clone(),
@@ -3310,23 +3320,29 @@ impl DesktopState {
                 for note in cache.note_summaries.iter().take(48) {
                     let stem = filename_stem_from_rel_path(&note.rel_path);
                     out.push(KbMentionRef {
+                        host_id: kb.host_id.0.clone(),
+                        note_key: Some(note.note_key.clone()),
+                        content_sha256: note.content_sha256.clone(),
                         id: format!("note:{kid_str}:{}", note.rel_path),
                         kind: KbMentionKind::Note,
                         kb_id: kid_str.clone(),
                         kb_name: kb.name.clone(),
                         target: note.rel_path.clone(),
                         display_label: stem,
-                        description: format!("{} · {}", kb.name, note.rel_path),
+                        description: format!("{location} · {}", note.rel_path),
                     });
                     if !note.folder.is_empty() && seen_folders.insert(note.folder.clone()) {
                         out.push(KbMentionRef {
+                            host_id: kb.host_id.0.clone(),
+                            note_key: None,
+                            content_sha256: None,
                             id: format!("folder:{kid_str}:{}", note.folder),
                             kind: KbMentionKind::Folder,
                             kb_id: kid_str.clone(),
                             kb_name: kb.name.clone(),
                             target: note.folder.clone(),
                             display_label: note.folder.clone(),
-                            description: format!("{} · 目录", kb.name),
+                            description: format!("{location} · 目录"),
                         });
                     }
                     for raw_tag in &note.tags {
@@ -3334,26 +3350,32 @@ impl DesktopState {
                         if !clean.is_empty() && seen_tags.insert(clean.to_owned()) {
                             let tag_display = format!("#{clean}");
                             out.push(KbMentionRef {
+                                host_id: kb.host_id.0.clone(),
+                                note_key: None,
+                                content_sha256: None,
                                 id: format!("tag:{kid_str}:{clean}"),
                                 kind: KbMentionKind::Tag,
                                 kb_id: kid_str.clone(),
                                 kb_name: kb.name.clone(),
                                 target: clean.to_owned(),
                                 display_label: tag_display,
-                                description: format!("{} · 标签", kb.name),
+                                description: format!("{location} · 标签"),
                             });
                         }
                     }
                 }
                 for nt in &cache.note_types {
                     out.push(KbMentionRef {
+                        host_id: kb.host_id.0.clone(),
+                        note_key: None,
+                        content_sha256: None,
                         id: format!("type:{kid_str}:{}", nt.slug),
                         kind: KbMentionKind::Type,
                         kb_id: kid_str.clone(),
                         kb_name: kb.name.clone(),
                         target: nt.slug.clone(),
                         display_label: nt.slug.clone(),
-                        description: format!("{} · 笔记类型「{}」", kb.name, nt.name),
+                        description: format!("{location} · 笔记类型「{}」", nt.name),
                     });
                 }
             }
@@ -3363,11 +3385,18 @@ impl DesktopState {
 
     /// KB -> Thread: switches to Home with a pre-attached `@note:<title>` chip in the Composer.
     pub fn kb_send_tab_to_thread(&mut self, tab_id: &str, tx: &mut Tx) {
-        let Some((kb_id, rel_path)) = self
+        let Some((kb_id, rel_path, note_key, hash)) = self
             .kb
             .tab_by_id(tab_id)
             .filter(|tb| tb.kind == KbTabKind::Note)
-            .map(|tb| (tb.kb_id.clone(), tb.rel_path.clone()))
+            .map(|tb| {
+                (
+                    tb.kb_id.clone(),
+                    tb.rel_path.clone(),
+                    tb.note_key.clone(),
+                    tb.content_sha256.clone(),
+                )
+            })
         else {
             return;
         };
@@ -3380,14 +3409,21 @@ impl DesktopState {
         }
         let kb_name = kb.name.clone();
         let stem = filename_stem_from_rel_path(&rel_path);
+        let host = self
+            .host_meta(&kb.host_id.0)
+            .map(|h| h.name.as_str())
+            .unwrap_or(&kb.host_id.0);
         self.composer.push_pending_kb_mention(KbMentionRef {
+            host_id: kb.host_id.0.clone(),
+            note_key: Some(note_key),
+            content_sha256: Some(hash),
             id: format!("note:{}:{rel_path}", kb_id.0),
             kind: KbMentionKind::Note,
             kb_id: kb_id.0,
             kb_name: kb_name.clone(),
             target: rel_path.clone(),
             display_label: stem.clone(),
-            description: format!("{kb_name} · {rel_path}"),
+            description: format!("{host} · {kb_name} · {rel_path}"),
         });
         self.nav = PrimaryNav::Home;
         tx.focus("composer_input", false);
@@ -3400,6 +3436,16 @@ impl DesktopState {
         thread_id: ThreadId,
         run_id: Option<RunId>,
         fallback_markdown: String,
+    ) {
+        self.kb_open_distill_replies(thread_id, run_id, fallback_markdown, Vec::new());
+    }
+
+    pub fn kb_open_distill_replies(
+        &mut self,
+        thread_id: ThreadId,
+        run_id: Option<RunId>,
+        fallback_markdown: String,
+        replies: Vec<(u64, String)>,
     ) {
         if !self.kb_feature_enabled() {
             return;
@@ -3448,8 +3494,8 @@ impl DesktopState {
             note_type: None,
             template_slug: None,
             draft: None,
-            kb_picker_open: false,
-            type_picker_open: false,
+            selected_seq: replies.last().map(|(seq, _)| *seq),
+            replies,
             ..KbDistillModalState::default()
         };
         d.title_edit.replace_text(thread_title.clone());
@@ -3474,6 +3520,10 @@ impl DesktopState {
     /// switching target KBs inside the multi-KB Distill modal).
     pub fn kb_ensure_types_loaded_for(&mut self, host_id: &HostId, kb_id: &KbId) {
         if self.live_mode {
+            self.send_bridge(BridgeCommand::KbTemplateList {
+                host_id: host_id.clone(),
+                kb_id: kb_id.clone(),
+            });
             self.send_bridge(BridgeCommand::KbTypeList {
                 host_id: host_id.clone(),
                 kb_id: kb_id.clone(),
@@ -3482,12 +3532,9 @@ impl DesktopState {
     }
 
     pub fn kb_close_distill_modal(&mut self) {
-        self.kb.distill.request_id = None;
-        self.kb.distill.open = false;
-        self.kb.distill.kb_picker_open = false;
-        self.kb.distill.type_picker_open = false;
-        self.kb.distill.loading = false;
-        self.kb.distill.committing = false;
+        if !self.kb.distill.committing {
+            self.kb.distill = KbDistillModalState::default();
+        }
     }
 
     pub fn kb_refresh_distill_preview(&mut self) {
@@ -3510,24 +3557,57 @@ impl DesktopState {
         let request_id = uuid::Uuid::new_v4();
         self.kb.distill.request_id = Some(request_id);
         self.kb.distill.draft = None;
+        self.kb.distill.confirmed = false;
+        self.kb.distill.reviewing = false;
+        self.kb.distill.error = None;
+        self.kb.distill.picker = None;
         self.kb.distill.loading = true;
         self.send_bridge(BridgeCommand::KbDistillPreview {
             request_id,
             host_id,
             params: KbDistillPreviewParams {
+                selected_seq: self.kb.distill.selected_seq,
+                plain: self.kb.distill.plain,
+                full_text: self.kb.distill.full_text,
                 kb_id,
                 thread_id,
                 run_id: self.kb.distill.run_id.clone(),
                 note_type: self.kb.distill.note_type.clone(),
                 template_slug: self.kb.distill.template_slug.clone(),
-                title: None,
+                title: Some(self.kb.distill.title_edit.text.clone()),
                 instructions: None,
             },
         });
     }
 
     pub fn kb_submit_distill_commit(&mut self) {
-        if self.kb.distill.committing {
+        let modal = &self.kb.distill;
+        if modal.committing || modal.loading || modal.reviewing {
+            return;
+        }
+        if modal.has_preedit() {
+            self.show_toast("请先完成输入法选词");
+            return;
+        }
+        if self.live_mode && modal.draft.is_none() {
+            self.kb_refresh_distill_preview();
+            return;
+        }
+        if let Some(draft) = &modal.draft
+            && !modal.title_edit.text.trim().is_empty()
+            && modal.title_edit.text.trim() != draft.title
+            && modal.rel_path_edit.text == draft.suggested_rel_path
+        {
+            self.kb_refresh_distill_preview();
+            self.show_toast("已按新标题更新建议路径，请核对后保存");
+            return;
+        }
+        if modal.needs_review() && !modal.confirmed {
+            self.show_toast("请先核对来源与摘录范围");
+            return;
+        }
+        if modal.body_edit.text.trim().is_empty() {
+            self.show_toast("请先填写摘录内容");
             return;
         }
         let Some(host_id) = self.kb.distill.host_id.clone() else {
@@ -3543,16 +3623,15 @@ impl DesktopState {
             self.show_toast("请输入沉淀笔记标题");
             return;
         }
-        let mut rel_path = self
-            .kb
-            .distill
-            .rel_path_edit
-            .text
-            .trim()
-            .trim_matches('/')
-            .to_owned();
+        let mut rel_path = self.kb.distill.rel_path_edit.text.trim().to_owned();
         if rel_path.is_empty() {
-            rel_path = format!("inbox/{title}.md");
+            rel_path = self
+                .kb
+                .distill
+                .draft
+                .as_ref()
+                .map(|d| d.suggested_rel_path.clone())
+                .unwrap_or_else(|| format!("inbox/{title}.md"));
         }
         if !rel_path.ends_with(".md") {
             rel_path.push_str(".md");
@@ -3568,45 +3647,35 @@ impl DesktopState {
             .map(str::to_owned)
             .collect();
         let body = self.kb.distill.body_edit.text.clone();
-        let project_id = self.kb.distill.thread_id.as_ref().and_then(|tid| {
-            self.threads
-                .iter()
-                .find(|t| t.id == tid.0)
-                .map(|t| ProjectId(t.project_id.clone()))
-        });
-        let source = self
-            .kb
-            .distill
-            .draft
-            .as_ref()
-            .map(|dr| dr.source.clone())
-            .unwrap_or_else(|| KbNoteSource {
-                host_id: Some(host_id.clone()),
-                project_id,
-                thread_id: self.kb.distill.thread_id.clone(),
-                run_id: self.kb.distill.run_id.clone(),
-            });
-        let properties = self
-            .kb
-            .distill
-            .draft
-            .as_ref()
-            .map(|dr| dr.properties.clone())
-            .filter(|p| !p.is_empty());
-
         if self.live_mode {
+            let Some(draft) = self
+                .kb
+                .distill
+                .draft
+                .as_ref()
+                .filter(|dr| dr.kb_id == kb_id && dr.source.host_id.as_ref() == Some(&host_id))
+            else {
+                self.show_toast("请重新核对目标知识库");
+                return;
+            };
+            let source = draft.source.clone();
+            let note_type = draft.note_type.clone();
+            let properties = (!draft.properties.is_empty()).then(|| draft.properties.clone());
             let request_id = uuid::Uuid::new_v4();
             self.kb.distill.request_id = Some(request_id);
             self.kb.distill.loading = false;
             self.kb.distill.committing = true;
+            self.kb.distill.error = None;
+            self.kb.distill.picker = None;
             self.send_bridge(BridgeCommand::KbDistillCommit {
                 request_id,
                 host_id,
                 params: KbDistillCommitParams {
+                    confirm_partial: self.kb.distill.confirmed,
                     kb_id,
                     rel_path,
                     title,
-                    note_type: self.kb.distill.note_type.clone(),
+                    note_type,
                     tags,
                     properties,
                     body,
@@ -5255,36 +5324,10 @@ impl DesktopState {
                 }
                 modal.request_id = None;
                 modal.loading = false;
-                let dr = match draft {
-                    Ok(dr) => *dr,
-                    Err(err) => {
-                        self.show_toast(format!("生成沉淀预览失败：{err}"));
-                        return None;
-                    }
-                };
-                if modal.kb_id.as_ref() != Some(&dr.kb_id) {
-                    return None;
+                match draft {
+                    Ok(draft) => modal.apply_preview(*draft),
+                    Err(err) => modal.error = Some(err),
                 }
-                let next = KbDistillInputs {
-                    title: dr.title.clone(),
-                    path: dr.suggested_rel_path.clone(),
-                    tags: dr.tags.join(", "),
-                    body: dr.body.clone(),
-                };
-                if let Some(old) = modal.preview_baseline.as_ref() {
-                    for (edit, before, after) in [
-                        (&mut modal.title_edit, &old.title, &next.title),
-                        (&mut modal.rel_path_edit, &old.path, &next.path),
-                        (&mut modal.tags_edit, &old.tags, &next.tags),
-                        (&mut modal.body_edit, &old.body, &next.body),
-                    ] {
-                        if &edit.text == before && edit.preedit().is_none() {
-                            edit.replace_text(after.clone());
-                        }
-                    }
-                }
-                modal.preview_baseline = Some(Box::new(next));
-                modal.draft = Some(dr);
                 None
             }
             BridgeEvent::KbDistillCommitted {
@@ -5305,6 +5348,7 @@ impl DesktopState {
                 let detail = match note {
                     Ok(note) => *note,
                     Err(err) => {
+                        modal.error = Some(err.clone());
                         self.show_toast(format!("沉淀到知识库失败：{err}"));
                         return None;
                     }
@@ -5753,6 +5797,7 @@ tags:
 
         let detail1 = KbNoteDetail {
             summary: KbNoteSummary {
+                content_sha256: None,
                 note_key: "nt_01ARCH000000000000000001".into(),
                 note_id: Some("nt_01ARCH000000000000000001".into()),
                 rel_path: "adr/ADR-0001 知识库架构总览.md".into(),
@@ -5801,6 +5846,7 @@ tags:
 
         let detail2 = KbNoteDetail {
             summary: KbNoteSummary {
+                content_sha256: None,
                 note_key: "nt_01ARCH000000000000000002".into(),
                 note_id: Some("nt_01ARCH000000000000000002".into()),
                 rel_path: "guides/并发与同步指南.md".into(),
@@ -5831,6 +5877,7 @@ tags:
 
         let detail_plain = KbNoteDetail {
             summary: KbNoteSummary {
+                content_sha256: None,
                 note_key: "nt_01ARCH000000000000000003".into(),
                 note_id: None,
                 rel_path: "inbox/临时收件箱草稿.md".into(),
@@ -5864,6 +5911,7 @@ tags:
         cache.expanded_folders.insert("inbox".into());
         cache.tree = vec![
             KbTreeNode {
+                content_sha256: None,
                 kind: KbTreeNodeKind::Folder,
                 name: "adr".into(),
                 rel_path: "adr".into(),
@@ -5875,6 +5923,7 @@ tags:
                 byte_size: None,
                 updated_at: None,
                 children: vec![KbTreeNode {
+                    content_sha256: None,
                     kind: KbTreeNodeKind::Note,
                     name: "ADR-0001 知识库架构总览.md".into(),
                     rel_path: "adr/ADR-0001 知识库架构总览.md".into(),
@@ -5889,6 +5938,7 @@ tags:
                 }],
             },
             KbTreeNode {
+                content_sha256: None,
                 kind: KbTreeNodeKind::Folder,
                 name: "guides".into(),
                 rel_path: "guides".into(),
@@ -5900,6 +5950,7 @@ tags:
                 byte_size: None,
                 updated_at: None,
                 children: vec![KbTreeNode {
+                    content_sha256: None,
                     kind: KbTreeNodeKind::Note,
                     name: "并发与同步指南.md".into(),
                     rel_path: "guides/并发与同步指南.md".into(),
@@ -5914,6 +5965,7 @@ tags:
                 }],
             },
             KbTreeNode {
+                content_sha256: None,
                 kind: KbTreeNodeKind::Folder,
                 name: "inbox".into(),
                 rel_path: "inbox".into(),
@@ -5925,6 +5977,7 @@ tags:
                 byte_size: None,
                 updated_at: None,
                 children: vec![KbTreeNode {
+                    content_sha256: None,
                     kind: KbTreeNodeKind::Note,
                     name: "临时收件箱草稿.md".into(),
                     rel_path: "inbox/临时收件箱草稿.md".into(),
@@ -5939,6 +5992,7 @@ tags:
                 }],
             },
             KbTreeNode {
+                content_sha256: None,
                 kind: KbTreeNodeKind::Note,
                 name: "2026-12-07.md".into(),
                 rel_path: "daily/2026-12-07.md".into(),
@@ -6638,6 +6692,7 @@ tags:
                 values.insert("$updated_at".into(), Value::String(updated.into()));
                 KbViewRow {
                     note: KbNoteSummary {
+                        content_sha256: None,
                         note_key: format!("nt_dv_{i}"),
                         note_id: Some(format!("nt_dv_{i}")),
                         rel_path: rel.into(),
@@ -6878,6 +6933,9 @@ tags:
         );
         self.home_view = crate::state::HomeView::Thread(scope.into());
         self.composer.pending_kb_mentions = vec![KbMentionRef {
+            host_id: self.selected_host_id.clone(),
+            note_key: None,
+            content_sha256: None,
             id: "note:kb_01ARCH:adr/ADR-0001 知识库架构总览.md".into(),
             kind: KbMentionKind::Note,
             kb_id: "kb_01ARCH000000000000000001".into(),

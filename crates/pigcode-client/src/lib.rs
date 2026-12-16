@@ -2091,6 +2091,7 @@ mod tests {
             current_revision: 2,
             remote_note: kb::KbNoteDetail {
                 summary: kb::KbNoteSummary {
+                    content_sha256: None,
                     note_key: "nt_01TEST".into(),
                     note_id: Some("nt_01TEST".into()),
                     rel_path: "intro.md".into(),

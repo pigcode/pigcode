@@ -634,6 +634,11 @@ fn mount_pane_more_popover(
         let save = tab.id.clone();
         let source = tab.id.clone();
         let send = tab.id.clone();
+        let origin = tab
+            .properties
+            .get("source")
+            .and_then(|v| serde_json::from_value::<pigcode_kb::NoteSource>(v.clone()).ok());
+        let owner = tab.host_id.clone();
         menu_col = menu_col
             .child(item("rename", "重命名", &icons::PENCIL).on_press_tx(
                 move |s: &mut DesktopState, tx| {
@@ -694,6 +699,24 @@ fn mount_pane_more_popover(
                     s.kb_send_tab_to_thread(&send, tx);
                 }),
             )
+            .children(origin.and_then(|origin| {
+                let tid = pigcode_protocol::ThreadId(origin.thread_id?);
+                Some(item("origin", "查看来源会话", &icons::LINK).on_press_tx(
+                    move |s: &mut DesktopState, tx| {
+                        s.kb.pane_more_menu_open = None;
+                        if origin.host_id.as_ref() == Some(&owner.0)
+                            && s.store.thread(&tid).is_some_and(|t| {
+                                t.host_id == owner
+                                    && origin.project_id.as_ref() == Some(&t.project_id.0)
+                            })
+                        {
+                            s.open_thread_tx(&tid.0, tx);
+                        } else {
+                            s.show_toast("来源会话已不可用，请在原主机和项目中核对。");
+                        }
+                    },
+                ))
+            }))
             .child(divider())
             .child(
                 item("source", "源码模式", &icons::CODE)

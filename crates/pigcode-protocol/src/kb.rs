@@ -443,6 +443,47 @@ pub struct KbPropertyDiagnostic {
 // Tree, Note, Anchor & Optimistic Conflict DTOs
 // ---------------------------------------------------------------------------
 
+/// A selected reference belongs to exactly one host and library. Its value
+/// is the note path, folder, tag, type slug or library name seen on selection.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct KbTurnRef {
+    pub host_id: HostId,
+    pub kb_id: KbId,
+    pub kind: KbReferenceKind,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_key: Option<String>,
+    /// Required for a selected path-only note. Never inferred from a reused path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum KbReferenceKind {
+    Kb,
+    Note,
+    Folder,
+    Tag,
+    Type,
+}
+
+impl KbReferenceKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Kb => "kb",
+            Self::Note => "note",
+            Self::Folder => "folder",
+            Self::Tag => "tag",
+            Self::Type => "type",
+        }
+    }
+}
+
 /// Provenance metadata linking a distilled note back to its originating thread/run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -455,6 +496,16 @@ pub struct KbNoteSource {
     pub thread_id: Option<ThreadId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<RunId>,
+    /// Event sequences are scoped to this host and thread, never list indices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_seq: Option<u64>,
+    /// Actual excerpts, in display order. A multi-run note has no single runId.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub item_seqs: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial: Option<bool>,
 }
 
 /// Heading or explicit block anchor extracted from a note for outline and deep-link navigation.
@@ -473,6 +524,8 @@ pub struct KbAnchor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct KbTreeNode {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
     pub kind: KbTreeNodeKind,
     pub name: String,
     pub rel_path: String,
@@ -498,6 +551,8 @@ pub struct KbTreeNode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct KbNoteSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
     pub note_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note_id: Option<String>,
@@ -901,6 +956,20 @@ pub struct KbDistillDraft {
     pub source: KbNoteSource,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<KbPropertyDiagnostic>,
+    /// Absent on hosts that do not support scoped extraction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extraction: Option<KbDistillExtraction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct KbDistillExtraction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_status: Option<crate::domain::RunStatus>,
+    pub omitted_items: u32,
+    pub truncated_items: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_template: Option<String>,
 }
 
 /// Summary report returned after one-way external migration via `kb.importExternal`.
@@ -1087,6 +1156,9 @@ pub struct KbListParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct KbListResult {
+    /// False on older hosts that would silently discard kbRefs.
+    #[serde(default)]
+    pub supports_turn_refs: bool,
     pub kbs: Vec<KbSummary>,
 }
 
@@ -1699,6 +1771,15 @@ pub struct KbDistillPreviewParams {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// The main assistant message the user chose. It pins its own run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_seq: Option<u64>,
+    /// Bypass a note type's default template.
+    #[serde(default)]
+    pub plain: bool,
+    /// Request all eligible excerpts, without the compact preview budget.
+    #[serde(default)]
+    pub full_text: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1721,6 +1802,8 @@ pub struct KbDistillCommitParams {
     pub properties: Option<BTreeMap<String, Value>>,
     pub body: String,
     pub source: KbNoteSource,
+    #[serde(default)]
+    pub confirm_partial: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

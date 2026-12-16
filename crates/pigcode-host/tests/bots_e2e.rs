@@ -1713,6 +1713,7 @@ async fn bots_phase1_full_six_step_acceptance_gate_end_to_end() {
         &runtime,
         shared::RUN_START,
         Some(&RunStartParams {
+            kb_refs: Vec::new(),
             command_id: CommandId(Uuid::new_v4().to_string()),
             thread_id: home_thread_id.clone(),
             text: "Spin up an isolated worktree side task to patch lint.".to_owned(),
@@ -1948,6 +1949,7 @@ async fn bots_phase1_full_six_step_acceptance_gate_end_to_end() {
         &runtime,
         shared::RUN_START,
         Some(&RunStartParams {
+            kb_refs: Vec::new(),
             command_id: CommandId(Uuid::new_v4().to_string()),
             thread_id: home_thread_id.clone(),
             text: "Check release readiness and ask owner before tagging.".to_owned(),
@@ -2061,6 +2063,7 @@ async fn bots_phase1_full_six_step_acceptance_gate_end_to_end() {
         &runtime,
         shared::RUN_START,
         Some(&RunStartParams {
+            kb_refs: Vec::new(),
             command_id: CommandId(Uuid::new_v4().to_string()),
             thread_id: home_thread_id.clone(),
             text: "Ask about staging deployment.".to_owned(),
@@ -2595,6 +2598,7 @@ async fn bot_learning_review_readd_guard_and_skill_distillation_e2e() {
         &runtime,
         shared::RUN_START,
         Some(&pigcode_protocol::methods::RunStartParams {
+            kb_refs: Vec::new(),
             command_id: pigcode_protocol::CommandId("cmd_bot_skill_1".into()),
             thread_id: home_tid.clone(),
             text: "请按专属技能执行发布前巡检".into(),
@@ -2755,6 +2759,7 @@ async fn bot_learning_review_readd_guard_and_skill_distillation_e2e() {
         &runtime,
         shared::RUN_START,
         Some(&pigcode_protocol::methods::RunStartParams {
+            kb_refs: Vec::new(),
             command_id: pigcode_protocol::CommandId("cmd_auto_learn_1".into()),
             thread_id: home_tid.clone(),
             text: "记住：所有对外协议改动必须同步重跑 export_schema 校验。".into(),
@@ -4803,6 +4808,7 @@ async fn bot_channels_mention_routing_handoff_loop_guard_and_mobile_isolation_e2
         &runtime,
         shared::RUN_START,
         Some(&pigcode_protocol::methods::RunStartParams {
+            kb_refs: Vec::new(),
             command_id: pigcode_protocol::CommandId("cmd_bypass_channel_tid".into()),
             thread_id: channel_member_tids[0].clone(),
             text: "attempt direct bypass".into(),
@@ -10957,6 +10963,7 @@ async fn bots_review_fixes_bot02_bot04_bot05_bot07_end_to_end() {
         &runtime,
         shared::RUN_START,
         Some(&RunStartParams {
+            kb_refs: Vec::new(),
             thread_id: bot_a_home_v1.clone(),
             text: "旧话题里的关键问题：排查数据库连接池".into(),
             command_id: CommandId(format!("cmd_topic_{}", Uuid::new_v4().simple())),

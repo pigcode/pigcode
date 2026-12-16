@@ -489,6 +489,7 @@ fn a_large_folder_mounts_only_visible_rows_and_reveals_a_selected_note_offscreen
     tree.rel_path = folder.into();
     tree.children = (0..2000)
         .map(|i| KbTreeNode {
+            content_sha256: None,
             kind: KbTreeNodeKind::Note,
             name: format!("笔记{i}.md"),
             rel_path: format!("资料/笔记{i}.md"),

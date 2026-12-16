@@ -1134,10 +1134,14 @@ void main() {
           find.byKey(const ValueKey<String>('kb-browser-search-button')),
         );
         await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(const ValueKey<String>('kb-search-tag-chip-storage')),
+        final storageChip = find.byKey(
+          const ValueKey<String>('kb-search-tag-chip-storage'),
         );
+        await tester.ensureVisible(storageChip);
         await tester.pumpAndSettle();
+        await tester.tap(storageChip.hitTestable());
+        await tester.pumpAndSettle();
+        expect(h.container.read(kbProvider).searchTagFilter, 'storage');
         expect(
           find.byKey(
             const ValueKey<String>('kb-search-hit-engineering/存储设计.md'),

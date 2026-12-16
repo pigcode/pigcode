@@ -351,6 +351,7 @@ pub enum BridgeCommand {
         plan_mode: bool,
         text: String,
         images: Vec<UploadImagePayload>,
+        kb_refs: Vec<pigcode_protocol::KbTurnRef>,
         skill_refs: Vec<SkillRef>,
     },
     ThreadUpdate {
@@ -389,6 +390,7 @@ pub enum BridgeCommand {
         permission_mode: Option<PermissionMode>,
         plan_mode: Option<bool>,
         images: Vec<UploadImagePayload>,
+        kb_refs: Vec<pigcode_protocol::KbTurnRef>,
         skill_refs: Vec<SkillRef>,
     },
     AttachmentRead {
@@ -408,6 +410,7 @@ pub enum BridgeCommand {
         run_id: Option<RunId>,
         text: String,
         images: Vec<UploadImagePayload>,
+        kb_refs: Vec<pigcode_protocol::KbTurnRef>,
         skill_refs: Vec<SkillRef>,
     },
     RespondApproval {
@@ -2814,8 +2817,16 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             plan_mode,
             text,
             images,
+            kb_refs,
             skill_refs,
         } => {
+            if let Err(error) = check_turn_support(ctx, &host_id, &text, &kb_refs).await {
+                ctx.emitter.send(BridgeEvent::SendFailed {
+                    local_id: local_send_id,
+                    error,
+                });
+                return;
+            }
             let attachment_ids = match upload_images_to_host(ctx, &host_id, None, images).await {
                 Ok(ids) => ids,
                 Err(err) => {
@@ -2831,6 +2842,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 &host_id,
                 shared::THREAD_CREATE,
                 Some(&ThreadCreateParams {
+                    kb_refs,
                     command_id: CommandId(Uuid::new_v4().to_string()),
                     project_id,
                     worktree_id,
@@ -2913,8 +2925,16 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             permission_mode,
             plan_mode,
             images,
+            kb_refs,
             skill_refs,
         } => {
+            if let Err(error) = check_turn_support(ctx, &host_id, &text, &kb_refs).await {
+                ctx.emitter.send(BridgeEvent::SendFailed {
+                    local_id: local_send_id,
+                    error,
+                });
+                return;
+            }
             let attachment_ids =
                 match upload_images_to_host(ctx, &host_id, Some(thread_id.clone()), images).await {
                     Ok(ids) => ids,
@@ -2931,6 +2951,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 &host_id,
                 shared::RUN_START,
                 Some(&RunStartParams {
+                    kb_refs,
                     command_id: CommandId(Uuid::new_v4().to_string()),
                     thread_id,
                     text,
@@ -3020,8 +3041,18 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             run_id,
             text,
             images,
+            kb_refs,
             skill_refs,
         } => {
+            if let Err(error) = check_turn_support(ctx, &host_id, &text, &kb_refs).await {
+                ctx.emitter.send(BridgeEvent::RunSteerOutcome {
+                    local_steer_id,
+                    thread_id,
+                    steered: false,
+                    error: Some(error),
+                });
+                return;
+            }
             let attachment_ids =
                 match upload_images_to_host(ctx, &host_id, Some(thread_id.clone()), images).await {
                     Ok(ids) => ids,
@@ -3040,6 +3071,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 &host_id,
                 shared::RUN_STEER,
                 Some(&RunSteerParams {
+                    kb_refs,
                     thread_id: thread_id.clone(),
                     run_id,
                     text,
@@ -6453,6 +6485,34 @@ async fn dispatch_typed_detailed<P: Serialize, R: serde::de::DeserializeOwned>(
         details: None,
     })?;
     target.call_typed_detailed(method, params).await
+}
+
+// Do not send an explicit choice to an older host that silently ignores
+// unknown JSON fields. Query the current connection, never the saved sidebar.
+async fn check_turn_support(
+    ctx: &BridgeContext,
+    host_id: &HostId,
+    text: &str,
+    refs: &[pigcode_protocol::KbTurnRef],
+) -> Result<(), String> {
+    if refs.is_empty() && pigcode_host::kb::parse_kb_prompt_mentions(text).is_empty() {
+        return Ok(());
+    }
+    if refs.iter().any(|r| &r.host_id != host_id) {
+        return Err("引用来自其他主机，请移除或重新选择。".into());
+    }
+    let result: KbListResult = dispatch_typed(
+        ctx,
+        host_id,
+        shared::KB_LIST,
+        Some(&KbListParams::default()),
+    )
+    .await?;
+    if result.supports_turn_refs {
+        Ok(())
+    } else {
+        Err("当前主机无法核对知识库引用，请升级主机或移除引用后发送。".into())
+    }
 }
 
 async fn dispatch_typed<P: Serialize, R: serde::de::DeserializeOwned>(

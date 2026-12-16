@@ -217,7 +217,7 @@ impl DesktopState {
             (key, Some(model))
         };
         let mut editor = ComposerState::default();
-        editor.restore_message_with_inline_skills(&sent.text, &sent.skill_refs);
+        editor.restore_turn(&sent.text, &sent.skill_refs, sent.kb_mentions);
         editor.pending_images = sent.attachments;
         let active = self.draft_key().as_ref() == Some(&key);
         self.insert_draft(
@@ -242,6 +242,7 @@ mod tests {
 
     fn pending(id: u64) -> OptimisticUserMessage {
         OptimisticUserMessage {
+            kb_mentions: Vec::new(),
             id,
             thread_id: None,
             text: format!("首条消息 {id}"),

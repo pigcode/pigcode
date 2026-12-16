@@ -522,11 +522,40 @@ final class PigcodeRpcClient {
     );
   }
 
+  // Unknown fields are ignored by older hosts. Probe this connection before
+  // sending any explicit choice rather than falling back to name-based lookup.
+  static final _kbToken = RegExp(
+    r'(^|[^\w.])@(kb|note|folder|tag|type):',
+    caseSensitive: false,
+  );
+
+  Future<void> _checkKbSupport(
+    Duration? timeout,
+    RpcCancelToken? cancelToken,
+  ) async {
+    final result = await callTyped(
+      RpcMethods.kbList,
+      params: const KbListParams().toJson(),
+      fromJson: KbListResult.fromJson,
+      timeout: timeout,
+      cancelToken: cancelToken,
+    );
+    if (!result.supportsTurnRefs) {
+      throw const RpcClientException(
+        RpcClientErrorCode.protocolError,
+        '当前主机无法核对知识库引用，请升级主机或移除引用后发送。',
+      );
+    }
+  }
+
   Future<ThreadCreateResult> threadCreate(
     ThreadCreateParams params, {
     Duration? timeout,
     RpcCancelToken? cancelToken,
-  }) {
+  }) async {
+    if (params.kbRefs.isNotEmpty || _kbToken.hasMatch(params.text)) {
+      await _checkKbSupport(timeout, cancelToken);
+    }
     return callTyped(
       RpcMethods.threadCreate,
       params: params.toJson(),
@@ -596,7 +625,10 @@ final class PigcodeRpcClient {
     RunStartParams params, {
     Duration? timeout,
     RpcCancelToken? cancelToken,
-  }) {
+  }) async {
+    if (params.kbRefs.isNotEmpty || _kbToken.hasMatch(params.text)) {
+      await _checkKbSupport(timeout, cancelToken);
+    }
     return callTyped(
       RpcMethods.runStart,
       params: params.toJson(),

@@ -1,0 +1,10 @@
+{
+  "path": "手册/部署 说明.md",
+  "libraries": ["甲库", "乙库", "不可见库"],
+  "prompt": "这次可以发布吗？",
+  "initial": "初步判断可以发布。",
+  "correction": "暂停发布，等待离线恢复核验。",
+  "lengths": [31, 32, 33, 100],
+  "template": "## 复测步骤\n\n{{content}}\n\n## 记录日期\n\n{{date}}\n",
+  "manualEdit": "保留我手工核对的内容。"
+}

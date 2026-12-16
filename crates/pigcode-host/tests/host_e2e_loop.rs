@@ -1265,6 +1265,7 @@ async fn full_host_runtime_e2e_pairing_role_isolation_acp_checkpoints_recovery_a
         .call_typed(
             shared::THREAD_CREATE,
             Some(&ThreadCreateParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId("cmd-e2e-create-1".to_owned()),
                 project_id: project_id.clone(),
                 worktree_id: None,
@@ -1308,6 +1309,7 @@ async fn full_host_runtime_e2e_pairing_role_isolation_acp_checkpoints_recovery_a
         .call_typed(
             shared::RUN_START,
             Some(&RunStartParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId("cmd-e2e-run-2".to_owned()),
                 thread_id: thread_id.clone(),
                 text: "MODIFY_AND_APPROVE".to_owned(),
@@ -1489,6 +1491,7 @@ async fn full_host_runtime_e2e_pairing_role_isolation_acp_checkpoints_recovery_a
         .call_typed(
             shared::RUN_START,
             Some(&RunStartParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId("cmd-e2e-crash-3".to_owned()),
                 thread_id: thread_id.clone(),
                 text: "HOLD_FOR_CRASH".to_owned(),

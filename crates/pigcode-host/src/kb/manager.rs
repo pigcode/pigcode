@@ -3,9 +3,10 @@
 //! emission, and unified async service facade for Desktop/Mobile RPC and built-in MCP tools.
 
 mod capture;
+mod references;
 mod tasks;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,8 +17,7 @@ use chrono::NaiveDate;
 use pigcode_kb::{
     CreateNoteRequest, DataViewDef, EngineError, ImportExternalRequest, ImportSourceKind, KbEngine,
     KbManifest as CoreManifest, SearchQuery as CoreSearchQuery, SnapshotStore, TemplateVars,
-    UpdateNoteRequest, ViewQueryOptions, YamlFrontmatter, import_external_vault, new_kb_id,
-    render_template,
+    UpdateNoteRequest, ViewQueryOptions, import_external_vault, new_kb_id, render_template,
 };
 use pigcode_protocol::domain::{DeviceRole, HostEvent, HostId, ProjectId, ThreadId};
 use pigcode_protocol::kb::{
@@ -66,11 +66,11 @@ use super::batch::{
 };
 use super::bookmarks::{KbBookmarksError, load_bookmarks, move_bookmarks, save_bookmarks};
 use super::convert::{
-    backlink_to_wire, data_view_from_wire, data_view_to_wire, diagnostic_to_wire,
-    graph_result_to_wire, manifest_from_wire, manifest_to_wire, note_detail_to_wire,
-    note_source_to_value, note_summary_to_wire, note_type_from_wire, note_type_to_wire,
-    outlink_to_wire, snapshot_reason_from_wire, snapshot_summary_to_wire, template_def_to_wire,
-    trash_item_to_wire, tree_nodes_to_wire, view_query_result_to_wire, watched_schema_to_wire,
+    backlink_to_wire, data_view_from_wire, data_view_to_wire, graph_result_to_wire,
+    manifest_from_wire, manifest_to_wire, note_detail_to_wire, note_source_to_value,
+    note_summary_to_wire, note_type_from_wire, note_type_to_wire, outlink_to_wire,
+    snapshot_reason_from_wire, snapshot_summary_to_wire, template_def_to_wire, trash_item_to_wire,
+    tree_nodes_to_wire, view_query_result_to_wire, watched_schema_to_wire,
 };
 use super::distill::{build_distill_preview, slugify_note_name};
 use super::path::{
@@ -423,6 +423,7 @@ fn apply_blank_note_defaults(
 }
 
 struct ManagerInner {
+    run_references: Mutex<references::Bindings>,
     profile_dir: PathBuf,
     storage: StorageHandle,
     host_id: HostId,
@@ -482,6 +483,7 @@ impl KnowledgeBaseManager {
         };
 
         let inner = Arc::new(ManagerInner {
+            run_references: Mutex::default(),
             profile_dir,
             storage,
             host_id,
@@ -1591,7 +1593,10 @@ impl KnowledgeBaseManager {
             kbs.push(summary.for_role(role));
         }
 
-        Ok(KbListResult { kbs })
+        Ok(KbListResult {
+            kbs,
+            supports_turn_refs: true,
+        })
     }
 
     /// `kb.tree` — returns the hierarchical folder/note/asset tree using canonical POSIX `relPath`.
@@ -3301,54 +3306,40 @@ impl KnowledgeBaseManager {
     ) -> Result<KbDistillPreviewResult, KbManagerError> {
         let (_, managed) = self.resolve_managed(&params.kb_id).await?;
         let engine_arc = Arc::clone(&managed.engine);
-        let note_type = params.note_type.clone();
-        let kb_id = params.kb_id.clone();
-
-        let (default_folder, default_props, diagnostics) = tokio::task::spawn_blocking(move || {
-            let guard = engine_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let manifest = guard.manifest()?;
-            let mut folder = manifest.inbox.enabled.then_some(manifest.inbox.dir);
-            let mut props = BTreeMap::new();
-            let mut diags = Vec::new();
-            if let Some(ref slug) = note_type
-                && let Some(schema) = guard.list_types()?.into_iter().find(|t| t.slug == *slug)
-            {
-                if let Some(df) = schema.default_folder.clone() {
-                    folder = Some(df);
-                }
-                let mut fm = YamlFrontmatter::new();
-                fm.set("type", Value::String(slug.clone()));
-                for f in &schema.fields {
-                    if let Some(ref def_val) = f.default {
-                        props.insert(f.key.clone(), def_val.clone());
-                        fm.set(&f.key, def_val.clone());
-                    }
-                }
-                let raw_diags = pigcode_kb::validate_note_properties(Some(&fm), &schema, |_| true);
-                let fm_map = fm.to_json_map();
-                diags = raw_diags
-                    .iter()
-                    .map(|d| diagnostic_to_wire(d, Some(&fm_map)))
-                    .collect();
-            }
-            Ok::<_, EngineError>((folder, props, diags))
-        })
-        .await
-        .map_err(|err| KbManagerError::Internal(format!("distill preview join error: {err}")))?
-        .map_err(|err| map_engine_error(&kb_id, None, err))?;
-
-        let draft = build_distill_preview(
+        let mut draft = build_distill_preview(
             &self.inner.storage,
             self.inner.host_id.clone(),
             &params,
-            default_folder.as_deref(),
-            default_props,
-            diagnostics,
+            None,
+            Default::default(),
+            Vec::new(),
         )
         .await?;
-
+        let project = if let Some(id) = &draft.source.project_id {
+            self.inner
+                .storage
+                .get_project(id.clone())
+                .await?
+                .map(|p| p.name)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let draft = tokio::task::spawn_blocking(move || {
+            let engine = engine_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            super::distill::apply_template(&engine, &params, project, &mut draft)?;
+            Ok::<_, KbManagerError>(draft)
+        })
+        .await
+        .map_err(|e| KbManagerError::Internal(format!("distill preview join error: {e}")))??;
+        // The note returned by commit contains both raw Markdown and body.
+        if draft.body.len() > pigcode_protocol::MOBILE_MAX_MESSAGE_BYTES / 4 {
+            return Err(KbManagerError::PayloadTooLarge(
+                "内容过长，请选择单次运行或返回原会话分段摘录。".into(),
+            ));
+        }
         Ok(KbDistillPreviewResult { draft })
     }
 
@@ -3357,6 +3348,7 @@ impl KnowledgeBaseManager {
         params: KbDistillCommitParams,
         actor: &str,
     ) -> Result<KbDistillCommitResult, KbManagerError> {
+        super::distill::validate_commit(&self.inner.storage, &self.inner.host_id, &params).await?;
         let created = self
             .create_note(
                 KbNoteCreateParams {
@@ -3372,7 +3364,14 @@ impl KnowledgeBaseManager {
                 },
                 actor,
             )
-            .await?;
+            .await
+            .map_err(|err| match err {
+                KbManagerError::Conflict { detail: None, .. } => KbManagerError::Conflict {
+                    message: "此路径已有文件，请更换文件名后重试。".into(),
+                    detail: None,
+                },
+                other => other,
+            })?;
         Ok(KbDistillCommitResult { note: created.note })
     }
 

@@ -359,7 +359,10 @@ tags:
           ).toJson(),
         );
       case RpcMethods.kbList:
-        t.respondSuccess(req.id, KbListResult(kbs: kbs).toJson());
+        t.respondSuccess(
+          req.id,
+          KbListResult(kbs: kbs, supportsTurnRefs: true).toJson(),
+        );
       case RpcMethods.kbSubscribe:
         final p = KbSubscribeParams.fromJson(params);
         subscribedKbIds.add(p.kbId);
@@ -1500,6 +1503,7 @@ tags:
         name: note.relPath.split('/').last,
         noteId: note.noteKey,
         noteKey: note.noteKey,
+        contentSha256: kbSha256Utf8(note.rawContent),
         noteType: note.noteType,
         relPath: note.relPath,
         title: note.title,

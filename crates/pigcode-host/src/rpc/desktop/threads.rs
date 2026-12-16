@@ -150,10 +150,13 @@ pub(crate) async fn thread_create(inner: &DesktopRpcInner, params: Option<Value>
             "worktreeId must not be empty",
         ));
     }
-    if parsed.text.trim().is_empty() && parsed.attachment_ids.is_empty() {
+    if parsed.text.trim().is_empty()
+        && parsed.attachment_ids.is_empty()
+        && parsed.kb_refs.is_empty()
+    {
         return Err(RpcError::new(
             ErrorCode::InvalidParams,
-            "text or attachmentIds must not be empty",
+            "text, attachmentIds, or kbRefs must not be empty",
         ));
     }
     validate_attachment_ids(&parsed.attachment_ids)?;
@@ -325,6 +328,7 @@ pub(crate) async fn thread_create(inner: &DesktopRpcInner, params: Option<Value>
     let mut start_req = StartRunRequest::new(created_thread.id.clone(), parsed.text.clone());
     start_req.attachments = turn_attachments;
     start_req.skill_refs = parsed.skill_refs;
+    start_req.kb_refs = parsed.kb_refs;
     start_req.agent_id = Some(resolved_agent.agent_id);
     start_req.instance_id = Some(resolved_agent.instance_id);
     start_req.model_id = parsed.model_id.or(resolved_agent.default_model_id);

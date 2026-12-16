@@ -1851,6 +1851,7 @@ mod tests {
             &runtime,
             shared::RUN_START,
             Some(&RunStartParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId("cmd-bot-home-1".to_owned()),
                 thread_id: home_tid.clone(),
                 text: "Review this design".to_owned(),
@@ -1971,6 +1972,7 @@ mod tests {
             &runtime,
             shared::RUN_START,
             Some(&RunStartParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId("cmd-user-1".to_owned()),
                 thread_id: user_thread.id.clone(),
                 text: "Plain user message".to_owned(),
@@ -2079,6 +2081,7 @@ mod tests {
             &runtime,
             shared::RUN_START,
             Some(&RunStartParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId("cmd-desk-esc-1".to_owned()),
                 thread_id: ws_home_tid.clone(),
                 text: "Escalate".to_owned(),
@@ -2098,6 +2101,7 @@ mod tests {
             &runtime,
             shared::RUN_START,
             Some(&RunStartParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId("cmd-desk-esc-2".to_owned()),
                 thread_id: ws_home_tid.clone(),
                 text: "Escalate auto".to_owned(),
@@ -2118,6 +2122,7 @@ mod tests {
             &runtime,
             shared::RUN_START,
             Some(&RunStartParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId("cmd-desk-esc-3".to_owned()),
                 thread_id: ask_home_tid,
                 text: "Escalate ask".to_owned(),
@@ -2138,6 +2143,7 @@ mod tests {
             &runtime,
             shared::RUN_START,
             Some(&RunStartParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId("cmd-desk-narrow-1".to_owned()),
                 thread_id: ws_home_tid.clone(),
                 text: "Use bot default model".to_owned(),
@@ -2172,6 +2178,7 @@ mod tests {
             &runtime,
             shared::RUN_START,
             Some(&RunStartParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId("cmd-desk-explicit-model".to_owned()),
                 thread_id: ws_home_tid.clone(),
                 text: "Use explicit model".to_owned(),
@@ -2213,6 +2220,7 @@ mod tests {
             &runtime,
             shared::RUN_START,
             Some(&RunStartParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId("cmd-desk-detached".to_owned()),
                 thread_id: ws_home_tid,
                 text: "Should fail closed".to_owned(),

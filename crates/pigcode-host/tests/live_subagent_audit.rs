@@ -522,6 +522,7 @@ async fn real_world_comprehensive_subagent_audit() {
         &runtime,
         shared::THREAD_CREATE,
         &ThreadCreateParams {
+            kb_refs: Vec::new(),
             command_id: CommandId(format!("cmd_{}", Uuid::new_v4().simple())),
             project_id: project_id.clone(),
             worktree_id: None,
@@ -626,6 +627,7 @@ async fn real_world_comprehensive_subagent_audit() {
         &runtime,
         shared::THREAD_CREATE,
         &ThreadCreateParams {
+            kb_refs: Vec::new(),
             command_id: CommandId(format!("cmd_{}", Uuid::new_v4().simple())),
             project_id: project_id.clone(),
             worktree_id: None,
@@ -676,6 +678,7 @@ async fn real_world_comprehensive_subagent_audit() {
         &runtime,
         shared::RUN_START,
         &RunStartParams {
+            kb_refs: Vec::new(),
             command_id: CommandId(format!("cmd_{}", Uuid::new_v4().simple())),
             thread_id: s2a_thread.thread.id.clone(),
             text: format!(
@@ -764,6 +767,7 @@ async fn real_world_comprehensive_subagent_audit() {
         &runtime,
         shared::THREAD_CREATE,
         &ThreadCreateParams {
+            kb_refs: Vec::new(),
             command_id: CommandId(format!("cmd_{}", Uuid::new_v4().simple())),
             project_id: project_id.clone(),
             worktree_id: None,
@@ -816,6 +820,7 @@ async fn real_world_comprehensive_subagent_audit() {
         &runtime,
         shared::THREAD_CREATE,
         &ThreadCreateParams {
+            kb_refs: Vec::new(),
             command_id: CommandId(format!("cmd_{}", Uuid::new_v4().simple())),
             project_id: project_id.clone(),
             worktree_id: None,
@@ -913,6 +918,7 @@ async fn real_world_comprehensive_subagent_audit() {
         &runtime,
         shared::THREAD_CREATE,
         &ThreadCreateParams {
+            kb_refs: Vec::new(),
             command_id: CommandId(format!("cmd_{}", Uuid::new_v4().simple())),
             project_id: project_id.clone(),
             worktree_id: None,
@@ -966,6 +972,7 @@ async fn real_world_comprehensive_subagent_audit() {
         &runtime,
         shared::THREAD_CREATE,
         &ThreadCreateParams {
+            kb_refs: Vec::new(),
             command_id: CommandId(format!("cmd_{}", Uuid::new_v4().simple())),
             project_id: project_id.clone(),
             worktree_id: None,
@@ -1071,6 +1078,7 @@ async fn real_world_comprehensive_subagent_audit() {
         &runtime,
         shared::THREAD_CREATE,
         &ThreadCreateParams {
+            kb_refs: Vec::new(),
             command_id: CommandId(format!("cmd_{}", Uuid::new_v4().simple())),
             project_id: project_id.clone(),
             worktree_id: None,
@@ -1153,6 +1161,7 @@ async fn real_world_comprehensive_subagent_audit() {
             &runtime,
             shared::THREAD_CREATE,
             &ThreadCreateParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId(format!("cmd_{}", Uuid::new_v4().simple())),
                 project_id: project_id.clone(),
                 worktree_id: None,

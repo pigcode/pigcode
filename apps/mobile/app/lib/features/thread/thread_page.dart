@@ -145,6 +145,12 @@ class _ThreadPageState extends ConsumerState<ThreadPage>
       context,
       threadId: widget.threadId,
       runId: turn.runId,
+      selectedSeq: turn.answerSeq,
+      answers: {
+        for (final reply in turn.work.whereType<TurnWorkMessage>())
+          reply.seq: reply.text,
+        ?turn.answerSeq: turn.answer ?? '',
+      },
       defaultTitle: summary?.title,
     );
     if (committed != null && mounted) {
@@ -175,7 +181,9 @@ class _ThreadPageState extends ConsumerState<ThreadPage>
       final kbState = ref.read(kbProvider);
       final project = _destinationProject;
       if (_stagedMentions.any(
-        (item) => !kbState.canMention(item.kbId, composerHost, project),
+        (item) =>
+            item.hostId != composerHost ||
+            !kbState.canMention(item.kbId, composerHost, project),
       )) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('当前会话无法读取引用的知识库，请在桌面端挂载或移除引用。')),
@@ -184,22 +192,26 @@ class _ThreadPageState extends ConsumerState<ThreadPage>
       }
     }
     final rawText = _composerController.text.trim();
-    final text = composePromptWithKbMentions(rawText, _stagedMentions);
+    final sending = List<KbMentionRef>.of(_stagedMentions);
+    final text = kbTurnCaption(rawText, sending);
     final uploadedIds = readyImageIds;
     if (uploadedIds == null || (text.isEmpty && uploadedIds.isEmpty)) return;
     final session = ref.read(connectionProvider).rpcSessionId;
     final result = await _threadNotifier.sendMessage(
       text,
+      kbRefs: sending.map((m) => m.toWire()).toList(growable: false),
       attachmentIds: uploadedIds,
     );
     if (result != null &&
         mounted &&
         targetReady &&
         session == ref.read(connectionProvider).rpcSessionId) {
-      _composerController.clear();
+      if (_composerController.text.trim() == rawText) {
+        _composerController.clear();
+      }
       stagedImages.clear();
       imageError = null;
-      _stagedMentions.clear();
+      _stagedMentions.removeWhere(sending.contains);
       setState(() {});
     }
   }

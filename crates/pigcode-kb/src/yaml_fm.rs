@@ -45,6 +45,14 @@ pub struct NoteSource {
     pub thread_id: Option<String>,
     #[serde(default)]
     pub run_id: Option<String>,
+    #[serde(default)]
+    pub selected_seq: Option<u64>,
+    #[serde(default)]
+    pub final_seq: Option<u64>,
+    #[serde(default)]
+    pub item_seqs: Vec<u64>,
+    #[serde(default)]
+    pub partial: Option<bool>,
 }
 
 /// Source-preserving entry inside a parsed YAML frontmatter block.

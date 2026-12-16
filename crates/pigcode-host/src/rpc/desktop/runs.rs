@@ -40,10 +40,13 @@ pub(crate) async fn run_start(
             "threadId must not be empty",
         ));
     }
-    if parsed.text.trim().is_empty() && parsed.attachment_ids.is_empty() {
+    if parsed.text.trim().is_empty()
+        && parsed.attachment_ids.is_empty()
+        && parsed.kb_refs.is_empty()
+    {
         return Err(RpcError::new(
             ErrorCode::InvalidParams,
-            "text or attachmentIds must not be empty",
+            "text, attachmentIds, or kbRefs must not be empty",
         ));
     }
     if parsed.attachment_ids.len() > MAX_MESSAGE_ATTACHMENTS {
@@ -154,6 +157,7 @@ pub(crate) async fn run_start(
     let mut req = StartRunRequest::new(thread.id, parsed.text);
     req.attachments = turn_attachments;
     req.skill_refs = parsed.skill_refs;
+    req.kb_refs = parsed.kb_refs;
     req.agent_id = Some(resolved_agent.agent_id);
     req.instance_id = Some(resolved_agent.instance_id);
     req.model_id = parsed.model_id;
@@ -262,10 +266,11 @@ pub(crate) async fn run_steer(inner: &DesktopRpcInner, params: Option<Value>) ->
     if parsed.text.trim().is_empty()
         && parsed.attachment_ids.is_empty()
         && parsed.skill_refs.is_empty()
+        && parsed.kb_refs.is_empty()
     {
         return Err(RpcError::new(
             ErrorCode::InvalidParams,
-            "text, attachmentIds, or skillRefs must not be empty",
+            "text, attachmentIds, skillRefs, or kbRefs must not be empty",
         ));
     }
     if parsed.attachment_ids.len() > MAX_MESSAGE_ATTACHMENTS {
@@ -335,6 +340,7 @@ pub(crate) async fn run_steer(inner: &DesktopRpcInner, params: Option<Value>) ->
         prompt: parsed.text,
         attachments: turn_attachments,
         skill_refs: parsed.skill_refs,
+        kb_refs: parsed.kb_refs,
         pre_resolved_skills: Vec::new(),
     };
     let result = if let Some(bot_service) = inner.bot_service() {

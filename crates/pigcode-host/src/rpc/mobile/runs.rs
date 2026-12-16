@@ -39,11 +39,14 @@ pub(crate) async fn handle_run_start(
     if parsed.thread_id.0.trim().is_empty() {
         return rpc_err(id, ErrorCode::InvalidParams, "threadId must not be empty");
     }
-    if parsed.text.trim().is_empty() && parsed.attachment_ids.is_empty() {
+    if parsed.text.trim().is_empty()
+        && parsed.attachment_ids.is_empty()
+        && parsed.kb_refs.is_empty()
+    {
         return rpc_err(
             id,
             ErrorCode::InvalidParams,
-            "text or attachmentIds must not be empty",
+            "text, attachmentIds, or kbRefs must not be empty",
         );
     }
     if let Err(msg) = validate_attachment_ids(&parsed.attachment_ids) {
@@ -78,6 +81,7 @@ pub(crate) async fn handle_run_start(
         fp_payload,
         &parsed.attachment_ids,
         &parsed.skill_refs,
+        &parsed.kb_refs,
         effort.as_deref(),
     );
 
@@ -187,6 +191,7 @@ pub(crate) async fn handle_run_start(
         prompt: parsed.text,
         attachments: turn_attachments,
         skill_refs: parsed.skill_refs,
+        kb_refs: parsed.kb_refs,
         pre_resolved_skills: Vec::new(),
         agent_id,
         instance_id,
@@ -350,11 +355,12 @@ pub(crate) async fn handle_run_steer(
     if parsed.text.trim().is_empty()
         && parsed.attachment_ids.is_empty()
         && parsed.skill_refs.is_empty()
+        && parsed.kb_refs.is_empty()
     {
         return rpc_err(
             id,
             ErrorCode::InvalidParams,
-            "text, attachmentIds, or skillRefs must not be empty",
+            "text, attachmentIds, skillRefs, or kbRefs must not be empty",
         );
     }
     if let Err(msg) = validate_attachment_ids(&parsed.attachment_ids) {
@@ -432,6 +438,7 @@ pub(crate) async fn handle_run_steer(
         prompt: parsed.text,
         attachments: turn_attachments,
         skill_refs: parsed.skill_refs,
+        kb_refs: parsed.kb_refs,
         pre_resolved_skills: Vec::new(),
     };
     let outcome = if let Some(bot_service) = dispatcher.bot_service() {

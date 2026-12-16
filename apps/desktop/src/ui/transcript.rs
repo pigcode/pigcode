@@ -2089,7 +2089,7 @@ fn append_projected_turn(
         has_body = true;
         turn_col = turn_col.child(render_turn_actions(
             scope,
-            turn.run_id.clone(),
+            turn,
             format!("turn-answer-{}", turn.key),
             &answer.text,
             !turn.checkpoints.is_empty(),
@@ -2293,7 +2293,7 @@ fn render_active_turn_status(
 
 fn render_turn_actions(
     scope: &str,
-    run_id: Option<pigcode_protocol::RunId>,
+    turn: &ProjectedTurn,
     md_key: String,
     body: &str,
     show_checkpoint_jump: bool,
@@ -2369,6 +2369,22 @@ fn render_turn_actions(
     if state.kb_feature_enabled() {
         let distill_btn_key = format!("{md_key}-distill-btn");
         let tid_distill = pigcode_protocol::ThreadId(scope.to_owned());
+        let run_id = turn.run_id.clone();
+        let replies: Vec<_> = turn
+            .work
+            .iter()
+            .filter_map(|w| match w {
+                TurnWorkItem::Message { seq, text, .. } => {
+                    Some((*seq, text.chars().take(55).collect::<String>()))
+                }
+                _ => None,
+            })
+            .chain(
+                turn.answer
+                    .as_ref()
+                    .and_then(|a| a.seq.map(|seq| (seq, a.text.chars().take(55).collect()))),
+            )
+            .collect();
         let body_distill = body.to_owned();
         let distill_btn = el()
             .key(distill_btn_key)
@@ -2383,7 +2399,12 @@ fn render_turn_actions(
             .hover(t.hover)
             .press(t.selected)
             .on_press(move |s: &mut DesktopState| {
-                s.kb_open_distill_modal(tid_distill.clone(), run_id.clone(), body_distill.clone());
+                s.kb_open_distill_replies(
+                    tid_distill.clone(),
+                    run_id.clone(),
+                    body_distill.clone(),
+                    replies.clone(),
+                );
             })
             .child(
                 icon(&crate::ui::kb::ICON_BOOK_OPEN, 12.5)

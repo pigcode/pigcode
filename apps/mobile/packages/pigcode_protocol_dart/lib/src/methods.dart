@@ -5,6 +5,7 @@
 
 import 'domain.dart';
 import 'json_helpers.dart';
+import 'kb.dart';
 import 'pairing.dart';
 import 'relay.dart';
 
@@ -8229,6 +8230,7 @@ final class RunStartParams {
     required this.commandId,
     this.effort,
     this.instanceId,
+    this.kbRefs = const <KbTurnRef>[],
     this.modelId,
     this.permissionMode,
     this.planMode,
@@ -8243,6 +8245,7 @@ final class RunStartParams {
       commandId: readJsonString(json, 'commandId'),
       effort: readOptionalJsonString(json, 'effort'),
       instanceId: readOptionalJsonString(json, 'instanceId'),
+      kbRefs: readOptionalJsonList<KbTurnRef>(json, 'kbRefs', (item) => KbTurnRef.fromJson(coerceJsonObject(item, 'kbRefs'))) ?? const <KbTurnRef>[],
       modelId: readOptionalJsonString(json, 'modelId'),
       permissionMode: readOptionalJsonEnum(json, 'permissionMode', PermissionMode.fromJson),
       planMode: readOptionalJsonBool(json, 'planMode'),
@@ -8256,6 +8259,7 @@ final class RunStartParams {
   final CommandId commandId;
   final String? effort;
   final String? instanceId;
+  final List<KbTurnRef> kbRefs;
   final String? modelId;
   final PermissionMode? permissionMode;
   final bool? planMode;
@@ -8268,6 +8272,7 @@ final class RunStartParams {
         'commandId': commandId,
         if (effort != null) 'effort': effort,
         if (instanceId != null) 'instanceId': instanceId,
+        if (kbRefs.isNotEmpty) 'kbRefs': kbRefs.map((item) => item.toJson()).toList(),
         if (modelId != null) 'modelId': modelId,
         if (permissionMode case final value?) 'permissionMode': value.toJson(),
         if (planMode != null) 'planMode': planMode,
@@ -8284,6 +8289,7 @@ final class RunStartParams {
           commandId == other.commandId &&
           effort == other.effort &&
           instanceId == other.instanceId &&
+          jsonDeepEquals(kbRefs, other.kbRefs) &&
           modelId == other.modelId &&
           permissionMode == other.permissionMode &&
           planMode == other.planMode &&
@@ -8297,6 +8303,7 @@ final class RunStartParams {
         commandId.hashCode,
         effort.hashCode,
         instanceId.hashCode,
+        jsonDeepHash(kbRefs),
         modelId.hashCode,
         permissionMode.hashCode,
         planMode.hashCode,
@@ -8306,7 +8313,7 @@ final class RunStartParams {
       );
 
   @override
-  String toString() => 'RunStartParams(attachmentIds: $attachmentIds, commandId: $commandId, effort: $effort, instanceId: $instanceId, modelId: $modelId, permissionMode: $permissionMode, planMode: $planMode, skillRefs: $skillRefs, text: $text, threadId: $threadId)';
+  String toString() => 'RunStartParams(attachmentIds: $attachmentIds, commandId: $commandId, effort: $effort, instanceId: $instanceId, kbRefs: $kbRefs, modelId: $modelId, permissionMode: $permissionMode, planMode: $planMode, skillRefs: $skillRefs, text: $text, threadId: $threadId)';
 }
 
 final class RunStartResult {
@@ -8356,6 +8363,7 @@ final class RunStartResult {
 final class RunSteerParams {
   const RunSteerParams({
     this.attachmentIds = const <AttachmentId>[],
+    this.kbRefs = const <KbTurnRef>[],
     this.runId,
     this.skillRefs = const <SkillRef>[],
     required this.text,
@@ -8365,6 +8373,7 @@ final class RunSteerParams {
   factory RunSteerParams.fromJson(Map<String, Object?> json) {
     return RunSteerParams(
       attachmentIds: readOptionalJsonList<AttachmentId>(json, 'attachmentIds', (item) => coerceJsonString(item, 'attachmentIds')) ?? const <AttachmentId>[],
+      kbRefs: readOptionalJsonList<KbTurnRef>(json, 'kbRefs', (item) => KbTurnRef.fromJson(coerceJsonObject(item, 'kbRefs'))) ?? const <KbTurnRef>[],
       runId: readOptionalJsonString(json, 'runId'),
       skillRefs: readOptionalJsonList<SkillRef>(json, 'skillRefs', (item) => SkillRef.fromJson(coerceJsonObject(item, 'skillRefs'))) ?? const <SkillRef>[],
       text: readJsonString(json, 'text'),
@@ -8373,6 +8382,7 @@ final class RunSteerParams {
   }
 
   final List<AttachmentId> attachmentIds;
+  final List<KbTurnRef> kbRefs;
   final RunId? runId;
   final List<SkillRef> skillRefs;
   final String text;
@@ -8380,6 +8390,7 @@ final class RunSteerParams {
 
   Map<String, Object?> toJson() => <String, Object?>{
         if (attachmentIds.isNotEmpty) 'attachmentIds': attachmentIds,
+        if (kbRefs.isNotEmpty) 'kbRefs': kbRefs.map((item) => item.toJson()).toList(),
         if (runId != null) 'runId': runId,
         if (skillRefs.isNotEmpty) 'skillRefs': skillRefs.map((item) => item.toJson()).toList(),
         'text': text,
@@ -8391,6 +8402,7 @@ final class RunSteerParams {
       identical(this, other) ||
       (other is RunSteerParams &&
           jsonDeepEquals(attachmentIds, other.attachmentIds) &&
+          jsonDeepEquals(kbRefs, other.kbRefs) &&
           runId == other.runId &&
           jsonDeepEquals(skillRefs, other.skillRefs) &&
           text == other.text &&
@@ -8399,6 +8411,7 @@ final class RunSteerParams {
   @override
   int get hashCode => Object.hash(
         jsonDeepHash(attachmentIds),
+        jsonDeepHash(kbRefs),
         runId.hashCode,
         jsonDeepHash(skillRefs),
         text.hashCode,
@@ -8406,7 +8419,7 @@ final class RunSteerParams {
       );
 
   @override
-  String toString() => 'RunSteerParams(attachmentIds: $attachmentIds, runId: $runId, skillRefs: $skillRefs, text: $text, threadId: $threadId)';
+  String toString() => 'RunSteerParams(attachmentIds: $attachmentIds, kbRefs: $kbRefs, runId: $runId, skillRefs: $skillRefs, text: $text, threadId: $threadId)';
 }
 
 final class RunSteerResult {
@@ -9645,6 +9658,7 @@ final class ThreadCreateParams {
     required this.commandId,
     this.effort,
     required this.instanceId,
+    this.kbRefs = const <KbTurnRef>[],
     this.modelId,
     required this.permissionMode,
     this.planMode,
@@ -9660,6 +9674,7 @@ final class ThreadCreateParams {
       commandId: readJsonString(json, 'commandId'),
       effort: readOptionalJsonString(json, 'effort'),
       instanceId: readJsonString(json, 'instanceId'),
+      kbRefs: readOptionalJsonList<KbTurnRef>(json, 'kbRefs', (item) => KbTurnRef.fromJson(coerceJsonObject(item, 'kbRefs'))) ?? const <KbTurnRef>[],
       modelId: readOptionalJsonString(json, 'modelId'),
       permissionMode: PermissionMode.fromJson(readJsonString(json, 'permissionMode')),
       planMode: readOptionalJsonBool(json, 'planMode'),
@@ -9674,6 +9689,7 @@ final class ThreadCreateParams {
   final CommandId commandId;
   final String? effort;
   final String instanceId;
+  final List<KbTurnRef> kbRefs;
   final String? modelId;
   final PermissionMode permissionMode;
   final bool? planMode;
@@ -9687,6 +9703,7 @@ final class ThreadCreateParams {
         'commandId': commandId,
         if (effort != null) 'effort': effort,
         'instanceId': instanceId,
+        if (kbRefs.isNotEmpty) 'kbRefs': kbRefs.map((item) => item.toJson()).toList(),
         if (modelId != null) 'modelId': modelId,
         'permissionMode': permissionMode.toJson(),
         if (planMode != null) 'planMode': planMode,
@@ -9704,6 +9721,7 @@ final class ThreadCreateParams {
           commandId == other.commandId &&
           effort == other.effort &&
           instanceId == other.instanceId &&
+          jsonDeepEquals(kbRefs, other.kbRefs) &&
           modelId == other.modelId &&
           permissionMode == other.permissionMode &&
           planMode == other.planMode &&
@@ -9718,6 +9736,7 @@ final class ThreadCreateParams {
         commandId.hashCode,
         effort.hashCode,
         instanceId.hashCode,
+        jsonDeepHash(kbRefs),
         modelId.hashCode,
         permissionMode.hashCode,
         planMode.hashCode,
@@ -9728,7 +9747,7 @@ final class ThreadCreateParams {
       );
 
   @override
-  String toString() => 'ThreadCreateParams(attachmentIds: $attachmentIds, commandId: $commandId, effort: $effort, instanceId: $instanceId, modelId: $modelId, permissionMode: $permissionMode, planMode: $planMode, projectId: $projectId, skillRefs: $skillRefs, text: $text, worktreeId: $worktreeId)';
+  String toString() => 'ThreadCreateParams(attachmentIds: $attachmentIds, commandId: $commandId, effort: $effort, instanceId: $instanceId, kbRefs: $kbRefs, modelId: $modelId, permissionMode: $permissionMode, planMode: $planMode, projectId: $projectId, skillRefs: $skillRefs, text: $text, worktreeId: $worktreeId)';
 }
 
 final class ThreadCreateResult {

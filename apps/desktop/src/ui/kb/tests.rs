@@ -1586,6 +1586,7 @@ fn kb_slice5_data_view_1000_notes_table_card_board_and_live_mutations() {
             );
             KbViewRow {
                 note: KbNoteSummary {
+                    content_sha256: None,
                     note_key: format!("nt_1k_{i}"),
                     note_id: Some(format!("nt_1k_{i}")),
                     rel_path: format!("adr/ADR-{i:04}.md"),
@@ -1958,6 +1959,9 @@ fn kb_slice6_composer_kb_mentions_send_to_thread_and_live_distill() {
     // Verify whitespace-containing paths are quoted to match `pigcode-host/src/kb/prompt.rs`.
     let spaced_prefix =
         crate::composer::format_kb_mentions_instruction_prefix(&[crate::composer::KbMentionRef {
+            host_id: "local".into(),
+            note_key: None,
+            content_sha256: None,
             id: "note:kb_1:notes/My Spec.md".into(),
             kind: crate::composer::KbMentionKind::Note,
             kb_id: "kb_1".into(),
@@ -2013,6 +2017,7 @@ fn kb_slice6_composer_kb_mentions_send_to_thread_and_live_distill() {
         .clone();
     rt.update(|s, _| {
         s.send_bridge(BridgeCommand::ThreadCreate {
+            kb_refs: Vec::new(),
             local_send_id: 9001,
             host_id: host_id.clone(),
             project_id: ProjectId(proj_id.clone()),
@@ -2076,6 +2081,19 @@ fn kb_slice6_composer_kb_mentions_send_to_thread_and_live_distill() {
         distilled_disk.contains(&th_id),
         "distilled note YAML frontmatter must carry source thread provenance ({th_id}), got:\n{distilled_disk}"
     );
+    rt.frame(0.1);
+    let pane = rt.state.kb.active_pane;
+    rt.click(&format!("kb-btn-more-p{pane}"));
+    rt.frame(0.2);
+    let key = format!("kb-menu-origin-p{pane}");
+    assert!(
+        rt.find(&key).is_some(),
+        "saved source must be reachable from the note"
+    );
+    rt.click(&key);
+    rt.frame(0.3);
+    assert_eq!(rt.state.nav, PrimaryNav::Home);
+    assert!(matches!(&rt.state.home_view,crate::state::HomeView::Thread(id) if id==&th_id));
 }
 
 #[test]
@@ -2358,6 +2376,7 @@ fn kb_slice56_verifier_regressions_ascii_slug_distill_error_and_template_vars() 
         .clone();
     rt.update(|s, _| {
         s.send_bridge(BridgeCommand::ThreadCreate {
+            kb_refs: Vec::new(),
             local_send_id: 9002,
             host_id: host_id.clone(),
             project_id: ProjectId(proj_id.clone()),
@@ -2395,6 +2414,7 @@ fn kb_slice56_verifier_regressions_ascii_slug_distill_error_and_template_vars() 
         let _ = s.kb_apply_bridge_event(BridgeEvent::KbDistillPreviewLoaded {
             request_id: uuid::Uuid::new_v4(),
             draft: Ok(Box::new(KbDistillDraft {
+                extraction: None,
                 kb_id: KbId("kb_stale_other".into()),
                 suggested_rel_path: "inbox/stale.md".into(),
                 title: "过期标题".into(),
@@ -3423,6 +3443,7 @@ mod safety;
 mod session;
 mod split;
 mod tasks;
+mod turns;
 mod views;
 mod within_note;
 mod writing;

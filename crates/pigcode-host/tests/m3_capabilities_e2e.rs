@@ -974,6 +974,7 @@ async fn cross_host_noise_ik_m3_mcp_skills_acp_registry_and_mobile_isolation_e2e
         .call_typed(
             shared::THREAD_CREATE,
             Some(&ThreadCreateParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId(Uuid::new_v4().to_string()),
                 project_id: project_id.clone(),
                 worktree_id: None,
@@ -1058,6 +1059,7 @@ async fn cross_host_noise_ik_m3_mcp_skills_acp_registry_and_mobile_isolation_e2e
             shared::RUN_START,
             Some(
                 serde_json::to_value(RunStartParams {
+                    kb_refs: Vec::new(),
                     command_id: CommandId(Uuid::new_v4().to_string()),
                     thread_id: created_thread.thread.id.clone(),
                     text: "Try disabled skill".to_owned(),

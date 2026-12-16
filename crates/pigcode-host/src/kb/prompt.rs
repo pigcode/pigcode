@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 
 use pigcode_protocol::domain::ThreadId;
-use pigcode_protocol::kb::{KbAgentPolicy, KbId, KbSearchQuery, KbTypeListParams};
+use pigcode_protocol::kb::{KbAgentPolicy, KbId, KbTurnRef, KbTypeListParams};
 
 use super::manager::{KbManagerError, KnowledgeBaseManager};
 
@@ -29,32 +29,13 @@ pub struct KbManifestEntry {
     pub note_types: Vec<String>,
 }
 
-/// Kind of structured `@` Knowledge Base mention parsed from a user prompt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum KbMentionKind {
-    Kb,
-    Note,
-    Folder,
-    Tag,
-    Type,
-}
-
-impl KbMentionKind {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Kb => "kb",
-            Self::Note => "note",
-            Self::Folder => "folder",
-            Self::Tag => "tag",
-            Self::Type => "type",
-        }
-    }
-}
+pub use pigcode_protocol::kb::KbReferenceKind as KbMentionKind;
 
 /// Raw `@kb:` / `@note:` / `@folder:` / `@tag:` / `@type:` token extracted from user prompt text.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct KbPromptMention {
+    pub malformed: bool,
+    pub kb_id: Option<String>,
     pub kind: KbMentionKind,
     pub raw: String,
     pub value: String,
@@ -77,7 +58,7 @@ pub struct ResolvedKbMentionHint {
 #[must_use]
 pub fn parse_kb_prompt_mentions(user_prompt: &str) -> Vec<KbPromptMention> {
     let mut out = Vec::new();
-    let mut seen: HashSet<(KbMentionKind, String)> = HashSet::new();
+    let mut seen = HashSet::new();
     let bytes = user_prompt.as_bytes();
     let mut idx = 0usize;
 
@@ -86,10 +67,10 @@ pub fn parse_kb_prompt_mentions(user_prompt: &str) -> Vec<KbPromptMention> {
             idx += 1;
             continue;
         }
-        // Reject mid-word `@` (e.g. email addresses `foo@note:bar`).
+        // Keep email-like strings intact, while allowing 请看@note:部署，核对一下.
         if idx > 0 {
             let prev = user_prompt[..idx].chars().next_back().unwrap_or(' ');
-            if prev.is_alphanumeric() || prev == '_' || prev == '.' {
+            if prev.is_ascii_alphanumeric() || prev == '_' || prev == '.' {
                 idx += 1;
                 continue;
             }
@@ -121,24 +102,25 @@ pub fn parse_kb_prompt_mentions(user_prompt: &str) -> Vec<KbPromptMention> {
         };
 
         let val_start = idx + 1 + prefix_len;
-        if val_start >= user_prompt.len() {
-            break;
-        }
-
         let val_slice = &user_prompt[val_start..];
-        let (raw_val, consumed_bytes) = if let Some(after_quote) = val_slice.strip_prefix('"') {
-            if let Some(close_rel) = after_quote.find('"') {
-                (&after_quote[..close_rel], 1 + close_rel + 1)
+        let mut malformed = false;
+        let quote = match val_slice.chars().next() {
+            Some(q @ ('"' | '\'')) => Some((q, q)),
+            Some('“') => Some(('“', '”')),
+            Some('‘') => Some(('‘', '’')),
+            _ => None,
+        };
+        let (raw_val, consumed_bytes) = if let Some((open, close)) = quote {
+            let after_quote = &val_slice[open.len_utf8()..];
+            if let Some(end) = after_quote.find(close) {
+                (
+                    &after_quote[..end],
+                    open.len_utf8() + end + close.len_utf8(),
+                )
             } else {
+                malformed = true;
                 let end = find_token_end(after_quote);
-                (&after_quote[..end], 1 + end)
-            }
-        } else if let Some(after_quote) = val_slice.strip_prefix('\'') {
-            if let Some(close_rel) = after_quote.find('\'') {
-                (&after_quote[..close_rel], 1 + close_rel + 1)
-            } else {
-                let end = find_token_end(after_quote);
-                (&after_quote[..end], 1 + end)
+                (&after_quote[..end], open.len_utf8() + end)
             }
         } else {
             let end = find_token_end(val_slice);
@@ -162,40 +144,201 @@ pub fn parse_kb_prompt_mentions(user_prompt: &str) -> Vec<KbPromptMention> {
             _ => raw_val.trim().to_owned(),
         };
 
-        if !normalized.is_empty() && seen.insert((kind, normalized.clone())) {
-            let raw_end = (val_start + consumed_bytes).min(user_prompt.len());
+        let raw_end = (val_start + consumed_bytes).min(user_prompt.len());
+        // Older desktop clients printed a library ID next to the token. Treat
+        // it only as a narrowing hint within this project's visibility set.
+        let mut skip = 0;
+        let kb_id = user_prompt[raw_end..].strip_prefix(" (kbId=").map(|v| {
+            let (id, tail) = v.split_at(v.find([',', ')']).unwrap_or(v.len()));
+            let expected = match kind {
+                KbMentionKind::Note => Some("relPath"),
+                KbMentionKind::Folder => Some("folderPrefix"),
+                KbMentionKind::Type => Some("noteType"),
+                _ => None,
+            };
+            let suffix = match expected {
+                Some(field) if !tail.starts_with(')') => format!(", {field}={normalized})"),
+                _ => ")".to_owned(),
+            };
+            if id.is_empty() || !tail.starts_with(&suffix) {
+                malformed = true;
+            } else {
+                skip = " (kbId=".len() + id.len() + suffix.len();
+            }
+            id.to_owned()
+        });
+        malformed |= normalized.is_empty();
+        if seen.insert((kind, normalized.clone(), kb_id.clone(), malformed)) {
             out.push(KbPromptMention {
+                malformed,
+                kb_id,
                 kind,
                 raw: user_prompt[idx..raw_end].trim().to_owned(),
                 value: normalized,
             });
-            if out.len() >= MAX_PROMPT_MENTION_HINTS {
+            if out.len() > MAX_PROMPT_MENTION_HINTS {
                 break;
             }
         }
 
-        idx = val_start + consumed_bytes.max(1);
+        idx = raw_end + skip;
     }
 
     out
 }
 
 fn find_token_end(s: &str) -> usize {
-    s.find(|ch: char| ch.is_whitespace()).unwrap_or(s.len())
+    s.find(|ch: char| ch.is_whitespace() || "，。！？、；：（）【】“”‘’".contains(ch))
+        .unwrap_or(s.len())
 }
 
-/// Builds the concise visible Knowledge Base manifest and resolves any `@kb:`/`@note:`/`@folder:`/
-/// `@tag:`/`@type:` mentions strictly within `VisibleKBs(run)` (NEVER reading or leaking note bodies).
+/// The compatibility caption is only for the local transcript. Structured
+/// choices carry the authoritative identity, including after a rename.
+pub(crate) fn turn_body<'a>(text: &'a str, choices: &[KbTurnRef]) -> &'a str {
+    if !choices.is_empty()
+        && let Some(caption) = text.strip_prefix("[知识库引用: ")
+        && let Some((_, body)) = caption.split_once("] 请使用内置知识库工具按需读取上述引用内容。")
+    {
+        return body.strip_prefix('\n').unwrap_or(body);
+    }
+    text
+}
+
+/// Pin a hand-typed name once, before the run enters a queue. Do not search
+/// again at dispatch: a newly-created namesake must never take its place.
+pub(crate) async fn bind_turn_references(
+    manager: &KnowledgeBaseManager,
+    thread: &ThreadId,
+    prompt: &str,
+    choices: &[KbTurnRef],
+) -> Result<Vec<KbTurnRef>, KbManagerError> {
+    let typed = parse_kb_prompt_mentions(turn_body(prompt, choices));
+    if choices.is_empty() && typed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if choices.len() + typed.len() > MAX_PROMPT_MENTION_HINTS {
+        return Err(KbManagerError::InvalidParams(format!(
+            "单次最多引用 {MAX_PROMPT_MENTION_HINTS} 项，请减少引用。"
+        )));
+    }
+    let visible = manager.visible_kbs_for_thread(Some(thread)).await?;
+    let mut bound = Vec::new();
+    for selected in choices {
+        if !visible.iter().any(|e| e.record.id == selected.kb_id.0) {
+            return Err(unavailable());
+        }
+        let item = manager.check_reference(selected).await?;
+        if !bound.contains(&item) {
+            bound.push(item);
+        }
+    }
+    for token in typed {
+        if token.malformed {
+            return Err(KbManagerError::InvalidParams(
+                "引用格式不完整或路径不一致，请重新选择。".into(),
+            ));
+        }
+        let mut hits = Vec::new();
+        for e in &visible {
+            if token.kb_id.as_ref().is_some_and(|id| id != &e.record.id) {
+                continue;
+            }
+            let id = KbId(e.record.id.clone());
+            for hit in manager
+                .reference_candidates(&id, token.kind, &token.value)
+                .await?
+            {
+                hits.push((&e.record.name, hit));
+            }
+        }
+        if hits.len() > 1 {
+            let options = hits
+                .iter()
+                .take(6)
+                .map(|(name, r)| format!("{name} · {}", r.value))
+                .collect::<Vec<_>>()
+                .join("，");
+            return Err(KbManagerError::InvalidParams(format!(
+                "引用有多个匹配，请从 @ 列表选择：{options}"
+            )));
+        }
+        let (_, item) = hits.pop().ok_or_else(unavailable)?;
+        let item = manager.check_reference(&item).await?;
+        if !bound.contains(&item) {
+            bound.push(item);
+        }
+    }
+    Ok(bound)
+}
+
+fn unavailable() -> KbManagerError {
+    KbManagerError::InvalidParams(
+        "找不到唯一且可见的知识库引用，请核对主机、项目和路径，重新选择或移除引用。".into(),
+    )
+}
+
+fn hint(r: &KbTurnRef) -> ResolvedKbMentionHint {
+    let id = &r.kb_id.0;
+    let value = &r.value;
+    // JSON-quote every value, including names with quotes, spaces or newlines.
+    let tool_hint = match r.kind {
+        KbMentionKind::Note => {
+            let mut args = serde_json::json!({"kbId":id,"noteKey":r.note_key});
+            if let Some(a) = &r.anchor {
+                args["anchor"] = serde_json::json!(a);
+            }
+            format!("kb_read_note({args})")
+        }
+        KbMentionKind::Kb => format!("kb_search({})", serde_json::json!({"kbId":id})),
+        KbMentionKind::Folder => format!(
+            "kb_search({})",
+            serde_json::json!({"kbId":id,"folderPrefix":value})
+        ),
+        KbMentionKind::Tag => format!(
+            "kb_search({})",
+            serde_json::json!({"kbId":id,"tags":[value]})
+        ),
+        KbMentionKind::Type => format!(
+            "kb_search({})",
+            serde_json::json!({"kbId":id,"noteTypes":[value]})
+        ),
+    };
+    ResolvedKbMentionHint {
+        kind: r.kind,
+        raw: format!("@{}:{}", r.kind.as_str(), value),
+        value: value.clone(),
+        kb_id: Some(id.clone()),
+        rel_path: matches!(r.kind, KbMentionKind::Note | KbMentionKind::Folder)
+            .then(|| value.clone()),
+        note_key: r.note_key.clone(),
+        tool_hint,
+    }
+}
+
+/// Build a compact manifest without preloading note bodies into Agent prompts.
 pub async fn prepare_run_kb_context(
     manager: &KnowledgeBaseManager,
     thread_id: &ThreadId,
     user_prompt: &str,
 ) -> Result<(Vec<KbManifestEntry>, Vec<ResolvedKbMentionHint>), KbManagerError> {
-    let visible = manager.visible_kbs_for_thread(Some(thread_id)).await?;
-    if visible.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
+    let mut bound = bind_turn_references(manager, thread_id, user_prompt, &[]).await?;
+    prepare_bound_context(manager, thread_id, &mut bound).await
+}
 
+pub(crate) async fn prepare_bound_context(
+    manager: &KnowledgeBaseManager,
+    thread_id: &ThreadId,
+    refs: &mut [KbTurnRef],
+) -> Result<(Vec<KbManifestEntry>, Vec<ResolvedKbMentionHint>), KbManagerError> {
+    let visible = manager.visible_kbs_for_thread(Some(thread_id)).await?;
+    let mut hints = Vec::with_capacity(refs.len());
+    for r in refs.iter_mut() {
+        if !visible.iter().any(|e| e.record.id == r.kb_id.0) {
+            return Err(unavailable());
+        }
+        *r = manager.check_reference(r).await?;
+        hints.push(hint(r));
+    }
     let mut entries = Vec::with_capacity(visible.len());
     for item in visible {
         let kb_id = KbId(item.record.id.clone());
@@ -220,119 +363,7 @@ pub async fn prepare_run_kb_context(
 
     entries.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.kb_id.cmp(&b.kb_id)));
 
-    let visible_ids: Vec<KbId> = entries.iter().map(|e| KbId(e.kb_id.clone())).collect();
-    let parsed_mentions = parse_kb_prompt_mentions(user_prompt);
-    let mut resolved_hints = Vec::with_capacity(parsed_mentions.len());
-
-    for mention in parsed_mentions {
-        let hint = match mention.kind {
-            KbMentionKind::Kb => {
-                let matched = entries.iter().find(|e| {
-                    e.kb_id == mention.value || e.name.eq_ignore_ascii_case(&mention.value)
-                });
-                ResolvedKbMentionHint {
-                    kind: mention.kind,
-                    raw: mention.raw,
-                    value: mention.value.clone(),
-                    kb_id: matched.map(|e| e.kb_id.clone()),
-                    rel_path: None,
-                    note_key: None,
-                    tool_hint: match matched {
-                        Some(e) => format!("Use kb_search(kbId=\"{}\") or kb_query_view", e.kb_id),
-                        None => "Call kb_list to inspect visible KBs".to_owned(),
-                    },
-                }
-            }
-            KbMentionKind::Note => {
-                let mut found: Option<(String, String, String)> = None;
-                // Metadata-only lookup across visible KBs (never reads body).
-                if let Ok(search_res) = manager
-                    .search_in_kbs(
-                        &visible_ids,
-                        &KbSearchQuery {
-                            text: Some(mention.value.clone()),
-                            limit: Some(5),
-                            ..KbSearchQuery::default()
-                        },
-                    )
-                    .await
-                {
-                    let val_lower = mention.value.to_lowercase();
-                    let best = search_res
-                        .hits
-                        .iter()
-                        .find(|h| {
-                            h.note.rel_path.eq_ignore_ascii_case(&mention.value)
-                                || h.note.note_key == mention.value
-                                || h.note.title.to_lowercase() == val_lower
-                        })
-                        .or_else(|| search_res.hits.first());
-                    if let Some(hit) = best {
-                        found = Some((
-                            hit.kb_id.0.clone(),
-                            hit.note.rel_path.clone(),
-                            hit.note.note_key.clone(),
-                        ));
-                    }
-                }
-                match found {
-                    Some((kb_id, rel_path, note_key)) => ResolvedKbMentionHint {
-                        kind: mention.kind,
-                        raw: mention.raw,
-                        value: mention.value,
-                        kb_id: Some(kb_id.clone()),
-                        rel_path: Some(rel_path.clone()),
-                        note_key: Some(note_key),
-                        tool_hint: format!(
-                            "Call kb_read_note(kbId=\"{kb_id}\", relPath=\"{rel_path}\")"
-                        ),
-                    },
-                    None => ResolvedKbMentionHint {
-                        kind: mention.kind,
-                        raw: mention.raw,
-                        value: mention.value.clone(),
-                        kb_id: None,
-                        rel_path: None,
-                        note_key: None,
-                        tool_hint: format!(
-                            "Call kb_search(text=\"{}\") to locate note",
-                            mention.value
-                        ),
-                    },
-                }
-            }
-            KbMentionKind::Folder => ResolvedKbMentionHint {
-                kind: mention.kind,
-                raw: mention.raw,
-                value: mention.value.clone(),
-                kb_id: None,
-                rel_path: Some(mention.value.clone()),
-                note_key: None,
-                tool_hint: format!("Call kb_search(folderPrefix=\"{}\")", mention.value),
-            },
-            KbMentionKind::Tag => ResolvedKbMentionHint {
-                kind: mention.kind,
-                raw: mention.raw,
-                value: mention.value.clone(),
-                kb_id: None,
-                rel_path: None,
-                note_key: None,
-                tool_hint: format!("Call kb_search(tags=[\"{}\"])", mention.value),
-            },
-            KbMentionKind::Type => ResolvedKbMentionHint {
-                kind: mention.kind,
-                raw: mention.raw,
-                value: mention.value.clone(),
-                kb_id: None,
-                rel_path: None,
-                note_key: None,
-                tool_hint: format!("Call kb_search(noteTypes=[\"{}\"])", mention.value),
-            },
-        };
-        resolved_hints.push(hint);
-    }
-
-    Ok((entries, resolved_hints))
+    Ok((entries, hints))
 }
 
 /// Formats a compact, deterministic `<knowledge_bases>` manifest block prepended ahead of
@@ -470,6 +501,25 @@ mod tests {
         assert_eq!(parsed[4].value, "architecture/kb");
         assert_eq!(parsed[5].kind, KbMentionKind::Type);
         assert_eq!(parsed[5].value, "adr");
+    }
+
+    #[test]
+    fn chinese_references_do_not_need_surrounding_spaces() {
+        let refs =
+            parse_kb_prompt_mentions("请看@note:部署，核对@note:“手册/安装 说明.md”！a@note:mail");
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].value, "部署");
+        assert_eq!(refs[1].value, "手册/安装 说明.md");
+        assert!(refs.iter().all(|m| !m.malformed));
+        for text in [
+            "请看@note:",
+            "@tag:#",
+            "@note: 说明",
+            "@note:“”",
+            "@note:‘缺右引号",
+        ] {
+            assert!(parse_kb_prompt_mentions(text)[0].malformed, "{text}");
+        }
     }
 
     #[test]

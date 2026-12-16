@@ -4789,6 +4789,7 @@ impl DesktopState {
                         msg.text,
                         msg.attachments,
                         msg.skill_refs,
+                        msg.kb_mentions,
                         Some(running_mode),
                         tx,
                     );
@@ -4890,6 +4891,7 @@ impl DesktopState {
                 msg.text,
                 msg.attachments,
                 msg.skill_refs,
+                msg.kb_mentions,
                 override_mode,
                 tx,
             );
@@ -4989,10 +4991,10 @@ impl DesktopState {
             .filter(|m| !missing_mcps.iter().any(|(id, _)| *id == m.id))
             .cloned()
             .collect();
-        let mut text_only_prefix = format_mcp_instruction_prefix(&remaining_mcps);
-        text_only_prefix.push_str(&crate::composer::format_kb_mentions_instruction_prefix(
+        let mut text_only_prefix = crate::composer::format_kb_mentions_instruction_prefix(
             &self.composer.pending_kb_mentions,
-        ));
+        );
+        text_only_prefix.push_str(&format_mcp_instruction_prefix(&remaining_mcps));
         let text_only_text = if text_only_prefix.is_empty() {
             payload.raw_body.clone()
         } else if payload.raw_body.is_empty() {
@@ -5059,6 +5061,7 @@ impl DesktopState {
         let msg_id = self.composer.next_msg_id;
         self.composer.next_msg_id = self.composer.next_msg_id.saturating_add(1);
         self.composer.messages.push(SentMessage {
+            kb_mentions: pending.draft_snapshot.pending_kb_mentions.clone(),
             id: msg_id,
             text: final_text.clone(),
             pills: pending.mention_pills.clone(),
@@ -5071,6 +5074,7 @@ impl DesktopState {
                 final_text,
                 pending.attachments,
                 final_skill_refs,
+                pending.draft_snapshot.pending_kb_mentions,
                 pending.override_running_mode,
                 tx,
             );
@@ -5172,7 +5176,14 @@ impl DesktopState {
         skill_refs: Vec<SkillRef>,
         tx: &mut Tx,
     ) {
-        self.dispatch_submitted_message_with_mode(text, attachments, skill_refs, None, tx);
+        self.dispatch_submitted_message_with_mode(
+            text,
+            attachments,
+            skill_refs,
+            Vec::new(),
+            None,
+            tx,
+        );
     }
 
     fn dispatch_submitted_message_with_mode(
@@ -5180,6 +5191,7 @@ impl DesktopState {
         text: String,
         attachments: Vec<ComposerImageDraft>,
         skill_refs: Vec<SkillRef>,
+        kb_mentions: Vec<crate::composer::KbMentionRef>,
         override_running_mode: Option<RunningSendMode>,
         tx: &mut Tx,
     ) {
@@ -5197,6 +5209,7 @@ impl DesktopState {
         {
             let mode = override_running_mode.unwrap_or(self.settings.running_send_mode);
             let item = QueuedFollowUp {
+                kb_mentions,
                 id: self.allocate_follow_up_id(),
                 text,
                 attachments,
@@ -5246,6 +5259,7 @@ impl DesktopState {
                 };
                 let local_id = self.allocate_local_send_id();
                 self.pending_live_sends.push(OptimisticUserMessage {
+                    kb_mentions: kb_mentions.clone(),
                     id: local_id,
                     thread_id: None,
                     text: text.clone(),
@@ -5281,6 +5295,7 @@ impl DesktopState {
                     plan_mode: self.selected_plan_mode,
                     text,
                     images: upload_images,
+                    kb_refs: kb_mentions.iter().map(|m| m.wire()).collect(),
                     skill_refs,
                 });
             }
@@ -5307,6 +5322,7 @@ impl DesktopState {
                     .unwrap_or(0);
                 let local_id = self.allocate_local_send_id();
                 self.pending_live_sends.push(OptimisticUserMessage {
+                    kb_mentions: kb_mentions.clone(),
                     id: local_id,
                     thread_id: Some(tid.clone()),
                     text: text.clone(),
@@ -5331,6 +5347,7 @@ impl DesktopState {
                     permission_mode: Some(self.selected_permission_mode),
                     plan_mode: Some(self.selected_plan_mode),
                     images: upload_images,
+                    kb_refs: kb_mentions.iter().map(|m| m.wire()).collect(),
                     skill_refs,
                 });
             }
@@ -5385,9 +5402,11 @@ impl DesktopState {
             .or(th.last_run_id);
         let text = item.text.clone();
         let skill_refs = item.skill_refs.clone();
+        let kb_refs = item.kb_mentions.iter().map(|m| m.wire()).collect();
         self.pending_steer_inflight
             .insert(local_steer_id, (tid.to_owned(), item));
         self.send_bridge(BridgeCommand::RunSteer {
+            kb_refs,
             local_steer_id,
             host_id: th.host_id,
             thread_id: th.id,
@@ -5426,8 +5445,10 @@ impl DesktopState {
         self.pending_capability_enable = None;
         if let Some(payload) = self.composer.build_submission_payload() {
             let current_attachments = std::mem::take(&mut self.composer.pending_images);
+            let kb_mentions = std::mem::take(&mut self.composer.pending_kb_mentions);
             self.composer.clear_draft();
             let saved = QueuedFollowUp {
+                kb_mentions,
                 id: self.allocate_follow_up_id(),
                 text: payload.body,
                 attachments: current_attachments,
@@ -5449,7 +5470,7 @@ impl DesktopState {
             self.composer.pending_images.push(draft);
         }
         self.composer
-            .restore_message_with_inline_skills(&item.text, &item.skill_refs);
+            .restore_turn(&item.text, &item.skill_refs, item.kb_mentions);
     }
 
     /// Removes `item_id` from the active thread's follow-up queue.
@@ -5518,6 +5539,7 @@ impl DesktopState {
             .unwrap_or(0);
         let local_id = self.allocate_local_send_id();
         self.pending_live_sends.push(OptimisticUserMessage {
+            kb_mentions: item.kb_mentions.clone(),
             id: local_id,
             thread_id: Some(tid.to_owned()),
             text: item.text.clone(),
@@ -5542,6 +5564,7 @@ impl DesktopState {
             permission_mode: Some(item.permission_mode),
             plan_mode: Some(item.plan_mode),
             images: upload_images,
+            kb_refs: item.kb_mentions.iter().map(|m| m.wire()).collect(),
             skill_refs: item.skill_refs,
         });
     }
@@ -5559,6 +5582,28 @@ impl DesktopState {
         let Some((tid, item)) = self.pending_steer_inflight.remove(&local_steer_id) else {
             return;
         };
+        if !steered
+            && (!item.kb_mentions.is_empty()
+                || !pigcode_host::kb::parse_kb_prompt_mentions(&item.text).is_empty())
+        {
+            // Never auto-drain a rejected reference on the next run completion.
+            self.restore_unsent(OptimisticUserMessage {
+                id: item.id,
+                thread_id: Some(tid),
+                text: item.text,
+                attachments: item.attachments,
+                skill_refs: item.skill_refs,
+                kb_mentions: item.kb_mentions,
+                baseline_seq: 0,
+                matched_seq: None,
+                run_id: None,
+                created_at_ms: chrono::Utc::now().timestamp_millis(),
+            });
+            self.show_toast(
+                error.unwrap_or_else(|| "当前 Agent 无法插话，已保留引用和草稿。".into()),
+            );
+            return;
+        }
         if let Some(err) = error {
             self.thread_follow_up_queues
                 .entry(tid)
@@ -17620,6 +17665,7 @@ impl DesktopState {
             .cloned()
             .or(child_summary.last_model_id);
         self.send_bridge(BridgeCommand::RunStart {
+            kb_refs: Vec::new(),
             local_send_id: send_id,
             host_id: child_summary.host_id,
             thread_id: child_summary.id,
@@ -17663,6 +17709,7 @@ impl DesktopState {
         let send_id = self.next_local_send_id;
         self.next_local_send_id = self.next_local_send_id.wrapping_add(1);
         self.send_bridge(BridgeCommand::RunStart {
+            kb_refs: Vec::new(),
             local_send_id: send_id,
             host_id: child_summary.host_id,
             thread_id: child_summary.id,

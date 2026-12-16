@@ -573,6 +573,8 @@ pub struct ThreadDraftOptionsResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadCreateParams {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kb_refs: Vec<crate::kb::KbTurnRef>,
     pub command_id: CommandId,
     pub project_id: ProjectId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -678,6 +680,8 @@ pub struct ThreadEventsResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RunStartParams {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kb_refs: Vec<crate::kb::KbTurnRef>,
     pub command_id: CommandId,
     pub thread_id: ThreadId,
     pub text: String,
@@ -781,6 +785,8 @@ pub struct ThreadCompactResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RunSteerParams {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kb_refs: Vec<crate::kb::KbTurnRef>,
     pub thread_id: ThreadId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<RunId>,

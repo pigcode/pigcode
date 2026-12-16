@@ -1038,6 +1038,7 @@ impl DesktopState {
                 },
             );
             self.send_bridge(BridgeCommand::RunStart {
+                kb_refs: Vec::new(),
                 local_send_id,
                 host_id,
                 thread_id,
@@ -1108,6 +1109,7 @@ impl DesktopState {
             .pending_steer_inflight
             .insert(local_steer_id, (thread_id.clone(), item));
         self.send_bridge(BridgeCommand::RunSteer {
+            kb_refs: Vec::new(),
             local_steer_id,
             host_id,
             thread_id,

@@ -48,11 +48,14 @@ pub(crate) async fn handle_thread_create(
     if parsed.instance_id.trim().is_empty() {
         return rpc_err(id, ErrorCode::InvalidParams, "instanceId must not be empty");
     }
-    if parsed.text.trim().is_empty() && parsed.attachment_ids.is_empty() {
+    if parsed.text.trim().is_empty()
+        && parsed.attachment_ids.is_empty()
+        && parsed.kb_refs.is_empty()
+    {
         return rpc_err(
             id,
             ErrorCode::InvalidParams,
-            "text or attachmentIds must not be empty",
+            "text, attachmentIds, or kbRefs must not be empty",
         );
     }
     if let Err(msg) = validate_attachment_ids(&parsed.attachment_ids) {
@@ -89,6 +92,7 @@ pub(crate) async fn handle_thread_create(
         fp_payload,
         &parsed.attachment_ids,
         &parsed.skill_refs,
+        &parsed.kb_refs,
         effort.as_deref(),
     );
 
@@ -277,6 +281,7 @@ pub(crate) async fn handle_thread_create(
             prompt: parsed.text,
             attachments: turn_attachments,
             skill_refs: parsed.skill_refs,
+            kb_refs: parsed.kb_refs,
             pre_resolved_skills: Vec::new(),
             agent_id: Some(resolved.agent_id),
             instance_id: Some(resolved.instance_id),

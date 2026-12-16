@@ -66,6 +66,115 @@ final class FakeRpcTransport implements RpcTransport {
 }
 
 void main() {
+  test(
+    'an older host never receives a turn with an unverified reference',
+    () async {
+      final transport = FakeRpcTransport();
+      final client = PigcodeRpcClient(transport: transport);
+      addTearDown(client.close);
+      var supported = false;
+      const refs = <KbTurnRef>[
+        KbTurnRef(
+          hostId: 'host',
+          kbId: 'A',
+          kind: KbReferenceKind.note,
+          value: '手册/部署 说明.md',
+          noteKey: 'nt_a',
+        ),
+        KbTurnRef(
+          hostId: 'host',
+          kbId: 'B',
+          kind: KbReferenceKind.note,
+          value: '手册/部署 说明.md',
+          noteKey: 'path:手册/部署 说明.md',
+          contentSha256: 'digest',
+        ),
+      ];
+      transport.onRequest = (req) async {
+        if (req.method == RpcMethods.kbList) {
+          transport.deliverMessage(
+            RpcSuccess(
+              id: req.id,
+              result: <String, Object?>{
+                'kbs': <Object?>[],
+                if (supported) 'supportsTurnRefs': true,
+              },
+            ),
+          );
+          return;
+        }
+        transport.deliverMessage(
+          RpcSuccess(
+            id: req.id,
+            result: const RunStartResult(
+              runId: 'test',
+              status: RunStatus.queued,
+              receipt: CommandReceipt(
+                commandId: 'cmd',
+                createdAt: '2026-12-16',
+                result: {},
+              ),
+            ).toJson(),
+          ),
+        );
+      };
+      const start = RunStartParams(
+        threadId: 'thread',
+        commandId: 'cmd',
+        text: '比较',
+        kbRefs: refs,
+      );
+      const create = ThreadCreateParams(
+        projectId: 'project',
+        instanceId: 'local',
+        commandId: 'cmd',
+        text: '比较',
+        permissionMode: PermissionMode.approvalRequired,
+        kbRefs: refs,
+      );
+      for (final op in <Future<Object?> Function()>[
+        () => client.runStart(start),
+        () => client.threadCreate(create),
+        for (final text in ['检查 @note:部署', '请看@note:部署，帮我核对', '请看@note:'])
+          () => client.runStart(
+            RunStartParams(threadId: 'thread', commandId: 'cmd', text: text),
+          ),
+      ]) {
+        await expectLater(
+          op(),
+          throwsA(
+            isA<RpcClientException>().having(
+              (e) => e.message,
+              'message',
+              contains('升级主机'),
+            ),
+          ),
+        );
+      }
+      expect(
+        transport.sentRequests.map((r) => r.method),
+        everyElement(RpcMethods.kbList),
+      );
+      await client.runStart(
+        const RunStartParams(
+          threadId: 'thread',
+          commandId: 'cmd',
+          text: '普通消息',
+        ),
+      );
+      expect(transport.sentRequests, hasLength(6));
+      supported = true;
+      await client.runStart(start);
+      final sent = transport.sentRequests.last;
+      expect(sent.method, RpcMethods.runStart);
+      expect(
+        RunStartParams.fromJson(sent.params! as Map<String, Object?>).kbRefs,
+        refs,
+      );
+      expect(ThreadCreateParams.fromJson(create.toJson()).kbRefs, refs);
+    },
+  );
+
   group('PigcodeRpcClient full-duplex JSON-RPC 2.0', () {
     test('handles concurrent out-of-order responses cleanly', () async {
       final transport = FakeRpcTransport();

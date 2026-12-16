@@ -5846,7 +5846,11 @@ fn build_composer_skills_strip(state: &DesktopState, t: &PigcodeTheme) -> Option
 
     for kb_ref in &state.composer.pending_kb_mentions {
         let ref_id_remove = kb_ref.id.clone();
-        let display_label = kb_ref.display_label.clone();
+        let display_label = if kb_ref.kind == crate::composer::KbMentionKind::Note {
+            format!("{} · {}", kb_ref.kb_name, kb_ref.display_label)
+        } else {
+            kb_ref.display_label.clone()
+        };
         let prefix = kb_ref.kind.prefix();
         let glyph = match kb_ref.kind {
             crate::composer::KbMentionKind::Kb => &crate::ui::kb::ICON_BOOK_OPEN,

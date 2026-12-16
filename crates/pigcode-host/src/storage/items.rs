@@ -578,7 +578,49 @@ pub(crate) fn list_items_conn(
     Ok(out)
 }
 
+/// The subset of a timeline entry needed by the excerpt editor. Avoid
+/// decoding arbitrary tool/attachment payloads for every template change.
+pub(crate) struct ExcerptItem {
+    pub position: i64,
+    pub kind: ThreadItemKind,
+    pub run_id: Option<RunId>,
+    pub text: String,
+    pub updated_seq: u64,
+}
+
 impl StorageHandle {
+    pub(crate) async fn excerpt_items(
+        &self,
+        thread: ThreadId,
+        run: Option<RunId>,
+    ) -> Result<Vec<ExcerptItem>, StorageError> {
+        self.run(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT position,kind,run_id,text,updated_seq FROM thread_items
+                 WHERE thread_id = ?1 AND (?2 IS NULL OR run_id = ?2)
+                   AND parent_tool_use_id IS NULL
+                   AND kind IN ('user_message','assistant_message','file_change')
+                 ORDER BY position, id",
+            )?;
+            let mut rows = stmt.query(params![thread.0, run.map(|r| r.0)])?;
+            let mut items = Vec::new();
+            while let Some(row) = rows.next()? {
+                let text: String = row.get(3)?;
+                if !text.trim().is_empty() {
+                    items.push(ExcerptItem {
+                        position: row.get(0)?,
+                        kind: ThreadItemKind::parse(&row.get::<_, String>(1)?)?,
+                        run_id: row.get::<_, Option<String>>(2)?.map(RunId),
+                        text,
+                        updated_seq: i64_to_u64(row.get(4)?, "thread_items.updated_seq")?,
+                    });
+                }
+            }
+            Ok(items)
+        })
+        .await
+    }
+
     /// Fetches a single projected timeline item by ID.
     pub async fn get_thread_item(&self, id: String) -> Result<Option<ThreadItem>, StorageError> {
         self.run(move |conn| get_item_conn(conn, &id)).await

@@ -121,6 +121,23 @@ pub fn extract_note_source(fm: Option<&Map<String, Value>>) -> Option<KbNoteSour
         project_id: get_str("project_id", "projectId").map(ProjectId),
         thread_id: get_str("thread_id", "threadId").map(ThreadId),
         run_id: get_str("run_id", "runId").map(RunId),
+        selected_seq: obj
+            .get("selected_seq")
+            .or_else(|| obj.get("selectedSeq"))
+            .and_then(Value::as_u64),
+        final_seq: obj
+            .get("final_seq")
+            .or_else(|| obj.get("finalSeq"))
+            .and_then(Value::as_u64),
+        item_seqs: obj
+            .get("item_seqs")
+            .or_else(|| obj.get("itemSeqs"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .collect(),
+        partial: obj.get("partial").and_then(Value::as_bool),
     };
     if src.host_id.is_none()
         && src.project_id.is_none()
@@ -148,6 +165,18 @@ pub fn note_source_to_value(source: &KbNoteSource) -> Value {
     }
     if let Some(ref run_id) = source.run_id {
         map.insert("run_id".to_owned(), Value::String(run_id.0.clone()));
+    }
+    if let Some(seq) = source.selected_seq {
+        map.insert("selected_seq".into(), seq.into());
+    }
+    if let Some(seq) = source.final_seq {
+        map.insert("final_seq".into(), seq.into());
+    }
+    if !source.item_seqs.is_empty() {
+        map.insert("item_seqs".into(), serde_json::json!(source.item_seqs));
+    }
+    if let Some(partial) = source.partial {
+        map.insert("partial".into(), partial.into());
     }
     Value::Object(map)
 }
@@ -193,6 +222,7 @@ pub fn note_summary_to_wire_with_aliases(
     let tags = index.note_tags(&summary.note_key).unwrap_or_default();
     let (backlink_count, outlink_count) = query_link_counts(index, &summary.note_key);
     KbNoteSummary {
+        content_sha256: Some(summary.content_sha256.clone()),
         note_key: summary.note_key.clone(),
         note_id: summary.note_id.clone(),
         rel_path: summary.rel_path.clone(),
@@ -232,6 +262,7 @@ pub fn note_detail_to_wire(index: &KbIndex, detail: NoteDetail) -> KbNoteDetail 
         .unwrap_or_default();
 
     let summary = KbNoteSummary {
+        content_sha256: Some(detail.content_sha256.clone()),
         note_key: detail.note_key,
         note_id: detail.note_id,
         rel_path: detail.rel_path,
@@ -318,6 +349,7 @@ fn convert_tree_list(
             .flatten();
 
         out.push(KbTreeNode {
+            content_sha256: note_meta.map(|m| m.content_sha256.clone()),
             kind,
             name: node.name,
             rel_path: node.rel_path,
@@ -661,6 +693,7 @@ pub fn view_query_result_to_wire(
             .flatten()
             .map(|s| note_summary_to_wire_with_aliases(index, &s, aliases.clone()))
             .unwrap_or_else(|| KbNoteSummary {
+                content_sha256: None,
                 note_key: row.note_key.clone(),
                 note_id: None,
                 rel_path: row.rel_path.clone(),

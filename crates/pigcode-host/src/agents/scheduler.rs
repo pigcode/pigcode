@@ -55,9 +55,7 @@ use crate::git::{
     CaptureCheckpointRequest, CheckpointEngine, FinalizeRunCheckpointRequest, GitError,
     RestoreCheckpointRequest, resolve_repo_layout,
 };
-use crate::kb::{
-    KnowledgeBaseManager, format_turn_prompt_with_kb_manifest, prepare_run_kb_context,
-};
+use crate::kb::{KnowledgeBaseManager, format_turn_prompt_with_kb_manifest};
 use crate::storage::{
     AgentSessionRecord, AgentSessionStatus, HandoffDelivery, HandoffStrategy, ItemAttribution,
     NewAgentSession, NewCheckpoint, NewRun, NewRunUsage, NewThreadEvent, RunInitiatorMetadata,
@@ -187,6 +185,7 @@ pub struct StartRunRequest {
     pub attachments: Vec<TurnImageAttachment>,
     /// Optional explicit `$skill` references accompanying this user turn.
     pub skill_refs: Vec<SkillRef>,
+    pub kb_refs: Vec<pigcode_protocol::KbTurnRef>,
     /// Optional skills already resolved by an upstream domain service (e.g. `BotHome`
     /// `bot-skill:<slug>` entries) so `SkillsManager` skips re-resolving their IDs while
     /// preserving `skill_refs` on the persisted user message event.
@@ -258,6 +257,7 @@ impl StartRunRequest {
             prompt: prompt.into(),
             attachments: Vec::new(),
             skill_refs: Vec::new(),
+            kb_refs: Vec::new(),
             pre_resolved_skills: Vec::new(),
             agent_id: None,
             instance_id: None,
@@ -291,6 +291,7 @@ pub struct SteerRunRequest {
     pub prompt: String,
     pub attachments: Vec<TurnImageAttachment>,
     pub skill_refs: Vec<SkillRef>,
+    pub kb_refs: Vec<pigcode_protocol::KbTurnRef>,
     pub pre_resolved_skills: Vec<ResolvedTurnSkill>,
 }
 
@@ -303,6 +304,7 @@ impl SteerRunRequest {
             prompt: prompt.into(),
             attachments: Vec::new(),
             skill_refs: Vec::new(),
+            kb_refs: Vec::new(),
             pre_resolved_skills: Vec::new(),
         }
     }
@@ -421,6 +423,7 @@ struct PreparedRunJob {
     prompt: String,
     attachments: Vec<TurnImageAttachment>,
     skill_refs: Vec<SkillRef>,
+    kb_refs: Vec<pigcode_protocol::KbTurnRef>,
     resolved_skills: Vec<ResolvedTurnSkill>,
     policy: ExecutionPolicySnapshot,
     plan_mode_explicit: bool,
@@ -1005,6 +1008,32 @@ impl RunScheduler {
             || guard.queued.iter().any(|q| q.job.thread_id == *thread_id)
     }
 
+    async fn bind_kb_refs(
+        &self,
+        thread: &ThreadId,
+        prompt: &str,
+        choices: &[pigcode_protocol::KbTurnRef],
+    ) -> Result<Vec<pigcode_protocol::KbTurnRef>, SchedulerError> {
+        if choices.is_empty() && !prompt.contains('@') {
+            return Ok(vec![]);
+        }
+        let Some(manager) = self.kb_manager() else {
+            if choices.is_empty() && crate::kb::parse_kb_prompt_mentions(prompt).is_empty() {
+                return Ok(vec![]);
+            }
+            return Err(SchedulerError::InvalidRequest(
+                "主机未启用知识库，无法解析引用。".into(),
+            ));
+        };
+        crate::kb::prompt::bind_turn_references(&manager, thread, prompt, choices)
+            .await
+            .map_err(|e| {
+                SchedulerError::InvalidRequest(
+                    e.to_rpc_error(pigcode_protocol::DeviceRole::Mobile).message,
+                )
+            })
+    }
+
     /// Admits a new run for `request.thread_id`, locking its [`ExecutionPolicySnapshot`]
     /// immediately and either starting it in the concurrency pool or queueing it (up to
     /// `max_queued_runs`) while enforcing strict per-thread serialization.
@@ -1012,6 +1041,7 @@ impl RunScheduler {
         if request.prompt.trim().is_empty()
             && request.attachments.is_empty()
             && request.skill_refs.is_empty()
+            && request.kb_refs.is_empty()
             && request.pre_resolved_skills.is_empty()
         {
             return Err(SchedulerError::InvalidRequest(
@@ -1037,6 +1067,9 @@ impl RunScheduler {
                 message: "会话已归档，无法继续运行".to_owned(),
             }));
         }
+        let kb_refs = self
+            .bind_kb_refs(&thread.id, &request.prompt, &request.kb_refs)
+            .await?;
         let owning_project = self
             .inner
             .storage
@@ -1324,9 +1357,14 @@ impl RunScheduler {
             adapter,
             initial_agent_session_id: session_record.id,
             mode: PreparedRunMode::Prompt,
-            prompt: request.prompt,
+            prompt: if request.kb_refs.is_empty() {
+                request.prompt
+            } else {
+                crate::kb::prompt::turn_body(&request.prompt, &request.kb_refs).to_owned()
+            },
             attachments: request.attachments,
             skill_refs: request.skill_refs,
+            kb_refs,
             resolved_skills,
             policy: policy.clone(),
             plan_mode_explicit,
@@ -1575,6 +1613,7 @@ impl RunScheduler {
         if request.prompt.trim().is_empty()
             && request.attachments.is_empty()
             && request.skill_refs.is_empty()
+            && request.kb_refs.is_empty()
             && request.pre_resolved_skills.is_empty()
         {
             return Err(SchedulerError::InvalidRequest(
@@ -1653,10 +1692,37 @@ impl RunScheduler {
                 .map_err(|err| SchedulerError::InvalidRequest(err.to_string()))?;
             resolved_skills.append(&mut from_mgr);
         }
-        let effective_prompt = if resolved_skills.is_empty() {
-            request.prompt.clone()
+        let text = crate::kb::prompt::turn_body(&request.prompt, &request.kb_refs);
+        let effective_prompt = format_turn_prompt_with_skills(text, &resolved_skills);
+
+        let mut refs = self
+            .bind_kb_refs(&request.thread_id, &request.prompt, &request.kb_refs)
+            .await?;
+        let mut staged = None;
+        let effective_prompt = if refs.is_empty() {
+            effective_prompt
         } else {
-            format_turn_prompt_with_skills(&request.prompt, &resolved_skills)
+            let manager = self.kb_manager().ok_or_else(|| {
+                SchedulerError::InvalidRequest("知识库已不可用，请重新选择。".into())
+            })?;
+            let (entries, hints) =
+                crate::kb::prompt::prepare_bound_context(&manager, &request.thread_id, &mut refs)
+                    .await
+                    .map_err(|e| {
+                        SchedulerError::InvalidRequest(
+                            e.to_rpc_error(pigcode_protocol::DeviceRole::Mobile).message,
+                        )
+                    })?;
+            staged = Some(
+                manager
+                    .stage_references(&request.thread_id, &run_id, &refs)
+                    .ok_or_else(|| {
+                        SchedulerError::InvalidRequest(
+                            "原运行已不可用，请保留引用并重新发送。".into(),
+                        )
+                    })?,
+            );
+            format_turn_prompt_with_kb_manifest(&effective_prompt, &entries, &hints)
         };
 
         let steered = adapter
@@ -1678,6 +1744,9 @@ impl RunScheduler {
             });
         }
 
+        if let Some(guard) = staged {
+            guard.accept();
+        }
         let attachment_refs: Vec<ImageAttachmentRef> = request
             .attachments
             .iter()
@@ -2103,6 +2172,7 @@ impl RunScheduler {
             prompt: command_text,
             attachments: Vec::new(),
             skill_refs: Vec::new(),
+            kb_refs: Vec::new(),
             resolved_skills: Vec::new(),
             policy,
             plan_mode_explicit: false,
@@ -3114,21 +3184,34 @@ impl RunScheduler {
             };
         let prompt_with_skills =
             format_turn_prompt_with_skills(&prompt_with_fallback, &job.resolved_skills);
+        // Keep file identity guards alive for the entire adapter request, including
+        // handoffs and mid-turn steering. Explicit references must fail closed.
+        let _kb_guard;
         let base_prompt = if !is_compact_run && let Some(kb_mgr) = self.kb_manager() {
-            match prepare_run_kb_context(&kb_mgr, &job.thread_id, &job.prompt).await {
-                Ok((entries, mentions)) if !entries.is_empty() => {
-                    format_turn_prompt_with_kb_manifest(&prompt_with_skills, &entries, &mentions)
+            let mut refs = job.kb_refs.clone();
+            match crate::kb::prompt::prepare_bound_context(&kb_mgr, &job.thread_id, &mut refs).await
+            {
+                Ok((entries, hints)) => {
+                    _kb_guard = kb_mgr.hold_references(&job.thread_id, &job.run_id, &refs);
+                    format_turn_prompt_with_kb_manifest(&prompt_with_skills, &entries, &hints)
                 }
-                Ok(_) => prompt_with_skills,
+                Err(err) if !refs.is_empty() => {
+                    let error = err.to_rpc_error(pigcode_protocol::DeviceRole::Mobile);
+                    return Err(RunOutcomeError::Failed {
+                        code: error.code,
+                        message: error.message,
+                    });
+                }
                 Err(err) => {
-                    warn!(
-                        run_id = %job.run_id.0,
-                        error = %err,
-                        "failed building concise KB manifest for run; continuing without KB manifest"
-                    );
+                    warn!(run_id = %job.run_id.0,error = %err,"failed building optional KB manifest");
                     prompt_with_skills
                 }
             }
+        } else if !job.kb_refs.is_empty() {
+            return Err(RunOutcomeError::Failed {
+                code: ErrorCode::Conflict,
+                message: "知识库已不可用，请重新选择。".into(),
+            });
         } else {
             prompt_with_skills
         };

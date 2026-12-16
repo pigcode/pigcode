@@ -362,6 +362,14 @@ pub struct KbTemplateApplyDraft {
     pub extra_vars: BTreeMap<String, TextEdit>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DistillPicker {
+    Library,
+    NoteType,
+    Template,
+    Answer,
+}
+
 /// Modal state for Thread -> Knowledge Base one-click Distill (`kb.distill.{preview,commit}`).
 #[derive(Debug, Clone, Default)]
 pub struct KbDistillModalState {
@@ -381,8 +389,87 @@ pub struct KbDistillModalState {
     pub tags_edit: TextEdit,
     pub body_edit: TextEdit,
     pub draft: Option<KbDistillDraft>,
-    pub kb_picker_open: bool,
-    pub type_picker_open: bool,
+    pub picker: Option<DistillPicker>,
+    pub selected_seq: Option<u64>,
+    pub replies: Vec<(u64, String)>,
+    pub plain: bool,
+    pub full_text: bool,
+    pub kept_body: bool,
+    pub kept_path: bool,
+    pub reviewing: bool,
+    pub confirmed: bool,
+    pub error: Option<String>,
+}
+
+impl KbDistillModalState {
+    pub fn has_preedit(&self) -> bool {
+        [
+            &self.title_edit,
+            &self.rel_path_edit,
+            &self.tags_edit,
+            &self.body_edit,
+        ]
+        .iter()
+        .any(|edit| edit.preedit().is_some())
+    }
+
+    pub fn needs_review(&self) -> bool {
+        self.kept_body
+            || self.kept_path
+            || self
+                .draft
+                .as_ref()
+                .is_some_and(|d| d.source.partial == Some(true))
+    }
+
+    pub fn apply_preview(&mut self, dr: KbDistillDraft) {
+        if self.kb_id.as_ref() != Some(&dr.kb_id)
+            || dr.source.host_id != self.host_id
+            || dr.source.thread_id != self.thread_id
+            || (self.run_id.is_some() && dr.source.run_id != self.run_id)
+        {
+            self.error = Some("来源已变化，请回到原会话重新选择。".into());
+            return;
+        }
+        if (dr.extraction.is_none()
+            && (self.selected_seq.is_some()
+                || self.template_slug.is_some()
+                || self.plain
+                || self.full_text))
+            || (self.selected_seq.is_some() && self.selected_seq != dr.source.selected_seq)
+        {
+            self.error = Some("当前主机无法核对选中的回复或模板，请升级主机。".into());
+            return;
+        }
+        let next = KbDistillInputs {
+            title: dr.title.clone(),
+            path: dr.suggested_rel_path.clone(),
+            tags: dr.tags.join(", "),
+            body: dr.body.clone(),
+        };
+        if let Some(old) = self.preview_baseline.as_ref() {
+            // Compare against the last host suggestion, not a snapshot taken
+            // when switching the picker (which may already include edits).
+            for (edit, before, after) in [
+                (&mut self.title_edit, &old.title, &next.title),
+                (&mut self.rel_path_edit, &old.path, &next.path),
+                (&mut self.tags_edit, &old.tags, &next.tags),
+                (&mut self.body_edit, &old.body, &next.body),
+            ] {
+                if &edit.text == before && edit.preedit().is_none() && before != after {
+                    edit.replace_text(after.clone());
+                }
+            }
+            self.kept_body = (self.body_edit.text != next.body
+                || self.body_edit.preedit().is_some())
+                && (self.kept_body || old.body != next.body);
+            self.kept_path = (self.rel_path_edit.text != next.path
+                || self.rel_path_edit.preedit().is_some())
+                && (self.kept_path || old.path != next.path);
+        }
+        self.preview_baseline = Some(Box::new(next));
+        self.draft = Some(dr);
+    }
 }
 
 /// Last suggested values. A late preview may only update untouched fields.

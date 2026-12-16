@@ -14,6 +14,7 @@ pub(super) fn turn_fingerprint(
     mut payload: Value,
     attachment_ids: &[AttachmentId],
     skill_refs: &[SkillRef],
+    kb_refs: &[pigcode_protocol::KbTurnRef],
     effort: Option<&str>,
 ) -> String {
     if !attachment_ids.is_empty() {
@@ -21,6 +22,9 @@ pub(super) fn turn_fingerprint(
     }
     if !skill_refs.is_empty() {
         payload["skillRefs"] = json!(skill_refs);
+    }
+    if !kb_refs.is_empty() {
+        payload["kbRefs"] = json!(kb_refs);
     }
     if let Some(effort) = effort {
         payload["effort"] = json!(effort);

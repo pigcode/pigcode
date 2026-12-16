@@ -808,6 +808,7 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
             shared::THREAD_CREATE,
             Some(
                 serde_json::to_value(ThreadCreateParams {
+                    kb_refs: Vec::new(),
                     command_id: CommandId(Uuid::new_v4().to_string()),
                     project_id: project.id.clone(),
                     worktree_id: None,
@@ -833,6 +834,7 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
         shared::THREAD_CREATE,
         Some(
             serde_json::to_value(ThreadCreateParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId(Uuid::new_v4().to_string()),
                 project_id: project.id.clone(),
                 worktree_id: None,
@@ -973,6 +975,7 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
         shared::RUN_START,
         Some(
             serde_json::to_value(RunStartParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId(Uuid::new_v4().to_string()),
                 thread_id: created.thread.id.clone(),
                 text: String::new(),
@@ -1109,6 +1112,7 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
                 shared::THREAD_CREATE,
                 Some(
                     serde_json::to_value(ThreadCreateParams {
+                        kb_refs: Vec::new(),
                         command_id: CommandId(Uuid::new_v4().to_string()),
                         project_id: project.id,
                         worktree_id: None,
@@ -1143,6 +1147,7 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
                 shared::RUN_START,
                 Some(
                     serde_json::to_value(RunStartParams {
+                        kb_refs: Vec::new(),
                         command_id: CommandId(Uuid::new_v4().to_string()),
                         thread_id: created.thread.id,
                         text: "hello".to_owned(),

@@ -297,6 +297,33 @@ enum KbNoteChangeKind {
   String toJson() => wireValue;
 }
 
+enum KbReferenceKind {
+  kb('kb'),
+  note('note'),
+  folder('folder'),
+  tag('tag'),
+  type('type'),
+  unknown('unknown');
+
+  const KbReferenceKind(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static KbReferenceKind fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
 /// Category of `.pigcode-kb/` meta-layer change broadcast via `kb.schemaChanged`.
 enum KbSchemaChangeKind {
   manifest('manifest'),
@@ -1754,6 +1781,7 @@ final class KbDataView {
 final class KbDistillCommitParams {
   const KbDistillCommitParams({
     required this.body,
+    this.confirmPartial = false,
     required this.kbId,
     this.noteType,
     this.properties,
@@ -1766,6 +1794,7 @@ final class KbDistillCommitParams {
   factory KbDistillCommitParams.fromJson(Map<String, Object?> json) {
     return KbDistillCommitParams(
       body: readJsonString(json, 'body'),
+      confirmPartial: readOptionalJsonBool(json, 'confirmPartial') ?? false,
       kbId: readJsonString(json, 'kbId'),
       noteType: readOptionalJsonString(json, 'noteType'),
       properties: json['properties'],
@@ -1777,6 +1806,7 @@ final class KbDistillCommitParams {
   }
 
   final String body;
+  final bool confirmPartial;
   final KbId kbId;
   final String? noteType;
   final Object? properties;
@@ -1787,6 +1817,7 @@ final class KbDistillCommitParams {
 
   Map<String, Object?> toJson() => <String, Object?>{
         'body': body,
+        'confirmPartial': confirmPartial,
         'kbId': kbId,
         if (noteType != null) 'noteType': noteType,
         if (properties != null) 'properties': properties,
@@ -1801,6 +1832,7 @@ final class KbDistillCommitParams {
       identical(this, other) ||
       (other is KbDistillCommitParams &&
           body == other.body &&
+          confirmPartial == other.confirmPartial &&
           kbId == other.kbId &&
           noteType == other.noteType &&
           jsonDeepEquals(properties, other.properties) &&
@@ -1812,6 +1844,7 @@ final class KbDistillCommitParams {
   @override
   int get hashCode => Object.hash(
         body.hashCode,
+        confirmPartial.hashCode,
         kbId.hashCode,
         noteType.hashCode,
         jsonDeepHash(properties),
@@ -1822,7 +1855,7 @@ final class KbDistillCommitParams {
       );
 
   @override
-  String toString() => 'KbDistillCommitParams(body: $body, kbId: $kbId, noteType: $noteType, properties: $properties, relPath: $relPath, source: $source, tags: $tags, title: $title)';
+  String toString() => 'KbDistillCommitParams(body: $body, confirmPartial: $confirmPartial, kbId: $kbId, noteType: $noteType, properties: $properties, relPath: $relPath, source: $source, tags: $tags, title: $title)';
 }
 
 final class KbDistillCommitResult {
@@ -1860,6 +1893,7 @@ final class KbDistillDraft {
   const KbDistillDraft({
     required this.body,
     this.diagnostics = const <KbPropertyDiagnostic>[],
+    this.extraction,
     required this.kbId,
     this.noteType,
     required this.properties,
@@ -1873,6 +1907,7 @@ final class KbDistillDraft {
     return KbDistillDraft(
       body: readJsonString(json, 'body'),
       diagnostics: readOptionalJsonList<KbPropertyDiagnostic>(json, 'diagnostics', (item) => KbPropertyDiagnostic.fromJson(coerceJsonObject(item, 'diagnostics'))) ?? const <KbPropertyDiagnostic>[],
+      extraction: readOptionalJsonModel(json, 'extraction', KbDistillExtraction.fromJson),
       kbId: readJsonString(json, 'kbId'),
       noteType: readOptionalJsonString(json, 'noteType'),
       properties: readRequiredJsonAny(json, 'properties'),
@@ -1885,6 +1920,7 @@ final class KbDistillDraft {
 
   final String body;
   final List<KbPropertyDiagnostic> diagnostics;
+  final KbDistillExtraction? extraction;
   final KbId kbId;
   final String? noteType;
   final Object? properties;
@@ -1896,6 +1932,7 @@ final class KbDistillDraft {
   Map<String, Object?> toJson() => <String, Object?>{
         'body': body,
         if (diagnostics.isNotEmpty) 'diagnostics': diagnostics.map((item) => item.toJson()).toList(),
+        if (extraction case final value?) 'extraction': value.toJson(),
         'kbId': kbId,
         if (noteType != null) 'noteType': noteType,
         'properties': properties,
@@ -1911,6 +1948,7 @@ final class KbDistillDraft {
       (other is KbDistillDraft &&
           body == other.body &&
           jsonDeepEquals(diagnostics, other.diagnostics) &&
+          extraction == other.extraction &&
           kbId == other.kbId &&
           noteType == other.noteType &&
           jsonDeepEquals(properties, other.properties) &&
@@ -1923,6 +1961,7 @@ final class KbDistillDraft {
   int get hashCode => Object.hash(
         body.hashCode,
         jsonDeepHash(diagnostics),
+        extraction.hashCode,
         kbId.hashCode,
         noteType.hashCode,
         jsonDeepHash(properties),
@@ -1933,15 +1972,68 @@ final class KbDistillDraft {
       );
 
   @override
-  String toString() => 'KbDistillDraft(body: $body, diagnostics: $diagnostics, kbId: $kbId, noteType: $noteType, properties: $properties, source: $source, suggestedRelPath: $suggestedRelPath, tags: $tags, title: $title)';
+  String toString() => 'KbDistillDraft(body: $body, diagnostics: $diagnostics, extraction: $extraction, kbId: $kbId, noteType: $noteType, properties: $properties, source: $source, suggestedRelPath: $suggestedRelPath, tags: $tags, title: $title)';
+}
+
+final class KbDistillExtraction {
+  const KbDistillExtraction({
+    this.appliedTemplate,
+    required this.omittedItems,
+    this.runStatus,
+    required this.truncatedItems,
+  });
+
+  factory KbDistillExtraction.fromJson(Map<String, Object?> json) {
+    return KbDistillExtraction(
+      appliedTemplate: readOptionalJsonString(json, 'appliedTemplate'),
+      omittedItems: readJsonInt(json, 'omittedItems'),
+      runStatus: readOptionalJsonEnum(json, 'runStatus', RunStatus.fromJson),
+      truncatedItems: readJsonInt(json, 'truncatedItems'),
+    );
+  }
+
+  final String? appliedTemplate;
+  final int omittedItems;
+  final RunStatus? runStatus;
+  final int truncatedItems;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (appliedTemplate != null) 'appliedTemplate': appliedTemplate,
+        'omittedItems': omittedItems,
+        if (runStatus case final value?) 'runStatus': value.toJson(),
+        'truncatedItems': truncatedItems,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbDistillExtraction &&
+          appliedTemplate == other.appliedTemplate &&
+          omittedItems == other.omittedItems &&
+          runStatus == other.runStatus &&
+          truncatedItems == other.truncatedItems);
+
+  @override
+  int get hashCode => Object.hash(
+        appliedTemplate.hashCode,
+        omittedItems.hashCode,
+        runStatus.hashCode,
+        truncatedItems.hashCode,
+      );
+
+  @override
+  String toString() => 'KbDistillExtraction(appliedTemplate: $appliedTemplate, omittedItems: $omittedItems, runStatus: $runStatus, truncatedItems: $truncatedItems)';
 }
 
 final class KbDistillPreviewParams {
   const KbDistillPreviewParams({
+    this.fullText = false,
     this.instructions,
     required this.kbId,
     this.noteType,
+    this.plain = false,
     this.runId,
+    this.selectedSeq,
     this.templateSlug,
     required this.threadId,
     this.title,
@@ -1949,29 +2041,38 @@ final class KbDistillPreviewParams {
 
   factory KbDistillPreviewParams.fromJson(Map<String, Object?> json) {
     return KbDistillPreviewParams(
+      fullText: readOptionalJsonBool(json, 'fullText') ?? false,
       instructions: readOptionalJsonString(json, 'instructions'),
       kbId: readJsonString(json, 'kbId'),
       noteType: readOptionalJsonString(json, 'noteType'),
+      plain: readOptionalJsonBool(json, 'plain') ?? false,
       runId: readOptionalJsonString(json, 'runId'),
+      selectedSeq: readOptionalJsonInt(json, 'selectedSeq'),
       templateSlug: readOptionalJsonString(json, 'templateSlug'),
       threadId: readJsonString(json, 'threadId'),
       title: readOptionalJsonString(json, 'title'),
     );
   }
 
+  final bool fullText;
   final String? instructions;
   final KbId kbId;
   final String? noteType;
+  final bool plain;
   final RunId? runId;
+  final int? selectedSeq;
   final String? templateSlug;
   final ThreadId threadId;
   final String? title;
 
   Map<String, Object?> toJson() => <String, Object?>{
+        'fullText': fullText,
         if (instructions != null) 'instructions': instructions,
         'kbId': kbId,
         if (noteType != null) 'noteType': noteType,
+        'plain': plain,
         if (runId != null) 'runId': runId,
+        if (selectedSeq != null) 'selectedSeq': selectedSeq,
         if (templateSlug != null) 'templateSlug': templateSlug,
         'threadId': threadId,
         if (title != null) 'title': title,
@@ -1981,27 +2082,33 @@ final class KbDistillPreviewParams {
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is KbDistillPreviewParams &&
+          fullText == other.fullText &&
           instructions == other.instructions &&
           kbId == other.kbId &&
           noteType == other.noteType &&
+          plain == other.plain &&
           runId == other.runId &&
+          selectedSeq == other.selectedSeq &&
           templateSlug == other.templateSlug &&
           threadId == other.threadId &&
           title == other.title);
 
   @override
   int get hashCode => Object.hash(
+        fullText.hashCode,
         instructions.hashCode,
         kbId.hashCode,
         noteType.hashCode,
+        plain.hashCode,
         runId.hashCode,
+        selectedSeq.hashCode,
         templateSlug.hashCode,
         threadId.hashCode,
         title.hashCode,
       );
 
   @override
-  String toString() => 'KbDistillPreviewParams(instructions: $instructions, kbId: $kbId, noteType: $noteType, runId: $runId, templateSlug: $templateSlug, threadId: $threadId, title: $title)';
+  String toString() => 'KbDistillPreviewParams(fullText: $fullText, instructions: $instructions, kbId: $kbId, noteType: $noteType, plain: $plain, runId: $runId, selectedSeq: $selectedSeq, templateSlug: $templateSlug, threadId: $threadId, title: $title)';
 }
 
 final class KbDistillPreviewResult {
@@ -3195,31 +3302,39 @@ final class KbListParams {
 final class KbListResult {
   const KbListResult({
     required this.kbs,
+    this.supportsTurnRefs = false,
   });
 
   factory KbListResult.fromJson(Map<String, Object?> json) {
     return KbListResult(
       kbs: readJsonList<KbSummary>(json, 'kbs', (item) => KbSummary.fromJson(coerceJsonObject(item, 'kbs'))),
+      supportsTurnRefs: readOptionalJsonBool(json, 'supportsTurnRefs') ?? false,
     );
   }
 
   final List<KbSummary> kbs;
+  final bool supportsTurnRefs;
 
   Map<String, Object?> toJson() => <String, Object?>{
         'kbs': kbs.map((item) => item.toJson()).toList(),
+        'supportsTurnRefs': supportsTurnRefs,
       };
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is KbListResult &&
-          jsonDeepEquals(kbs, other.kbs));
+          jsonDeepEquals(kbs, other.kbs) &&
+          supportsTurnRefs == other.supportsTurnRefs);
 
   @override
-  int get hashCode => jsonDeepHash(kbs);
+  int get hashCode => Object.hash(
+        jsonDeepHash(kbs),
+        supportsTurnRefs.hashCode,
+      );
 
   @override
-  String toString() => 'KbListResult(kbs: $kbs)';
+  String toString() => 'KbListResult(kbs: $kbs, supportsTurnRefs: $supportsTurnRefs)';
 }
 
 /// Canonical `.pigcode-kb/manifest.json` configuration DTO.
@@ -4010,30 +4125,46 @@ final class KbNoteRestoreResult {
 /// Provenance metadata linking a distilled note back to its originating thread/run.
 final class KbNoteSource {
   const KbNoteSource({
+    this.finalSeq,
     this.hostId,
+    this.itemSeqs = const <int>[],
+    this.partial,
     this.projectId,
     this.runId,
+    this.selectedSeq,
     this.threadId,
   });
 
   factory KbNoteSource.fromJson(Map<String, Object?> json) {
     return KbNoteSource(
+      finalSeq: readOptionalJsonInt(json, 'finalSeq'),
       hostId: readOptionalJsonString(json, 'hostId'),
+      itemSeqs: readOptionalJsonList<int>(json, 'itemSeqs', (item) => coerceJsonInt(item, 'itemSeqs')) ?? const <int>[],
+      partial: readOptionalJsonBool(json, 'partial'),
       projectId: readOptionalJsonString(json, 'projectId'),
       runId: readOptionalJsonString(json, 'runId'),
+      selectedSeq: readOptionalJsonInt(json, 'selectedSeq'),
       threadId: readOptionalJsonString(json, 'threadId'),
     );
   }
 
+  final int? finalSeq;
   final HostId? hostId;
+  final List<int> itemSeqs;
+  final bool? partial;
   final ProjectId? projectId;
   final RunId? runId;
+  final int? selectedSeq;
   final ThreadId? threadId;
 
   Map<String, Object?> toJson() => <String, Object?>{
+        if (finalSeq != null) 'finalSeq': finalSeq,
         if (hostId != null) 'hostId': hostId,
+        if (itemSeqs.isNotEmpty) 'itemSeqs': itemSeqs,
+        if (partial != null) 'partial': partial,
         if (projectId != null) 'projectId': projectId,
         if (runId != null) 'runId': runId,
+        if (selectedSeq != null) 'selectedSeq': selectedSeq,
         if (threadId != null) 'threadId': threadId,
       };
 
@@ -4041,21 +4172,29 @@ final class KbNoteSource {
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is KbNoteSource &&
+          finalSeq == other.finalSeq &&
           hostId == other.hostId &&
+          jsonDeepEquals(itemSeqs, other.itemSeqs) &&
+          partial == other.partial &&
           projectId == other.projectId &&
           runId == other.runId &&
+          selectedSeq == other.selectedSeq &&
           threadId == other.threadId);
 
   @override
   int get hashCode => Object.hash(
+        finalSeq.hashCode,
         hostId.hashCode,
+        jsonDeepHash(itemSeqs),
+        partial.hashCode,
         projectId.hashCode,
         runId.hashCode,
+        selectedSeq.hashCode,
         threadId.hashCode,
       );
 
   @override
-  String toString() => 'KbNoteSource(hostId: $hostId, projectId: $projectId, runId: $runId, threadId: $threadId)';
+  String toString() => 'KbNoteSource(finalSeq: $finalSeq, hostId: $hostId, itemSeqs: $itemSeqs, partial: $partial, projectId: $projectId, runId: $runId, selectedSeq: $selectedSeq, threadId: $threadId)';
 }
 
 /// Compact indexed metadata summary of a single note.
@@ -4064,6 +4203,7 @@ final class KbNoteSummary {
     this.aliases = const <String>[],
     required this.backlinkCount,
     required this.byteSize,
+    this.contentSha256,
     required this.createdAt,
     required this.folder,
     required this.hasFrontmatter,
@@ -4084,6 +4224,7 @@ final class KbNoteSummary {
       aliases: readOptionalJsonList<String>(json, 'aliases', (item) => coerceJsonString(item, 'aliases')) ?? const <String>[],
       backlinkCount: readJsonInt(json, 'backlinkCount'),
       byteSize: readJsonInt(json, 'byteSize'),
+      contentSha256: readOptionalJsonString(json, 'contentSha256'),
       createdAt: readJsonString(json, 'createdAt'),
       folder: readJsonString(json, 'folder'),
       hasFrontmatter: readJsonBool(json, 'hasFrontmatter'),
@@ -4103,6 +4244,7 @@ final class KbNoteSummary {
   final List<String> aliases;
   final int backlinkCount;
   final int byteSize;
+  final String? contentSha256;
   final String createdAt;
   final String folder;
   final bool hasFrontmatter;
@@ -4121,6 +4263,7 @@ final class KbNoteSummary {
         if (aliases.isNotEmpty) 'aliases': aliases,
         'backlinkCount': backlinkCount,
         'byteSize': byteSize,
+        if (contentSha256 != null) 'contentSha256': contentSha256,
         'createdAt': createdAt,
         'folder': folder,
         'hasFrontmatter': hasFrontmatter,
@@ -4143,6 +4286,7 @@ final class KbNoteSummary {
           jsonDeepEquals(aliases, other.aliases) &&
           backlinkCount == other.backlinkCount &&
           byteSize == other.byteSize &&
+          contentSha256 == other.contentSha256 &&
           createdAt == other.createdAt &&
           folder == other.folder &&
           hasFrontmatter == other.hasFrontmatter &&
@@ -4162,6 +4306,7 @@ final class KbNoteSummary {
         jsonDeepHash(aliases),
         backlinkCount.hashCode,
         byteSize.hashCode,
+        contentSha256.hashCode,
         createdAt.hashCode,
         folder.hashCode,
         hasFrontmatter.hashCode,
@@ -4178,7 +4323,7 @@ final class KbNoteSummary {
       );
 
   @override
-  String toString() => 'KbNoteSummary(aliases: $aliases, backlinkCount: $backlinkCount, byteSize: $byteSize, createdAt: $createdAt, folder: $folder, hasFrontmatter: $hasFrontmatter, noteId: $noteId, noteKey: $noteKey, noteType: $noteType, outlinkCount: $outlinkCount, relPath: $relPath, revision: $revision, tags: $tags, title: $title, updatedAt: $updatedAt, wordCount: $wordCount)';
+  String toString() => 'KbNoteSummary(aliases: $aliases, backlinkCount: $backlinkCount, byteSize: $byteSize, contentSha256: $contentSha256, createdAt: $createdAt, folder: $folder, hasFrontmatter: $hasFrontmatter, noteId: $noteId, noteKey: $noteKey, noteType: $noteType, outlinkCount: $outlinkCount, relPath: $relPath, revision: $revision, tags: $tags, title: $title, updatedAt: $updatedAt, wordCount: $wordCount)';
 }
 
 /// Versioned `.pigcode-kb/types/<slug>.json` note type schema definition.
@@ -6200,6 +6345,7 @@ final class KbTreeNode {
   const KbTreeNode({
     this.byteSize,
     this.children = const <KbTreeNode>[],
+    this.contentSha256,
     required this.kind,
     this.mimeType,
     required this.name,
@@ -6215,6 +6361,7 @@ final class KbTreeNode {
     return KbTreeNode(
       byteSize: readOptionalJsonInt(json, 'byteSize'),
       children: readOptionalJsonList<KbTreeNode>(json, 'children', (item) => KbTreeNode.fromJson(coerceJsonObject(item, 'children'))) ?? const <KbTreeNode>[],
+      contentSha256: readOptionalJsonString(json, 'contentSha256'),
       kind: KbTreeNodeKind.fromJson(readJsonString(json, 'kind')),
       mimeType: readOptionalJsonString(json, 'mimeType'),
       name: readJsonString(json, 'name'),
@@ -6229,6 +6376,7 @@ final class KbTreeNode {
 
   final int? byteSize;
   final List<KbTreeNode> children;
+  final String? contentSha256;
   final KbTreeNodeKind kind;
   final String? mimeType;
   final String name;
@@ -6242,6 +6390,7 @@ final class KbTreeNode {
   Map<String, Object?> toJson() => <String, Object?>{
         if (byteSize != null) 'byteSize': byteSize,
         if (children.isNotEmpty) 'children': children.map((item) => item.toJson()).toList(),
+        if (contentSha256 != null) 'contentSha256': contentSha256,
         'kind': kind.toJson(),
         if (mimeType != null) 'mimeType': mimeType,
         'name': name,
@@ -6259,6 +6408,7 @@ final class KbTreeNode {
       (other is KbTreeNode &&
           byteSize == other.byteSize &&
           jsonDeepEquals(children, other.children) &&
+          contentSha256 == other.contentSha256 &&
           kind == other.kind &&
           mimeType == other.mimeType &&
           name == other.name &&
@@ -6273,6 +6423,7 @@ final class KbTreeNode {
   int get hashCode => Object.hash(
         byteSize.hashCode,
         jsonDeepHash(children),
+        contentSha256.hashCode,
         kind.hashCode,
         mimeType.hashCode,
         name.hashCode,
@@ -6285,7 +6436,7 @@ final class KbTreeNode {
       );
 
   @override
-  String toString() => 'KbTreeNode(byteSize: $byteSize, children: $children, kind: $kind, mimeType: $mimeType, name: $name, noteId: $noteId, noteKey: $noteKey, noteType: $noteType, relPath: $relPath, title: $title, updatedAt: $updatedAt)';
+  String toString() => 'KbTreeNode(byteSize: $byteSize, children: $children, contentSha256: $contentSha256, kind: $kind, mimeType: $mimeType, name: $name, noteId: $noteId, noteKey: $noteKey, noteType: $noteType, relPath: $relPath, title: $title, updatedAt: $updatedAt)';
 }
 
 final class KbTreeParams {
@@ -6374,6 +6525,76 @@ final class KbTreeResult {
 
   @override
   String toString() => 'KbTreeResult(kbId: $kbId, root: $root, totalNotes: $totalNotes)';
+}
+
+/// A selected reference belongs to exactly one host and library. Its value
+/// is the note path, folder, tag, type slug or library name seen on selection.
+final class KbTurnRef {
+  const KbTurnRef({
+    this.anchor,
+    this.contentSha256,
+    required this.hostId,
+    required this.kbId,
+    required this.kind,
+    this.noteKey,
+    required this.value,
+  });
+
+  factory KbTurnRef.fromJson(Map<String, Object?> json) {
+    return KbTurnRef(
+      anchor: readOptionalJsonString(json, 'anchor'),
+      contentSha256: readOptionalJsonString(json, 'contentSha256'),
+      hostId: readJsonString(json, 'hostId'),
+      kbId: readJsonString(json, 'kbId'),
+      kind: KbReferenceKind.fromJson(readJsonString(json, 'kind')),
+      noteKey: readOptionalJsonString(json, 'noteKey'),
+      value: readJsonString(json, 'value'),
+    );
+  }
+
+  final String? anchor;
+  final String? contentSha256;
+  final HostId hostId;
+  final KbId kbId;
+  final KbReferenceKind kind;
+  final String? noteKey;
+  final String value;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (anchor != null) 'anchor': anchor,
+        if (contentSha256 != null) 'contentSha256': contentSha256,
+        'hostId': hostId,
+        'kbId': kbId,
+        'kind': kind.toJson(),
+        if (noteKey != null) 'noteKey': noteKey,
+        'value': value,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbTurnRef &&
+          anchor == other.anchor &&
+          contentSha256 == other.contentSha256 &&
+          hostId == other.hostId &&
+          kbId == other.kbId &&
+          kind == other.kind &&
+          noteKey == other.noteKey &&
+          value == other.value);
+
+  @override
+  int get hashCode => Object.hash(
+        anchor.hashCode,
+        contentSha256.hashCode,
+        hostId.hashCode,
+        kbId.hashCode,
+        kind.hashCode,
+        noteKey.hashCode,
+        value.hashCode,
+      );
+
+  @override
+  String toString() => 'KbTurnRef(anchor: $anchor, contentSha256: $contentSha256, hostId: $hostId, kbId: $kbId, kind: $kind, noteKey: $noteKey, value: $value)';
 }
 
 final class KbTypeDeleteParams {

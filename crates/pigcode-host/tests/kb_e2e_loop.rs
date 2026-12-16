@@ -92,6 +92,9 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use uuid::Uuid;
 
+#[path = "kb_e2e_loop/turns.rs"]
+mod turns;
+
 // ---------------------------------------------------------------------------
 // Test Helpers
 // ---------------------------------------------------------------------------
@@ -1161,6 +1164,9 @@ async fn kb_desktop_full_lifecycle_crud_refactor_conflict_views_graph_and_assets
         &host,
         shared::KB_DISTILL_PREVIEW,
         &KbDistillPreviewParams {
+            selected_seq: None,
+            plain: false,
+            full_text: false,
             kb_id: kb_id.clone(),
             thread_id: thread.id.clone(),
             run_id: None,
@@ -1183,6 +1189,7 @@ async fn kb_desktop_full_lifecycle_crud_refactor_conflict_views_graph_and_assets
         &host,
         shared::KB_DISTILL_COMMIT,
         &KbDistillCommitParams {
+            confirm_partial: false,
             kb_id: kb_id.clone(),
             rel_path: preview.draft.suggested_rel_path,
             title: preview.draft.title,
@@ -4245,6 +4252,7 @@ async fn kb_slice6_batch_partial_exclusion_and_atomic_one_click_rollback() {
 struct CapturingPromptAdapter {
     captured_prompts: Arc<Mutex<Vec<String>>>,
     captured_mcp_urls: Arc<Mutex<Vec<Option<String>>>>,
+    control: Option<Arc<turns::CaptureControl>>,
 }
 
 impl AgentAdapter for CapturingPromptAdapter {
@@ -4309,11 +4317,17 @@ impl AgentAdapter for CapturingPromptAdapter {
     ) -> BoxFuture<'a, Result<TurnOutcome, AgentError>> {
         let prompts = Arc::clone(&self.captured_prompts);
         let urls = Arc::clone(&self.captured_mcp_urls);
+        let control = self.control.clone();
         Box::pin(async move {
             prompts
                 .lock()
                 .expect("lock prompts")
                 .push(request.prompt.clone());
+            if let Some(control) = control {
+                control
+                    .on_send(request.mcp_endpoint.as_ref().unwrap().clone())
+                    .await;
+            }
             urls.lock()
                 .expect("lock urls")
                 .push(request.mcp_endpoint.map(|e| e.url));
@@ -4324,6 +4338,19 @@ impl AgentAdapter for CapturingPromptAdapter {
                 dispose_after_turn: false,
                 usage: None,
             })
+        })
+    }
+
+    fn steer_turn<'a>(
+        &'a self,
+        request: pigcode_host::agents::adapter::SteerTurnRequest,
+    ) -> BoxFuture<'a, Result<bool, AgentError>> {
+        Box::pin(async move {
+            self.captured_prompts.lock().unwrap().push(request.prompt);
+            Ok(self
+                .control
+                .as_ref()
+                .is_some_and(|c| !c.reject_steer.load(std::sync::atomic::Ordering::Acquire)))
         })
     }
 
@@ -4349,6 +4376,7 @@ async fn kb_slice6_concise_run_manifest_injection_zero_body_leak_and_scope_isola
     let captured_mcp_urls = Arc::new(Mutex::new(Vec::new()));
     let mock_adapter = Arc::new(CapturingPromptAdapter {
         captured_prompts: Arc::clone(&captured_prompts),
+        control: None,
         captured_mcp_urls: Arc::clone(&captured_mcp_urls),
     });
 
@@ -5574,6 +5602,9 @@ async fn kb_premerge_p0_security_symlink_isolation_and_mobile_path_redaction() {
         &host,
         shared::KB_DISTILL_PREVIEW,
         &KbDistillPreviewParams {
+            selected_seq: None,
+            plain: false,
+            full_text: false,
             kb_id: kb_id.clone(),
             thread_id: thread.id.clone(),
             run_id: None,
@@ -5598,6 +5629,7 @@ async fn kb_premerge_p0_security_symlink_isolation_and_mobile_path_redaction() {
         &host,
         shared::KB_DISTILL_COMMIT,
         &KbDistillCommitParams {
+            confirm_partial: false,
             kb_id: kb_id.clone(),
             rel_path: distill_prev.draft.suggested_rel_path.clone(),
             title: distill_prev.draft.title.clone(),

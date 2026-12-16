@@ -2222,6 +2222,7 @@ mod tests {
             &mobile_peer,
             shared::RUN_START,
             Some(&RunStartParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId("cmd-mobile-bot-1".to_owned()),
                 thread_id: home_tid.clone(),
                 text: "Summarize today".to_owned(),
@@ -2381,6 +2382,7 @@ mod tests {
             shared::RUN_START,
             Some(
                 serde_json::to_value(RunStartParams {
+                    kb_refs: Vec::new(),
                     command_id: CommandId("cmd-mob-esc-1".to_owned()),
                     thread_id: ws_home_tid.clone(),
                     text: "Escalate ws".to_owned(),
@@ -2405,6 +2407,7 @@ mod tests {
             shared::RUN_START,
             Some(
                 serde_json::to_value(RunStartParams {
+                    kb_refs: Vec::new(),
                     command_id: CommandId("cmd-mob-esc-2".to_owned()),
                     thread_id: ask_home_tid,
                     text: "Escalate ask".to_owned(),
@@ -2429,6 +2432,7 @@ mod tests {
             &mobile_peer,
             shared::RUN_START,
             Some(&RunStartParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId("cmd-mob-ok-1".to_owned()),
                 thread_id: ws_home_tid.clone(),
                 text: "Normal mobile message".to_owned(),
@@ -2476,6 +2480,7 @@ mod tests {
             shared::RUN_START,
             Some(
                 serde_json::to_value(RunStartParams {
+                    kb_refs: Vec::new(),
                     command_id: CommandId("cmd-mob-detached".to_owned()),
                     thread_id: ws_home_tid,
                     text: "Should fail closed".to_owned(),

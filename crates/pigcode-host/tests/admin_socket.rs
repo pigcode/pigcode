@@ -1783,6 +1783,7 @@ async fn desktop_rpc_projects_worktrees_and_checkpoints_full_lifecycle() {
         shared::THREAD_CREATE,
         Some(
             serde_json::to_value(ThreadCreateParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId(Uuid::new_v4().to_string()),
                 project_id: added.project.id.clone(),
                 worktree_id: None,
@@ -2018,6 +2019,7 @@ async fn desktop_rpc_projects_worktrees_and_checkpoints_full_lifecycle() {
         shared::THREAD_CREATE,
         Some(
             serde_json::to_value(ThreadCreateParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId(Uuid::new_v4().to_string()),
                 project_id: hist_proj.project.id.clone(),
                 worktree_id: None,
@@ -2311,6 +2313,7 @@ async fn desktop_rpc_threads_runs_approvals_questions_idempotency_and_events() {
 
     let cmd_create = CommandId(Uuid::new_v4().to_string());
     let create_params = ThreadCreateParams {
+        kb_refs: Vec::new(),
         command_id: cmd_create.clone(),
         project_id: proj.project.id.clone(),
         worktree_id: None,
@@ -2452,6 +2455,7 @@ async fn desktop_rpc_threads_runs_approvals_questions_idempotency_and_events() {
         shared::RUN_START,
         Some(
             serde_json::to_value(RunStartParams {
+                kb_refs: Vec::new(),
                 command_id: approval_cmd.clone(),
                 thread_id: created.thread.id.clone(),
                 text: "APPROVAL_TEST".to_owned(),
@@ -2474,6 +2478,7 @@ async fn desktop_rpc_threads_runs_approvals_questions_idempotency_and_events() {
         shared::RUN_START,
         Some(
             serde_json::to_value(RunStartParams {
+                kb_refs: Vec::new(),
                 command_id: approval_cmd,
                 thread_id: created.thread.id.clone(),
                 text: "APPROVAL_TEST".to_owned(),
@@ -2585,6 +2590,7 @@ async fn desktop_rpc_threads_runs_approvals_questions_idempotency_and_events() {
         shared::RUN_START,
         Some(
             serde_json::to_value(RunStartParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId(Uuid::new_v4().to_string()),
                 thread_id: created.thread.id.clone(),
                 text: "QUESTION_TEST".to_owned(),
@@ -2648,6 +2654,7 @@ async fn desktop_rpc_threads_runs_approvals_questions_idempotency_and_events() {
         shared::RUN_START,
         Some(
             serde_json::to_value(RunStartParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId(Uuid::new_v4().to_string()),
                 thread_id: created.thread.id.clone(),
                 text: "SLOW_INTERRUPT".to_owned(),
@@ -3156,6 +3163,7 @@ async fn desktop_rpc_ready_session_over_lan_noise_pushes_unredacted_notification
         shared::THREAD_CREATE,
         Some(
             serde_json::to_value(ThreadCreateParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId(Uuid::new_v4().to_string()),
                 project_id: ProjectId(proj_id),
                 worktree_id: None,
@@ -3209,6 +3217,7 @@ async fn desktop_rpc_ready_session_over_lan_noise_pushes_unredacted_notification
         shared::RUN_START,
         Some(
             serde_json::to_value(RunStartParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId(Uuid::new_v4().to_string()),
                 thread_id: created_th.thread.id.clone(),
                 text: "stream-over-lan".to_owned(),
@@ -3315,6 +3324,7 @@ async fn desktop_rpc_thread_create_binds_managed_and_external_worktrees() {
         shared::THREAD_CREATE,
         Some(
             serde_json::to_value(ThreadCreateParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId(Uuid::new_v4().to_string()),
                 project_id: proj_a.project.id.clone(),
                 worktree_id: Some(managed.worktree.id.clone()),
@@ -3381,6 +3391,7 @@ async fn desktop_rpc_thread_create_binds_managed_and_external_worktrees() {
         shared::THREAD_CREATE,
         Some(
             serde_json::to_value(ThreadCreateParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId(Uuid::new_v4().to_string()),
                 project_id: proj_a.project.id.clone(),
                 worktree_id: Some(ext_wt.id.clone()),
@@ -3406,6 +3417,7 @@ async fn desktop_rpc_thread_create_binds_managed_and_external_worktrees() {
         shared::THREAD_CREATE,
         Some(
             serde_json::to_value(ThreadCreateParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId(Uuid::new_v4().to_string()),
                 project_id: proj_a.project.id.clone(),
                 worktree_id: Some(WorktreeId("   ".to_owned())),
@@ -3429,6 +3441,7 @@ async fn desktop_rpc_thread_create_binds_managed_and_external_worktrees() {
         shared::THREAD_CREATE,
         Some(
             serde_json::to_value(ThreadCreateParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId(Uuid::new_v4().to_string()),
                 project_id: proj_a.project.id.clone(),
                 worktree_id: Some(WorktreeId("wt_does_not_exist".to_owned())),
@@ -3452,6 +3465,7 @@ async fn desktop_rpc_thread_create_binds_managed_and_external_worktrees() {
         shared::THREAD_CREATE,
         Some(
             serde_json::to_value(ThreadCreateParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId(Uuid::new_v4().to_string()),
                 project_id: proj_b.project.id.clone(),
                 worktree_id: Some(managed.worktree.id.clone()),
@@ -3501,6 +3515,7 @@ async fn desktop_rpc_thread_create_binds_managed_and_external_worktrees() {
         shared::THREAD_CREATE,
         Some(
             serde_json::to_value(ThreadCreateParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId(Uuid::new_v4().to_string()),
                 project_id: proj_a.project.id.clone(),
                 worktree_id: Some(disposable.worktree.id.clone()),
@@ -3550,6 +3565,7 @@ async fn desktop_thread_create_and_run_start_forward_normalized_effort_to_policy
         shared::THREAD_CREATE,
         Some(
             serde_json::to_value(ThreadCreateParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId(Uuid::new_v4().to_string()),
                 project_id: proj.project.id.clone(),
                 worktree_id: None,
@@ -3583,6 +3599,7 @@ async fn desktop_thread_create_and_run_start_forward_normalized_effort_to_policy
         shared::RUN_START,
         Some(
             serde_json::to_value(RunStartParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId(Uuid::new_v4().to_string()),
                 thread_id: created.thread.id.clone(),
                 text: "Follow-up low effort".to_owned(),
@@ -3614,6 +3631,7 @@ async fn desktop_thread_create_and_run_start_forward_normalized_effort_to_policy
             shared::RUN_START,
             Some(
                 serde_json::to_value(RunStartParams {
+                    kb_refs: Vec::new(),
                     command_id: CommandId(Uuid::new_v4().to_string()),
                     thread_id: created.thread.id.clone(),
                     text: "Follow-up default effort".to_owned(),

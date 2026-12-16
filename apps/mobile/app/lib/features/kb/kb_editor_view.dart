@@ -20,6 +20,7 @@ import '../kb_poc/editor_controller.dart';
 import '../kb_poc/history_buttons.dart';
 import '../kb_poc/projection.dart';
 import '../kb_poc/selection_overlay_controller.dart';
+import '../thread/thread_page.dart';
 import 'kb_browser_pane.dart';
 import 'kb_editor_viewport.dart';
 import 'kb_frontmatter_editor.dart';
@@ -1480,6 +1481,8 @@ class _KbEditorViewState extends ConsumerState<KbEditorView>
                         KbMentionRef.note(
                           kbId: tab.kbId,
                           relPath: tab.relPath,
+                          noteKey: tab.note.summary.noteKey,
+                          contentSha256: tab.note.contentSha256,
                           label: tab.title,
                         ),
                       );
@@ -1487,6 +1490,42 @@ class _KbEditorViewState extends ConsumerState<KbEditorView>
                 },
               ),
               const PigcodeHairline(indent: 52),
+              if (tab.note.source case final origin?
+                  when origin.threadId != null) ...[
+                _MoreMenuRow(
+                  key: const ValueKey('kb-menu-origin'),
+                  label: '查看来源会话',
+                  icon: Icons.link_rounded,
+                  onTap: () {
+                    Navigator.of(sheetCtx).pop();
+                    final summary = ref
+                        .read(sidebarProvider)
+                        .findThread(origin.threadId!);
+                    if (summary == null ||
+                        summary.hostId != origin.hostId ||
+                        summary.projectId != origin.projectId ||
+                        ref.read(connectionProvider).activeHostId !=
+                            origin.hostId) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('来源会话已不可用，请在原主机和项目中核对。')),
+                      );
+                      return;
+                    }
+                    unawaited(
+                      Navigator.of(context).push<void>(
+                        MaterialPageRoute<void>(
+                          builder: (_) => ThreadPage(
+                            threadId: summary.id,
+                            initialSummary: summary,
+                            verifyThreadState: true,
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+                const PigcodeHairline(indent: 52),
+              ],
               _MoreMenuRow(
                 key: const ValueKey<String>('kb-menu-insert-image'),
                 icon: Icons.image_outlined,

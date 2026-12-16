@@ -768,6 +768,7 @@ async fn agent_configure_partial_patch_validation_disabled_guard_and_builtin_res
         shared::THREAD_CREATE,
         Some(
             serde_json::to_value(ThreadCreateParams {
+                kb_refs: Vec::new(),
                 command_id: CommandId("cmd-disabled-agent".to_owned()),
                 project_id: proj.project.id.clone(),
                 worktree_id: None,
@@ -3835,6 +3836,7 @@ async fn project_availability_is_independent_of_defaults_and_applies_to_every_re
     }
     let run = json!({"commandId":"project-disabled-start","threadId":thread.id,"text":"Continue"});
     let create = serde_json::to_value(ThreadCreateParams {
+        kb_refs: Vec::new(),
         command_id: CommandId("project-disabled-create".into()),
         project_id: a.clone(),
         worktree_id: None,

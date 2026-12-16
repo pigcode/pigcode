@@ -117,18 +117,19 @@ pub use kb::{
     KbCaptureParams, KbCaptureResult, KbChangeKind, KbChangedParams, KbConfigureParams,
     KbConfigureResult, KbConflictDetail, KbCreateParams, KbCreateResult, KbDailyNotesConfig,
     KbDailyOpenParams, KbDailyOpenResult, KbDataView, KbDiagnosticKind, KbDistillCommitParams,
-    KbDistillCommitResult, KbDistillDraft, KbDistillPreviewParams, KbDistillPreviewResult,
-    KbFieldDef, KbFieldKind, KbFilterExpr, KbFilterOp, KbGraphCluster, KbGraphEdge,
-    KbGraphGlobalParams, KbGraphLocalParams, KbGraphNode, KbGraphResult, KbHistoryDiffParams,
-    KbHistoryDiffResult, KbHistoryListParams, KbHistoryListResult, KbHistoryRestoreParams,
-    KbHistoryRestoreResult, KbId, KbImportExternalParams, KbImportExternalResult, KbImportReport,
-    KbImportSourceKind, KbInboxConfig, KbLinkKind, KbLinksBacklinksParams, KbLinksBacklinksResult,
-    KbLinksConfig, KbLinksOutlinksParams, KbLinksOutlinksResult, KbListParams, KbListResult,
-    KbManifest, KbMountProjectParams, KbMountProjectResult, KbNoteChangeKind, KbNoteChangedParams,
-    KbNoteCreateParams, KbNoteCreateResult, KbNoteDeleteParams, KbNoteDeleteResult, KbNoteDetail,
-    KbNoteReadParams, KbNoteReadResult, KbNoteRenameParams, KbNoteRenameResult,
-    KbNoteRestoreParams, KbNoteRestoreResult, KbNoteSource, KbNoteSummary, KbNoteType,
-    KbNoteUpdateParams, KbNoteUpdateResult, KbOutlinkItem, KbProjectMount, KbPropertyDiagnostic,
+    KbDistillCommitResult, KbDistillDraft, KbDistillExtraction, KbDistillPreviewParams,
+    KbDistillPreviewResult, KbFieldDef, KbFieldKind, KbFilterExpr, KbFilterOp, KbGraphCluster,
+    KbGraphEdge, KbGraphGlobalParams, KbGraphLocalParams, KbGraphNode, KbGraphResult,
+    KbHistoryDiffParams, KbHistoryDiffResult, KbHistoryListParams, KbHistoryListResult,
+    KbHistoryRestoreParams, KbHistoryRestoreResult, KbId, KbImportExternalParams,
+    KbImportExternalResult, KbImportReport, KbImportSourceKind, KbInboxConfig, KbLinkKind,
+    KbLinksBacklinksParams, KbLinksBacklinksResult, KbLinksConfig, KbLinksOutlinksParams,
+    KbLinksOutlinksResult, KbListParams, KbListResult, KbManifest, KbMountProjectParams,
+    KbMountProjectResult, KbNoteChangeKind, KbNoteChangedParams, KbNoteCreateParams,
+    KbNoteCreateResult, KbNoteDeleteParams, KbNoteDeleteResult, KbNoteDetail, KbNoteReadParams,
+    KbNoteReadResult, KbNoteRenameParams, KbNoteRenameResult, KbNoteRestoreParams,
+    KbNoteRestoreResult, KbNoteSource, KbNoteSummary, KbNoteType, KbNoteUpdateParams,
+    KbNoteUpdateResult, KbOutlinkItem, KbProjectMount, KbPropertyDiagnostic, KbReferenceKind,
     KbRegisterParams, KbRegisterResult, KbReindexParams, KbReindexResult, KbSchemaChangeKind,
     KbSchemaChangedParams, KbSearchHit, KbSearchParams, KbSearchQuery, KbSearchResult,
     KbSelectOption, KbSnapshotId, KbSnapshotReason, KbSnapshotSummary, KbSortDirection, KbSortRule,
@@ -137,12 +138,12 @@ pub use kb::{
     KbTemplateApplyParams, KbTemplateApplyResult, KbTemplateListParams, KbTemplateListResult,
     KbTemplateSummary, KbTrashId, KbTrashItem, KbTrashItemKind, KbTrashListParams,
     KbTrashListResult, KbTrashPurgeParams, KbTrashPurgeResult, KbTreeNode, KbTreeNodeKind,
-    KbTreeParams, KbTreeResult, KbTypeDeleteParams, KbTypeDeleteResult, KbTypeListParams,
-    KbTypeListResult, KbTypeUpsertParams, KbTypeUpsertResult, KbUnmountProjectParams,
-    KbUnmountProjectResult, KbUnregisterParams, KbUnregisterResult, KbUnsubscribeParams,
-    KbUnsubscribeResult, KbViewDeleteParams, KbViewDeleteResult, KbViewGroup, KbViewLayout,
-    KbViewListParams, KbViewListResult, KbViewQueryParams, KbViewQueryResult, KbViewRow,
-    KbViewSource, KbViewUpsertParams, KbViewUpsertResult,
+    KbTreeParams, KbTreeResult, KbTurnRef, KbTypeDeleteParams, KbTypeDeleteResult,
+    KbTypeListParams, KbTypeListResult, KbTypeUpsertParams, KbTypeUpsertResult,
+    KbUnmountProjectParams, KbUnmountProjectResult, KbUnregisterParams, KbUnregisterResult,
+    KbUnsubscribeParams, KbUnsubscribeResult, KbViewDeleteParams, KbViewDeleteResult, KbViewGroup,
+    KbViewLayout, KbViewListParams, KbViewListResult, KbViewQueryParams, KbViewQueryResult,
+    KbViewRow, KbViewSource, KbViewUpsertParams, KbViewUpsertResult,
 };
 pub use methods::{authorize_method, is_method_allowed};
 pub use noise::{
@@ -287,6 +288,7 @@ mod tests {
 
         // ThreadCreateParams and RunStartParams carry optional effort and omit when None.
         let create = methods::ThreadCreateParams {
+            kb_refs: Vec::new(),
             command_id: CommandId("cmd_1".into()),
             project_id: ProjectId("proj_1".into()),
             worktree_id: None,
@@ -307,6 +309,7 @@ mod tests {
         );
 
         let run_none = methods::RunStartParams {
+            kb_refs: Vec::new(),
             command_id: CommandId("cmd_2".into()),
             thread_id: ThreadId("th_1".into()),
             text: "Next".into(),

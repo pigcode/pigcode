@@ -148,6 +148,9 @@ impl KbMentionKind {
 /// Removable Knowledge Base `@` reference chip (`@kb:`, `@note:`, `@folder:`, `@tag:`, `@type:`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KbMentionRef {
+    pub host_id: String,
+    pub note_key: Option<String>,
+    pub content_sha256: Option<String>,
     /// Unique stable ID (e.g. `kb:<kb_id>`, `note:<kb_id>:<rel_path>`, `folder:<kb_id>:<dir>`, ...).
     pub id: String,
     pub kind: KbMentionKind,
@@ -159,6 +162,27 @@ pub struct KbMentionRef {
     pub display_label: String,
     /// Secondary subtitle displayed inside the `@` completion popup.
     pub description: String,
+}
+
+impl KbMentionRef {
+    pub(crate) fn wire(&self) -> pigcode_protocol::KbTurnRef {
+        use pigcode_protocol::KbReferenceKind as K;
+        pigcode_protocol::KbTurnRef {
+            host_id: pigcode_protocol::HostId(self.host_id.clone()),
+            kb_id: pigcode_protocol::KbId(self.kb_id.clone()),
+            kind: match self.kind {
+                KbMentionKind::Kb => K::Kb,
+                KbMentionKind::Note => K::Note,
+                KbMentionKind::Folder => K::Folder,
+                KbMentionKind::Tag => K::Tag,
+                KbMentionKind::Type => K::Type,
+            },
+            value: self.target.clone(),
+            note_key: self.note_key.clone(),
+            content_sha256: self.content_sha256.clone(),
+            anchor: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -505,6 +529,7 @@ pub fn path_looks_like_image(path: &Path) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SentMessage {
+    pub kb_mentions: Vec<KbMentionRef>,
     pub id: u64,
     pub text: String,
     pub pills: Vec<String>,
@@ -570,6 +595,7 @@ impl Default for ComposerState {
             popup_active: 0,
             popup_dismissed_at: None,
             messages: vec![SentMessage {
+                kb_mentions: Vec::new(),
                 id: 0,
                 text: "欢迎体验 Pigcode Rust + Rune 门禁 PoC。请在此用中文拼音输入法测试预编辑、选词、回删、@ 引用、/ 命令及 ⇧↵ 换行。".into(),
                 pills: Vec::new(),
@@ -810,6 +836,16 @@ impl ComposerState {
         self.popup_dismissed_at = None;
     }
 
+    pub fn restore_turn(&mut self, text: &str, skills: &[SkillRef], references: Vec<KbMentionRef>) {
+        let header = format_kb_mentions_instruction_prefix(&references);
+        let text = text
+            .strip_prefix(&header)
+            .or_else(|| (text == header.trim_end()).then_some(""))
+            .unwrap_or(text);
+        self.restore_message_with_inline_skills(text, skills);
+        self.pending_kb_mentions = references;
+    }
+
     /// Restores a previously sent message body and its `skill_refs` back into the composer,
     /// converting any `$<name>` tokens back into inline Rune `skill:<id>` pills while keeping
     /// unmatched legacy `skill_refs` in `pending_skills`.
@@ -988,10 +1024,8 @@ impl ComposerState {
             return None;
         }
 
-        let mut prefix = format_mcp_instruction_prefix(&mcp_refs);
-        prefix.push_str(&format_kb_mentions_instruction_prefix(
-            &self.pending_kb_mentions,
-        ));
+        let mut prefix = format_kb_mentions_instruction_prefix(&self.pending_kb_mentions);
+        prefix.push_str(&format_mcp_instruction_prefix(&mcp_refs));
         let subagent_suffix = format_subagent_instruction_suffix(&subagent_refs);
         let mut body = if prefix.is_empty() {
             raw_body.clone()
@@ -1136,6 +1170,16 @@ impl ComposerState {
             })
             .map(|(idx, ch)| idx + ch.len_utf8())
             .unwrap_or(0);
+        // A Chinese sentence can lead straight into a KB token. Only replace
+        // the token itself when applying the suggestion, never the preceding text.
+        let token_start = match prefix[token_start..].rsplit_once('@') {
+            Some((before, query))
+                if before.ends_with(|ch: char| !ch.is_ascii()) && has_kb_prefix(query) =>
+            {
+                token_start + before.len()
+            }
+            _ => token_start,
+        };
         let token = &prefix[token_start..];
         let trigger_ch = token.chars().next()?;
         let kind = match trigger_ch {
@@ -1274,11 +1318,7 @@ impl ComposerState {
                 }
                 // Slice 6: Knowledge Base `@kb:` / `@note:` / `@folder:` / `@tag:` / `@type:` candidates.
                 if !self.available_kb_mentions.is_empty() {
-                    let kb_prefix_explicit = q.starts_with("kb:")
-                        || q.starts_with("note:")
-                        || q.starts_with("folder:")
-                        || q.starts_with("tag:")
-                        || q.starts_with("type:");
+                    let kb_prefix_explicit = has_kb_prefix(&q);
                     let mut kb_items: Vec<CandidateItem> = self
                         .available_kb_mentions
                         .iter()
@@ -1552,6 +1592,7 @@ impl ComposerState {
         let skill_refs = payload.skill_refs;
         let mcp_refs = payload.mcp_refs;
         self.messages.push(SentMessage {
+            kb_mentions: self.pending_kb_mentions.clone(),
             id,
             text: body.clone(),
             pills: pills.clone(),
@@ -2709,6 +2750,14 @@ fn matches_acronym(haystack: &str, needle: &str) -> bool {
     initials.starts_with(needle)
 }
 
+fn has_kb_prefix(query: &str) -> bool {
+    query.split_once(':').is_some_and(|(kind, _)| {
+        ["kb", "note", "folder", "tag", "type"]
+            .iter()
+            .any(|prefix| kind.eq_ignore_ascii_case(prefix))
+    })
+}
+
 fn matches_word_boundary(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
@@ -2778,6 +2827,17 @@ mod tests {
             file_count: 1,
             editable,
         }
+    }
+
+    #[test]
+    fn chinese_kb_completion_keeps_the_text_before_the_mention() {
+        let mut c = ComposerState::default();
+        c.edit.replace_text("请看@note:部署");
+        let trigger = c.active_trigger().unwrap();
+        assert_eq!(trigger.kind, TriggerKind::Mention);
+        assert_eq!(&c.edit.text[trigger.range], "@note:部署");
+        c.edit.replace_text("mail@note:部署");
+        assert!(c.active_trigger().is_none());
     }
 
     #[test]
