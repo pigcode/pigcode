@@ -51,6 +51,7 @@ impl FindTarget {
         };
         let mut find = NoteFind {
             open: true,
+            reader_compact: true,
             match_case: self.match_case,
             headings_only: self.headings_only,
             section: scope,
@@ -175,4 +176,72 @@ impl DesktopState {
         }
         tx.instant();
     }
+}
+
+// A transferred result needs two actions while writing. Change the
+// lookup or step through its matches. Keep the full toolbar one click away.
+pub(super) fn reader_field(
+    field: El,
+    tab: &KbTabState,
+    pane: usize,
+    width: f32,
+    t: &PigcodeTheme,
+) -> El {
+    let ed = &tab.editor;
+    let find = &ed.find;
+    let mut limits = vec![];
+    if find.match_case {
+        limits.push("Aa");
+    }
+    if find.headings_only {
+        limits.push("仅标题");
+    }
+    if let Some(scope) = &find.section {
+        limits.push(if scope.title(&ed.doc).is_some() {
+            "本节"
+        } else {
+            "范围失效"
+        });
+    }
+    let scope = limits.join(" · ");
+    let content = if scope.is_empty() {
+        find.query.text.clone()
+    } else {
+        format!("{scope} · {}", find.query.text)
+    };
+    let hint = format!("更改对照查找词和范围，{content}");
+    let shortcut = if cfg!(target_os = "macos") {
+        "⌘G"
+    } else {
+        "Ctrl+G"
+    };
+    instant_interactive(
+        field
+            .key(format!("kb-find-summary-{pane}"))
+            .role("button")
+            .label(hint.clone())
+            .help(hint)
+            .cursor(t.interactive_cursor())
+            .hover(t.hover)
+            .press(t.selected)
+            .child(
+                text(content)
+                    .font(t.ty_ui)
+                    .color(t.text_primary)
+                    .grow(1.)
+                    .min_w(0.)
+                    .shrink()
+                    .truncate()
+                    .a11y_hidden(),
+            )
+            .children((width >= 385. && find.matches.len() > 1).then(|| {
+                text(format!("下一处 {shortcut}"))
+                    .font(t.ty_small)
+                    .color(t.text_secondary)
+                    .a11y_hidden()
+            }))
+            .on_press_tx(move |s: &mut DesktopState, tx| {
+                s.kb_open_find(pane, tx);
+            }),
+    )
 }

@@ -87,6 +87,8 @@ fn compare_find_result_resumes_the_writer_and_routes_next_to_the_reader() {
     assert_eq!(rt.state.kb.active_pane, 0);
     assert_eq!(rt.presented_focus_key(), Some(key.as_str()));
     assert!(rt.find("kb-find-input-0").is_none());
+    assert!(rt.find("kb-find-summary-1").is_some());
+    assert!(rt.find("kb-find-options-1").is_none());
     assert!(rt.accessibility_json().to_string().contains("2 / 3"));
     let peer = rt.state.kb.pane_active_tab(1).unwrap();
     let rid = peer.id.clone();
@@ -349,4 +351,63 @@ fn a_body_save_does_not_break_a_scoped_reference_or_reset_its_match() {
     rt.click("kb-btn-close-split-pane");
     settle(&mut rt);
     assert_eq!(rt.state.kb.panes[0].tab_ids, [id]);
+}
+
+#[test]
+fn one_line_reader_expands_into_an_editable_find_with_a_single_click() {
+    let root = tempfile::tempdir().unwrap();
+    let (_profile, mut rt, _) =
+        writing::live_note(root.path(), "对照.md", "甲段。\n\n目标。\n\n另一目标。");
+    rt.update(|s, tx| assert!(s.kb_open_find(0, tx)));
+    settle(&mut rt);
+    rt.paste("目标");
+    settle(&mut rt);
+    compare_from_find(&mut rt);
+    assert!(poll_until(&mut rt, Duration::from_secs(8), |s| s
+        .kb
+        .pane_active_tab(1)
+        .is_some()));
+    settle(&mut rt);
+    assert!(element_rect(&rt, "kb-find-bar-1").unwrap()[3] < 42.);
+    assert!(rt.accessibility_json().to_string().contains("下一处"));
+    rt.click("kb-find-summary-1");
+    settle(&mut rt);
+    assert!(rt.find("kb-find-input-1").is_some());
+    assert!(
+        rt.state
+            .kb
+            .pane_active_tab(1)
+            .unwrap()
+            .editor
+            .find
+            .query
+            .focused
+    );
+    rt.paste("另一");
+    settle(&mut rt);
+    assert!(rt.find("kb-find-heading-1").is_some());
+    assert!(rt.find("kb-find-compare-1").is_none());
+    assert_eq!(
+        rt.state
+            .kb
+            .pane_active_tab(1)
+            .unwrap()
+            .editor
+            .find
+            .query
+            .text,
+        "另一"
+    );
+    rt.click("kb-btn-close-split-pane");
+    settle(&mut rt);
+    assert_eq!(rt.state.kb.tabs.len(), 1);
+    assert_eq!(
+        rt.state
+            .kb
+            .focused_tab()
+            .unwrap()
+            .editor
+            .current_raw_markdown(),
+        "甲段。\n\n目标。\n\n另一目标。"
+    );
 }

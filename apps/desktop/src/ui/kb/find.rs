@@ -37,6 +37,7 @@ pub(crate) struct NoteFind {
     section: Option<section::Section>,
     pending_reveal: bool,
     pub(super) return_writer: Option<String>,
+    reader_compact: bool,
     jump: Option<line::LineQuery>,
     replacement: Option<replace::Replacement>,
     pub(super) line_mark: Option<(usize, Range<usize>)>,
@@ -127,6 +128,7 @@ impl NoteFind {
 
     pub(super) fn close(&mut self) {
         self.return_writer = None;
+        self.reader_compact = false;
         self.jump = None;
         self.line_mark = None;
         self.replacement = None;
@@ -188,6 +190,7 @@ impl DesktopState {
         let editor = &mut tab.editor;
         editor.popup_armed = false;
         let from_editor = !editor.find.open || editor.active_edit.focused;
+        editor.find.reader_compact = false;
         if from_editor {
             editor.find.origin = writing::Origin::capture(editor);
         }
@@ -355,6 +358,7 @@ fn change(s: &mut DesktopState, pane: usize, action: Action, tx: &mut Tx) {
             find.show_list = false;
         }
         Action::List => {
+            find.reader_compact = false;
             find.show_list = !find.show_list;
             if find.show_list {
                 find.pending_reveal = false;
@@ -701,6 +705,7 @@ pub(super) fn bar(
         (
             width.to_bits(),
             rows,
+            find.reader_compact,
             find.can_compare(tab),
             matches!(tab.reference, Some(super::state::Reference::Search)),
         ),
@@ -725,35 +730,38 @@ fn find_bar(pane: usize, tab: &KbTabState, width: f32, rows: usize, t: &PigcodeT
     } else {
         format!("{} / {count}", find.active + 1)
     };
-    let input = TextInput::new(&find.query)
-        .plain()
-        .label("在当前笔记中查找")
-        .placeholder("在笔记中查找")
-        .width(None)
-        .on_edit(move |s: &mut DesktopState| {
-            if let Some(id) = s.kb.panes[pane].active_tab_id.as_ref()
-                && let Some(tb) = s.kb.tabs.iter_mut().find(|tab| tab.id == *id)
-            {
-                &mut tb.editor.find.query
-            } else {
-                &mut s.kb.fallback_edit
-            }
-        })
-        .on_change(move |s: &mut DesktopState, tx| s.kb_change_find(pane, tx))
-        .on_key(move |s: &mut DesktopState, ev, tx| match ev.key {
-            Key::Enter if ev.mods.shift && (ev.mods.cmd || ev.mods.ctrl) => {
-                s.kb_compare_hit(pane, tx);
-                true
-            }
-            Key::Enter if ev.mods.cmd || ev.mods.ctrl => s.kb_edit_find_hit(pane, tx),
-            Key::Enter => s.kb_step_find(pane, ev.mods.shift, tx),
-            Key::Escape => s.kb_close_find(pane, tx),
-            _ => false,
-        })
-        .build(&t.kit)
-        .key(input_key(pane))
-        .focus_return("kb-workspace-root");
+    let input = || {
+        TextInput::new(&find.query)
+            .plain()
+            .label("在当前笔记中查找")
+            .placeholder("在笔记中查找")
+            .width(None)
+            .on_edit(move |s: &mut DesktopState| {
+                if let Some(id) = s.kb.panes[pane].active_tab_id.as_ref()
+                    && let Some(tb) = s.kb.tabs.iter_mut().find(|tab| tab.id == *id)
+                {
+                    &mut tb.editor.find.query
+                } else {
+                    &mut s.kb.fallback_edit
+                }
+            })
+            .on_change(move |s: &mut DesktopState, tx| s.kb_change_find(pane, tx))
+            .on_key(move |s: &mut DesktopState, ev, tx| match ev.key {
+                Key::Enter if ev.mods.shift && (ev.mods.cmd || ev.mods.ctrl) => {
+                    s.kb_compare_hit(pane, tx);
+                    true
+                }
+                Key::Enter if ev.mods.cmd || ev.mods.ctrl => s.kb_edit_find_hit(pane, tx),
+                Key::Enter => s.kb_step_find(pane, ev.mods.shift, tx),
+                Key::Escape => s.kb_close_find(pane, tx),
+                _ => false,
+            })
+            .build(&t.kit)
+            .key(input_key(pane))
+            .focus_return("kb-workspace-root")
+    };
     let reference = matches!(tab.reference, Some(super::state::Reference::Search));
+    let summary = reference && find.reader_compact && !find.query.focused;
     let (previous, next) = if reference && cfg!(target_os = "macos") {
         ("上一处 (⌘⇧G)", "下一处 (⌘G)")
     } else if reference {
@@ -868,9 +876,14 @@ fn find_bar(pane: usize, tab: &KbTabState, width: f32, rows: usize, t: &PigcodeT
                 .key(format!("kb-find-icon-{pane}"))
                 .color(t.text_muted)
                 .a11y_hidden(),
-        )
-        .child(el().grow(1.).shrink().min_w(0.).child(input))
-        .children((!find.query.text.is_empty() && !narrow).then(clear));
+        );
+    let field = if summary {
+        compare::reader_field(field, tab, pane, width, t)
+    } else {
+        field
+            .child(el().grow(1.).shrink().min_w(0.).child(input()))
+            .children((!find.query.text.is_empty() && !narrow).then(clear))
+    };
     let controls = row()
         .key(format!("kb-find-controls-{pane}"))
         .w_full()
@@ -891,7 +904,7 @@ fn find_bar(pane: usize, tab: &KbTabState, width: f32, rows: usize, t: &PigcodeT
         })
         .center_y()
         .child(field)
-        .children((!compact).then(|| filters(pane, tab, narrow, t)))
+        .children((!compact && !summary).then(|| filters(pane, tab, narrow, t)))
         .children(resume.filter(|_| !compact).map(back))
         .children((editable && !compact).then(write))
         .children(find.can_compare(tab).then(compare))
@@ -948,7 +961,7 @@ fn find_bar(pane: usize, tab: &KbTabState, width: f32, rows: usize, t: &PigcodeT
         .shrink()
         .min_h(0.)
         .child(controls)
-        .children(compact.then(|| {
+        .children((compact && !summary).then(|| {
             row()
                 .key(format!("kb-find-options-{pane}"))
                 .w_full()
