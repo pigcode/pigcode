@@ -36,6 +36,7 @@ final class FakeKbNoteRecord {
     final slash = relPath.lastIndexOf('/');
     final folder = slash >= 0 ? relPath.substring(0, slash) : '';
     return KbNoteSummary(
+      contentSha256: kbSha256Utf8(rawContent),
       backlinkCount: backlinks,
       byteSize: utf8.encode(rawContent).length,
       createdAt: '2026-12-07T09:00:00Z',
@@ -1175,6 +1176,16 @@ tags:
         final q = p.query.text?.trim().toLowerCase() ?? '';
         final hits = <KbSearchHit>[];
         for (final note in notes.values) {
+          if (p.query.filter case final KbFilterExprCondition condition) {
+            final value = note.properties[condition.field];
+            if (condition.cmp == KbFilterOp.eq && value != condition.value) {
+              continue;
+            }
+            if (condition.cmp == KbFilterOp.contains &&
+                (value is! List || !value.contains(condition.value))) {
+              continue;
+            }
+          }
           if (p.query.folderPrefix != null &&
               !note.relPath.startsWith(p.query.folderPrefix!)) {
             continue;

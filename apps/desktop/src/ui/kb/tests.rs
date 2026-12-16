@@ -1959,6 +1959,7 @@ fn kb_slice6_composer_kb_mentions_send_to_thread_and_live_distill() {
     // Verify whitespace-containing paths are quoted to match `pigcode-host/src/kb/prompt.rs`.
     let spaced_prefix =
         crate::composer::format_kb_mentions_instruction_prefix(&[crate::composer::KbMentionRef {
+            anchor: None,
             host_id: "local".into(),
             note_key: None,
             content_sha256: None,
@@ -3241,6 +3242,8 @@ fn kb_quick_switcher_scopes_pages_and_ignores_late_results() {
                     snippet: None,
                     matched_fields: vec![],
                     matched_anchor: None,
+                    matched_terms: vec![],
+                    passage: None,
                 }
             })
             .collect();
@@ -3439,6 +3442,7 @@ mod link_check;
 mod navigation;
 mod panels;
 mod recovery;
+mod retrieval;
 mod safety;
 mod session;
 mod split;

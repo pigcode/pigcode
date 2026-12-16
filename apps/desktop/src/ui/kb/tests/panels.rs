@@ -834,6 +834,7 @@ fn overflowing_sidebar_tools_scroll_instead_of_squeezing_adjacent_controls() {
     rt.update(|s, _| {
         let kb = s.kb.active_kb().unwrap().clone();
         s.kb.local.toggle_search(SavedSearch {
+            property: None,
             host: kb.host_id,
             kb: kb.id,
             query: "交接 #夜班".into(),

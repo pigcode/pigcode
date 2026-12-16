@@ -1702,8 +1702,15 @@ impl KnowledgeBaseManager {
             let detail = guard.read_note(&target)?;
             let mut wire = note_detail_to_wire(guard.index(), detail);
             if let Some(ref sub) = anchor {
-                let section = guard.read_note_section(&target, sub)?;
+                // One immutable version for the excerpt, identity and digest.
+                // In particular rawContent must not include the other sections.
+                let section = pigcode_kb::passage::excerpt(&wire.body, &wire.content_sha256, sub)?;
+                wire.raw_content.clone_from(&section);
                 wire.body = section;
+                wire.properties.clear();
+                wire.anchors.clear();
+                wire.diagnostics.clear();
+                wire.source = None;
             }
             Ok::<_, EngineError>(wire)
         })
@@ -2453,6 +2460,24 @@ impl KnowledgeBaseManager {
         kb_ids: &[KbId],
         query: &KbSearchQuery,
     ) -> Result<KbSearchResult, KbManagerError> {
+        let visible;
+        let kb_ids = if let Some(scope) = query.mention_scope.as_ref() {
+            if scope.host_id != self.inner.host_id {
+                return Err(KbManagerError::Forbidden("引用目标不属于此主机。".into()));
+            }
+            visible = self
+                .inner
+                .storage
+                .list_visible_kbs_for_project(scope.project_id.clone())
+                .await?
+                .into_iter()
+                .map(|v| KbId(v.kb.id))
+                .filter(|id| kb_ids.contains(id))
+                .collect::<Vec<_>>();
+            visible.as_slice()
+        } else {
+            kb_ids
+        };
         if let Some(ref fp) = query.folder_prefix
             && !fp.trim().is_empty()
         {
@@ -2498,10 +2523,25 @@ impl KnowledgeBaseManager {
             all_hits.extend(kb_hits);
         }
 
+        if let Some(scope) = &query.mention_scope {
+            let latest = self
+                .inner
+                .storage
+                .list_visible_kbs_for_project(scope.project_id.clone())
+                .await?;
+            if kb_ids
+                .iter()
+                .any(|id| !latest.iter().any(|v| v.kb.id == id.0))
+            {
+                return Err(KbManagerError::Forbidden(
+                    "项目挂载已变化，请重新搜索。".into(),
+                ));
+            }
+        }
         all_hits.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            a.via_graph()
+                .cmp(&b.via_graph())
+                .then_with(|| b.score.total_cmp(&a.score))
                 .then_with(|| b.note.updated_at.cmp(&a.note.updated_at))
                 .then_with(|| a.note.rel_path.cmp(&b.note.rel_path))
                 .then_with(|| a.kb_id.cmp(&b.kb_id))
@@ -3997,6 +4037,8 @@ fn run_single_kb_search(
                 snippet: None,
                 matched_fields: vec![],
                 matched_anchor: None,
+                matched_terms: vec![],
+                passage: None,
             })
             .collect();
         return Ok((total, hits));
@@ -4065,10 +4107,9 @@ fn run_single_kb_search(
         expand_graph_hops: if query.near_note_key.is_some() { 2 } else { 1 },
     };
 
-    let mut raw_hits = engine.search(&core_query)?;
-    if let Some(allowed) = &allowed_keys {
-        raw_hits.retain(|hit| allowed.contains(&hit.note_key));
-    }
+    let mut raw_hits = engine
+        .index()
+        .search_in_scope(&core_query, allowed_keys.as_ref())?;
     if !near_keys.is_empty() {
         for hit in &mut raw_hits {
             if near_keys.contains(&hit.note_key) {
@@ -4076,67 +4117,64 @@ fn run_single_kb_search(
             }
         }
         raw_hits.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
+            a.matched_via_graph
+                .cmp(&b.matched_via_graph)
+                .then_with(|| b.score.total_cmp(&a.score))
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
                 .then_with(|| a.rel_path.cmp(&b.rel_path))
         });
     }
     let count = raw_hits.len();
     let mut out = Vec::with_capacity(limit.min(count.saturating_sub(offset)));
-    let (words, inline_tags) = pigcode_kb::index::split_search_text(&core_query.text);
-    let q_lower = words.to_lowercase();
-
-    for hit in raw_hits.into_iter().skip(offset).take(limit) {
+    let (_, inline_tags) = pigcode_kb::index::split_search_text(&core_query.text);
+    let page = &raw_hits[offset.min(count)..offset.saturating_add(limit).min(count)];
+    let mut explanations = if query.include_snippets != Some(false) {
+        engine.index().explain_search_page(&core_query, page)?
+    } else {
+        HashMap::new()
+    };
+    for hit in page {
         let Some(summary) = engine.index().get_note_summary_by_key(&hit.note_key)? else {
             continue;
         };
-        let wire_summary = note_summary_to_wire(engine.index(), &summary);
-        let mut matched_fields = Vec::new();
-        if !q_lower.is_empty() {
-            if wire_summary.title.to_lowercase().contains(&q_lower) {
-                matched_fields.push("title".to_owned());
-            }
-            if wire_summary
-                .aliases
-                .iter()
-                .any(|a| a.to_lowercase().contains(&q_lower))
-            {
-                matched_fields.push("aliases".to_owned());
-            }
-            if wire_summary.rel_path.to_lowercase().contains(&q_lower) {
-                matched_fields.push("path".to_owned());
-            }
-            if wire_summary
-                .tags
-                .iter()
-                .any(|tag| tag.to_lowercase().contains(&q_lower))
-            {
-                matched_fields.push("tags".to_owned());
-            }
-            if matched_fields.is_empty() {
-                matched_fields.push(if hit.matched_via_graph {
-                    "graph".to_owned()
-                } else {
-                    "body".to_owned()
-                });
-            }
+        let mut evidence = explanations.remove(&hit.note_key).unwrap_or_default();
+        if hit.matched_via_graph {
+            evidence.fields.push("graph".into());
         }
-        if !inline_tags.is_empty() && !matched_fields.iter().any(|f| f == "tags") {
-            matched_fields.push("tags".to_owned());
+        if (!inline_tags.is_empty() || !query.tags.is_empty())
+            && !evidence.fields.iter().any(|f| f == "tags")
+        {
+            evidence.fields.push("tags".into());
         }
-        if near_keys.contains(&hit.note_key) && !matched_fields.iter().any(|f| f == "graph") {
-            matched_fields.push("graph".to_owned());
+        if query.filter.is_some() {
+            evidence.fields.push("properties".into());
         }
-
+        if near_keys.contains(&hit.note_key) {
+            evidence.fields.push("near".into());
+        }
+        let mut snippet = (query.include_snippets != Some(false) && !hit.snippet.is_empty())
+            .then(|| hit.snippet.clone());
+        let matched_anchor = evidence.passage.as_ref().map(|p| p.anchor.clone());
+        let passage = evidence.passage.map(|p| {
+            if !p.snippet.is_empty() {
+                snippet = Some(p.snippet);
+            }
+            pigcode_protocol::KbSearchPassage {
+                block_index: p.block_index,
+                block_sha256: p.block_sha256,
+                section_anchor: p.section_anchor,
+                headings: p.headings,
+            }
+        });
         out.push(KbSearchHit {
             kb_id: kb_id.clone(),
-            note: wire_summary,
+            note: note_summary_to_wire(engine.index(), &summary),
             score: hit.score,
-            snippet: (query.include_snippets != Some(false) && !hit.snippet.is_empty())
-                .then_some(hit.snippet),
-            matched_fields,
-            matched_anchor: None,
+            snippet,
+            matched_fields: evidence.fields,
+            matched_terms: evidence.terms,
+            matched_anchor,
+            passage,
         });
     }
 

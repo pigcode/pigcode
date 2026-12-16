@@ -630,6 +630,8 @@ final class KbMentionRef {
     this.hostId,
     this.kbName,
     this.noteKey,
+    this.anchor,
+    this.preview,
     this.contentSha256,
   });
 
@@ -645,12 +647,16 @@ final class KbMentionRef {
     required KbId kbId,
     required String relPath,
     String? label,
+    String? anchor,
+    String? preview,
     String? noteKey,
     String? contentSha256,
   }) => KbMentionRef(
     noteKey: noteKey,
     contentSha256: contentSha256,
     kind: KbMentionKind.note,
+    anchor: anchor,
+    preview: preview,
     kbId: kbId,
     value: relPath,
     label: label ?? kbFilenameStem(relPath),
@@ -694,6 +700,8 @@ final class KbMentionRef {
   final HostId? hostId;
   final String? kbName;
   final String? noteKey;
+  final String? anchor;
+  final String? preview;
   final String? contentSha256;
 
   KbMentionRef inLibrary(KbSummary kb) {
@@ -708,6 +716,8 @@ final class KbMentionRef {
       hostId: kb.hostId,
       kbName: kb.name,
       noteKey: noteKey,
+      anchor: anchor,
+      preview: preview,
       contentSha256: contentSha256,
     );
   }
@@ -719,6 +729,7 @@ final class KbMentionRef {
     value: value,
     noteKey: noteKey,
     contentSha256: contentSha256,
+    anchor: anchor,
   );
 
   String get location => kbName == null ? token : '$kbName · $value';
@@ -757,12 +768,14 @@ final class KbMentionRef {
       KbMentionKind.tag => '@tag:',
       KbMentionKind.type => '@type:',
     };
+    final name = anchor == null ? label : '${kbFilenameStem(value)} · $label';
     return kbName != null && kind != KbMentionKind.kb
-        ? '$kbName · $prefix$label'
-        : '$prefix$label';
+        ? '$kbName · $prefix$name'
+        : '$prefix$name';
   }
 
-  String get uniqueKey => '$hostId::$kbId::${kind.name}::$value';
+  String get uniqueKey =>
+      '$hostId::$kbId::${kind.name}::$value::${anchor ?? ''}';
 
   @override
   bool operator ==(Object other) =>
@@ -771,10 +784,11 @@ final class KbMentionRef {
           kind == other.kind &&
           hostId == other.hostId &&
           kbId == other.kbId &&
-          value == other.value;
+          value == other.value &&
+          anchor == other.anchor;
 
   @override
-  int get hashCode => Object.hash(hostId, kind, kbId, value);
+  int get hashCode => Object.hash(hostId, kind, kbId, value, anchor);
 }
 
 /// Formats staged [mentions] together with the user's [prompt] so structured
@@ -1078,6 +1092,8 @@ final class KbState {
     this.searchFolderPrefix,
     this.searchTagFilter,
     this.searchTypeFilter,
+    this.searchProperty,
+    this.searchRelated = false,
     this.searchHits = const <KbSearchHit>[],
     this.isSearching = false,
     this.nextSearchCursor,
@@ -1127,6 +1143,8 @@ final class KbState {
   final String? searchFolderPrefix;
   final String? searchTagFilter;
   final String? searchTypeFilter;
+  final KbSearchProperty? searchProperty;
+  final bool searchRelated;
   final List<KbSearchHit> searchHits;
   final bool isSearching;
   final String? nextSearchCursor;
@@ -1285,6 +1303,9 @@ final class KbState {
     bool clearSearchTagFilter = false,
     String? searchTypeFilter,
     bool clearSearchTypeFilter = false,
+    KbSearchProperty? searchProperty,
+    bool clearSearchProperty = false,
+    bool? searchRelated,
     List<KbSearchHit>? searchHits,
     bool? isSearching,
     String? nextSearchCursor,
@@ -1345,6 +1366,10 @@ final class KbState {
       searchTypeFilter: clearSearchTypeFilter
           ? null
           : (searchTypeFilter ?? this.searchTypeFilter),
+      searchProperty: clearSearchProperty
+          ? null
+          : searchProperty ?? this.searchProperty,
+      searchRelated: searchRelated ?? this.searchRelated,
       searchHits: searchHits ?? this.searchHits,
       isSearching: isSearching ?? this.isSearching,
       nextSearchCursor: clearSearchCursor
@@ -2024,11 +2049,20 @@ final class KbNotifier extends Notifier<KbState> {
     String relPath, {
     KbId? kbId,
     bool activate = true,
+    KbSearchHit? fromSearch,
   }) async {
     final generation = _attachGeneration;
     final requestedHost = state.hostId;
+    final search = _searchGeneration;
+    bool currentSearch() =>
+        fromSearch == null ||
+        (search == _searchGeneration &&
+            fromSearch.kbId == state.activeKbId &&
+            fromSearch.note.relPath == relPath &&
+            requestedHost == state.hostId);
     await _hydrateCaches();
     if (_disposed ||
+        !currentSearch() ||
         generation != _attachGeneration ||
         state.hostId != requestedHost) {
       return null;
@@ -2043,6 +2077,10 @@ final class KbNotifier extends Notifier<KbState> {
       unawaited(selectKb(targetKbId));
     }
     if (existing != null && existing.isDirty) {
+      if (fromSearch?.passage != null) {
+        reportError('此笔记有未保存的编辑，请保存后重新搜索。');
+        return null;
+      }
       if (activate && !_disposed) {
         state = state.copyWith(activeTabKey: existing.key);
         unawaited(loadInspectorForActiveTab());
@@ -2059,12 +2097,18 @@ final class KbNotifier extends Notifier<KbState> {
         final res = await client.readNote(
           KbNoteReadParams(kbId: targetKbId, relPath: relPath),
         );
-        if (!_currentClient(client)) return null;
+        if (!_currentClient(client) || !currentSearch()) return null;
         detail = res.note;
+        if (fromSearch?.passage != null &&
+            (detail.summary.noteKey != fromSearch!.note.noteKey ||
+                detail.contentSha256 != fromSearch.note.contentSha256)) {
+          reportError('原文已更新，请重新搜索并核对段落。');
+          return null;
+        }
         await offlineCache.cacheNote(targetKbId, detail);
-        if (!_currentClient(client)) return null;
+        if (!_currentClient(client) || !currentSearch()) return null;
       } catch (err) {
-        if (!_currentClient(client)) return null;
+        if (!_currentClient(client) || !currentSearch()) return null;
         await _handleRpcFailure(err);
         if (_disposed || state.hostId != requestedHost) return null;
         // Fall back to offline cache on disconnect / transient network failure.
@@ -2091,7 +2135,7 @@ final class KbNotifier extends Notifier<KbState> {
       fromOfflineCache = true;
     }
 
-    if (_disposed) {
+    if (_disposed || !currentSearch()) {
       return null;
     }
 
@@ -2101,6 +2145,10 @@ final class KbNotifier extends Notifier<KbState> {
             latest.isDirty ||
             latest.baseRevision >= detail.summary.revision ||
             !identical(latest.editorSession, existing?.editorSession))) {
+      if (fromSearch?.passage != null) {
+        reportError('笔记已在其他页面更新，请重新搜索并核对段落。');
+        return null;
+      }
       return latest;
     }
     final pending = offlineCache.getDraft(targetKbId, relPath);
@@ -2134,6 +2182,11 @@ final class KbNotifier extends Notifier<KbState> {
       editorReloadVersion: (existing?.editorReloadVersion ?? 0) + 1,
     );
 
+    if (fromSearch?.passage != null &&
+        kbPassageBlock(nextTab, fromSearch!) == null) {
+      reportError('原文已更新，请重新搜索并核对段落。');
+      return null;
+    }
     _upsertTab(nextTab, activate: activate);
     if (!_disposed) {
       state = state.copyWith(
@@ -3611,6 +3664,8 @@ final class KbNotifier extends Notifier<KbState> {
     ++_searchGeneration;
     state = state.copyWith(
       searchQueryText: '',
+      clearSearchProperty: true,
+      searchRelated: false,
       clearSearchFolderPrefix: true,
       clearSearchTagFilter: true,
       clearSearchTypeFilter: true,
@@ -3629,6 +3684,9 @@ final class KbNotifier extends Notifier<KbState> {
     bool clearTag = false,
     String? noteType,
     bool clearType = false,
+    KbSearchProperty? property,
+    bool clearProperty = false,
+    bool? related,
     bool loadMore = false,
   }) async {
     final cursor = loadMore ? state.nextSearchCursor : null;
@@ -3647,6 +3705,10 @@ final class KbNotifier extends Notifier<KbState> {
         : folderPrefix ?? state.searchFolderPrefix;
     final nextTag = clearTag ? null : tag ?? state.searchTagFilter;
     final nextType = clearType ? null : noteType ?? state.searchTypeFilter;
+    final nextProperty = clearProperty
+        ? null
+        : property ?? state.searchProperty;
+    final includeRelated = related ?? state.searchRelated;
 
     state = state.copyWith(
       searchQueryText: nextText,
@@ -3655,6 +3717,9 @@ final class KbNotifier extends Notifier<KbState> {
       searchTagFilter: nextTag,
       clearSearchTagFilter: nextTag == null,
       searchTypeFilter: nextType,
+      searchProperty: nextProperty,
+      clearSearchProperty: nextProperty == null,
+      searchRelated: includeRelated,
       clearSearchTypeFilter: nextType == null,
       isSearching: true,
       clearSearchCursor: !loadMore,
@@ -3682,7 +3747,6 @@ final class KbNotifier extends Notifier<KbState> {
         )) {
           continue;
         }
-        if (nextType != null && note.noteType != nextType) continue;
         if (nextFolder != null &&
             nextFolder.isNotEmpty &&
             !note.relPath.startsWith(
@@ -3691,10 +3755,33 @@ final class KbNotifier extends Notifier<KbState> {
           continue;
         }
         final draft = offlineCache.getDraft(cached.kbId, note.relPath);
-        final body =
-            state.findTab(cached.kbId, note.relPath)?.workingRawContent ??
-            draft?.rawContent ??
-            cached.detail.body;
+        final tab = state.findTab(cached.kbId, note.relPath);
+        final effectiveType = tab != null
+            ? tab.workingNoteType
+            : draft?.properties?.containsKey('type') == true
+            ? draft!.properties!['type']
+            : draft?.noteType ?? note.noteType;
+        if (nextType != null && effectiveType != nextType) continue;
+        // A pending draft contains just a property patch. Preserve untouched
+        // cached fields and honor explicit removals in the patch.
+        if (nextProperty != null &&
+            !nextProperty.matches(
+              tab?.workingProperties ??
+                  {
+                    ..._extractPropertiesMap(cached.detail.properties),
+                    ...?draft?.properties,
+                  },
+            )) {
+          continue;
+        }
+        final raw = (tab?.isDirty ?? false)
+            ? tab?.workingRawContent
+            : draft?.rawContent;
+        final body = raw == null
+            ? draft?.body ?? cached.detail.body
+            : markdown.DocumentBuffer.fromMarkdown(
+                raw,
+              ).blocks.map((b) => b.source).join('\n');
         final fields = [
           note.relPath,
           note.title,
@@ -3729,7 +3816,8 @@ final class KbNotifier extends Notifier<KbState> {
           kbId: kbId,
           query: KbSearchQuery(
             text: nextText.trim().isEmpty ? null : nextText.trim(),
-            matchAll: true,
+            matchAll: !includeRelated,
+            filter: nextProperty?.condition,
             folderPrefix: nextFolder,
             tags: [?nextTag],
             noteTypes: [?nextType],
@@ -4694,6 +4782,53 @@ final class KbNotifier extends Notifier<KbState> {
       }
       return null;
     }
+  }
+
+  /// Candidate search never changes the workspace, active tab or the note
+  /// search cursor. Recheck the library list after waiting for the host.
+  Future<KbSearchResult> searchMentionNotes({
+    required HostId? host,
+    required ProjectId? project,
+    required String text,
+    KbId? library,
+    String? cursor,
+  }) async {
+    const empty = KbSearchResult(hits: [], totalCount: 0);
+    final client = _activeClient;
+    if (client == null || host == null || text.trim().isEmpty) return empty;
+    final ids = [
+      for (final kb in state.kbs)
+        if ((library == null || kb.id == library) &&
+            state.canMention(kb.id, host, project))
+          kb.id,
+    ];
+    // A missing scope in kb.search would default to all libraries.
+    if (ids.isEmpty) return empty;
+    final result = await client.search(
+      KbSearchParams(
+        kbIds: ids,
+        query: KbSearchQuery(
+          mentionScope: KbMentionScope(hostId: host, projectId: project),
+          text: text.trim(),
+          matchAll: true,
+          limit: 24,
+          cursor: cursor,
+        ),
+      ),
+    );
+    if (!_currentClient(client) || state.hostId != host) return empty;
+    final hits = [
+      for (final h in result.hits)
+        if (ids.contains(h.kbId) &&
+            state.canMention(h.kbId, host, project) &&
+            !h.matchedFields.contains('graph'))
+          h,
+    ];
+    return KbSearchResult(
+      hits: hits,
+      totalCount: hits.length,
+      nextCursor: result.nextCursor == cursor ? null : result.nextCursor,
+    );
   }
 
   /// A picker can inspect another visible library without switching the

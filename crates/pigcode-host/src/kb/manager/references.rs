@@ -109,24 +109,40 @@ impl KnowledgeBaseManager {
         thread: &ThreadId,
         run: &RunId,
         mut request: KbNoteReadParams,
+        explicit_full: bool,
     ) -> Result<KbNoteReadResult, Error> {
-        let pin =
-            self.inner
-                .run_references
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&(thread.clone(), run.clone()))
-                .and_then(|items| {
-                    items.iter().rev().flat_map(|set| set.iter()).find(|r| {
+        let pin = self
+            .inner
+            .run_references
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(thread.clone(), run.clone()))
+            .and_then(|items| {
+                items.iter().rev().find_map(|set| {
+                    let mut matches = set.iter().filter(|r| {
                         r.kind == Kind::Note
                             && r.kb_id == request.kb_id
                             && (request.rel_path.as_ref() == Some(&r.value)
                                 || request.note_key.as_ref().is_some_and(|k| {
                                     r.note_key.as_ref() == Some(k) || k == &r.value
                                 }))
-                    })
+                    });
+                    let first = matches.next()?;
+                    if let Some(anchor) = &request.anchor {
+                        return Some(Ok(matches
+                            .find(|r| r.anchor.as_ref() == Some(anchor))
+                            .unwrap_or(first)));
+                    }
+                    if !explicit_full && matches.any(|r| r.anchor != first.anchor) {
+                        return Some(Err(Error::InvalidParams(
+                            "这篇笔记有多处引用，请指定段落或明确读取全文。".into(),
+                        )));
+                    }
+                    Some(Ok(first))
                 })
-                .cloned();
+            })
+            .transpose()?
+            .cloned();
         if let Some(r) = &pin {
             if request
                 .note_key
@@ -136,6 +152,11 @@ impl KnowledgeBaseManager {
                 return Err(stale());
             }
             let bound = self.check_reference(r).await?;
+            // Omitting an optional argument must not silently widen an
+            // explicitly selected passage into a full-document read.
+            if !explicit_full && request.anchor.is_none() {
+                request.anchor = bound.anchor;
+            }
             request.rel_path = Some(bound.value);
             request.note_key = None;
         }
@@ -144,7 +165,7 @@ impl KnowledgeBaseManager {
         if let Some(r) = pin {
             let key = &result.note.summary.note_key;
             if Some(key) != r.note_key.as_ref()
-                || (key.starts_with("path:")
+                || ((key.starts_with("path:") || r.anchor.is_some())
                     && r.content_sha256.as_ref() != Some(&result.note.content_sha256))
             {
                 return Err(stale());
@@ -256,13 +277,20 @@ impl KnowledgeBaseManager {
                 return Err(stale());
             }
             if let Some(anchor) = &bound.anchor {
-                if anchor.trim().is_empty() {
+                if anchor.trim().is_empty()
+                    || bound
+                        .content_sha256
+                        .as_ref()
+                        .is_some_and(|d| d != &note.content_sha256)
+                {
                     return Err(stale());
                 }
-                kb.read_note_section(key, anchor).map_err(|_| stale())?;
+                pigcode_kb::passage::excerpt(&note.body, &note.content_sha256, anchor)
+                    .map_err(|_| stale())?;
             }
             bound.value = note.rel_path;
-            bound.content_sha256 = path_only.then_some(note.content_sha256);
+            bound.content_sha256 =
+                (path_only || bound.anchor.is_some()).then_some(note.content_sha256);
             Ok(bound)
         })
         .await

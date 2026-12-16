@@ -3418,6 +3418,46 @@ final class KbManifest {
   String toString() => 'KbManifest(assets: $assets, dailyNotes: $dailyNotes, description: $description, format: $format, ignoreGlobs: $ignoreGlobs, inbox: $inbox, links: $links, name: $name, schemaVersion: $schemaVersion)';
 }
 
+/// A composer lookup is limited to a specific host and the libraries
+/// available to its destination project. No project means global only.
+final class KbMentionScope {
+  const KbMentionScope({
+    required this.hostId,
+    this.projectId,
+  });
+
+  factory KbMentionScope.fromJson(Map<String, Object?> json) {
+    return KbMentionScope(
+      hostId: readJsonString(json, 'hostId'),
+      projectId: readOptionalJsonString(json, 'projectId'),
+    );
+  }
+
+  final HostId hostId;
+  final ProjectId? projectId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'hostId': hostId,
+        if (projectId != null) 'projectId': projectId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbMentionScope &&
+          hostId == other.hostId &&
+          projectId == other.projectId);
+
+  @override
+  int get hashCode => Object.hash(
+        hostId.hashCode,
+        projectId.hashCode,
+      );
+
+  @override
+  String toString() => 'KbMentionScope(hostId: $hostId, projectId: $projectId)';
+}
+
 final class KbMountProjectParams {
   const KbMountProjectParams({
     this.agentPolicyOverride,
@@ -4951,7 +4991,9 @@ final class KbSearchHit {
     required this.kbId,
     this.matchedAnchor,
     this.matchedFields = const <String>[],
+    this.matchedTerms = const <String>[],
     required this.note,
+    this.passage,
     required this.score,
     this.snippet,
   });
@@ -4961,7 +5003,9 @@ final class KbSearchHit {
       kbId: readJsonString(json, 'kbId'),
       matchedAnchor: readOptionalJsonString(json, 'matchedAnchor'),
       matchedFields: readOptionalJsonList<String>(json, 'matchedFields', (item) => coerceJsonString(item, 'matchedFields')) ?? const <String>[],
+      matchedTerms: readOptionalJsonList<String>(json, 'matchedTerms', (item) => coerceJsonString(item, 'matchedTerms')) ?? const <String>[],
       note: KbNoteSummary.fromJson(readJsonObject(json, 'note')),
+      passage: readOptionalJsonModel(json, 'passage', KbSearchPassage.fromJson),
       score: readJsonDouble(json, 'score'),
       snippet: readOptionalJsonString(json, 'snippet'),
     );
@@ -4970,7 +5014,9 @@ final class KbSearchHit {
   final KbId kbId;
   final String? matchedAnchor;
   final List<String> matchedFields;
+  final List<String> matchedTerms;
   final KbNoteSummary note;
+  final KbSearchPassage? passage;
   final double score;
   final String? snippet;
 
@@ -4978,7 +5024,9 @@ final class KbSearchHit {
         'kbId': kbId,
         if (matchedAnchor != null) 'matchedAnchor': matchedAnchor,
         if (matchedFields.isNotEmpty) 'matchedFields': matchedFields,
+        if (matchedTerms.isNotEmpty) 'matchedTerms': matchedTerms,
         'note': note.toJson(),
+        if (passage case final value?) 'passage': value.toJson(),
         'score': score,
         if (snippet != null) 'snippet': snippet,
       };
@@ -4990,7 +5038,9 @@ final class KbSearchHit {
           kbId == other.kbId &&
           matchedAnchor == other.matchedAnchor &&
           jsonDeepEquals(matchedFields, other.matchedFields) &&
+          jsonDeepEquals(matchedTerms, other.matchedTerms) &&
           note == other.note &&
+          passage == other.passage &&
           score == other.score &&
           snippet == other.snippet);
 
@@ -4999,13 +5049,15 @@ final class KbSearchHit {
         kbId.hashCode,
         matchedAnchor.hashCode,
         jsonDeepHash(matchedFields),
+        jsonDeepHash(matchedTerms),
         note.hashCode,
+        passage.hashCode,
         score.hashCode,
         snippet.hashCode,
       );
 
   @override
-  String toString() => 'KbSearchHit(kbId: $kbId, matchedAnchor: $matchedAnchor, matchedFields: $matchedFields, note: $note, score: $score, snippet: $snippet)';
+  String toString() => 'KbSearchHit(kbId: $kbId, matchedAnchor: $matchedAnchor, matchedFields: $matchedFields, matchedTerms: $matchedTerms, note: $note, passage: $passage, score: $score, snippet: $snippet)';
 }
 
 final class KbSearchParams {
@@ -5052,6 +5104,58 @@ final class KbSearchParams {
   String toString() => 'KbSearchParams(kbId: $kbId, kbIds: $kbIds, query: $query)';
 }
 
+/// Location in the Markdown body (excluding YAML). Verify both the note
+/// version and the block digest before selecting it in a local editor.
+final class KbSearchPassage {
+  const KbSearchPassage({
+    required this.blockIndex,
+    required this.blockSha256,
+    this.headings = const <String>[],
+    this.sectionAnchor,
+  });
+
+  factory KbSearchPassage.fromJson(Map<String, Object?> json) {
+    return KbSearchPassage(
+      blockIndex: readJsonInt(json, 'blockIndex'),
+      blockSha256: readJsonString(json, 'blockSha256'),
+      headings: readOptionalJsonList<String>(json, 'headings', (item) => coerceJsonString(item, 'headings')) ?? const <String>[],
+      sectionAnchor: readOptionalJsonString(json, 'sectionAnchor'),
+    );
+  }
+
+  final int blockIndex;
+  final String blockSha256;
+  final List<String> headings;
+  final String? sectionAnchor;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'blockIndex': blockIndex,
+        'blockSha256': blockSha256,
+        if (headings.isNotEmpty) 'headings': headings,
+        if (sectionAnchor != null) 'sectionAnchor': sectionAnchor,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbSearchPassage &&
+          blockIndex == other.blockIndex &&
+          blockSha256 == other.blockSha256 &&
+          jsonDeepEquals(headings, other.headings) &&
+          sectionAnchor == other.sectionAnchor);
+
+  @override
+  int get hashCode => Object.hash(
+        blockIndex.hashCode,
+        blockSha256.hashCode,
+        jsonDeepHash(headings),
+        sectionAnchor.hashCode,
+      );
+
+  @override
+  String toString() => 'KbSearchPassage(blockIndex: $blockIndex, blockSha256: $blockSha256, headings: $headings, sectionAnchor: $sectionAnchor)';
+}
+
 /// Structured hybrid search query combining FTS5 lexical text, metadata filters, and graph proximity.
 final class KbSearchQuery {
   const KbSearchQuery({
@@ -5061,6 +5165,7 @@ final class KbSearchQuery {
     this.includeSnippets,
     this.limit,
     this.matchAll,
+    this.mentionScope,
     this.nearNoteKey,
     this.noteTypes = const <String>[],
     this.tags = const <String>[],
@@ -5075,6 +5180,7 @@ final class KbSearchQuery {
       includeSnippets: readOptionalJsonBool(json, 'includeSnippets'),
       limit: readOptionalJsonInt(json, 'limit'),
       matchAll: readOptionalJsonBool(json, 'matchAll'),
+      mentionScope: readOptionalJsonModel(json, 'mentionScope', KbMentionScope.fromJson),
       nearNoteKey: readOptionalJsonString(json, 'nearNoteKey'),
       noteTypes: readOptionalJsonList<String>(json, 'noteTypes', (item) => coerceJsonString(item, 'noteTypes')) ?? const <String>[],
       tags: readOptionalJsonList<String>(json, 'tags', (item) => coerceJsonString(item, 'tags')) ?? const <String>[],
@@ -5088,6 +5194,7 @@ final class KbSearchQuery {
   final bool? includeSnippets;
   final int? limit;
   final bool? matchAll;
+  final KbMentionScope? mentionScope;
   final String? nearNoteKey;
   final List<String> noteTypes;
   final List<String> tags;
@@ -5100,6 +5207,7 @@ final class KbSearchQuery {
         if (includeSnippets != null) 'includeSnippets': includeSnippets,
         if (limit != null) 'limit': limit,
         if (matchAll != null) 'matchAll': matchAll,
+        if (mentionScope case final value?) 'mentionScope': value.toJson(),
         if (nearNoteKey != null) 'nearNoteKey': nearNoteKey,
         if (noteTypes.isNotEmpty) 'noteTypes': noteTypes,
         if (tags.isNotEmpty) 'tags': tags,
@@ -5116,6 +5224,7 @@ final class KbSearchQuery {
           includeSnippets == other.includeSnippets &&
           limit == other.limit &&
           matchAll == other.matchAll &&
+          mentionScope == other.mentionScope &&
           nearNoteKey == other.nearNoteKey &&
           jsonDeepEquals(noteTypes, other.noteTypes) &&
           jsonDeepEquals(tags, other.tags) &&
@@ -5129,6 +5238,7 @@ final class KbSearchQuery {
         includeSnippets.hashCode,
         limit.hashCode,
         matchAll.hashCode,
+        mentionScope.hashCode,
         nearNoteKey.hashCode,
         jsonDeepHash(noteTypes),
         jsonDeepHash(tags),
@@ -5136,7 +5246,7 @@ final class KbSearchQuery {
       );
 
   @override
-  String toString() => 'KbSearchQuery(cursor: $cursor, filter: $filter, folderPrefix: $folderPrefix, includeSnippets: $includeSnippets, limit: $limit, matchAll: $matchAll, nearNoteKey: $nearNoteKey, noteTypes: $noteTypes, tags: $tags, text: $text)';
+  String toString() => 'KbSearchQuery(cursor: $cursor, filter: $filter, folderPrefix: $folderPrefix, includeSnippets: $includeSnippets, limit: $limit, matchAll: $matchAll, mentionScope: $mentionScope, nearNoteKey: $nearNoteKey, noteTypes: $noteTypes, tags: $tags, text: $text)';
 }
 
 final class KbSearchResult {

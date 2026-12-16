@@ -26,8 +26,6 @@ use crate::meta::{
     DataViewDef, KbManifest, MetaStore, NoteTypeSchema, TemplateDef, atomic_write_checked,
     atomic_write_like,
 };
-use crate::model::BlockKind;
-use crate::parser::parse_body_blocks;
 use crate::refactor::{RenameResult, plan_rename};
 use crate::snapshots::{
     SnapshotDiff, SnapshotReason, SnapshotStore, SnapshotSummary, TrashItem, TrashStore,
@@ -477,68 +475,7 @@ impl KbEngine {
         subpath: &str,
     ) -> Result<String, EngineError> {
         let detail = self.read_note(rel_path_or_key)?;
-        let blocks = parse_body_blocks(&detail.body);
-        let trimmed = subpath.trim();
-
-        // Block ID lookup (`^blk` or `#^blk`)
-        if let Some(blk_id) = trimmed
-            .strip_prefix("#^")
-            .or_else(|| trimmed.strip_prefix('^'))
-        {
-            let suffix = format!("^{blk_id}");
-            for b in &blocks {
-                if b.raw.trim_end().ends_with(&suffix) {
-                    return Ok(b.raw.clone());
-                }
-            }
-            return Err(EngineError::NotFound(format!(
-                "block anchor '{trimmed}' in '{}'",
-                detail.rel_path
-            )));
-        }
-
-        // Heading section lookup (`#heading` or `heading`)
-        let target_heading = trimmed.trim_start_matches('#').trim().to_lowercase();
-        let mut start_idx = None;
-        let mut start_level = 0u8;
-        for (idx, b) in blocks.iter().enumerate() {
-            if let BlockKind::Heading {
-                level,
-                marker_range,
-            } = &b.kind
-            {
-                let text = b.raw[marker_range.end..].trim();
-                let clean = text
-                    .rfind(" ^")
-                    .map_or(text, |i| text[..i].trim_end())
-                    .to_lowercase();
-                if clean == target_heading {
-                    start_idx = Some(idx);
-                    start_level = *level;
-                    break;
-                }
-            }
-        }
-
-        let Some(start) = start_idx else {
-            return Err(EngineError::NotFound(format!(
-                "heading '{trimmed}' in '{}'",
-                detail.rel_path
-            )));
-        };
-
-        let mut end = blocks.len();
-        for (idx, b) in blocks.iter().enumerate().skip(start + 1) {
-            if let BlockKind::Heading { level, .. } = &b.kind
-                && *level <= start_level
-            {
-                end = idx;
-                break;
-            }
-        }
-
-        let section: Vec<&str> = blocks[start..end].iter().map(|b| b.raw.as_str()).collect();
-        Ok(section.join("\n"))
+        crate::passage::excerpt(&detail.body, &detail.content_sha256, subpath)
     }
 
     /// Creates a new Markdown note on disk and indexes it immediately.

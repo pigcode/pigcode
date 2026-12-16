@@ -945,6 +945,7 @@ async fn kb_desktop_full_lifecycle_crud_refactor_conflict_views_graph_and_assets
             kb_id: Some(kb_id.clone()),
             kb_ids: Vec::new(),
             query: KbSearchQuery {
+                mention_scope: None,
                 text: Some("事实源".to_owned()),
                 note_types: vec!["adr".to_owned()],
                 tags: vec!["architecture".to_owned()],
@@ -4980,6 +4981,7 @@ async fn kb_slice7_import_external_2200_notes_zero_mutation_and_perf_regression(
             kb_id: Some(kb_id.clone()),
             kb_ids: Vec::new(),
             query: KbSearchQuery {
+                mention_scope: None,
                 text: Some("量子检索索引架构".to_owned()),
                 note_types: Vec::new(),
                 tags: Vec::new(),
@@ -5012,6 +5014,7 @@ async fn kb_slice7_import_external_2200_notes_zero_mutation_and_perf_regression(
             kb_id: Some(kb_id.clone()),
             kb_ids: Vec::new(),
             query: KbSearchQuery {
+                mention_scope: None,
                 text: Some("HyperGraphBenchmarkToken".to_owned()),
                 note_types: Vec::new(),
                 tags: Vec::new(),

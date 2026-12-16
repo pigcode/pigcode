@@ -769,6 +769,7 @@ impl KbSearchTool {
         };
 
         let query = KbSearchQuery {
+            mention_scope: None,
             text: optional_non_empty_str(&arguments, "text")
                 .or_else(|| optional_non_empty_str(&arguments, "query")),
             note_types: optional_string_vec(&arguments, "noteTypes"),
@@ -777,7 +778,7 @@ impl KbSearchTool {
             filter,
             near_note_key: optional_non_empty_str(&arguments, "nearNoteKey"),
             include_snippets: None,
-            match_all: None,
+            match_all: arguments.get("matchAll").and_then(Value::as_bool),
             limit: arguments
                 .get("limit")
                 .and_then(Value::as_u64)
@@ -794,7 +795,19 @@ impl KbSearchTool {
         }
 
         match self.manager.search_in_kbs(&scoped_ids, &query).await {
-            Ok(result) => serialize_tool_ok(&result),
+            Ok(result) => {
+                let current = match self.manager.visible_kbs_for_thread(thread_id).await {
+                    Ok(list) => list,
+                    Err(err) => return map_manager_err_to_mcp(err),
+                };
+                if scoped_ids
+                    .iter()
+                    .any(|id| !current.iter().any(|item| item.record.id == id.0))
+                {
+                    return Ok(McpToolOutput::error("知识库范围已变化，请重新搜索。"));
+                }
+                serialize_tool_ok(&result)
+            }
             Err(err) => map_manager_err_to_mcp(err),
         }
     }
@@ -814,7 +827,8 @@ impl McpToolHandler for KbSearchTool {
                 "properties": {
                     "kbId": { "type": "string", "description": "Optional single visible Knowledge Base ID to search." },
                     "kbIds": { "type": "array", "items": { "type": "string" }, "description": "Optional list of visible Knowledge Base IDs to search." },
-                    "text": { "type": "string", "description": "Full-text search query (CJK and English supported)." },
+                    "text": { "type": "string", "description": "Terms or a Chinese question. Double quotes force a literal phrase. Use a hit's matchedAnchor and note.contentSha256 for an excerpt." },
+                    "matchAll": { "type": "boolean", "description":"Require all literal keywords, without graph-only results." },
                     "noteTypes": { "type": "array", "items": { "type": "string" } },
                     "tags": { "type": "array", "items": { "type": "string" } },
                     "folderPrefix": { "type": "string" },
@@ -879,6 +893,20 @@ impl KbReadNoteTool {
             });
         }
         let anchor = optional_non_empty_str(&arguments, "anchor");
+        let mode = arguments
+            .get("mode")
+            .map(|m| m.as_str().unwrap_or_default());
+        if !matches!(mode, None | Some("full" | "excerpt"))
+            || (mode == Some("excerpt") && anchor.is_none())
+            || (mode == Some("full") && anchor.is_some())
+            || (arguments.get("anchor").is_some_and(|v| !v.is_null()) && anchor.is_none())
+        {
+            return Ok(McpToolOutput::error(
+                "读取片段需要明确的 anchor，读取全文请省略 anchor。",
+            ));
+        }
+        let requested_anchor = anchor.clone();
+        let source_kb = kb_id.clone();
 
         let request = KbNoteReadParams {
             kb_id,
@@ -889,15 +917,35 @@ impl KbReadNoteTool {
         let result = match context {
             Some(ctx) => {
                 self.manager
-                    .read_for_run(&ctx.thread_id, &ctx.run_id, request)
+                    .read_for_run(&ctx.thread_id, &ctx.run_id, request, mode == Some("full"))
                     .await
             }
             None => self.manager.read_note(request).await,
         };
-        match result {
-            Ok(result) => serialize_tool_ok(&result),
-            Err(err) => map_manager_err_to_mcp(err),
+        let result = match result {
+            Ok(result) => result,
+            Err(err) => return map_manager_err_to_mcp(err),
+        };
+        let note = &result.note;
+        if arguments
+            .get("contentSha256")
+            .is_some_and(|digest| digest.as_str() != Some(&note.content_sha256))
+        {
+            return Ok(McpToolOutput::error("原文已更新，请重新搜索并选择片段。"));
         }
+        if mode == Some("excerpt") {
+            return serialize_tool_ok(&json!({"note":{
+                "hostId": self.manager.host_id(),
+                "kbId": source_kb,
+                "noteKey": note.summary.note_key,
+                "relPath": note.summary.rel_path,
+                "revision": note.summary.revision,
+                "contentSha256": note.content_sha256,
+                "anchor": requested_anchor,
+                "body": note.body
+            }}));
+        }
+        serialize_tool_ok(&result)
     }
 }
 
@@ -916,7 +964,9 @@ impl McpToolHandler for KbReadNoteTool {
                     "kbId": { "type": "string", "description": "Visible Knowledge Base identifier." },
                     "relPath": { "type": "string", "description": "POSIX relative path to the note." },
                     "noteKey": { "type": "string", "description": "Stable note key (`nt_<ulid>` or `path:<relPath>`)." },
-                    "anchor": { "type": "string", "description": "Optional `#heading` or `^block-id` excerpt anchor." }
+                    "mode": { "type": "string", "enum":["excerpt","full"], "description":"Prefer excerpt with an anchor. Full reads require omitting anchor." },
+                    "contentSha256": { "type":"string","description":"Optional note digest from the search hit. Rejects changed sources." },
+                    "anchor": { "type": "string", "description": "Use matchedAnchor from kb_search verbatim, or a unique #heading or ^block-id." }
                 },
                 "required": ["kbId"]
             }),

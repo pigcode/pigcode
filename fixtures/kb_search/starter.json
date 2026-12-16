@@ -1,0 +1,8 @@
+[
+  {"note":"草稿为什么消失了","keywords":"草稿 #发布","question":"为什么关掉便签后最后一句不见了","evidence":"最后一句"},
+  {"note":"发布检查清单","keywords":"发版前检查","question":"上线前要满足哪些条件","evidence":"发布"},
+  {"note":"验证离线恢复","keywords":"离线 恢复","question":"两台设备同时修改后该怎么验收","evidence":"设备"},
+  {"note":"复查深色模式","keywords":"深色 模式","question":"夜间模式把字放大后应该看什么","evidence":"深色模式"},
+  {"note":"核对更新说明","keywords":"更新说明","question":"冲突副本在哪里找","evidence":"副本"},
+  {"note":"从这里开始","keywords":"从这里开始","question":"怎样把今天要做的事固定到侧边栏","evidence":"图钉"}
+]

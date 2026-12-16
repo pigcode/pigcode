@@ -188,6 +188,8 @@ fn draft_2020_12_schema_is_deterministic_forward_compatible_and_complete() {
         "KbOutlinkItem",
         "KbSearchQuery",
         "KbSearchHit",
+        "KbSearchPassage",
+        "KbMentionScope",
         "KbSnapshotSummary",
         "KbTrashItem",
         "KbTreeNode",
@@ -1551,6 +1553,10 @@ fn kb_all_dtos_enums_rpc_payloads_and_noise_chunk_budget_roundtrip() {
         kb_id: Some(kb_id.clone()),
         kb_ids: Vec::new(),
         query: KbSearchQuery {
+            mention_scope: Some(pigcode_protocol::KbMentionScope {
+                host_id: pigcode_protocol::HostId("target".into()),
+                project_id: None,
+            }),
             text: Some("知识库".into()),
             note_types: vec!["adr".into()],
             tags: vec!["architecture/kb".into()],
@@ -1571,6 +1577,13 @@ fn kb_all_dtos_enums_rpc_payloads_and_noise_chunk_budget_roundtrip() {
             snippet: Some("Pigcode 知识库".into()),
             matched_fields: vec!["title".into(), "body".into()],
             matched_anchor: Some("#adr-0003".into()),
+            matched_terms: vec!["知识库".into()],
+            passage: Some(pigcode_protocol::KbSearchPassage {
+                block_index: 3,
+                block_sha256: "b".repeat(64),
+                section_anchor: Some("#存储".into()),
+                headings: vec!["ADR".into(), "存储".into()],
+            }),
         }],
         total_count: 1,
         next_cursor: None,

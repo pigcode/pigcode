@@ -13,6 +13,7 @@ import 'kb_deadline.dart';
 import 'kb_graph_view.dart';
 import 'kb_query_controller.dart';
 import 'kb_saved_search.dart';
+import 'kb_search_property.dart';
 import 'kb_tasks.dart';
 
 /// Reusable dialog helper to create a new folder in the active KB (initializes
@@ -179,14 +180,17 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
     String relPath, {
     KbTaskItem? task,
     String? search,
+    KbSearchHit? hit,
   }) async {
     final notifier = ref.read(kbProvider.notifier);
-    final tab = await notifier.openNote(relPath);
+    final tab = await notifier.openNote(relPath, fromSearch: hit);
     if (tab != null &&
         mounted &&
         ref.read(kbProvider).activeTabKey == tab.key) {
       final index = task != null
           ? kbTaskBlock(tab, task)
+          : hit?.passage != null
+          ? hit!.passage!.blockIndex
           : search == null
           ? null
           : kbSearchBlock(tab.workingRawContent, search);
@@ -198,6 +202,36 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
       }
       widget.onNoteOpened(tab);
     }
+  }
+
+  Future<void> _chooseProperty(KbState state) async {
+    if (_searchController.composing) return;
+    _searchDebounce?.cancel();
+    final query = _searchController.query.trim();
+    final result = await editKbSearchProperty(
+      context,
+      types: state.noteTypes,
+      initial: state.searchProperty,
+      query: query,
+    );
+    if (!mounted || !widget.searchActive) return;
+    final current = ref.read(kbProvider);
+    if (state.hostId != current.hostId ||
+        state.activeKbId != current.activeKbId) {
+      return;
+    }
+    if (result == null) {
+      if (query != current.searchQueryText) _onSearchChanged(query);
+      return;
+    }
+    if (result.condition.field == 'owner' &&
+        result.condition.value == query &&
+        state.searchProperty == null) {
+      _searchController.reset();
+    }
+    await ref
+        .read(kbProvider.notifier)
+        .searchNotes(text: _searchController.query, property: result);
   }
 
   Future<void> _openTasks(KbSummary kb, {KbSavedSearch? initial}) async {
@@ -410,6 +444,9 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
                           clearFolder: entry.folder == null,
                           noteType: entry.type,
                           clearType: entry.type == null,
+                          property: entry.property,
+                          clearProperty: entry.property == null,
+                          related: entry.related,
                         ),
                       );
                     }
@@ -1224,7 +1261,7 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
                     );
                   },
                   decoration: InputDecoration(
-                    hintText: '标题、路径、正文或 #标签',
+                    hintText: '标题、路径、问题或 #标签',
                     isDense: true,
                     prefixIcon: const Icon(Icons.search_rounded, size: 18),
                     suffixIcon: _searchController.text.isNotEmpty
@@ -1250,6 +1287,8 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
                     tag: kbState.searchTagFilter,
                     folder: kbState.searchFolderPrefix,
                     type: kbState.searchTypeFilter,
+                    property: kbState.searchProperty,
+                    related: kbState.searchRelated,
                   ),
                 ),
               if (widget.onSearchActiveChanged != null) ...<Widget>[
@@ -1274,63 +1313,95 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
             ],
           ),
         ),
-        if (allTags.isNotEmpty ||
-            folders.isNotEmpty ||
-            kbState.noteTypes.isNotEmpty)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: <Widget>[
+                _FilterChip(
+                  key: const ValueKey('kb-search-property'),
+                  label: kbState.searchProperty?.caption ?? '筛选属性',
+                  selected: kbState.searchProperty != null,
+                  onTap: () => unawaited(_chooseProperty(kbState)),
+                ),
+                if (kbState.searchProperty != null)
+                  IconButton(
+                    key: const ValueKey('kb-search-property-clear'),
+                    tooltip: '移除属性筛选',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () =>
+                        unawaited(notifier.searchNotes(clearProperty: true)),
+                    icon: const Icon(Icons.close_rounded, size: 16),
+                  ),
+                const SizedBox(width: 6),
+                if (kbState.isOnline) ...[
+                  _FilterChip(
+                    key: const ValueKey('kb-search-related'),
+                    label: '包含相关笔记',
+                    selected: kbState.searchRelated,
+                    onTap: () => unawaited(
+                      notifier.searchNotes(related: !kbState.searchRelated),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                ],
+                for (final tag in allTags.take(8)) ...<Widget>[
+                  _FilterChip(
+                    key: ValueKey<String>('kb-search-tag-chip-$tag'),
+                    label: '#$tag',
+                    selected: kbState.searchTagFilter == tag,
+                    onTap: () => unawaited(
+                      notifier.searchNotes(
+                        tag: kbState.searchTagFilter == tag ? null : tag,
+                        clearTag: kbState.searchTagFilter == tag,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                ],
+                for (final folder in folders.take(6)) ...<Widget>[
+                  _FilterChip(
+                    key: ValueKey<String>('kb-search-folder-chip-$folder'),
+                    label: '$folder/',
+                    selected: kbState.searchFolderPrefix == folder,
+                    onTap: () => unawaited(
+                      notifier.searchNotes(
+                        folderPrefix: kbState.searchFolderPrefix == folder
+                            ? null
+                            : folder,
+                        clearFolder: kbState.searchFolderPrefix == folder,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                ],
+                for (final t in kbState.noteTypes) ...<Widget>[
+                  _FilterChip(
+                    key: ValueKey<String>('kb-search-type-chip-${t.slug}'),
+                    label: '类型:${t.name}',
+                    selected: kbState.searchTypeFilter == t.slug,
+                    onTap: () => unawaited(
+                      notifier.searchNotes(
+                        noteType: kbState.searchTypeFilter == t.slug
+                            ? null
+                            : t.slug,
+                        clearType: kbState.searchTypeFilter == t.slug,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                ],
+              ],
+            ),
+          ),
+        ),
+        if (!kbState.isOnline)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: <Widget>[
-                  for (final tag in allTags.take(8)) ...<Widget>[
-                    _FilterChip(
-                      key: ValueKey<String>('kb-search-tag-chip-$tag'),
-                      label: '#$tag',
-                      selected: kbState.searchTagFilter == tag,
-                      onTap: () => unawaited(
-                        notifier.searchNotes(
-                          tag: kbState.searchTagFilter == tag ? null : tag,
-                          clearTag: kbState.searchTagFilter == tag,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                  ],
-                  for (final folder in folders.take(6)) ...<Widget>[
-                    _FilterChip(
-                      key: ValueKey<String>('kb-search-folder-chip-$folder'),
-                      label: '$folder/',
-                      selected: kbState.searchFolderPrefix == folder,
-                      onTap: () => unawaited(
-                        notifier.searchNotes(
-                          folderPrefix: kbState.searchFolderPrefix == folder
-                              ? null
-                              : folder,
-                          clearFolder: kbState.searchFolderPrefix == folder,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                  ],
-                  for (final t in kbState.noteTypes) ...<Widget>[
-                    _FilterChip(
-                      key: ValueKey<String>('kb-search-type-chip-${t.slug}'),
-                      label: '类型:${t.name}',
-                      selected: kbState.searchTypeFilter == t.slug,
-                      onTap: () => unawaited(
-                        notifier.searchNotes(
-                          noteType: kbState.searchTypeFilter == t.slug
-                              ? null
-                              : t.slug,
-                          clearType: kbState.searchTypeFilter == t.slug,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                  ],
-                ],
-              ),
+            child: Text(
+              '离线时只搜索已缓存笔记，暂不扩展问句和双链。',
+              style: TextStyle(fontSize: 12, color: colors.textMuted),
             ),
           ),
         const PigcodeHairline(),
@@ -1369,6 +1440,15 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
                       );
                     }
                     final hit = kbState.searchHits[index];
+                    final graph = hit.matchedFields.contains('graph');
+                    final headings = hit.passage?.headings ?? const <String>[];
+                    final why = [
+                      if (graph)
+                        '双链相关'
+                      else if (hit.matchedTerms.isNotEmpty)
+                        '${_matchLabel(hit)} · ${hit.matchedTerms.take(5).join("、")}',
+                      if (hit.matchedFields.contains('properties')) '属性匹配',
+                    ].join('    ');
                     return ListTile(
                       key: ValueKey<String>(
                         'kb-search-hit-${hit.note.relPath}',
@@ -1390,11 +1470,12 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
                         padding: const EdgeInsets.only(top: 3),
                         child: Text(
                           [
-                            hit.note.relPath,
+                            [hit.note.relPath, ...headings].join(' › '),
+                            if (why.isNotEmpty) why,
                             if (hit.snippet?.trim().isNotEmpty == true)
                               hit.snippet!,
                           ].join('\n'),
-                          maxLines: 2,
+                          maxLines: 5,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             fontSize: 12.5,
@@ -1405,6 +1486,7 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
                       onTap: () => unawaited(
                         _openPath(
                           hit.note.relPath,
+                          hit: hit,
                           search:
                               hit.matchedFields.contains('body') ||
                                   !kbState.isOnline
@@ -1419,6 +1501,15 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
       ],
     );
   }
+}
+
+String _matchLabel(KbSearchHit hit) {
+  final fields = hit.matchedFields;
+  if (fields.contains('question')) return '命中';
+  if (fields.contains('aliases')) return '别名';
+  if (fields.contains('title')) return '标题';
+  if (fields.contains('path')) return '路径';
+  return fields.contains('body') ? '正文' : '标签';
 }
 
 class _ActionSheetItem extends StatelessWidget {

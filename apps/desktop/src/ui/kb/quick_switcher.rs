@@ -39,15 +39,59 @@ struct SwitcherEntry {
     snippet: Option<String>,
     is_recent: bool,
     via_graph: bool,
+    detail: Option<String>,
+    terms: Vec<String>,
+}
+
+fn explanation(hit: &pigcode_protocol::KbSearchHit) -> Option<String> {
+    let has = |field: &str| hit.matched_fields.iter().any(|s| s == field);
+    if hit.via_graph() {
+        return None;
+    }
+    let mut details = Vec::new();
+    if let Some(p) = &hit.passage
+        && !p.headings.is_empty()
+    {
+        details.push(p.headings.join(" › "));
+    }
+    let matched = if has("question") {
+        "命中"
+    } else if has("aliases") {
+        "别名"
+    } else if has("title") {
+        "标题"
+    } else if has("path") {
+        "路径"
+    } else if has("body") {
+        "正文"
+    } else {
+        ""
+    };
+    if !matched.is_empty() && !hit.matched_terms.is_empty() {
+        details.push(format!(
+            "{matched} · {}",
+            hit.matched_terms
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、")
+        ));
+    }
+    if has("properties") {
+        details.push("属性匹配".into());
+    }
+    (!details.is_empty()).then(|| details.join("    "))
 }
 
 fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
     let q = state.kb.quick_switcher.query.text.trim().to_lowercase();
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let filtered = state.kb.quick_switcher.filter.field.is_some();
 
     // Keep recent notes at the top even when the live response is full.
-    if q.is_empty() {
+    if q.is_empty() && !filtered {
         for (host_id, kb_id, rel_path, title) in &state.kb.quick_switcher.recent {
             if !state.kb.quick_switcher.scope_all_kbs
                 && state.kb.active_kb_id.as_ref() != Some(kb_id)
@@ -82,11 +126,13 @@ fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
                 snippet: None,
                 is_recent: true,
                 via_graph: false,
+                detail: None,
+                terms: Vec::new(),
             });
         }
     }
 
-    if !q.is_empty() && !q.contains('#') {
+    if !filtered && !q.is_empty() && !q.contains('#') {
         for kb in &state.kb.kbs {
             if !state.kb.quick_switcher.scope_all_kbs
                 && state.kb.active_kb_id.as_ref() != Some(&kb.id)
@@ -117,6 +163,8 @@ fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
                     snippet: None,
                     is_recent: false,
                     via_graph: false,
+                    detail: None,
+                    terms: Vec::new(),
                 });
             };
             for view in &cache.views {
@@ -170,14 +218,16 @@ fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
             title: hit.note.title.clone(),
             snippet: hit.snippet.clone(),
             is_recent: false,
-            via_graph: hit.matched_fields.iter().any(|s| s == "graph"),
+            via_graph: hit.via_graph(),
+            detail: explanation(hit),
+            terms: hit.matched_terms.clone(),
         });
     }
 
     // Cached metadata may be stale or missing body text. Do not
     // reinsert it when the host returned an authoritative empty page.
     let qs = &state.kb.quick_switcher;
-    if state.live_mode && (!qs.results.is_empty() || !qs.totals.is_empty()) {
+    if filtered || (state.live_mode && (!qs.results.is_empty() || !qs.totals.is_empty())) {
         return out;
     }
     let (words, tags) = pigcode_kb::index::split_search_text(&q);
@@ -228,6 +278,8 @@ fn collect_entries(state: &DesktopState) -> Vec<SwitcherEntry> {
                         snippet: None,
                         is_recent: false,
                         via_graph: false,
+                        detail: None,
+                        terms: Vec::new(),
                     });
                 }
             }
@@ -275,6 +327,16 @@ fn search_reveal(
         .results
         .iter()
         .find(|(h, hit)| h == host && &hit.kb_id == kb && hit.note.rel_path == path)?;
+    if let Some(p) = &hit.passage {
+        return Some(crate::host_bridge::KbReveal::Passage {
+            note_key: hit.note.note_key.clone(),
+            content_sha256: hit.note.content_sha256.clone().unwrap_or_default(),
+            target: crate::host_bridge::KbPassageTarget::Block {
+                index: p.block_index,
+                sha256: p.block_sha256.clone(),
+            },
+        });
+    }
     if !hit.matched_fields.iter().any(|s| s == "body") {
         return None;
     }
@@ -345,10 +407,15 @@ fn open_selected(state: &mut DesktopState, beside: bool) {
 }
 
 pub fn handle_quick_switcher_key(state: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if state.kb.quick_switcher.query.preedit().is_some() {
+    if state.kb.quick_switcher.query.preedit().is_some()
+        || state.kb.quick_switcher.filter.value.preedit().is_some()
+    {
         return false;
     }
     match ev.key {
+        Key::Escape if state.kb.quick_switcher.filter.menu => {
+            state.kb.quick_switcher.filter.menu = false
+        }
         Key::Escape => state.kb_close_quick_switcher(),
         Key::Tab => {
             state.kb_choose_search_scope(!state.kb.quick_switcher.scope_all_kbs);
@@ -405,9 +472,20 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
     let cursor = t.interactive_cursor();
     let (words, _) = pigcode_kb::index::split_search_text(&qs.query.text);
     let lowered = words.to_lowercase();
-    let marked = |value: String, style: rune::TextStyle, color: Color| {
+    let default_terms = lowered
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let marked = |value: String, style: rune::TextStyle, color: Color, terms: &[String]| {
         let mut line = text(value.clone()).font(style).color(color).truncate();
-        for term in lowered.split_whitespace().take(12) {
+        for term in (if terms.is_empty() {
+            &default_terms[..]
+        } else {
+            terms
+        })
+        .iter()
+        .take(12)
+        {
             for (a, b) in crate::workspace_fs::find_matches_in_line(&value, term)
                 .into_iter()
                 .take(10)
@@ -440,7 +518,7 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
     let search_input = TextInput::new(&state.kb.quick_switcher.query)
         .plain()
         .label("搜索笔记、正文、路径或标签")
-        .placeholder("搜索标题、正文、路径或 #标签，空格组合关键词…")
+        .placeholder("搜索标题、路径、#标签，或输入完整问题…")
         .width(None)
         .on_edit(|s: &mut DesktopState| &mut s.kb.quick_switcher.query)
         .on_key(|s: &mut DesktopState, ev, tx| handle_quick_switcher_key(s, ev, tx))
@@ -503,6 +581,7 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                 s.kb_choose_search_scope(true);
             },
         ))
+        .child(super::search_filter::button(qs, t))
         .child(el().grow(1.))
         .child(super::chrome::control(
             row()
@@ -542,7 +621,11 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
     let mut list = col()
         .key("kb-qs-results")
         .w_full()
-        .max_h(340.0)
+        .max_h(if qs.filter.field.is_some() {
+            299.
+        } else {
+            335.
+        })
         .padding(8.0)
         .gap(2.0)
         .scroll(ScrollSpec {
@@ -552,19 +635,38 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
     if entries.is_empty() {
         list = list.child(
             el().w_full().py(26.0).center().child(
-                text(if busy {
-                    "正在搜索…"
-                } else if failed {
-                    "未能完成搜索，请检查主机连接"
-                } else {
-                    "没有匹配的结果"
-                })
+                text(
+                    if qs.filter.field.is_some() && qs.filter.condition().is_none() {
+                        qs.filter.prompt()
+                    } else if busy {
+                        "正在搜索…".into()
+                    } else if failed {
+                        "未能完成搜索，请检查主机连接".into()
+                    } else {
+                        "没有匹配的结果".into()
+                    },
+                )
                 .font(t.ty_caption)
                 .color(t.text_muted),
             ),
         );
     } else {
+        let mut related = false;
         for (idx, entry) in entries.into_iter().enumerate() {
+            if entry.via_graph && !related {
+                related = true;
+                list = list.child(
+                    row()
+                        .key("kb-qs-graph-section")
+                        .h(25.)
+                        .w_full()
+                        .center_y()
+                        .px(10.)
+                        .gap(10.)
+                        .child(text("双链相关笔记").font(t.ty_small).color(t.text_muted))
+                        .child(hairline(t.hairline).grow(1.)),
+                );
+            }
             let active = idx == selected_idx;
             let hid = entry.host_id.clone();
             let kid = entry.kb_id.clone();
@@ -656,7 +758,7 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                             .shrink()
                             .min_w(0.0)
                             .gap(1.0)
-                            .child(marked(entry.title, t.ty_ui, t.text_primary))
+                            .child(marked(entry.title, t.ty_ui, t.text_primary, &entry.terms))
                             .child(marked(
                                 match entry.snippet {
                                     Some(snippet)
@@ -668,7 +770,11 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
                                 },
                                 t.ty_small,
                                 t.text_secondary,
-                            )),
+                                &entry.terms,
+                            ))
+                            .children(entry.detail.map(|label| {
+                                text(label).font(t.ty_small).color(t.text_muted).truncate()
+                            })),
                     )
                     .children(
                         entry
@@ -764,6 +870,7 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
         .child(search_row)
         .child(hairline(t.hairline).w_full().a11y_hidden())
         .child(scope_strip)
+        .children(super::search_filter::input(qs, t))
         .child(hairline(t.hairline).w_full().a11y_hidden())
         .child(list)
         .child(hairline(t.hairline).w_full().a11y_hidden())
@@ -778,12 +885,111 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .pt(88.0)
+        .pt(58.0)
         .items_center()
         .child(card);
 
     layer.push(backdrop);
     layer.push(wrapper);
+    super::search_filter::menu(state, t, layer);
+}
+
+pub(crate) fn scene(s: &mut DesktopState, property: bool) {
+    let Some(kb) = s.kb.active_kb().cloned() else {
+        return;
+    };
+    let Some(source) =
+        s.kb.caches
+            .get(&kb.id)
+            .and_then(|c| c.note_summaries.first())
+            .cloned()
+    else {
+        return;
+    };
+    let owner = super::search_filter::fields(s)
+        .into_iter()
+        .find(|f| f.key == "owner");
+    let q = &mut s.kb.quick_switcher;
+    q.open = true;
+    q.query.focused = true;
+    q.related = !property;
+    if let Some(owner) = owner
+        && property
+    {
+        q.filter.restore(Some(&(owner, "小林".into())));
+    } else {
+        q.query.replace_text("两台设备同时修改后该怎么验收？");
+    }
+    for (i, (title, folder, heading, snippet, terms)) in [
+        (
+            "验证离线恢复",
+            "任务",
+            "验收条件",
+            "在另一台设备上改动同一条便签，然后让第一台设备联网。",
+            vec!["设备", "改动", "验收"],
+        ),
+        (
+            "发布检查清单",
+            "手册",
+            "离线编辑",
+            "如果其他设备也改了同一条便签，两份内容都应该能找回来。",
+            vec!["设备", "修改"],
+        ),
+        (
+            "核对更新说明",
+            "任务",
+            "冲突处理",
+            "联网后，如果另一台设备也修改了同一条便签，请在原目录查找副本。",
+            vec!["设备", "修改"],
+        ),
+        (
+            "草稿为什么消失了",
+            "复盘",
+            "",
+            "与搜索结果相隔 1 层双链",
+            vec![],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .take(if property { 1 } else { 4 })
+    {
+        let mut note = source.clone();
+        note.title = title.into();
+        note.rel_path = format!("{folder}/{title}.md");
+        note.note_key = format!("path:{}", note.rel_path);
+        q.results.push((
+            kb.host_id.clone(),
+            pigcode_protocol::KbSearchHit {
+                kb_id: kb.id.clone(),
+                note,
+                score: 10. - i as f64,
+                snippet: Some(snippet.into()),
+                matched_anchor: None,
+                matched_fields: if property {
+                    vec!["properties".into()]
+                } else if terms.is_empty() {
+                    vec!["graph".into()]
+                } else {
+                    vec!["question".into(), "body".into()]
+                },
+                matched_terms: if property {
+                    vec![]
+                } else {
+                    terms.into_iter().map(str::to_owned).collect()
+                },
+                passage: (!property && !heading.is_empty()).then(|| {
+                    pigcode_protocol::KbSearchPassage {
+                        block_index: 1,
+                        block_sha256: String::new(),
+                        headings: vec![heading.into()],
+                        section_anchor: None,
+                    }
+                }),
+            },
+        ));
+    }
+    q.totals.insert(kb.host_id, q.results.len() as u64);
 }
 
 fn scope_pill(

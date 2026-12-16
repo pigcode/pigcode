@@ -3351,6 +3351,16 @@ fn scene_kb_workspace_dark(s: &mut DesktopState) {
     s.load_kb_workspace_scene_fixture(false);
 }
 
+fn scene_kb_question_search(s: &mut DesktopState) {
+    scene_kb_workspace_light(s);
+    ui::kb::quick_switcher::scene(s, false);
+}
+
+fn scene_kb_property_search(s: &mut DesktopState) {
+    scene_kb_workspace_dark(s);
+    ui::kb::quick_switcher::scene(s, true);
+}
+
 fn scene_kb_workspace_inspector_light(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Light;
     s.load_kb_workspace_scene_fixture(false);
@@ -4283,6 +4293,8 @@ fn main() {
         ("kb-dataview-table-light", scene_kb_dataview_table_light),
         ("kb-approval-diff-light", scene_kb_approval_diff_light),
         ("kb-distill-light", scene_kb_distill),
+        ("kb-search-light", scene_kb_question_search),
+        ("kb-property-search-dark", scene_kb_property_search),
         ("kb-distill-review-dark", scene_kb_distill_review),
         ("kb-import-light", scene_kb_import_light),
         ("kb-import-dark", scene_kb_import_dark),

@@ -94,25 +94,25 @@ use crate::kb::{
     KbHistoryRestoreResult, KbId, KbImportExternalParams, KbImportExternalResult, KbImportReport,
     KbImportSourceKind, KbInboxConfig, KbLinkKind, KbLinksBacklinksParams, KbLinksBacklinksResult,
     KbLinksConfig, KbLinksOutlinksParams, KbLinksOutlinksResult, KbListParams, KbListResult,
-    KbManifest, KbMountProjectParams, KbMountProjectResult, KbNoteChangeKind, KbNoteChangedParams,
-    KbNoteCreateParams, KbNoteCreateResult, KbNoteDeleteParams, KbNoteDeleteResult, KbNoteDetail,
-    KbNoteReadParams, KbNoteReadResult, KbNoteRenameParams, KbNoteRenameResult,
-    KbNoteRestoreParams, KbNoteRestoreResult, KbNoteSource, KbNoteSummary, KbNoteType,
-    KbNoteUpdateParams, KbNoteUpdateResult, KbOutlinkItem, KbProjectMount, KbPropertyDiagnostic,
-    KbRegisterParams, KbRegisterResult, KbReindexParams, KbReindexResult, KbSchemaChangeKind,
-    KbSchemaChangedParams, KbSearchHit, KbSearchParams, KbSearchQuery, KbSearchResult,
-    KbSelectOption, KbSnapshotId, KbSnapshotReason, KbSnapshotSummary, KbSortDirection, KbSortRule,
-    KbSubscribeParams, KbSubscribeResult, KbSummary, KbTaskItem, KbTaskListParams,
-    KbTaskListResult, KbTaskSetCheckedParams, KbTaskSetCheckedResult, KbTaskSetDueParams,
-    KbTemplateApplyParams, KbTemplateApplyResult, KbTemplateListParams, KbTemplateListResult,
-    KbTemplateSummary, KbTrashId, KbTrashItem, KbTrashItemKind, KbTrashListParams,
-    KbTrashListResult, KbTrashPurgeParams, KbTrashPurgeResult, KbTreeNode, KbTreeNodeKind,
-    KbTreeParams, KbTreeResult, KbTypeDeleteParams, KbTypeDeleteResult, KbTypeListParams,
-    KbTypeListResult, KbTypeUpsertParams, KbTypeUpsertResult, KbUnmountProjectParams,
-    KbUnmountProjectResult, KbUnregisterParams, KbUnregisterResult, KbUnsubscribeParams,
-    KbUnsubscribeResult, KbViewDeleteParams, KbViewDeleteResult, KbViewGroup, KbViewLayout,
-    KbViewListParams, KbViewListResult, KbViewQueryParams, KbViewQueryResult, KbViewRow,
-    KbViewSource, KbViewUpsertParams, KbViewUpsertResult,
+    KbManifest, KbMentionScope, KbMountProjectParams, KbMountProjectResult, KbNoteChangeKind,
+    KbNoteChangedParams, KbNoteCreateParams, KbNoteCreateResult, KbNoteDeleteParams,
+    KbNoteDeleteResult, KbNoteDetail, KbNoteReadParams, KbNoteReadResult, KbNoteRenameParams,
+    KbNoteRenameResult, KbNoteRestoreParams, KbNoteRestoreResult, KbNoteSource, KbNoteSummary,
+    KbNoteType, KbNoteUpdateParams, KbNoteUpdateResult, KbOutlinkItem, KbProjectMount,
+    KbPropertyDiagnostic, KbRegisterParams, KbRegisterResult, KbReindexParams, KbReindexResult,
+    KbSchemaChangeKind, KbSchemaChangedParams, KbSearchHit, KbSearchParams, KbSearchPassage,
+    KbSearchQuery, KbSearchResult, KbSelectOption, KbSnapshotId, KbSnapshotReason,
+    KbSnapshotSummary, KbSortDirection, KbSortRule, KbSubscribeParams, KbSubscribeResult,
+    KbSummary, KbTaskItem, KbTaskListParams, KbTaskListResult, KbTaskSetCheckedParams,
+    KbTaskSetCheckedResult, KbTaskSetDueParams, KbTemplateApplyParams, KbTemplateApplyResult,
+    KbTemplateListParams, KbTemplateListResult, KbTemplateSummary, KbTrashId, KbTrashItem,
+    KbTrashItemKind, KbTrashListParams, KbTrashListResult, KbTrashPurgeParams, KbTrashPurgeResult,
+    KbTreeNode, KbTreeNodeKind, KbTreeParams, KbTreeResult, KbTypeDeleteParams, KbTypeDeleteResult,
+    KbTypeListParams, KbTypeListResult, KbTypeUpsertParams, KbTypeUpsertResult,
+    KbUnmountProjectParams, KbUnmountProjectResult, KbUnregisterParams, KbUnregisterResult,
+    KbUnsubscribeParams, KbUnsubscribeResult, KbViewDeleteParams, KbViewDeleteResult, KbViewGroup,
+    KbViewLayout, KbViewListParams, KbViewListResult, KbViewQueryParams, KbViewQueryResult,
+    KbViewRow, KbViewSource, KbViewUpsertParams, KbViewUpsertResult,
 };
 use crate::methods::AcpRegistryPrepareParams;
 use crate::methods::AcpRegistryPrepareResult;
@@ -781,6 +781,8 @@ struct ProtocolV1Schema {
     kb_graph_edge: KbGraphEdge,
     kb_graph_cluster: KbGraphCluster,
     kb_graph_result: KbGraphResult,
+    kb_mention_scope: KbMentionScope,
+    kb_search_passage: KbSearchPassage,
     kb_search_query: KbSearchQuery,
     kb_search_hit: KbSearchHit,
     kb_snapshot_summary: KbSnapshotSummary,
@@ -1665,6 +1667,8 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "KbGraphEdge"
         | "KbGraphCluster"
         | "KbGraphResult"
+        | "KbMentionScope"
+        | "KbSearchPassage"
         | "KbSearchQuery"
         | "KbSearchHit"
         | "KbSnapshotSummary"

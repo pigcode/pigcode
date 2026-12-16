@@ -950,11 +950,33 @@ impl KbIndex {
 
     /// Hybrid FTS5 trigram + 1–2 char CJK/short-term + camelCase + structured + 1–2 hop graph search.
     pub fn search_deterministic(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, EngineError> {
+        self.search_in_scope(query, None)
+    }
+
+    /// Apply the caller's view filter before choosing graph seeds and
+    /// traversing neighbours, even when the first page contains no match.
+    pub fn search_in_scope(
+        &self,
+        query: &SearchQuery,
+        allowed: Option<&HashSet<String>>,
+    ) -> Result<Vec<SearchHit>, EngineError> {
+        if allowed.is_some_and(HashSet::is_empty) {
+            return Ok(Vec::new());
+        }
         let limit = if query.limit == 0 { 50 } else { query.limit };
         let (text, mut tags) = split_search_text(&query.text);
         tags.extend(query.tags.iter().cloned());
-        let trimmed_q = text.as_str();
-        let terms = if query.match_all {
+        let literal = crate::retrieval::verbatim(&text);
+        let trimmed_q = literal.unwrap_or(&text);
+        let question = literal
+            .is_none()
+            .then(|| crate::retrieval::Question::parse(trimmed_q))
+            .flatten();
+        let terms = if question.is_some() {
+            Vec::new()
+        } else if literal.is_some() {
+            vec![trimmed_q.to_lowercase()]
+        } else if query.match_all {
             trimmed_q
                 .split_whitespace()
                 .map(str::to_lowercase)
@@ -1103,6 +1125,9 @@ impl KbIndex {
             })?;
             for row in rows {
                 let (note_key, rel_path, title, note_type, updated_at) = row?;
+                if allowed.is_some_and(|keys| !keys.contains(&note_key)) {
+                    continue;
+                }
                 let Some((aliases, tags_str, body)) = cands.get(&note_key) else {
                     continue;
                 };
@@ -1157,9 +1182,21 @@ impl KbIndex {
                 ))
             })?;
             for row in rows {
-                let (note_key, rel_path, title, note_type, updated_at, _aliases, tags_str, body) =
+                let (note_key, rel_path, title, note_type, updated_at, aliases, tags_str, body) =
                     row?;
-                let snippet = crate::preview::search(&body, &title, &expanded_tokens);
+                if allowed.is_some_and(|keys| !keys.contains(&note_key)) {
+                    continue;
+                }
+                let (score, snippet_terms) = if let Some(plan) = &question {
+                    let score = plan.score(&title, &aliases, &rel_path, &tags_str, &body);
+                    if score == 0.0 {
+                        continue;
+                    }
+                    (score, &plan.terms)
+                } else {
+                    (1.0, &expanded_tokens)
+                };
+                let snippet = crate::preview::search(&body, &title, snippet_terms);
                 let tags = if tags_str.is_empty() {
                     Vec::new()
                 } else {
@@ -1170,7 +1207,7 @@ impl KbIndex {
                     rel_path,
                     title,
                     note_type,
-                    score: 1.0,
+                    score,
                     snippet,
                     tags,
                     matched_via_graph: false,
@@ -1181,7 +1218,12 @@ impl KbIndex {
 
         // Step 3: Optional 1–2 hop graph neighborhood expansion from top lexical hits.
         let hops = query.expand_graph_hops.min(2);
-        if !query.match_all && hops > 0 && !hits.is_empty() {
+        if !query.match_all
+            && literal.is_none()
+            && hops > 0
+            && !hits.is_empty()
+            && !trimmed_q.is_empty()
+        {
             hits.sort_by(|a, b| {
                 b.score
                     .total_cmp(&a.score)
@@ -1221,7 +1263,9 @@ impl KbIndex {
                         if graph_added >= max_graph_hits {
                             break;
                         }
-                        if !visited.insert(nb.note_key.clone()) {
+                        if allowed.is_some_and(|keys| !keys.contains(&nb.note_key))
+                            || !visited.insert(nb.note_key.clone())
+                        {
                             continue;
                         }
                         let nb_tags = self.note_tags(&nb.note_key)?;
@@ -1246,8 +1290,9 @@ impl KbIndex {
         }
 
         hits.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
+            a.matched_via_graph
+                .cmp(&b.matched_via_graph)
+                .then_with(|| b.score.total_cmp(&a.score))
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
                 .then_with(|| a.rel_path.cmp(&b.rel_path))
         });
@@ -2426,6 +2471,9 @@ fn is_cjk(c: char) -> bool {
 /// an isolated '#' available as ordinary full-text search terms.
 #[must_use]
 pub fn split_search_text(input: &str) -> (String, Vec<String>) {
+    if crate::retrieval::verbatim(input.trim()).is_some() {
+        return (input.trim().to_owned(), Vec::new());
+    }
     let mut words = Vec::new();
     let mut tags = Vec::new();
     for word in input.split_whitespace() {
@@ -2484,7 +2532,7 @@ fn append_search_scope(
     }
 }
 
-fn split_query_terms(query: &str) -> Vec<String> {
+pub(crate) fn split_query_terms(query: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for raw in query.split_whitespace() {

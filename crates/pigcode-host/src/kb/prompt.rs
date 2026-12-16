@@ -286,6 +286,10 @@ fn hint(r: &KbTurnRef) -> ResolvedKbMentionHint {
             let mut args = serde_json::json!({"kbId":id,"noteKey":r.note_key});
             if let Some(a) = &r.anchor {
                 args["anchor"] = serde_json::json!(a);
+                args["mode"] = serde_json::json!("excerpt");
+                if let Some(digest) = &r.content_sha256 {
+                    args["contentSha256"] = serde_json::json!(digest);
+                }
             }
             format!("kb_read_note({args})")
         }

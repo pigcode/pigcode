@@ -148,6 +148,7 @@ impl KbMentionKind {
 /// Removable Knowledge Base `@` reference chip (`@kb:`, `@note:`, `@folder:`, `@tag:`, `@type:`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KbMentionRef {
+    pub anchor: Option<String>,
     pub host_id: String,
     pub note_key: Option<String>,
     pub content_sha256: Option<String>,
@@ -180,7 +181,7 @@ impl KbMentionRef {
             value: self.target.clone(),
             note_key: self.note_key.clone(),
             content_sha256: self.content_sha256.clone(),
-            anchor: None,
+            anchor: self.anchor.clone(),
         }
     }
 }
@@ -569,6 +570,8 @@ pub struct ComposerState {
     pub pending_kb_mentions: Vec<KbMentionRef>,
     /// Available Knowledge Base `@` mention candidates hydrated for visible same-host KBs.
     pub available_kb_mentions: Vec<KbMentionRef>,
+    /// Authoritative matches only for this exact active trigger.
+    pub queried_kb_mentions: Option<(String, Vec<KbMentionRef>)>,
     /// Whether the user is actively hovering dragged files over the composer drop target.
     pub image_drop_hover: bool,
     /// Dynamic `@` mention candidates synced from the active workspace's real file index.
@@ -618,6 +621,7 @@ impl Default for ComposerState {
             available_subagents: default_subagent_mention_candidates(),
             pending_kb_mentions: Vec::new(),
             available_kb_mentions: Vec::new(),
+            queried_kb_mentions: None,
             image_drop_hover: false,
             workspace_files: Vec::new(),
             project_threads: Vec::new(),
@@ -1180,6 +1184,8 @@ impl ComposerState {
             }
             _ => token_start,
         };
+        let quoted = quoted_note_start(prefix);
+        let token_start = quoted.unwrap_or(token_start);
         let token = &prefix[token_start..];
         let trigger_ch = token.chars().next()?;
         let kind = match trigger_ch {
@@ -1214,7 +1220,7 @@ impl ComposerState {
         }
 
         let query = &token[trigger_ch.len_utf8()..];
-        if query.chars().any(char::is_whitespace) {
+        if quoted.is_none() && query.chars().any(char::is_whitespace) {
             return None;
         }
 
@@ -1317,25 +1323,32 @@ impl ComposerState {
                     });
                 }
                 // Slice 6: Knowledge Base `@kb:` / `@note:` / `@folder:` / `@tag:` / `@type:` candidates.
-                if !self.available_kb_mentions.is_empty() {
+                let lookup = self
+                    .queried_kb_mentions
+                    .as_ref()
+                    .filter(|(input, _)| *input == q);
+                if !self.available_kb_mentions.is_empty() || lookup.is_some() {
                     let kb_prefix_explicit = has_kb_prefix(&q);
-                    let mut kb_items: Vec<CandidateItem> = self
-                        .available_kb_mentions
-                        .iter()
+                    let cached = self.available_kb_mentions.iter().filter(|m| {
+                        if lookup.is_some() && m.kind == KbMentionKind::Note {
+                            return false;
+                        }
+                        if q.is_empty() {
+                            return true;
+                        }
+                        let full_token =
+                            format!("{}{}", m.kind.prefix(), m.display_label).to_lowercase();
+                        let no_at = full_token.trim_start_matches('@');
+                        no_at.contains(&q)
+                            || m.display_label.to_lowercase().contains(&q)
+                            || m.target.to_lowercase().contains(&q)
+                            || m.kb_name.to_lowercase().contains(&q)
+                    });
+                    let mut kb_items: Vec<CandidateItem> = lookup
+                        .into_iter()
+                        .flat_map(|(_, matches)| matches)
+                        .chain(cached.take(18))
                         .filter(|m| !self.pending_kb_mentions.iter().any(|p| p.id == m.id))
-                        .filter(|m| {
-                            if q.is_empty() {
-                                return true;
-                            }
-                            let full_token =
-                                format!("{}{}", m.kind.prefix(), m.display_label).to_lowercase();
-                            let no_at = full_token.trim_start_matches('@');
-                            no_at.contains(&q)
-                                || m.display_label.to_lowercase().contains(&q)
-                                || m.target.to_lowercase().contains(&q)
-                                || m.kb_name.to_lowercase().contains(&q)
-                        })
-                        .take(18)
                         .map(|m| CandidateItem {
                             id: format!("kbref:{}", m.id),
                             label: format!("{}{}", m.kind.prefix(), m.display_label),
@@ -1343,7 +1356,14 @@ impl ComposerState {
                             display_body: m.display_label.clone(),
                             insert_text: format!("{}{}", m.kind.prefix(), m.display_label),
                             description: m.description.clone(),
-                            badge: Some(m.kind.badge().to_owned()),
+                            badge: Some(
+                                match m.anchor.as_deref() {
+                                    Some(a) if a.starts_with('#') => "章节",
+                                    Some(_) => "段落",
+                                    None => m.kind.badge(),
+                                }
+                                .to_owned(),
+                            ),
                             kind: TriggerKind::Mention,
                             section_id: "kb",
                             section_title: "知识库",
@@ -1468,8 +1488,10 @@ impl ComposerState {
             TriggerKind::Mention => {
                 if let Some(raw_kb_id) = item.id.strip_prefix("kbref:")
                     && let Some(mention) = self
-                        .available_kb_mentions
+                        .queried_kb_mentions
                         .iter()
+                        .flat_map(|(_, matches)| matches)
+                        .chain(&self.available_kb_mentions)
                         .find(|m| m.id == raw_kb_id)
                         .cloned()
                 {
@@ -2750,6 +2772,31 @@ fn matches_acronym(haystack: &str, needle: &str) -> bool {
     initials.starts_with(needle)
 }
 
+fn quoted_note_start(prefix: &str) -> Option<usize> {
+    let (before, token) = prefix.rsplit_once('@')?;
+    if before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.') {
+        return None;
+    }
+    let (kind, name) = token.split_once(':')?;
+    if !kind.eq_ignore_ascii_case("note") || name.contains('\n') {
+        return None;
+    }
+    let opening = name.chars().next()?;
+    let closing = match opening {
+        '“' => '”',
+        '‘' => '’',
+        '"' | '\'' => opening,
+        _ => return None,
+    };
+    let rest = &name[opening.len_utf8()..];
+    if let Some((_, after)) = rest.split_once(closing)
+        && !after.is_empty()
+    {
+        return None;
+    }
+    Some(before.len())
+}
+
 fn has_kb_prefix(query: &str) -> bool {
     query.split_once(':').is_some_and(|(kind, _)| {
         ["kb", "note", "folder", "tag", "type"]
@@ -2837,6 +2884,12 @@ mod tests {
         assert_eq!(trigger.kind, TriggerKind::Mention);
         assert_eq!(&c.edit.text[trigger.range], "@note:部署");
         c.edit.replace_text("mail@note:部署");
+        assert!(c.active_trigger().is_none());
+        c.edit.replace_text("请看@note:“手册/部署 说明.md”");
+        let quoted = c.active_trigger().unwrap();
+        assert_eq!(&c.edit.text[quoted.range], "@note:“手册/部署 说明.md”");
+        c.edit
+            .replace_text("请看@note:\"手册/部署 说明.md\" 其他内容");
         assert!(c.active_trigger().is_none());
     }
 

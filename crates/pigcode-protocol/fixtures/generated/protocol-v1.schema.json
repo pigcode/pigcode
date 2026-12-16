@@ -9427,6 +9427,28 @@
       ],
       "type": "object"
     },
+    "KbMentionScope": {
+      "description": "A composer lookup is limited to a specific host and the libraries\navailable to its destination project. No project means global only.",
+      "properties": {
+        "hostId": {
+          "$ref": "#/$defs/HostId"
+        },
+        "projectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "hostId"
+      ],
+      "type": "object"
+    },
     "KbMountProjectParams": {
       "properties": {
         "agentPolicyOverride": {
@@ -10443,8 +10465,24 @@
           },
           "type": "array"
         },
+        "matchedTerms": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "note": {
           "$ref": "#/$defs/KbNoteSummary"
+        },
+        "passage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbSearchPassage"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "score": {
           "format": "double",
@@ -10488,6 +10526,37 @@
       },
       "required": [
         "query"
+      ],
+      "type": "object"
+    },
+    "KbSearchPassage": {
+      "description": "Location in the Markdown body (excluding YAML). Verify both the note\nversion and the block digest before selecting it in a local editor.",
+      "properties": {
+        "blockIndex": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "blockSha256": {
+          "type": "string"
+        },
+        "headings": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sectionAnchor": {
+          "description": "Offered only when the nearest enclosing heading has a unique name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "blockIndex",
+        "blockSha256"
       ],
       "type": "object"
     },
@@ -10536,6 +10605,16 @@
           "type": [
             "boolean",
             "null"
+          ]
+        },
+        "mentionScope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbMentionScope"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "nearNoteKey": {
@@ -18631,6 +18710,9 @@
     "kbManifest": {
       "$ref": "#/$defs/KbManifest"
     },
+    "kbMentionScope": {
+      "$ref": "#/$defs/KbMentionScope"
+    },
     "kbMountProjectParams": {
       "$ref": "#/$defs/KbMountProjectParams"
     },
@@ -18723,6 +18805,9 @@
     },
     "kbSearchParams": {
       "$ref": "#/$defs/KbSearchParams"
+    },
+    "kbSearchPassage": {
+      "$ref": "#/$defs/KbSearchPassage"
     },
     "kbSearchQuery": {
       "$ref": "#/$defs/KbSearchQuery"
@@ -19767,6 +19852,7 @@
     "kbListParams",
     "kbListResult",
     "kbManifest",
+    "kbMentionScope",
     "kbMountProjectParams",
     "kbMountProjectResult",
     "kbNoteChangeKind",
@@ -19798,6 +19884,7 @@
     "kbSchemaChangedParams",
     "kbSearchHit",
     "kbSearchParams",
+    "kbSearchPassage",
     "kbSearchQuery",
     "kbSearchResult",
     "kbSelectOption",

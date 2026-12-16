@@ -5847,7 +5847,12 @@ fn build_composer_skills_strip(state: &DesktopState, t: &PigcodeTheme) -> Option
     for kb_ref in &state.composer.pending_kb_mentions {
         let ref_id_remove = kb_ref.id.clone();
         let display_label = if kb_ref.kind == crate::composer::KbMentionKind::Note {
-            format!("{} · {}", kb_ref.kb_name, kb_ref.display_label)
+            let scope = match kb_ref.anchor.as_deref() {
+                Some(a) if a.starts_with('#') => "章节 · ",
+                Some(_) => "段落 · ",
+                None => "",
+            };
+            format!("{} · {scope}{}", kb_ref.kb_name, kb_ref.display_label)
         } else {
             kb_ref.display_label.clone()
         };
@@ -5859,9 +5864,7 @@ fn build_composer_skills_strip(state: &DesktopState, t: &PigcodeTheme) -> Option
             crate::composer::KbMentionKind::Tag => &crate::ui::kb::ICON_TAG,
             crate::composer::KbMentionKind::Type => &crate::ui::kb::ICON_TABLE,
         };
-        let open_kb_id = pigcode_protocol::kb::KbId(kb_ref.kb_id.clone());
-        let open_kind = kb_ref.kind;
-        let open_target = kb_ref.target.clone();
+        let reference = kb_ref.clone();
 
         let remove_btn = el()
             .key(format!("composer-kb-remove-{}", kb_ref.id))
@@ -5902,22 +5905,7 @@ fn build_composer_skills_strip(state: &DesktopState, t: &PigcodeTheme) -> Option
             .hover_motion(Anim::INSTANT, Anim::INSTANT)
             .press_motion(Anim::INSTANT, Anim::INSTANT)
             .on_press(move |s: &mut DesktopState| {
-                if s.kb_feature_enabled() {
-                    s.open_kb_workspace();
-                    if let Some(hid) = s.kb.kb_by_id(&open_kb_id).map(|k| k.host_id.clone())
-                        && open_kind == crate::composer::KbMentionKind::Note
-                    {
-                        let pane = s.kb.active_pane;
-                        s.kb_open_note(
-                            hid,
-                            open_kb_id.clone(),
-                            open_target.clone(),
-                            pane,
-                            false,
-                            None,
-                        );
-                    }
-                }
+                s.kb_open_mention(&reference);
             })
             .child(icon(glyph, 11.5).color(t.text_secondary).a11y_hidden())
             .child(
@@ -6917,7 +6905,11 @@ fn mount_composer_popup(
     };
     let is_skill_trigger = active_trigger.kind == crate::composer::TriggerKind::Skill;
     let candidates = state.composer.filtered_candidates();
-    let popup_open = (!candidates.is_empty() || is_skill_trigger) && !state.composer.is_composing();
+    let kb_status = (active_trigger.kind == crate::composer::TriggerKind::Mention)
+        .then(|| state.kb_mention_status(&active_trigger.query))
+        .flatten();
+    let popup_open = (!candidates.is_empty() || is_skill_trigger || kb_status.is_some())
+        && !state.composer.is_composing();
     if !popup_open {
         return;
     }
@@ -6946,7 +6938,9 @@ fn mount_composer_popup(
 
     let cursor = t.interactive_cursor();
     let show_bottom_hint = active_trigger.query.is_empty();
-    let (body_el, footer_hint) = if candidates.is_empty() {
+    let (body_el, footer_hint) = if candidates.is_empty() && kb_status.is_some() {
+        (el().h(0.), "")
+    } else if candidates.is_empty() {
         let empty_msg = if state.composer.available_skills.is_empty()
             && state.composer.available_mcps.is_empty()
         {
@@ -7093,6 +7087,11 @@ fn mount_composer_popup(
                         .min_w(0.0)
                         .truncate(),
                 );
+            if item.section_id == "kb"
+                && let Some(label) = &item.badge
+            {
+                row_el = row_el.child(text(label.clone()).font(t.ty_small).color(t.text_secondary));
+            }
             if let Some(disabled_label) = &item.disabled_hint {
                 row_el = row_el.child(
                     el().key(format!("composer-popup-disabled-hint-{idx}"))
@@ -7134,6 +7133,24 @@ fn mount_composer_popup(
         .clip_rounded(14.0)
         .child(body_el);
 
+    if let Some((label, enabled)) = kb_status {
+        let mut footer = row()
+            .key("kb-mention-more")
+            .w_full()
+            .h(32.)
+            .px(13.)
+            .center_y()
+            .child(text(label).font(t.ty_caption).color(t.text_secondary));
+        if enabled {
+            footer = footer
+                .role("button")
+                .label(label)
+                .cursor(cursor)
+                .hover(t.hover)
+                .on_press(|s: &mut DesktopState| s.kb_load_mention_page());
+        }
+        card = card.child(hairline(t.hairline).w_full()).child(footer);
+    }
     if show_bottom_hint {
         let footer = row()
             .key("composer-popup-hint")

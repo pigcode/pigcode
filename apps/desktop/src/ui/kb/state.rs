@@ -1517,6 +1517,7 @@ impl Default for KbManageDraft {
 /// State for the `⌘O` Quick Switcher modal.
 #[derive(Debug, Clone, Default)]
 pub struct KbQuickSwitcherState {
+    pub(super) filter: super::search_filter::Filter,
     pub(super) trigger: Option<String>,
     pub(super) due: Option<Instant>,
     pub(super) queued_open: Option<bool>,
@@ -1647,6 +1648,7 @@ pub struct KbWorkspaceState {
 
     // `⌘O` Quick Switcher
     pub quick_switcher: KbQuickSwitcherState,
+    pub(super) mention_lookup: super::mentions::Lookup,
     pub(crate) capture: super::capture::Capture,
     pub(crate) deadline: Option<super::deadline::Deadline>,
     pub(super) task_day: Option<chrono::NaiveDate>,
@@ -1726,6 +1728,7 @@ impl Default for KbWorkspaceState {
             distill: KbDistillModalState::default(),
             approval_ui: KbApprovalUiState::default(),
             quick_switcher: KbQuickSwitcherState::default(),
+            mention_lookup: Default::default(),
             capture: Default::default(),
             deadline: None,
             task_day: None,

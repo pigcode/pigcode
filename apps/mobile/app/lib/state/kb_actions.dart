@@ -78,6 +78,31 @@ int? kbTaskBlock(KbOpenTab tab, KbTaskItem item) {
   return i;
 }
 
+/// Match both the original file version and the body block. Keep a local
+/// draft intact if the host has already indexed a newer version.
+int? kbPassageBlock(KbOpenTab tab, KbSearchHit hit) {
+  final position = hit.passage;
+  if (position == null ||
+      tab.kbId != hit.kbId ||
+      tab.relPath != hit.note.relPath ||
+      tab.note.summary.noteKey != hit.note.noteKey ||
+      tab.isDirty ||
+      tab.hasPendingRemoteUpdate ||
+      kbSha256Utf8(tab.workingRawContent) != hit.note.contentSha256) {
+    return null;
+  }
+  final blocks = markdown.DocumentBuffer.fromMarkdown(
+    tab.workingRawContent,
+  ).blocks;
+  final i = position.blockIndex;
+  if (i < 0 ||
+      i >= blocks.length ||
+      kbSha256Utf8(blocks[i].source) != position.blockSha256) {
+    return null;
+  }
+  return i;
+}
+
 int? kbSearchBlock(String raw, String query) {
   final terms = query
       .toLowerCase()

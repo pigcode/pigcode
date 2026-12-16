@@ -4,6 +4,9 @@ use pigcode_host::kb::prepare_run_kb_context;
 use pigcode_host::storage::{AgentSessionStatus, NewProject};
 use pigcode_protocol::kb::KbId;
 
+#[path = "search.rs"]
+mod search;
+
 fn fixture() -> Value {
     serde_json::from_str(include_str!(
         "../../../../fixtures/kb_conversations/turn.json"

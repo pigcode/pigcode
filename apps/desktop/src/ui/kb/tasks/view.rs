@@ -336,6 +336,7 @@ pub(crate) fn build(
                         state,
                         format!("kb-task-pin-p{pane}"),
                         SavedSearch {
+                            property: None,
                             host: tab.host_id.clone(),
                             kb: tab.kb_id.clone(),
                             query: list.joined_query(),

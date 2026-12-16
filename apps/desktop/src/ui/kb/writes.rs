@@ -248,6 +248,7 @@ impl DesktopState {
         self.kb_wake_library_refresh(tx);
         self.kb_poll_graph_views(tx);
         let mut redraw = self.kb_poll_images(tx);
+        redraw |= self.kb_poll_mentions(tx, Instant::now());
         redraw |= self.kb.text_frame.poll(tx);
         let now = Instant::now();
         for tab in &mut self.kb.tabs {

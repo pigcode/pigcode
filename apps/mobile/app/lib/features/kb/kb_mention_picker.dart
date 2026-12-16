@@ -6,6 +6,7 @@ import 'package:pigcode_protocol_dart/pigcode_protocol.dart';
 
 import '../../app/theme.dart';
 import '../../state/providers.dart';
+import 'kb_query_controller.dart';
 
 /// Opens a clean monochrome bottom sheet allowing the user to pick a Knowledge
 /// Base entity (`@note:`, `@kb:`, `@folder:`, `@tag:`, `@type:`) to attach to
@@ -122,25 +123,83 @@ class _KbMentionPickerSheetState extends ConsumerState<_KbMentionPickerSheet> {
   bool _failed = false;
   int _generation = 0;
 
-  Future<void> _chooseLibrary(KbId id) async {
+  late final _queryController = KbQueryController((_) => _reload());
+  Timer? _delay;
+  List<KbSearchHit> _hits = const [];
+  String? _cursor;
+  static const _all = ':visible';
+
+  bool _usingIndex(KbState state) =>
+      _kind == KbMentionKind.note &&
+      state.isOnline &&
+      _queryController.query.trim().isNotEmpty;
+
+  void _reload({bool more = false}) {
+    _delay?.cancel();
     final generation = ++_generation;
-    final useActive = ref.read(kbProvider).activeKbId == id;
+    final state = ref.read(kbProvider);
+    final search = _usingIndex(state);
+    final library = _selectedLibrary;
+    final tree =
+        _kind == KbMentionKind.note &&
+        library != null &&
+        library != state.activeKbId;
     setState(() {
-      _selectedLibrary = useActive ? null : id;
-      _otherTree = null;
-      _loading = !useActive;
+      _loading = search || tree;
       _failed = false;
+      if (!more) {
+        _cursor = null;
+        _hits = const [];
+        _otherTree = null;
+      }
     });
-    if (useActive) return;
+    if (search) {
+      _delay = Timer(
+        Duration(milliseconds: more ? 0 : 160),
+        () => unawaited(_fetch(generation, more)),
+      );
+    } else if (tree) {
+      unawaited(_fetch(generation, false));
+    }
+  }
+
+  Future<void> _fetch(int generation, bool more) async {
+    if (!mounted || generation != _generation) return;
+    final notifier = ref.read(kbProvider.notifier);
+    final query = _queryController.query.trim();
+    final library = _selectedLibrary;
     try {
-      final tree = await ref
-          .read(kbProvider.notifier)
-          .mentionTree(id, widget.hostId, widget.projectId);
-      if (mounted && generation == _generation) {
+      if (_usingIndex(ref.read(kbProvider))) {
+        final page = await notifier.searchMentionNotes(
+          host: widget.hostId,
+          project: widget.projectId,
+          text: query,
+          library: library,
+          cursor: more ? _cursor : null,
+        );
+        if (!mounted || generation != _generation) return;
+        setState(() {
+          final seen = <(KbId, String)>{};
+          _hits = [
+            for (final hit in [..._hits, ...page.hits])
+              if (seen.add((hit.kbId, hit.note.noteKey))) hit,
+          ];
+          _cursor = page.nextCursor;
+          _loading = false;
+        });
+      } else if (library != null) {
+        final tree = await notifier.mentionTree(
+          library,
+          widget.hostId,
+          widget.projectId,
+        );
+        if (!mounted || generation != _generation) return;
         setState(() {
           _otherTree = tree;
           _loading = false;
         });
+      } else {
+        setState(() => _loading = false);
       }
     } catch (_) {
       if (mounted && generation == _generation) {
@@ -152,7 +211,43 @@ class _KbMentionPickerSheetState extends ConsumerState<_KbMentionPickerSheet> {
     }
   }
 
-  final TextEditingController _queryController = TextEditingController();
+  Iterable<KbMentionRef> _indexedChoices(KbState state) sync* {
+    for (final hit in _hits) {
+      final kb = state.kbs
+          .where(
+            (k) =>
+                k.id == hit.kbId &&
+                state.canMention(k.id, widget.hostId, widget.projectId),
+          )
+          .firstOrNull;
+      if (kb == null) continue;
+      final note = hit.note;
+      KbMentionRef choice(String label, {String? anchor, String? preview}) =>
+          KbMentionRef.note(
+            kbId: kb.id,
+            relPath: note.relPath,
+            label: label,
+            noteKey: note.noteKey,
+            contentSha256: note.contentSha256,
+            anchor: anchor,
+            preview: preview,
+          ).inLibrary(kb);
+      yield choice(note.title);
+      final location = hit.passage;
+      if (location == null || hit.matchedAnchor == null) continue;
+      final title = location.headings.isEmpty
+          ? note.title
+          : location.headings.join(' › ');
+      yield choice(
+        '段落 · $title',
+        anchor: hit.matchedAnchor,
+        preview: hit.snippet,
+      );
+      if (location.sectionAnchor != null) {
+        yield choice('章节 · $title', anchor: location.sectionAnchor);
+      }
+    }
+  }
 
   @override
   void initState() {
@@ -168,18 +263,20 @@ class _KbMentionPickerSheetState extends ConsumerState<_KbMentionPickerSheet> {
 
   @override
   void dispose() {
+    _delay?.cancel();
     _queryController.dispose();
     super.dispose();
   }
 
   List<KbMentionRef> _buildCandidates(KbState kbState) {
+    if (_usingIndex(kbState)) return _indexedChoices(kbState).toList();
     bool visible(KbId id) =>
         kbState.canMention(id, widget.hostId, widget.projectId);
     final current = _kind == KbMentionKind.note
         ? _selectedLibrary ?? kbState.activeKbId
         : kbState.activeKbId;
     final activeKbId = current != null && visible(current) ? current : null;
-    final q = _queryController.text.trim().toLowerCase();
+    final q = _queryController.query.trim().toLowerCase();
     final items = <KbMentionRef>[];
 
     switch (_kind) {
@@ -210,7 +307,7 @@ class _KbMentionPickerSheetState extends ConsumerState<_KbMentionPickerSheet> {
           }
 
           walk(
-            _selectedLibrary == null
+            _selectedLibrary == null || _selectedLibrary == kbState.activeKbId
                 ? kbState.treeNodes
                 : (_otherTree ?? const []),
           );
@@ -269,7 +366,11 @@ class _KbMentionPickerSheetState extends ConsumerState<_KbMentionPickerSheet> {
           (kb) => kbState.canMention(kb.id, widget.hostId, widget.projectId),
         )
         .toList();
-    final chosen = _selectedLibrary ?? kbState.activeKbId;
+    final byIndex = _usingIndex(kbState);
+    final chosen = _selectedLibrary ?? (byIndex ? _all : kbState.activeKbId);
+    ref.listen(connectionProvider.select((s) => s.rpcSessionId), (_, next) {
+      if (mounted) _reload();
+    });
 
     return SafeArea(
       top: false,
@@ -316,7 +417,10 @@ class _KbMentionPickerSheetState extends ConsumerState<_KbMentionPickerSheet> {
                 child: PigcodeInlineChoiceBar<KbMentionKind>(
                   key: const ValueKey<String>('kb-mention-kind-bar'),
                   selected: _kind,
-                  onChanged: (next) => setState(() => _kind = next),
+                  onChanged: (next) {
+                    _kind = next;
+                    _reload();
+                  },
                   options:
                       const <
                         ({KbMentionKind value, String label, IconData? icon})
@@ -334,11 +438,22 @@ class _KbMentionPickerSheetState extends ConsumerState<_KbMentionPickerSheet> {
                   padding: const EdgeInsets.fromLTRB(20, 0, 16, 4),
                   child: DropdownButton<KbId>(
                     key: const ValueKey('kb-mention-library'),
-                    value: libraries.any((k) => k.id == chosen) ? chosen : null,
+                    value:
+                        chosen == _all || libraries.any((k) => k.id == chosen)
+                        ? chosen
+                        : null,
                     isExpanded: true,
                     isDense: true,
                     hint: const Text('选择可用的知识库'),
                     items: [
+                      if (byIndex)
+                        DropdownMenuItem(
+                          value: _all,
+                          child: Text(
+                            '$host · 全部可用知识库',
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
                       for (final kb in libraries)
                         DropdownMenuItem(
                           value: kb.id,
@@ -349,7 +464,10 @@ class _KbMentionPickerSheetState extends ConsumerState<_KbMentionPickerSheet> {
                         ),
                     ],
                     onChanged: (id) {
-                      if (id != null) unawaited(_chooseLibrary(id));
+                      if (id != null) {
+                        _selectedLibrary = id == _all ? null : id;
+                        _reload();
+                      }
                     },
                   ),
                 ),
@@ -358,24 +476,19 @@ class _KbMentionPickerSheetState extends ConsumerState<_KbMentionPickerSheet> {
                 child: TextField(
                   key: const ValueKey<String>('kb-mention-search-input'),
                   controller: _queryController,
-                  onChanged: (_) => setState(() {}),
+
                   decoration: const InputDecoration(
-                    hintText: '过滤笔记、标签或知识库…',
+                    hintText: '搜索笔记、正文、章节或标签…',
                     isDense: true,
                     prefixIcon: Icon(Icons.search_rounded, size: 18),
                   ),
                 ),
               ),
               const PigcodeHairline(),
-              if (_kind == KbMentionKind.note && _loading)
+              if (_kind == KbMentionKind.note && _loading && candidates.isEmpty)
                 const LinearProgressIndicator()
-              else if (_kind == KbMentionKind.note &&
-                  _failed &&
-                  _selectedLibrary != null)
-                TextButton(
-                  onPressed: () => _chooseLibrary(_selectedLibrary!),
-                  child: const Text('读取失败，重试'),
-                )
+              else if (_kind == KbMentionKind.note && _failed)
+                TextButton(onPressed: _reload, child: const Text('读取失败，重试'))
               else if (candidates.isEmpty)
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 28),
@@ -397,13 +510,26 @@ class _KbMentionPickerSheetState extends ConsumerState<_KbMentionPickerSheet> {
                 Flexible(
                   child: ListView.separated(
                     shrinkWrap: true,
-                    itemCount: candidates.length,
+                    itemCount: candidates.length + (_cursor == null ? 0 : 1),
                     separatorBuilder: (_, _) =>
                         const PigcodeHairline(indent: 52),
                     itemBuilder: (_, idx) {
+                      if (idx == candidates.length) {
+                        return TextButton(
+                          key: const ValueKey('kb-mention-more'),
+                          onPressed: _loading
+                              ? null
+                              : () => _reload(more: true),
+                          child: Text(_loading ? '正在加载…' : '加载更多'),
+                        );
+                      }
                       final item = candidates[idx];
                       return ListTile(
-                        key: ValueKey<String>('kb-mention-item-${item.token}'),
+                        key: ValueKey<String>(
+                          byIndex
+                              ? 'kb-mention-match-${item.uniqueKey}'
+                              : 'kb-mention-item-${item.token}',
+                        ),
                         dense: true,
                         leading: Icon(
                           _mentionIcon(item.kind),
@@ -420,8 +546,11 @@ class _KbMentionPickerSheetState extends ConsumerState<_KbMentionPickerSheet> {
                           ),
                         ),
                         subtitle: Text(
-                          '$host · ${item.location}',
-                          maxLines: 2,
+                          [
+                            if (item.preview != null) item.preview!,
+                            '$host · ${item.location}',
+                          ].join('\n'),
+                          maxLines: item.preview == null ? 2 : 3,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             fontSize: 11.5,

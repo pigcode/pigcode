@@ -351,6 +351,39 @@ final class KbPersonalStore extends ChangeNotifier {
   }
 }
 
+/// A pinned query stores the actual typed value, even if a schema label changes.
+@immutable
+final class KbSearchProperty {
+  const KbSearchProperty({required this.condition, required this.caption});
+  final KbFilterExprCondition condition;
+  final String caption;
+
+  bool matches(Map<String, Object?> fields) {
+    final actual = fields[condition.field];
+    if (condition.cmp == KbFilterOp.contains && actual is List) {
+      return actual.contains(condition.value);
+    }
+    return actual == condition.value;
+  }
+
+  factory KbSearchProperty.fromJson(Map<String, dynamic> raw) =>
+      KbSearchProperty(
+        caption: raw['caption'] as String,
+        condition: KbFilterExprCondition.fromJson(
+          raw['condition'] as Map<String, dynamic>,
+        ),
+      );
+  Map<String, Object> toJson() => {
+    'condition': condition.toJson(),
+    'caption': caption,
+  };
+  @override
+  bool operator ==(Object other) =>
+      other is KbSearchProperty && other.condition == condition;
+  @override
+  int get hashCode => condition.hashCode;
+}
+
 @immutable
 final class KbSavedSearch {
   const KbSavedSearch({
@@ -358,6 +391,8 @@ final class KbSavedSearch {
     required this.kb,
     required this.text,
     this.tasks = false,
+    this.property,
+    this.related = false,
     this.checked,
     this.tag,
     this.folder,
@@ -368,6 +403,8 @@ final class KbSavedSearch {
   final KbId kb;
   final String text;
   final bool tasks;
+  final KbSearchProperty? property;
+  final bool related;
   final bool? checked;
   final String? tag, folder, type, due;
   bool get meaningful =>
@@ -375,6 +412,7 @@ final class KbSavedSearch {
       tag != null ||
       folder != null ||
       type != null ||
+      property != null ||
       (tasks && (checked != false || due != null));
   String get label => [
     if (tasks)
@@ -391,6 +429,8 @@ final class KbSavedSearch {
     if (tag != null) '#$tag',
     if (folder != null) '$folder/',
     ?type,
+    ?property?.caption,
+    if (related) '包含相关笔记',
   ].join(' · ');
 
   factory KbSavedSearch.fromJson(Map<String, dynamic> j) => KbSavedSearch(
@@ -402,6 +442,10 @@ final class KbSavedSearch {
     tag: j['tag'] as String?,
     folder: j['folder'] as String?,
     type: j['type'] as String?,
+    property: j['property'] == null
+        ? null
+        : KbSearchProperty.fromJson(j['property'] as Map<String, dynamic>),
+    related: j['related'] == true,
     due: j['due'] as String?,
   );
   Map<String, Object?> toJson() => {
@@ -413,10 +457,36 @@ final class KbSavedSearch {
     'tag': tag,
     'folder': folder,
     'type': type,
+    if (property != null) 'property': property!.toJson(),
+    if (related) 'related': true,
     'due': due,
   };
-  (String, String, String, bool, bool?, String?, String?, String?, String?)
-  get _fields => (host, kb, text, tasks, checked, tag, folder, type, due);
+  (
+    String,
+    String,
+    String,
+    bool,
+    bool?,
+    String?,
+    String?,
+    String?,
+    String?,
+    KbSearchProperty?,
+    bool,
+  )
+  get _fields => (
+    host,
+    kb,
+    text,
+    tasks,
+    checked,
+    tag,
+    folder,
+    type,
+    due,
+    property,
+    related,
+  );
   @override
   bool operator ==(Object other) =>
       other is KbSavedSearch && other._fields == _fields;

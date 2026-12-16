@@ -63,6 +63,7 @@ impl DesktopState {
             self.kb_rebuild_composer_kb_mentions();
         } else {
             self.composer.available_kb_mentions.clear();
+            self.kb_invalidate_mentions();
             // Staged chips remain removable. Do not silently change a draft.
             if self.nav == PrimaryNav::KnowledgeBase {
                 self.nav = PrimaryNav::Home;
@@ -1429,6 +1430,47 @@ impl DesktopState {
         };
         tab.editor.pending_anchor = match &target {
             KbReveal::Search(query) => super::quick_switcher::best_block(&tab.editor.doc, query),
+            KbReveal::Passage {
+                note_key,
+                content_sha256,
+                target,
+            } => {
+                use crate::host_bridge::KbPassageTarget;
+                use sha2::{Digest, Sha256};
+                let doc = &tab.editor.doc;
+                let hit = if tab.dirty
+                    || &tab.note_key != note_key
+                    || &tab.content_sha256 != content_sha256
+                {
+                    None
+                } else {
+                    match target {
+                        KbPassageTarget::Block { index, sha256 } => doc
+                            .block_by_index(*index as usize)
+                            .filter(|node| {
+                                format!("{:x}", Sha256::digest(node.raw.as_bytes())) == *sha256
+                            })
+                            .map(|node| node.id),
+                        KbPassageTarget::Anchor(anchor) => {
+                            if let Some(position) = anchor.strip_prefix("block:") {
+                                position
+                                    .split_once('@')
+                                    .filter(|(_, hash)| *hash == content_sha256)
+                                    .and_then(|(index, _)| doc.block_by_index(index.parse().ok()?))
+                                    .map(|node| node.id)
+                            } else {
+                                super::links::anchor_block(doc, anchor)
+                            }
+                        }
+                    }
+                };
+                let Some(id) = hit else {
+                    tab.editor.pending_anchor = None;
+                    self.show_toast("原文已更新，请重新搜索并核对段落");
+                    return;
+                };
+                Some(id)
+            }
             KbReveal::Anchor(anchor) => super::links::anchor_block(&tab.editor.doc, anchor),
             KbReveal::Reference(link) => super::links::reference_block(&tab.editor.doc, link),
             KbReveal::Task {
@@ -3229,7 +3271,7 @@ impl DesktopState {
     // Slice 6: Composer `@` KB Mentions, Thread <-> KB Distill & Batch Approval
     // ------------------------------------------------------------------------
 
-    fn kb_visible_to_composer(&self, kb: &KbSummary) -> bool {
+    pub(super) fn kb_visible_to_composer(&self, kb: &KbSummary) -> bool {
         let host = self.active_composer_host_id();
         let same_host = if host.is_empty() {
             self.local_host_id.as_ref() == Some(&kb.host_id)
@@ -3283,6 +3325,7 @@ impl DesktopState {
     pub fn kb_rebuild_composer_kb_mentions(&mut self) {
         if !self.kb_feature_enabled() {
             self.composer.available_kb_mentions.clear();
+            self.kb_invalidate_mentions();
             return;
         }
         let mut out: Vec<KbMentionRef> = Vec::new();
@@ -3297,6 +3340,7 @@ impl DesktopState {
                 .unwrap_or(&kb.host_id.0);
             let location = format!("{host} · {}", kb.name);
             out.push(KbMentionRef {
+                anchor: None,
                 host_id: kb.host_id.0.clone(),
                 note_key: None,
                 content_sha256: None,
@@ -3317,22 +3361,28 @@ impl DesktopState {
                 let mut seen_folders: HashSet<String> = HashSet::new();
                 let mut seen_tags: HashSet<String> = HashSet::new();
 
-                for note in cache.note_summaries.iter().take(48) {
-                    let stem = filename_stem_from_rel_path(&note.rel_path);
-                    out.push(KbMentionRef {
-                        host_id: kb.host_id.0.clone(),
-                        note_key: Some(note.note_key.clone()),
-                        content_sha256: note.content_sha256.clone(),
-                        id: format!("note:{kid_str}:{}", note.rel_path),
-                        kind: KbMentionKind::Note,
-                        kb_id: kid_str.clone(),
-                        kb_name: kb.name.clone(),
-                        target: note.rel_path.clone(),
-                        display_label: stem,
-                        description: format!("{location} · {}", note.rel_path),
-                    });
+                for (index, note) in cache.note_summaries.iter().enumerate() {
+                    // Empty-input suggestions only. Typed note lookups use
+                    // paged host search, folder/tag names span the full cache.
+                    if index < 48 {
+                        let stem = filename_stem_from_rel_path(&note.rel_path);
+                        out.push(KbMentionRef {
+                            anchor: None,
+                            host_id: kb.host_id.0.clone(),
+                            note_key: Some(note.note_key.clone()),
+                            content_sha256: note.content_sha256.clone(),
+                            id: format!("note:{kid_str}:{}", note.rel_path),
+                            kind: KbMentionKind::Note,
+                            kb_id: kid_str.clone(),
+                            kb_name: kb.name.clone(),
+                            target: note.rel_path.clone(),
+                            display_label: stem,
+                            description: format!("{location} · {}", note.rel_path),
+                        });
+                    }
                     if !note.folder.is_empty() && seen_folders.insert(note.folder.clone()) {
                         out.push(KbMentionRef {
+                            anchor: None,
                             host_id: kb.host_id.0.clone(),
                             note_key: None,
                             content_sha256: None,
@@ -3350,6 +3400,7 @@ impl DesktopState {
                         if !clean.is_empty() && seen_tags.insert(clean.to_owned()) {
                             let tag_display = format!("#{clean}");
                             out.push(KbMentionRef {
+                                anchor: None,
                                 host_id: kb.host_id.0.clone(),
                                 note_key: None,
                                 content_sha256: None,
@@ -3366,6 +3417,7 @@ impl DesktopState {
                 }
                 for nt in &cache.note_types {
                     out.push(KbMentionRef {
+                        anchor: None,
                         host_id: kb.host_id.0.clone(),
                         note_key: None,
                         content_sha256: None,
@@ -3381,6 +3433,7 @@ impl DesktopState {
             }
         }
         self.composer.available_kb_mentions = out;
+        self.kb_recheck_mention_scope();
     }
 
     /// KB -> Thread: switches to Home with a pre-attached `@note:<title>` chip in the Composer.
@@ -3414,6 +3467,7 @@ impl DesktopState {
             .map(|h| h.name.as_str())
             .unwrap_or(&kb.host_id.0);
         self.composer.push_pending_kb_mention(KbMentionRef {
+            anchor: None,
             host_id: kb.host_id.0.clone(),
             note_key: Some(note_key),
             content_sha256: Some(hash),
@@ -4028,6 +4082,7 @@ impl DesktopState {
         }
         self.kb.quick_switcher.trigger = tx.focused().map(str::to_owned);
         self.kb.quick_switcher.open = true;
+        self.kb.quick_switcher.filter = Default::default();
         self.kb.quick_switcher.query.replace_text(String::new());
         self.kb.quick_switcher.query.focused = true;
         self.kb.quick_switcher.selected_idx = 0;
@@ -4058,6 +4113,7 @@ impl DesktopState {
     pub fn kb_close_quick_switcher(&mut self) {
         let qs = &mut self.kb.quick_switcher;
         qs.open = false;
+        qs.filter = Default::default();
         qs.trigger = None;
         qs.due = None;
         qs.queued_open = None;
@@ -4069,7 +4125,10 @@ impl DesktopState {
     }
 
     pub(super) fn kb_schedule_search(&mut self, tx: &mut Tx) {
-        if !self.live_mode || self.kb.quick_switcher.query.text.trim().is_empty() {
+        if !self.live_mode
+            || (self.kb.quick_switcher.query.text.trim().is_empty()
+                && self.kb.quick_switcher.filter.field.is_none())
+        {
             self.kb_trigger_quick_switcher_search();
             return;
         }
@@ -4099,6 +4158,10 @@ impl DesktopState {
             return;
         }
         let text = qs.query.text.trim();
+        let filter = qs.filter.condition();
+        if qs.filter.field.is_some() && filter.is_none() {
+            return;
+        }
         let mut by_host: BTreeMap<HostId, Vec<KbId>> = BTreeMap::new();
         for kb in &self.kb.kbs {
             if qs.scope_all_kbs || self.kb.active_kb_id.as_ref().is_none_or(|id| id == &kb.id) {
@@ -4117,7 +4180,8 @@ impl DesktopState {
                     query: KbSearchQuery {
                         text: (!text.is_empty()).then(|| text.to_owned()),
                         match_all: Some(!qs.related),
-                        include_snippets: text.is_empty().then_some(false),
+                        filter: filter.clone(),
+                        include_snippets: (text.is_empty() && filter.is_none()).then_some(false),
                         limit: Some(30),
                         ..KbSearchQuery::default()
                     },
@@ -4504,6 +4568,22 @@ impl DesktopState {
                 is_embed_preview,
             } => {
                 let detail = *note;
+                if let Some(KbReveal::Passage {
+                    note_key,
+                    content_sha256,
+                    ..
+                }) = &reveal
+                    && (detail.summary.note_key != *note_key
+                        || detail.content_sha256 != *content_sha256
+                        || !self
+                            .kb
+                            .kbs
+                            .iter()
+                            .any(|kb| kb.host_id == host_id && kb.id == kb_id))
+                {
+                    self.show_toast("原文已更新，请重新搜索并核对段落");
+                    return None;
+                }
                 if is_embed_preview {
                     let key = (kb_id.clone(), detail.summary.rel_path.clone());
                     let key_no_md = (
@@ -5101,6 +5181,9 @@ impl DesktopState {
                     } => {
                         self.kb_receive_index_page(host_id, kb_id, generation, cursor, result);
                     }
+                    KbSearchPurpose::Mention { generation } => {
+                        self.kb_receive_mentions(host_id, generation, result);
+                    }
                     KbSearchPurpose::QuickSwitcher { generation } => {
                         let qs = &mut self.kb.quick_switcher;
                         if !qs.open
@@ -5140,8 +5223,9 @@ impl DesktopState {
                             }
                         }
                         qs.results.sort_by(|a, b| {
-                            b.1.score
-                                .total_cmp(&a.1.score)
+                            a.1.via_graph()
+                                .cmp(&b.1.via_graph())
+                                .then_with(|| b.1.score.total_cmp(&a.1.score))
                                 .then_with(|| b.1.note.updated_at.cmp(&a.1.note.updated_at))
                                 .then_with(|| a.1.note.rel_path.cmp(&b.1.note.rel_path))
                                 .then_with(|| a.0.cmp(&b.0))
@@ -6933,6 +7017,7 @@ tags:
         );
         self.home_view = crate::state::HomeView::Thread(scope.into());
         self.composer.pending_kb_mentions = vec![KbMentionRef {
+            anchor: None,
             host_id: self.selected_host_id.clone(),
             note_key: None,
             content_sha256: None,

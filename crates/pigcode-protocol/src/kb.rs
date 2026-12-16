@@ -820,10 +820,36 @@ pub struct KbGraphResult {
 // Search DTOs
 // ---------------------------------------------------------------------------
 
+/// A composer lookup is limited to a specific host and the libraries
+/// available to its destination project. No project means global only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct KbMentionScope {
+    pub host_id: HostId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+}
+
+/// Location in the Markdown body (excluding YAML). Verify both the note
+/// version and the block digest before selecting it in a local editor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct KbSearchPassage {
+    pub block_index: u32,
+    pub block_sha256: String,
+    /// Offered only when the nearest enclosing heading has a unique name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_anchor: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headings: Vec<String>,
+}
+
 /// Structured hybrid search query combining FTS5 lexical text, metadata filters, and graph proximity.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct KbSearchQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention_scope: Option<KbMentionScope>,
     /// Match every space-separated term across path, aliases, tags and text.
     /// Exclude graph-only and partial identifier hits when enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -862,6 +888,17 @@ pub struct KbSearchHit {
     pub matched_fields: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_anchor: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_terms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passage: Option<KbSearchPassage>,
+}
+
+impl KbSearchHit {
+    #[must_use]
+    pub fn via_graph(&self) -> bool {
+        self.matched_fields.iter().any(|field| field == "graph")
+    }
 }
 
 // ---------------------------------------------------------------------------

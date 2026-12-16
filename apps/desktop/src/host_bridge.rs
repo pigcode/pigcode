@@ -183,10 +183,21 @@ pub struct DesktopUiPrefs {
     pub kb_split_ratios: Option<[u16; 2]>,
 }
 
+#[derive(Debug)]
+pub enum KbPassageTarget {
+    Block { index: u32, sha256: String },
+    Anchor(String),
+}
+
 /// Local display intent carried back unchanged after a host note read.
 #[derive(Debug)]
 pub enum KbReveal {
     Search(String),
+    Passage {
+        note_key: String,
+        content_sha256: String,
+        target: KbPassageTarget,
+    },
     Anchor(String),
     Reference(String),
     Task {
@@ -220,6 +231,9 @@ pub enum KbFolderPickPurpose {
 /// Purpose tag distinguishing callers of `kb.search` so results route to the right UI panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KbSearchPurpose {
+    Mention {
+        generation: u64,
+    },
     QuickSwitcher {
         generation: u64,
     },
