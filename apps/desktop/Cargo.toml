@@ -27,7 +27,7 @@ qrcode = { workspace = true }
 rune = { workspace = true, features = ["native-file-dialog"] }
 rune-kit = { workspace = true }
 rustls = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 subtle = { workspace = true }

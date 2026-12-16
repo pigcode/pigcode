@@ -843,6 +843,7 @@ pub(super) struct TreeRow {
 impl KbDataCache {
     pub(super) fn invalidate_tree_rows(&mut self) {
         self.tree_rows.take();
+        self.folder_snapshot.take();
         self.tree_version = self.tree_version.wrapping_add(1);
     }
     fn visible_tree(&self) -> &[TreeRow] {

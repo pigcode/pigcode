@@ -2205,7 +2205,8 @@ impl DesktopState {
             let previous = ed.derived_version;
             ed.derived_version = ed.doc.version();
             ed.find.update(&ed.doc, previous);
-            if ed.doc.single_block_edit_since(previous).is_some() {
+            if let Some(index) = ed.doc.single_block_edit_since(previous) {
+                ed.outline_cache.edited_block(&ed.doc, previous, index);
                 return;
             }
             if ed.derived_version != previous {

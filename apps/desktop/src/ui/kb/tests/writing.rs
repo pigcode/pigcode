@@ -1228,3 +1228,37 @@ fn a_single_key_never_needs_a_second_frame_or_steals_the_following_composition()
         "记录ZP事"
     );
 }
+
+#[test]
+fn typing_then_page_down_in_the_same_frame_must_scroll_the_document() {
+    let body = "开场\n\n第一段内容。\n\n".repeat(110);
+    let run = |batch: bool| {
+        let (mut rt, id) = writing_scene(&body);
+        rt.poll = Some(|s, _, tx| s.kb_poll_write_deadlines(tx));
+        rt.frame(0.);
+        queue_text(&mut rt, "Append");
+        if !batch {
+            rt.frame(0.016);
+        }
+        rt.key(KeyEvent {
+            key: Key::PageDown,
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        rt.settle_all();
+        rt.frame(0.);
+        let ed = &rt.state.kb.tab_by_id(&id).unwrap().editor;
+        assert_eq!(
+            ed.current_raw_markdown(),
+            body.replacen("开场", "开场Append", 1)
+        );
+        ed.scroll_y_cell.get()
+    };
+    let separate = run(false);
+    let together = run(true);
+    assert!(separate > 100., "separate {separate}");
+    assert!(
+        (separate - together).abs() < 2.,
+        "separate {separate}, together {together}"
+    );
+}

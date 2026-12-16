@@ -14,6 +14,7 @@ use pigcode_protocol::{HostId, kb::KbId};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -41,7 +42,7 @@ pub(crate) struct Workspace {
     inspector_tab: KbInspectorTab,
     // Keep the original field for older clients. Absence of an inactive
     // tree means "use defaults", not "collapse every root".
-    expanded: Vec<String>,
+    expanded: Arc<[String]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     other_trees: Vec<LibraryTree>,
     bookmarks: bool,
@@ -57,13 +58,15 @@ pub(crate) struct Workspace {
 struct LibraryTree {
     host: HostId,
     library: KbId,
-    expanded: Vec<String>,
+    expanded: Arc<[String]>,
 }
 
-fn folder_paths(cache: &KbDataCache) -> Vec<String> {
-    let mut paths = Vec::from_iter(cache.expanded_folders.iter().cloned());
-    paths.sort_unstable();
-    paths
+fn folder_paths(cache: &KbDataCache) -> Arc<[String]> {
+    Arc::clone(cache.folder_snapshot.get_or_init(|| {
+        let mut paths = Vec::from_iter(cache.expanded_folders.iter().cloned());
+        paths.sort_unstable();
+        paths.into()
+    }))
 }
 
 impl Workspace {
@@ -605,4 +608,19 @@ impl DesktopState {
         self.kb_sync_focused_library();
         self.kb_refresh_inspector_for_focused();
     }
+}
+
+#[test]
+fn repeated_checkpoints_share_sorted_folder_paths_until_expansion_changes() {
+    let mut cache=KbDataCache::default();
+    cache.expanded_folders.extend((0..10_000).map(|i|format!("项目/{i}")));
+    let first=folder_paths(&cache);
+    let again=folder_paths(&cache);
+    assert_eq!(first.as_ptr(),again.as_ptr());
+    cache.expanded_folders.remove("项目/100");
+    cache.invalidate_tree_rows();
+    let next=folder_paths(&cache);
+    assert_ne!(first.as_ptr(),next.as_ptr());
+    assert!(first.len()==10000 && next.len()==9999);
+    assert!(next.windows(2).all(|a|a[0]<a[1]));
 }

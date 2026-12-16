@@ -142,6 +142,23 @@ impl OutlineCache {
         rows
     }
 
+    /// A single display update can include many keyboard events. Advance
+    /// only across a verified, consecutive body edit. If a heading changed
+    /// or an edit was missed the old version stays invalid.
+    pub(in crate::ui::kb) fn edited_block(
+        &mut self,
+        doc: &DocumentBuffer,
+        previous: u64,
+        index: usize,
+    ) {
+        if let Some((version, _)) = self.rows.get_mut()
+            && *version == previous
+            && !matches!(doc.blocks()[index].kind, BlockKind::Heading { .. })
+        {
+            *version = doc.version();
+        }
+    }
+
     /// A reparse can give the first changed block's ID to a different
     /// heading. Keep unrelated branches collapsed across moves and undo.
     pub(in crate::ui::kb) fn structure_changed(&mut self, doc: &DocumentBuffer, previous: u64) {

@@ -780,4 +780,49 @@ mod tests {
         assert_eq!(swapped.indices, [2]);
         assert_ne!(swapped.keys, previous.keys);
     }
+
+    #[test]
+    fn a_burst_of_body_edits_keeps_the_heading_index_until_a_title_changes() {
+        let mut state = DesktopState::default();
+        state.load_kb_workspace_scene_fixture(false);
+        let tab = state.kb.pane_active_tab_mut(0).unwrap();
+        let id = tab.id.clone();
+        let source = (1..=5000)
+            .map(|i| format!("## 标题 {i}\n开场。"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        tab.editor.reload_markdown(&source);
+        tab.editor.outline_query.replace_text("标题 2501");
+        let rows = tab.editor.outline_cache.rows(tab);
+        let bid = tab.editor.doc.blocks()[5001].id;
+        let mut raw = String::from("开场。");
+        for c in "一二三四五六七八".chars() {
+            raw.push(c);
+            state
+                .kb
+                .tab_by_id_mut(&id)
+                .unwrap()
+                .editor
+                .doc
+                .replace_block_raw(bid, &raw, None)
+                .unwrap();
+            state.kb_mark_tab_dirty(&id);
+        }
+        let tab = state.kb.tab_by_id_mut(&id).unwrap();
+        assert!(Rc::ptr_eq(&rows, &tab.editor.outline_cache.rows(tab)));
+        let h = tab.editor.doc.blocks()[5000].id;
+        tab.editor
+            .doc
+            .replace_block_raw(h, "## 最新进展", None)
+            .unwrap();
+        state.kb_mark_tab_dirty(&id);
+        let tab = state.kb.tab_by_id_mut(&id).unwrap();
+        tab.editor
+            .doc
+            .replace_block_raw(bid, "新的正文", None)
+            .unwrap();
+        state.kb_mark_tab_dirty(&id);
+        let tab = state.kb.tab_by_id(&id).unwrap();
+        assert!(tab.editor.outline_cache.rows(tab).indices.is_empty());
+    }
 }

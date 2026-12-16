@@ -1251,6 +1251,9 @@ pub struct KbDataCache {
     pub reindexing: bool,
     pub total_notes: u64,
     pub expanded_folders: HashSet<String>,
+    /// Sorted once per tree revision. Layout checkpoints share the same
+    /// immutable paths even when just the caret or scroll offset changes.
+    pub(super) folder_snapshot: std::cell::OnceCell<std::sync::Arc<[String]>>,
     pub(super) explicit_folders: bool,
     pub(super) task_overview: Option<pigcode_protocol::kb::KbTaskListResult>,
     pub(super) overview_generation: u64,

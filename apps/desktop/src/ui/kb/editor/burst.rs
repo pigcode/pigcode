@@ -64,17 +64,16 @@ impl DesktopState {
             && !ev.mods.cmd
             && !ev.mods.ctrl
             && !ev.mods.alt;
+        let page = matches!(ev.key, Key::PageUp | Key::PageDown)
+            && !ev.mods.cmd
+            && !ev.mods.ctrl
+            && !ev.mods.alt;
         let motion = frame.redraw
-            && matches!(
-                ev.key,
-                Key::Up
-                    | Key::Home
-                    | Key::End
-                    | Key::PageUp
-                    | Key::PageDown
-                    | Key::Left
-                    | Key::Right
-            );
+            && (page
+                || matches!(
+                    ev.key,
+                    Key::Up | Key::Home | Key::End | Key::Left | Key::Right
+                ));
         if !(text || motion) || self.kb.active_pane != pane || !tx.text_focused() {
             return false;
         }
@@ -102,6 +101,14 @@ impl DesktopState {
         }
         if !previous.is_some_and(|(owner, bid)| owner == tab_id && bid == id) {
             return false;
+        }
+        // Immediate paging would run before this frame follows the new
+        // caret. Target the editor after layout, once caret reveal is done.
+        if page {
+            let delta = if ev.key == Key::PageUp { -1 } else { 1 };
+            tx.scroll_page(format!("kb-p{pane}-{tab_id}-viewport"), delta);
+            tx.instant();
+            return true;
         }
         // A visual move can directly precede a paste or an IME commit.
         // Resolve it synchronously with the updated row, never replay it
