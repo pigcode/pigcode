@@ -59,6 +59,12 @@ impl DesktopState {
             .values()
             .filter_map(|c| c.pending_refresh)
             .chain(self.kb.quick_switcher.due)
+            .chain(
+                self.kb
+                    .tabs
+                    .iter()
+                    .filter_map(|t| t.data_view.as_ref()?.board.due),
+            )
             .min()
         {
             tx.wake_after(time.saturating_duration_since(std::time::Instant::now()));
@@ -67,6 +73,7 @@ impl DesktopState {
 
     pub(crate) fn kb_flush_library_refresh(&mut self) {
         let now = std::time::Instant::now();
+        self.kb_flush_board_search(now);
         if self.kb.quick_switcher.due.is_some_and(|time| time <= now) {
             self.kb_trigger_quick_switcher_search();
         }

@@ -272,6 +272,7 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
         s.send_bridge(BridgeCommand::KbNoteCreate {
             host_id: host_id.clone(),
             params: KbNoteCreateParams {
+                receipt_id: None,
                 kb_id: kb_id.clone(),
                 rel_path: "alpha.md".into(),
                 title: Some("Alpha 架构笔记".into()),
@@ -288,6 +289,7 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
         s.send_bridge(BridgeCommand::KbNoteCreate {
             host_id: host_id.clone(),
             params: KbNoteCreateParams {
+                receipt_id: None,
                 kb_id: kb_id.clone(),
                 rel_path: "beta.md".into(),
                 title: Some("Beta 引用笔记".into()),
@@ -1195,6 +1197,7 @@ fn kb_obsidian_simplicity_blank_note_inline_title_and_zero_px_properties() {
         s.send_bridge(BridgeCommand::KbNoteCreate {
             host_id: host_id.clone(),
             params: KbNoteCreateParams {
+                receipt_id: None,
                 kb_id: kb_id.clone(),
                 rel_path: "ref.md".into(),
                 title: None,
@@ -1715,6 +1718,7 @@ fn kb_slice5_data_view_1000_notes_table_card_board_and_live_mutations() {
         s.send_bridge(BridgeCommand::KbNoteCreate {
             host_id: host_id.clone(),
             params: KbNoteCreateParams {
+                receipt_id: None,
                 kb_id: kb_id.clone(),
                 rel_path: "adr/adr-01.md".into(),
                 title: Some("ADR-01 数据视图".into()),
@@ -1885,6 +1889,7 @@ fn kb_slice6_composer_kb_mentions_send_to_thread_and_live_distill() {
         s.send_bridge(BridgeCommand::KbNoteCreate {
             host_id: host_id.clone(),
             params: KbNoteCreateParams {
+                receipt_id: None,
                 kb_id: kb_id.clone(),
                 rel_path: "adr/sync-design.md".into(),
                 title: Some("sync-design".into()),
@@ -3433,7 +3438,9 @@ fn kb_reconnect_replaces_only_the_disconnected_hosts_subscriptions() {
     assert!(s.kb.caches[&first.id].subscribed);
 }
 
+mod acknowledgements;
 mod ask;
+mod board_pages;
 mod capture;
 mod chrome;
 mod images;
@@ -3448,6 +3455,7 @@ mod retrieval;
 mod review;
 mod safety;
 mod session;
+mod setup;
 mod split;
 mod tasks;
 mod turns;

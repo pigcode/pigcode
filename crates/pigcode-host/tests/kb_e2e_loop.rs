@@ -92,6 +92,10 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use uuid::Uuid;
 
+#[path = "kb_e2e_loop/recovery.rs"]
+mod recovery;
+#[path = "kb_e2e_loop/setup.rs"]
+mod setup;
 #[path = "kb_e2e_loop/turns.rs"]
 mod turns;
 
@@ -560,6 +564,7 @@ async fn kb_desktop_full_lifecycle_crud_refactor_conflict_views_graph_and_assets
         &host,
         shared::KB_NOTE_CREATE,
         &KbNoteCreateParams {
+            receipt_id:None,
             kb_id: kb_id.clone(),
             rel_path: "adr/0003-kb-format.md".to_owned(),
             title: Some("Pigcode 自有结构化格式".to_owned()),
@@ -593,6 +598,7 @@ async fn kb_desktop_full_lifecycle_crud_refactor_conflict_views_graph_and_assets
         &host,
         shared::KB_NOTE_CREATE,
         &KbNoteCreateParams {
+            receipt_id: None,
             kb_id: kb_id.clone(),
             rel_path: "engineering/overview.md".to_owned(),
             title: Some("系统总览".to_owned()),
@@ -642,6 +648,7 @@ async fn kb_desktop_full_lifecycle_crud_refactor_conflict_views_graph_and_assets
         &host,
         shared::KB_NOTE_UPDATE,
         &KbNoteUpdateParams {
+            receipt_id:None,
             kb_id: kb_id.clone(),
             rel_path: "adr/0003-kb-format.md".to_owned(),
             base_revision: 1,
@@ -662,6 +669,7 @@ async fn kb_desktop_full_lifecycle_crud_refactor_conflict_views_graph_and_assets
         &host,
         shared::KB_NOTE_UPDATE,
         &KbNoteUpdateParams {
+            receipt_id: None,
             kb_id: kb_id.clone(),
             rel_path: "adr/0003-kb-format.md".to_owned(),
             base_revision: 1, // stale!
@@ -1013,6 +1021,7 @@ async fn kb_desktop_full_lifecycle_crud_refactor_conflict_views_graph_and_assets
         &host,
         shared::KB_NOTE_CREATE,
         &KbNoteCreateParams {
+            receipt_id: None,
             kb_id: kb_id.clone(),
             rel_path: "inbox/disposable.md".to_owned(),
             title: None,
@@ -1466,6 +1475,7 @@ async fn kb_mobile_security_matrix_redaction_traversal_and_full_shared_parity() 
             &peer,
             shared::KB_NOTE_CREATE,
             &KbNoteCreateParams {
+                receipt_id: None,
                 kb_id: kb_id.clone(),
                 rel_path: bad.to_owned(),
                 title: None,
@@ -1580,6 +1590,7 @@ async fn kb_mobile_security_matrix_redaction_traversal_and_full_shared_parity() 
         &peer,
         shared::KB_NOTE_CREATE,
         &KbNoteCreateParams {
+            receipt_id: None,
             kb_id: kb_id.clone(),
             rel_path: "mobile/field-notes.md".to_owned(),
             title: Some("移动端现场记录".to_owned()),
@@ -1600,6 +1611,7 @@ async fn kb_mobile_security_matrix_redaction_traversal_and_full_shared_parity() 
         &peer,
         shared::KB_NOTE_UPDATE,
         &KbNoteUpdateParams {
+            receipt_id: None,
             kb_id: kb_id.clone(),
             rel_path: "mobile/field-notes.md".to_owned(),
             base_revision: 1,
@@ -1840,6 +1852,7 @@ async fn kb_realtime_notifications_on_rpc_edits_and_external_fs_modification() {
         &host,
         shared::KB_NOTE_CREATE,
         &KbNoteCreateParams {
+            receipt_id: None,
             kb_id: kb_id.clone(),
             rel_path: "live.md".to_owned(),
             title: None,
@@ -1922,6 +1935,7 @@ async fn kb_realtime_notifications_on_rpc_edits_and_external_fs_modification() {
         &host,
         shared::KB_NOTE_CREATE,
         &KbNoteCreateParams {
+            receipt_id: None,
             kb_id: kb_id.clone(),
             rel_path: "adr-diag.md".to_owned(),
             title: Some("ADR Without Status".to_owned()),
@@ -2267,6 +2281,7 @@ async fn kb_realtime_notifications_on_rpc_edits_and_external_fs_modification() {
         &host,
         shared::KB_NOTE_CREATE,
         &KbNoteCreateParams {
+            receipt_id: None,
             kb_id: kb_id.clone(),
             rel_path: "after-unsub.md".to_owned(),
             title: None,
@@ -2467,6 +2482,7 @@ async fn kb_mcp_readonly_tools_enforce_project_scope_isolation_and_auto_approval
         &host,
         shared::KB_NOTE_CREATE,
         &KbNoteCreateParams {
+            receipt_id: None,
             kb_id: kb_global.kb.id.clone(),
             rel_path: "style.md".to_owned(),
             title: Some("Global Style Guide".to_owned()),
@@ -2487,6 +2503,7 @@ async fn kb_mcp_readonly_tools_enforce_project_scope_isolation_and_auto_approval
         &host,
         shared::KB_NOTE_CREATE,
         &KbNoteCreateParams {
+            receipt_id:None,
             kb_id: kb_alpha.kb.id.clone(),
             rel_path: "alpha-spec.md".to_owned(),
             title: Some("Alpha Architecture".to_owned()),
@@ -2504,6 +2521,7 @@ async fn kb_mcp_readonly_tools_enforce_project_scope_isolation_and_auto_approval
         &host,
         shared::KB_NOTE_CREATE,
         &KbNoteCreateParams {
+            receipt_id: None,
             kb_id: kb_alpha.kb.id.clone(),
             rel_path: "alpha-runbook.md".to_owned(),
             title: Some("Alpha Runbook".to_owned()),
@@ -2549,6 +2567,7 @@ async fn kb_mcp_readonly_tools_enforce_project_scope_isolation_and_auto_approval
         &host,
         shared::KB_NOTE_CREATE,
         &KbNoteCreateParams {
+            receipt_id: None,
             kb_id: kb_beta.kb.id.clone(),
             rel_path: "beta-secret.md".to_owned(),
             title: Some("Beta Confidential".to_owned()),
@@ -3222,6 +3241,7 @@ async fn kb_slice6_write_mcp_policy_matrix_and_approval_bridge() {
             &host,
             shared::KB_NOTE_CREATE,
             &KbNoteCreateParams {
+                receipt_id: None,
                 kb_id: kb_id.clone(),
                 rel_path: rel.to_owned(),
                 title: None,
@@ -3669,6 +3689,7 @@ async fn kb_slice6_high_risk_forced_approval_floor_under_auto_write() {
         &host,
         shared::KB_NOTE_CREATE,
         &KbNoteCreateParams {
+            receipt_id: None,
             kb_id: kb.kb.id.clone(),
             rel_path: "hub.md".to_owned(),
             title: None,
@@ -3687,6 +3708,7 @@ async fn kb_slice6_high_risk_forced_approval_floor_under_auto_write() {
             &host,
             shared::KB_NOTE_CREATE,
             &KbNoteCreateParams {
+                receipt_id: None,
                 kb_id: kb.kb.id.clone(),
                 rel_path: format!("refs/ref-{i}.md"),
                 title: None,
@@ -3705,6 +3727,7 @@ async fn kb_slice6_high_risk_forced_approval_floor_under_auto_write() {
         &host,
         shared::KB_NOTE_CREATE,
         &KbNoteCreateParams {
+            receipt_id: None,
             kb_id: kb.kb.id.clone(),
             rel_path: "obsolete.md".to_owned(),
             title: None,
@@ -4057,6 +4080,7 @@ async fn kb_slice6_batch_partial_exclusion_and_atomic_one_click_rollback() {
             &host,
             shared::KB_NOTE_CREATE,
             &KbNoteCreateParams {
+                receipt_id: None,
                 kb_id: kb.kb.id.clone(),
                 rel_path: rel.to_owned(),
                 title: None,
@@ -4526,6 +4550,7 @@ async fn kb_slice6_concise_run_manifest_injection_zero_body_leak_and_scope_isola
         &host,
         shared::KB_NOTE_CREATE,
         &KbNoteCreateParams {
+            receipt_id: None,
             kb_id: kb_alpha.kb.id.clone(),
             rel_path: "adr/alpha-spec.md".to_owned(),
             title: Some("Alpha Spec".to_owned()),
@@ -4544,6 +4569,7 @@ async fn kb_slice6_concise_run_manifest_injection_zero_body_leak_and_scope_isola
         &host,
         shared::KB_NOTE_CREATE,
         &KbNoteCreateParams {
+            receipt_id: None,
             kb_id: kb_beta.kb.id.clone(),
             rel_path: "beta.md".to_owned(),
             title: None,
@@ -4920,6 +4946,7 @@ async fn kb_slice7_import_external_2200_notes_zero_mutation_and_perf_regression(
         &host,
         shared::KB_NOTE_UPDATE,
         &KbNoteUpdateParams {
+            receipt_id: None,
             kb_id: kb_id.clone(),
             rel_path: "specs/sub/Spec 0005.md".to_owned(),
             base_revision: read_spec.note.summary.revision,
@@ -5329,6 +5356,7 @@ async fn kb_premerge_p0_security_symlink_isolation_and_mobile_path_redaction() {
                 &host,
                 shared::KB_NOTE_CREATE,
                 &KbNoteCreateParams {
+                    receipt_id: None,
                     kb_id: kb_id.clone(),
                     rel_path: bad_create.to_owned(),
                     title: None,
@@ -5411,6 +5439,7 @@ async fn kb_premerge_p0_security_symlink_isolation_and_mobile_path_redaction() {
         &host,
         shared::KB_NOTE_CREATE,
         &KbNoteCreateParams {
+            receipt_id: None,
             kb_id: kb_id.clone(),
             rel_path: "secrets.txt".to_owned(),
             title: None,
@@ -5430,6 +5459,7 @@ async fn kb_premerge_p0_security_symlink_isolation_and_mobile_path_redaction() {
         &host,
         shared::KB_NOTE_UPDATE,
         &KbNoteUpdateParams {
+            receipt_id: None,
             kb_id: kb_id.clone(),
             rel_path: ".env".to_owned(),
             base_revision: 1,
@@ -5464,6 +5494,7 @@ async fn kb_premerge_p0_security_symlink_isolation_and_mobile_path_redaction() {
         &host,
         shared::KB_NOTE_CREATE,
         &KbNoteCreateParams {
+            receipt_id: None,
             kb_id: kb_id.clone(),
             rel_path: "notes/origin.md".to_owned(),
             title: Some("Redundant Title Must Not Inject".to_owned()),
@@ -5505,6 +5536,7 @@ async fn kb_premerge_p0_security_symlink_isolation_and_mobile_path_redaction() {
         &host,
         shared::KB_NOTE_CREATE,
         &KbNoteCreateParams {
+            receipt_id: None,
             kb_id: kb_id.clone(),
             rel_path: "notes/ref.md".to_owned(),
             title: None,
@@ -5815,6 +5847,7 @@ async fn kb_premerge_p1_mcp_schema_snapshot_rollback_and_approval_toctou() {
         &host,
         shared::KB_NOTE_CREATE,
         &KbNoteCreateParams {
+            receipt_id: None,
             kb_id: kb_id.clone(),
             rel_path: "doc.md".to_owned(),
             title: None,
@@ -5999,6 +6032,7 @@ async fn kb_premerge_p1_mcp_schema_snapshot_rollback_and_approval_toctou() {
         &host,
         shared::KB_NOTE_UPDATE,
         &KbNoteUpdateParams {
+            receipt_id: None,
             kb_id: kb_id.clone(),
             rel_path: "doc.md".to_owned(),
             base_revision: 1,
@@ -6124,6 +6158,7 @@ async fn kb_premerge_p1_mcp_schema_snapshot_rollback_and_approval_toctou() {
         &host,
         shared::KB_NOTE_UPDATE,
         &KbNoteUpdateParams {
+            receipt_id: None,
             kb_id: kb_id.clone(),
             rel_path: "doc.md".to_owned(),
             base_revision: 2,

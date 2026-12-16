@@ -480,15 +480,45 @@ pub(super) fn welcome(state: &DesktopState, pane: usize, width: f32, t: &Pigcode
             )
             .child(text("打开你的知识库").font(title).color(t.text_primary))
             .child(
-                text("笔记保存在本地文件夹中。挂载已有目录时，原有 Markdown 文件会保持不变。")
-                    .font(t.ty_ui)
-                    .color(t.text_secondary)
-                    .wrap(),
+                text(
+                    "先用独立副本试一遍，或直接打开项目文档。确认前可以查看目录、访问范围和原文。",
+                )
+                .font(t.ty_ui)
+                .color(t.text_secondary)
+                .wrap(),
             );
         actions = actions
             .child(pill_primary_btn(
+                "kb-try-example",
+                "试用发布手册",
+                t,
+                DesktopState::kb_setup_example,
+            ))
+            .child(pill_secondary_btn(
+                "kb-try-docs",
+                "挂载项目 docs",
+                Some(&icons::FOLDER_OPEN),
+                false,
+                t,
+                DesktopState::kb_setup_docs,
+            ));
+        content = content
+            .child(actions)
+            .child(
+                el().w_full()
+                    .py(5.)
+                    .child(hairline(t.hairline).w_full().a11y_hidden()),
+            )
+            .child(text("其他方式").font(t.ty_caption).color(t.text_muted));
+        let actions = row()
+            .w_full()
+            .flex_wrap()
+            .gap(8.)
+            .child(pill_secondary_btn(
                 "kb-empty-create-kb",
                 "新建知识库",
+                Some(&icons::PLUS),
+                false,
                 t,
                 |s| s.kb_open_create_modal(),
             ))

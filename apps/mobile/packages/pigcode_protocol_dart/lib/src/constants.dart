@@ -175,6 +175,7 @@ abstract final class RpcMethods {
   static const String kbReviewRemove = 'kb.review.remove';
   static const String kbReviewCase = 'kb.review.case';
   static const String kbReviewFiles = 'kb.review.files';
+  static const String kbBoardPage = 'kb.board.page';
 
   /// Explicit Mobile RPC allowlist.
   static const List<String> mobileAllowed = <String>[
@@ -288,6 +289,7 @@ abstract final class RpcMethods {
     'kb.review.remove',
     'kb.review.case',
     'kb.review.files',
+    'kb.board.page',
   ];
 
   /// Extension namespaces reserved in `session.welcome` for M2+.
@@ -417,6 +419,8 @@ abstract final class DesktopOnlyRpcMethods {
   static const String kbReindex = 'kb.reindex';
   static const String kbImportExternal = 'kb.importExternal';
   static const String kbAskInstall = 'kb.ask.install';
+  static const String kbSetupPreview = 'kb.setup.preview';
+  static const String kbSetupConfirm = 'kb.setup.confirm';
 
   /// Full list of Desktop-only methods.
   static const List<String> all = <String>[
@@ -509,6 +513,8 @@ abstract final class DesktopOnlyRpcMethods {
     'kb.reindex',
     'kb.importExternal',
     'kb.ask.install',
+    'kb.setup.preview',
+    'kb.setup.confirm',
   ];
 }
 

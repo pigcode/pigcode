@@ -13,6 +13,7 @@
 pub mod approval_card;
 pub(crate) mod ask;
 mod board_drag;
+mod board_pages;
 pub(crate) mod capture;
 pub mod center_pane;
 mod chrome;
@@ -42,6 +43,7 @@ mod saved_search;
 mod search_filter;
 mod session;
 pub mod settings_panel;
+pub(crate) mod setup;
 pub(crate) use session::WorkspacePrefs;
 pub(crate) mod deadline;
 mod split;

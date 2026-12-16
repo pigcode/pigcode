@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>知识库复用试点 · Pigcode</title>
+<style>
+:root{color-scheme:light dark;--paper:#fafaf7;--ink:#212523;--quiet:#5e6662;--line:#daddd8;--green:#006950;--warn:#a43717;--ground:#fff}
+@media(prefers-color-scheme:dark){:root{--paper:#181b1a;--ink:#f3f3ee;--quiet:#aeb8b3;--line:#424946;--green:#71dabc;--warn:#ffa989;--ground:#222624}}
+*{box-sizing:border-box}body{background:var(--paper);color:var(--ink);font:16px/1.7 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;margin:0}
+main{width:min(690px,100%);padding:clamp(22px,6vw,52px) 24px;margin:auto}
+header,.line{display:flex;justify-content:space-between;align-items:center;gap:12px}header{font-size:14px;font-weight:600}
+small,footer,p{color:var(--quiet)}h1{font-size:clamp(23px,5vw,32px);line-height:1.4;margin:20px 0 14px}
+#steps{display:flex;gap:6px;margin:18px 0 40px}#steps span{height:4px;flex:1;border-radius:4px;background:var(--line)}
+#steps .pass{background:var(--green)}#steps .fail{background:var(--warn)}#steps .active{background:var(--ink)}
+button{border:none;background:var(--ink);color:var(--paper);font:inherit;font-weight:600;padding:11px 22px;border-radius:24px;cursor:pointer}
+button:hover{opacity:.88}button:focus-visible{outline:3px solid var(--green);outline-offset:4px}
+#clock{font:600 32px/1.2 ui-monospace,monospace;font-variant-numeric:tabular-nums;color:var(--green)}
+#clock.late{color:var(--warn)}
+fieldset{border:1px solid var(--line);background:var(--ground);padding:6px 18px;margin:22px 0;border-radius:14px}
+label{display:block;padding:10px 0;cursor:pointer}label+label{border-top:1px solid var(--line)}
+input{accent-color:var(--green);height:18px;width:18px;vertical-align:middle;margin:0 12px 0 0}
+footer{margin-top:42px;border-top:1px solid var(--line);padding-top:18px;font-size:13px}
+#action{margin-top:20px}#summary{padding-left:1.5em;font-variant-numeric:tabular-nums}
+[hidden]{display:none!important}
+</style>
+<main>
+<header><span>Pigcode　知识库复用试点</span><span id="counter">0 / 10</span></header>
+<div id="steps" aria-hidden="true"></div>
+<div class="line"><small id="stage">准备</small><span id="clock" role="timer">00:00</span></div>
+<h1 id="question" aria-live="polite">两分钟内，能否找回上次的解决办法？</h1>
+<p id="hint">请先在桌面端挂载试用材料里的「项目/docs」，由未参与原故障处理的人查找。每题从新会话开始，显示问题时计时。请说出适用结论、打开原段、说明修复版本和复测步骤，再停止计时。</p>
+<fieldset hidden id="rubric" aria-label="由观察者核对四项"></fieldset>
+<ol id="summary" hidden></ol>
+<button type="button" id="action">开始第一题</button>
+<footer>每题限时 120 秒。四项都符合才计入成功，十题至少通过八题。<br>不记录问句、正文或身份。结果仅保留在本页，关闭会清空，完成后可手动导出。</footer>
+</main>
+<script type="application/json" id="tasks">__QUESTIONS__</script>
+<script type="application/json" id="criteria">__CHECKS__</script>
+<script>
+const $=id=>document.getElementById(id)
+const read=id=>JSON.parse($(id).textContent)
+let deck=[],criteria=[]
+try{deck=read('tasks');criteria=read('criteria')}catch{
+  $('hint').textContent='请先用 scripts/kb_pilot.py prepare 生成独立试用目录，再打开里面的计时页。'
+  $('action').hidden=true
+}
+const results=[],checks=[],clock=$('clock'),btn=$('action')
+let phase='ready', start=0, wall=0, elapsedMs=0, tick
+const pass=r=>r.elapsedMs<=120000&&r.checks.every(Boolean)
+for(const name of criteria){
+  const label=document.createElement('label'),box=document.createElement('input')
+  box.type='checkbox';label.append(box,name);$('rubric').append(label);checks.push(box)
+}
+for(const task of deck)$('steps').append(document.createElement('span'))
+function render(){
+  elapsedMs=Math.max(elapsedMs,Date.now()-wall,Math.ceil(performance.now()-start))
+  const seconds=Math.floor(elapsedMs/1000)
+  clock.textContent=[Math.floor(seconds/60),seconds%60].map(x=>String(x).padStart(2,'0')).join(':')
+  clock.classList.toggle('late',elapsedMs>120000)
+}
+function prepare(){
+  $('rubric').hidden=true
+  $('counter').textContent=results.length+' / '+deck.length
+  if(results.length===deck.length){
+    phase='done';clock.hidden=true;$('stage').textContent='本次结果'
+    const count=results.filter(pass).length
+    $('question').textContent=count+' / 10 题在两分钟内完成核对'
+    $('hint').textContent=count>=8?'达到本次试点目标。':'未达到八题，请根据下方结果复查。'
+    for(const r of results){
+      const li=document.createElement('li'),miss=criteria.filter((_,i)=>!r.checks[i])
+      if(r.elapsedMs>120000)miss.push('超时')
+      li.textContent=(r.elapsedMs/1000).toFixed(2)+' 秒　'+(miss.join('、')||'通过');$('summary').append(li)
+    }
+    $('summary').hidden=false;btn.textContent='导出匿名记录';return
+  }
+  phase='ready';$('stage').textContent='准备下一题'
+  $('question').textContent='请切换到新的会话'
+  $('hint').textContent='确认参与者已准备好，点击下方按钮再开始计时。'
+  btn.textContent='开始第 '+(results.length+1)+' 题'
+}
+btn.addEventListener('click',()=>{
+  const i=results.length
+  if(phase==='ready'){
+    phase='running';$('stage').textContent='第 '+(i+1)+' 题 · 计时中'
+    $('steps').children[i].className='active'
+    $('question').textContent=deck[i].problem
+    $('hint').textContent='请说出结论、打开原文、说明版本和复测步骤。'
+    btn.textContent='停止计时';elapsedMs=0;start=performance.now();wall=Date.now();render()
+    tick=setInterval(render,100)
+  }else if(phase==='running'){
+    render();clearInterval(tick);phase='check'
+    $('stage').textContent=elapsedMs>120000?'已超时':'已停止计时'
+    $('hint').textContent='由观察者对照「评分参考.md」，勾选实际符合的项目。未勾选的项目记为缺失。'
+    for(const box of checks)box.checked=false
+    $('rubric').hidden=false;btn.textContent='确认本题评分'
+  }else if(phase==='check'){
+    const r={id:deck[i].id,elapsedMs,checks:checks.map(b=>b.checked)}
+    results.push(r);$('steps').children[i].className=pass(r)?'pass':'fail';prepare()
+  }else{
+    const a=document.createElement('a')
+    a.href=URL.createObjectURL(new Blob([JSON.stringify(results,null,2)],{type:'application/json'}))
+    a.download='pigcode-pilot.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)
+  }
+})
+</script>
+</html>

@@ -44,6 +44,7 @@ pub mod snapshots;
 pub mod tasks;
 pub mod ulid;
 pub mod views;
+pub mod write_receipt;
 pub mod yaml_fm;
 
 // Gate 0 re-exports (preserved 100% intact)

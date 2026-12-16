@@ -795,8 +795,10 @@ fn kb_methods_role_authorization_and_mobile_redaction_are_strictly_enforced() {
         desktop_only::KB_REINDEX,
         desktop_only::KB_IMPORT_EXTERNAL,
         desktop_only::KB_ASK_INSTALL,
+        desktop_only::KB_SETUP_PREVIEW,
+        desktop_only::KB_SETUP_CONFIRM,
     ];
-    assert_eq!(kb_desktop_only.len(), 9);
+    assert_eq!(kb_desktop_only.len(), 11);
     for method in kb_desktop_only {
         assert_eq!(
             authorize_method(DeviceRole::Desktop, method),
@@ -869,8 +871,9 @@ fn kb_methods_role_authorization_and_mobile_redaction_are_strictly_enforced() {
         shared::KB_REVIEW_REMOVE,
         shared::KB_REVIEW_CASE,
         shared::KB_REVIEW_FILES,
+        shared::KB_BOARD_PAGE,
     ];
-    assert_eq!(kb_shared.len(), 57);
+    assert_eq!(kb_shared.len(), 58);
     let registered = MOBILE_ALLOWED_METHODS
         .iter()
         .copied()
@@ -1463,6 +1466,7 @@ fn kb_all_dtos_enums_rpc_payloads_and_noise_chunk_budget_roundtrip() {
         note: note_detail.clone(),
     });
     rt(&KbNoteCreateParams {
+        receipt_id: None,
         kb_id: kb_id.clone(),
         rel_path: "adr/0005.md".into(),
         title: Some("ADR 0005".into()),
@@ -1477,6 +1481,7 @@ fn kb_all_dtos_enums_rpc_payloads_and_noise_chunk_budget_roundtrip() {
         note: note_detail.clone(),
     });
     rt(&KbNoteUpdateParams {
+        receipt_id: None,
         kb_id: kb_id.clone(),
         rel_path: "adr/0003.md".into(),
         base_revision: 3,

@@ -1032,6 +1032,7 @@ impl DesktopState {
             self.send_bridge(BridgeCommand::KbNoteCreate {
                 host_id: kb.host_id,
                 params: KbNoteCreateParams {
+                    receipt_id: None,
                     kb_id: kb.id,
                     rel_path,
                     title: None,
@@ -1666,6 +1667,7 @@ impl DesktopState {
             self.send_bridge(BridgeCommand::KbNoteCreate {
                 host_id,
                 params: KbNoteCreateParams {
+                    receipt_id: None,
                     kb_id: kb_id.clone(),
                     rel_path,
                     title: None,
@@ -2028,6 +2030,7 @@ impl DesktopState {
             host_id: tb.host_id.clone(),
             tab_id: tab_id.to_owned(),
             params: KbNoteUpdateParams {
+                receipt_id: None,
                 kb_id: tb.kb_id.clone(),
                 rel_path: tb.rel_path.clone(),
                 base_revision: tb.revision,
@@ -2100,7 +2103,16 @@ impl DesktopState {
             "恢复"
         };
         let stem = strip_md_ext(&tb.rel_path);
-        let stamp = chrono::Local::now().format("%Y-%m-%d %H-%M");
+        let (path, operation) = tb
+            .pending_copy
+            .get_or_insert_with(|| {
+                let stamp = chrono::Local::now().format("%Y-%m-%d %H-%M");
+                (
+                    format!("{stem} ({reason} {stamp}).md"),
+                    uuid::Uuid::new_v4().to_string(),
+                )
+            })
+            .clone();
         let seq = tb.next_save_seq;
         tb.next_save_seq = tb.next_save_seq.saturating_add(1);
         tb.save_in_flight_seq = Some(seq);
@@ -2110,8 +2122,9 @@ impl DesktopState {
             tab_id: tab_id.to_owned(),
             request_seq: seq,
             params: KbNoteCreateParams {
+                receipt_id: Some(operation),
                 kb_id: tb.kb_id.clone(),
-                rel_path: format!("{stem} ({reason} {stamp}).md"),
+                rel_path: path,
                 title: None,
                 note_type: None,
                 body: tb.editor.current_raw_markdown(),
@@ -2646,7 +2659,13 @@ impl DesktopState {
         dv.board_move_menu = None;
         if self.live_mode {
             dv.loading = true;
-            self.kb_request_view_page(tab_id, None);
+            dv.board.reset(dv.filter_text.text.trim());
+            if dv.view.layout == KbViewLayout::Board && !dv.board.legacy {
+                dv.result = None;
+                self.kb_request_board(tab_id, None);
+            } else {
+                self.kb_request_view_page(tab_id, None);
+            }
         } else {
             self.kb_data_view_recompute_offline_groups(tab_id);
         }
@@ -2760,6 +2779,7 @@ impl DesktopState {
             self.send_bridge(BridgeCommand::KbNoteCreate {
                 host_id,
                 params: KbNoteCreateParams {
+                    receipt_id: None,
                     kb_id,
                     rel_path,
                     title: None,
@@ -4772,6 +4792,7 @@ impl DesktopState {
                     .tab_by_id_mut(&tab_id)
                     .filter(|tab| tab.save_in_flight_seq == Some(request_seq))?;
                 tab.save_in_flight_seq = None;
+                tab.pending_copy = None;
                 let host = tab.host_id.clone();
                 let kb_id = tab.kb_id.clone();
                 let copied_props = tab.pending_properties.iter().all(|(key, val)| {
@@ -5180,6 +5201,14 @@ impl DesktopState {
                 self.kb_ask_receive(host_id, ticket, result);
                 None
             }
+            BridgeEvent::KbSetupReturned {
+                host_id,
+                id,
+                result,
+            } => {
+                self.kb_setup_receive(host_id, id, result);
+                None
+            }
             BridgeEvent::KbReviewReturned {
                 host_id,
                 ticket,
@@ -5385,6 +5414,10 @@ impl DesktopState {
             }
             BridgeEvent::KbViewsLoaded { kb_id, views } => {
                 self.kb.caches.entry(kb_id).or_default().views = views;
+                None
+            }
+            BridgeEvent::KbBoardReturned(reply) => {
+                self.kb_board_receive(*reply);
                 None
             }
             BridgeEvent::KbViewQueried {
@@ -6872,6 +6905,7 @@ tags:
             view.clone(),
         );
         dv_tab.data_view = Some(KbDataViewTabState {
+            board: Default::default(),
             query_generation: 0,
             query_error: None,
             saved_definition: view.clone(),

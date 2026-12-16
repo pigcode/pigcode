@@ -569,6 +569,13 @@ fn build_left_header_row(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
                     .child(hairline(t.hairline).w_full().a11y_hidden()),
             )
             .child(switcher_action_row(
+                "kb-switch-setup",
+                "试用发布手册或挂载项目文档…",
+                &icons::FILE_TEXT,
+                t,
+                DesktopState::kb_setup_example,
+            ))
+            .child(switcher_action_row(
                 "kb-switch-create",
                 "新建知识库…",
                 &icons::PLUS,

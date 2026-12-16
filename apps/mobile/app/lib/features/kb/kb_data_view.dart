@@ -3,11 +3,15 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_protocol_dart/pigcode_protocol.dart';
+import 'package:pigcode_transport/pigcode_transport.dart'
+    show RpcRemoteException;
 
 import '../../app/theme.dart';
 import '../../state/kb.dart';
 import 'kb_editor_view.dart';
 import 'kb_property_value.dart';
+
+part 'kb_board_window.dart';
 
 /// Builds a default ad-hoc Data View displaying all notes in the active KB.
 KbDataView buildDefaultAllNotesView({
@@ -132,34 +136,200 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
   void initState() {
     super.initState();
     _kbId = ref.read(kbProvider).activeKbId;
+    _host = ref.read(kbProvider).hostId;
     _view = widget.initialView;
     _isSavedView = widget.isSavedView;
     _savedDefinition = _isSavedView ? _view : null;
     Future<void>.microtask(_runQuery);
   }
 
+  late final HostId? _host;
+  final _keyword = TextEditingController();
+  Timer? _pending;
+  _BoardWindow? _window;
+  bool _legacy = false;
+  bool get _board => _view.layout == KbViewLayout.board;
+  KbRpcClient? get _client =>
+      _host == null ? null : ref.read(kbProvider.notifier).scopedClient(_host);
+
+  @override
+  void dispose() {
+    _pending?.cancel();
+    _keyword.dispose();
+    super.dispose();
+  }
+
+  void _filterChanged(String _) {
+    _pending?.cancel();
+    if (!_keyword.value.composing.isCollapsed) return;
+    setState(() {
+      _generation++;
+      _loading = true;
+      _window = null;
+      _result = null;
+      _loadFailed = false;
+    });
+    _pending = Timer(
+      const Duration(milliseconds: 200),
+      () => unawaited(_runQuery()),
+    );
+  }
+
   Future<void> _runQuery() async {
-    if (!mounted) {
-      return;
-    }
+    if (!mounted) return;
+    _pending?.cancel();
     final generation = ++_generation;
-    bool current() => mounted && generation == _generation;
+    final kbId = _kbId;
+    final client = _client;
+    bool current() =>
+        mounted &&
+        generation == _generation &&
+        identical(client, _client) &&
+        ref.read(kbProvider).hostId == _host;
     setState(() {
       _loading = true;
       _loadFailed = false;
+      _window = null;
+      _result = null;
     });
-    final kbId = _kbId;
-    final res = kbId == null
-        ? null
-        : await ref
-              .read(kbProvider.notifier)
-              .queryCompleteDataView(kbId: kbId, view: _view, current: current);
+    if (kbId == null || client == null) {
+      setState(() {
+        _loading = false;
+        _loadFailed = true;
+      });
+      return;
+    }
+    if (_board && !_legacy) {
+      // Older saved definitions can omit groupBy. Pin the inferred field to
+      // this cursor series without modifying the definition on disk.
+      final field = _resolveBoardGroupField(ref.read(kbProvider));
+      final request = _view.groupBy == field
+          ? _view
+          : KbDataView.fromJson({..._view.toJson(), 'groupBy': field});
+      final query = _BoardWindow(client, kbId, request, _keyword.text.trim());
+      try {
+        await query.first();
+        if (!current()) return;
+        setState(() {
+          _result = query.result;
+          _window = query;
+          _loading = false;
+        });
+        return;
+      } catch (error) {
+        if (!current()) return;
+        if (error is RpcRemoteException &&
+            error.code == ErrorCode.methodNotFound) {
+          _legacy = true;
+        } else {
+          setState(() {
+            _loading = false;
+            _loadFailed = true;
+          });
+          return;
+        }
+      }
+    }
+    final res = await ref
+        .read(kbProvider.notifier)
+        .queryCompleteDataView(kbId: kbId, view: _view, current: current);
     if (!current()) return;
     setState(() {
       _result = res;
       _loading = false;
       _loadFailed = res == null;
     });
+  }
+
+  Future<void> _more(_BoardWindow page, String? key) async {
+    if (!mounted ||
+        _window != page ||
+        page.busy.contains(key) ||
+        !page.hasNext(key) ||
+        !identical(page.client, _client)) {
+      return;
+    }
+    final fetch = page.more(key);
+    setState(() {});
+    await fetch;
+    if (!mounted || _window != page || !identical(page.client, _client)) return;
+    setState(() => _result = page.result);
+  }
+
+  Widget _boardFilter(PigcodeColors colors) {
+    final page = _window;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 8, 10, 0),
+      child: Row(
+        children: [
+          Expanded(
+            child: TextField(
+              controller: _keyword,
+              key: const ValueKey('kb-board-search'),
+              textInputAction: TextInputAction.search,
+              onChanged: _filterChanged,
+              onSubmitted: (_) => unawaited(_runQuery()),
+              decoration: InputDecoration(
+                isDense: true,
+                hintText: '筛选全部卡片',
+                prefixIcon: const Icon(Icons.search, size: 18),
+                suffixIcon: _keyword.text.isEmpty
+                    ? null
+                    : IconButton(
+                        tooltip: '清除筛选',
+                        onPressed: () {
+                          _keyword.clear();
+                          unawaited(_runQuery());
+                        },
+                        icon: const Icon(Icons.close, size: 16),
+                      ),
+              ),
+            ),
+          ),
+          if (page != null) ...[
+            const SizedBox(width: 10),
+            Text(
+              page.text.isEmpty
+                  ? '共 ${page.total} 张'
+                  : '${page.total} / ${page.sourceCount}',
+              style: TextStyle(fontSize: 12, color: colors.textSecondary),
+            ),
+          ],
+          IconButton(
+            key: const ValueKey('kb-board-refresh'),
+            tooltip: '刷新看板',
+            onPressed: _runQuery,
+            icon: Icon(Icons.refresh, size: 18, color: colors.textSecondary),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _moreButton(_BoardWindow page, String? key) {
+    final stale = page.expired.contains(key);
+    if (page.busy.contains(key)) {
+      return const Center(
+        child: Padding(
+          padding: EdgeInsets.all(12),
+          child: SizedBox.square(
+            dimension: 16,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+        ),
+      );
+    }
+    return TextButton(
+      key: ValueKey('kb-board-more-$key'),
+      onPressed: stale ? _runQuery : () => _more(page, key),
+      child: Text(
+        stale
+            ? '内容已变化，刷新看板'
+            : page.failed.contains(key)
+            ? '加载失败，重试本列'
+            : '加载更多',
+      ),
+    );
   }
 
   String _resolveBoardGroupField(KbState kbState) {
@@ -906,7 +1076,25 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
     final colors = PigcodeColors.of(context);
     final kbState = ref.watch(kbProvider);
     final result = _result;
-
+    ref.listen(kbProvider.select((s) => (s.hostId, s.isOnline)), (
+      before,
+      after,
+    ) {
+      if (!mounted || !_board) return;
+      if (after.$1 != _host || !after.$2) {
+        setState(() {
+          _generation++;
+          _pending?.cancel();
+          _loading = false;
+          _window = null;
+          _result = null;
+          _loadFailed = true;
+        });
+      } else if (before != after) {
+        _legacy = false;
+        unawaited(_runQuery());
+      }
+    });
     return Scaffold(
       key: const ValueKey<String>('kb-data-view-page'),
       backgroundColor: colors.canvas,
@@ -998,6 +1186,7 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
               ),
             ),
           ),
+          if (_board && !_legacy) _boardFilter(colors),
           Expanded(
             child: _loading && result == null
                 ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
@@ -1331,7 +1520,8 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
     KbState kbState,
     KbViewQueryResult result,
   ) {
-    final groupField = _resolveBoardGroupField(kbState);
+    final groupField =
+        _window?.view.groupBy ?? _resolveBoardGroupField(kbState);
     final def = _findFieldDef(kbState, groupField);
 
     // Build ordered column buckets: include declared select options even when
@@ -1394,6 +1584,9 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
       separatorBuilder: (_, _) => const SizedBox(width: 12),
       itemBuilder: (context, colIdx) {
         final col = orderedColumns[colIdx];
+        final window = _window;
+        final more = window != null && window.hasNext(col.key);
+        final total = window?.count(col.key) ?? col.rows.length;
         return DragTarget<KbViewRow>(
           onWillAcceptWithDetails: (details) => true,
           onAcceptWithDetails: (details) => unawaited(
@@ -1436,7 +1629,7 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
                           ),
                         ),
                         Text(
-                          '${col.rows.length}',
+                          '$total',
                           style: TextStyle(
                             fontSize: 12,
                             color: colors.textMuted,
@@ -1447,7 +1640,7 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
                   ),
                   const PigcodeHairline(),
                   Expanded(
-                    child: col.rows.isEmpty
+                    child: col.rows.isEmpty && !more
                         ? Center(
                             child: Text(
                               '拖拽或移动笔记至此',
@@ -1457,42 +1650,65 @@ class _KbDataViewPageState extends ConsumerState<KbDataViewPage> {
                               ),
                             ),
                           )
-                        : ListView.separated(
-                            padding: const EdgeInsets.all(10),
-                            itemCount: col.rows.length,
-                            separatorBuilder: (_, _) =>
-                                const SizedBox(height: 8),
-                            itemBuilder: (_, cardIdx) {
-                              final row = col.rows[cardIdx];
-                              final cardChild = _BoardNoteCard(
-                                colors: colors,
-                                row: row,
-                                onOpen: () =>
-                                    unawaited(_openNotePath(row.note.relPath)),
-                                onMove: () => unawaited(
-                                  _showBoardMoveSheet(
-                                    row: row,
-                                    groupField: groupField,
-                                    columns: moveTargets,
-                                    currentColumnKey: col.key,
-                                  ),
-                                ),
-                              );
-                              return LongPressDraggable<KbViewRow>(
-                                data: row,
-                                feedback: Material(
-                                  elevation: 4,
-                                  borderRadius: BorderRadius.circular(10),
-                                  color: colors.elevated,
-                                  child: SizedBox(width: 248, child: cardChild),
-                                ),
-                                childWhenDragging: Opacity(
-                                  opacity: 0.35,
-                                  child: cardChild,
-                                ),
-                                child: cardChild,
-                              );
+                        : NotificationListener<ScrollUpdateNotification>(
+                            onNotification: (event) {
+                              if (more &&
+                                  event.metrics.axis == Axis.vertical &&
+                                  event.metrics.extentAfter < 220 &&
+                                  !window.busy.contains(col.key) &&
+                                  !window.failed.contains(col.key) &&
+                                  !window.expired.contains(col.key)) {
+                                scheduleMicrotask(
+                                  () => unawaited(_more(window, col.key)),
+                                );
+                              }
+                              return false;
                             },
+                            child: ListView.separated(
+                              key: ValueKey('kb-board-list-${col.key}'),
+                              padding: const EdgeInsets.all(10),
+                              itemCount: col.rows.length + (more ? 1 : 0),
+                              separatorBuilder: (_, _) =>
+                                  const SizedBox(height: 8),
+                              itemBuilder: (_, cardIdx) {
+                                if (cardIdx == col.rows.length) {
+                                  return _moreButton(window!, col.key);
+                                }
+                                final row = col.rows[cardIdx];
+                                final cardChild = _BoardNoteCard(
+                                  colors: colors,
+                                  row: row,
+                                  onOpen: () => unawaited(
+                                    _openNotePath(row.note.relPath),
+                                  ),
+                                  onMove: () => unawaited(
+                                    _showBoardMoveSheet(
+                                      row: row,
+                                      groupField: groupField,
+                                      columns: moveTargets,
+                                      currentColumnKey: col.key,
+                                    ),
+                                  ),
+                                );
+                                return LongPressDraggable<KbViewRow>(
+                                  data: row,
+                                  feedback: Material(
+                                    elevation: 4,
+                                    borderRadius: BorderRadius.circular(10),
+                                    color: colors.elevated,
+                                    child: SizedBox(
+                                      width: 248,
+                                      child: cardChild,
+                                    ),
+                                  ),
+                                  childWhenDragging: Opacity(
+                                    opacity: 0.35,
+                                    child: cardChild,
+                                  ),
+                                  child: cardChild,
+                                );
+                              },
+                            ),
                           ),
                   ),
                 ],

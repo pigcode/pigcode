@@ -85,20 +85,21 @@ use crate::kb::{
     KbAskOpenParams, KbAskOpenResult, KbAskPrepareParams, KbAskPreview, KbAskReleaseParams,
     KbAskReleaseResult, KbAskResult, KbAskScope, KbAskSource, KbAskSourceState, KbAskStatus,
     KbAssetConfig, KbAssetReadChunkParams, KbAssetReadChunkResult, KbAssetStrategy, KbAssetSummary,
-    KbAssetUploadChunkParams, KbAssetUploadChunkResult, KbBacklinkItem, KbBookmarkItem,
-    KbBookmarksListParams, KbBookmarksListResult, KbBookmarksSetParams, KbBookmarksSetResult,
-    KbCaptureParams, KbCaptureResult, KbChangeKind, KbChangedParams, KbConfigureParams,
-    KbConfigureResult, KbConflictDetail, KbCreateParams, KbCreateResult, KbDailyNotesConfig,
-    KbDailyOpenParams, KbDailyOpenResult, KbDataView, KbDiagnosticKind, KbDistillCommitParams,
-    KbDistillCommitResult, KbDistillDraft, KbDistillPreviewParams, KbDistillPreviewResult,
-    KbFieldDef, KbFieldKind, KbFilterExpr, KbFilterOp, KbGraphCluster, KbGraphEdge,
-    KbGraphGlobalParams, KbGraphLocalParams, KbGraphNode, KbGraphResult, KbHistoryDiffParams,
-    KbHistoryDiffResult, KbHistoryListParams, KbHistoryListResult, KbHistoryRestoreParams,
-    KbHistoryRestoreResult, KbId, KbImportExternalParams, KbImportExternalResult, KbImportReport,
-    KbImportSourceKind, KbInboxConfig, KbLinkKind, KbLinksBacklinksParams, KbLinksBacklinksResult,
-    KbLinksConfig, KbLinksOutlinksParams, KbLinksOutlinksResult, KbListParams, KbListResult,
-    KbManifest, KbManualAction, KbManualCommitParams, KbManualCommitResult, KbManualExcerpt,
-    KbManualKey, KbManualOutline, KbManualOutlineParams, KbManualReceipt, KbManualRefineParams,
+    KbAssetUploadChunkParams, KbAssetUploadChunkResult, KbBacklinkItem, KbBoardColumn, KbBoardPage,
+    KbBoardPageParams, KbBookmarkItem, KbBookmarksListParams, KbBookmarksListResult,
+    KbBookmarksSetParams, KbBookmarksSetResult, KbCaptureParams, KbCaptureResult, KbChangeKind,
+    KbChangedParams, KbConfigureParams, KbConfigureResult, KbConflictDetail, KbCreateParams,
+    KbCreateResult, KbDailyNotesConfig, KbDailyOpenParams, KbDailyOpenResult, KbDataView,
+    KbDiagnosticKind, KbDistillCommitParams, KbDistillCommitResult, KbDistillDraft,
+    KbDistillPreviewParams, KbDistillPreviewResult, KbFieldDef, KbFieldKind, KbFilterExpr,
+    KbFilterOp, KbGraphCluster, KbGraphEdge, KbGraphGlobalParams, KbGraphLocalParams, KbGraphNode,
+    KbGraphResult, KbHistoryDiffParams, KbHistoryDiffResult, KbHistoryListParams,
+    KbHistoryListResult, KbHistoryRestoreParams, KbHistoryRestoreResult, KbId,
+    KbImportExternalParams, KbImportExternalResult, KbImportReport, KbImportSourceKind,
+    KbInboxConfig, KbLinkKind, KbLinksBacklinksParams, KbLinksBacklinksResult, KbLinksConfig,
+    KbLinksOutlinksParams, KbLinksOutlinksResult, KbListParams, KbListResult, KbManifest,
+    KbManualAction, KbManualCommitParams, KbManualCommitResult, KbManualExcerpt, KbManualKey,
+    KbManualOutline, KbManualOutlineParams, KbManualReceipt, KbManualRefineParams,
     KbManualRefineResult, KbManualReleaseResult, KbManualRevertParams, KbManualReview,
     KbManualReviewParams, KbManualSection, KbManualTarget, KbManualTargetsParams,
     KbManualTargetsResult, KbMentionScope, KbMountProjectParams, KbMountProjectResult,
@@ -111,13 +112,14 @@ use crate::kb::{
     KbReviewCount, KbReviewFilesParams, KbReviewFilesResult, KbReviewHint, KbReviewLink,
     KbReviewListParams, KbReviewRemoveParams, KbReviewResult, KbReviewScope, KbReviewVerifyParams,
     KbSchemaChangeKind, KbSchemaChangedParams, KbSearchHit, KbSearchParams, KbSearchPassage,
-    KbSearchQuery, KbSearchResult, KbSelectOption, KbSnapshotId, KbSnapshotReason,
-    KbSnapshotSummary, KbSortDirection, KbSortRule, KbSubscribeParams, KbSubscribeResult,
-    KbSummary, KbTaskItem, KbTaskListParams, KbTaskListResult, KbTaskSetCheckedParams,
-    KbTaskSetCheckedResult, KbTaskSetDueParams, KbTemplateApplyParams, KbTemplateApplyResult,
-    KbTemplateListParams, KbTemplateListResult, KbTemplateSummary, KbTrashId, KbTrashItem,
-    KbTrashItemKind, KbTrashListParams, KbTrashListResult, KbTrashPurgeParams, KbTrashPurgeResult,
-    KbTreeNode, KbTreeNodeKind, KbTreeParams, KbTreeResult, KbTypeDeleteParams, KbTypeDeleteResult,
+    KbSearchQuery, KbSearchResult, KbSelectOption, KbSetupConfirmParams, KbSetupKind, KbSetupPlan,
+    KbSetupPreviewParams, KbSetupResult, KbSnapshotId, KbSnapshotReason, KbSnapshotSummary,
+    KbSortDirection, KbSortRule, KbSubscribeParams, KbSubscribeResult, KbSummary, KbTaskItem,
+    KbTaskListParams, KbTaskListResult, KbTaskSetCheckedParams, KbTaskSetCheckedResult,
+    KbTaskSetDueParams, KbTemplateApplyParams, KbTemplateApplyResult, KbTemplateListParams,
+    KbTemplateListResult, KbTemplateSummary, KbTrashId, KbTrashItem, KbTrashItemKind,
+    KbTrashListParams, KbTrashListResult, KbTrashPurgeParams, KbTrashPurgeResult, KbTreeNode,
+    KbTreeNodeKind, KbTreeParams, KbTreeResult, KbTypeDeleteParams, KbTypeDeleteResult,
     KbTypeListParams, KbTypeListResult, KbTypeUpsertParams, KbTypeUpsertResult,
     KbUnmountProjectParams, KbUnmountProjectResult, KbUnregisterParams, KbUnregisterResult,
     KbUnsubscribeParams, KbUnsubscribeResult, KbViewDeleteParams, KbViewDeleteResult, KbViewGroup,
@@ -944,6 +946,14 @@ struct ProtocolV1Schema {
     kb_review_case_params: KbReviewCaseParams,
     kb_review_files_params: KbReviewFilesParams,
     kb_review_files_result: KbReviewFilesResult,
+    kb_board_column: KbBoardColumn,
+    kb_board_page: KbBoardPage,
+    kb_board_page_params: KbBoardPageParams,
+    kb_setup_kind: KbSetupKind,
+    kb_setup_preview_params: KbSetupPreviewParams,
+    kb_setup_plan: KbSetupPlan,
+    kb_setup_confirm_params: KbSetupConfirmParams,
+    kb_setup_result: KbSetupResult,
     kb_review_category: KbReviewCategory,
     kb_review_case_action: KbReviewCaseAction,
 }
@@ -1878,6 +1888,14 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "KbReviewCaseParams"
         | "KbReviewFilesParams"
         | "KbReviewFilesResult"
+        | "KbBoardColumn"
+        | "KbBoardPage"
+        | "KbBoardPageParams"
+        | "KbSetupKind"
+        | "KbSetupPreviewParams"
+        | "KbSetupPlan"
+        | "KbSetupConfirmParams"
+        | "KbSetupResult"
         | "KbReviewCategory"
         | "KbReviewCaseAction"
         | "KbSchemaChangedParams" => DartModule::Kb,
@@ -3293,6 +3311,7 @@ fn render_dart_constants() -> String {
         ("kbReviewRemove", shared::KB_REVIEW_REMOVE),
         ("kbReviewCase", shared::KB_REVIEW_CASE),
         ("kbReviewFiles", shared::KB_REVIEW_FILES),
+        ("kbBoardPage", shared::KB_BOARD_PAGE),
     ];
     writeln!(
         out,
@@ -3465,6 +3484,8 @@ fn render_dart_constants() -> String {
         ("kbReindex", desktop_only::KB_REINDEX),
         ("kbImportExternal", desktop_only::KB_IMPORT_EXTERNAL),
         ("kbAskInstall", desktop_only::KB_ASK_INSTALL),
+        ("kbSetupPreview", desktop_only::KB_SETUP_PREVIEW),
+        ("kbSetupConfirm", desktop_only::KB_SETUP_CONFIRM),
     ];
     writeln!(
         out,

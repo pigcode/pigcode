@@ -4,22 +4,47 @@ use super::*;
 
 #[tokio::test]
 async fn fresh_thread_can_recover_the_conclusion_fix_evidence_and_retest_steps() {
-    replay(false).await;
+    replay(REUSE, false).await;
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[tokio::test]
 #[ignore = "requires the verified local reader"]
 async fn fresh_thread_answers_from_the_updated_manual() {
-    replay(true).await;
+    replay(REUSE, true).await;
 }
 
-async fn updated_manuals(s: &Scenario) -> Vec<Value> {
-    let data = include_str!("../../../../fixtures/kb_manual/reuse.json");
-    assert_eq!(
-        sha256_hex(data.as_bytes()),
-        "074a6b661c50fcd522a4776e2061570fe95f496f9d968d8e6f9b297e0db4154d"
-    );
+#[derive(Clone, Copy)]
+struct Sample {
+    name: &'static str,
+    data: &'static str,
+    digest: &'static str,
+}
+const REUSE: Sample = Sample {
+    name: "reuse",
+    data: include_str!("../../../../fixtures/kb_manual/reuse.json"),
+    digest: "074a6b661c50fcd522a4776e2061570fe95f496f9d968d8e6f9b297e0db4154d",
+};
+const PILOT: Sample = Sample {
+    name: "pilot",
+    data: include_str!("../../../../fixtures/kb_manual/pilot.json"),
+    digest: "8460c307a278fb417a0bef7403cdfa5f4d8ec11542563b7eaa0d876eb7604be3",
+};
+
+#[tokio::test]
+async fn pilot_finds_evidence_in_an_independent_set_of_fixes() {
+    replay(PILOT, false).await;
+}
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[tokio::test]
+#[ignore = "requires the verified local reader"]
+async fn pilot_answers_from_a_new_conversation() {
+    replay(PILOT, true).await;
+}
+
+async fn updated_manuals(s: &Scenario, sample: Sample) -> Vec<Value> {
+    let data = sample.data;
+    assert_eq!(sha256_hex(data.as_bytes()), sample.digest);
     let cases: Vec<Value> = serde_json::from_str(data).unwrap();
     assert_eq!(cases.len(), 10);
     let kb = &s.libraries[0];
@@ -65,16 +90,17 @@ async fn updated_manuals(s: &Scenario) -> Vec<Value> {
     cases
 }
 
-async fn replay(model: bool) {
+async fn replay(sample: Sample, model: bool) {
     let mut s = Scenario::new().await;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if model {
         use_reader(&s)
     }
-    let cases = updated_manuals(&s).await;
+    let cases = updated_manuals(&s, sample).await;
     let kb = &s.libraries[0];
     let root = s.dir.path().join("甲库");
     let mut passes = 0;
+    println!("REUSE_SET {}", sample.name);
     let project = s
         .host
         .storage()
@@ -154,7 +180,7 @@ async fn project_changes_warn_only_the_linked_manuals_in_the_next_conversation()
     use super::super::review::{change_files, init_git};
     use std::collections::BTreeSet;
     let mut s = Scenario::new().await;
-    let cases = updated_manuals(&s).await;
+    let cases = updated_manuals(&s, REUSE).await;
     let kb = &s.libraries[0];
     let dir = s.dir.path();
     let root = dir.join("甲库");

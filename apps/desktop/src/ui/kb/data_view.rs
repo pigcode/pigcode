@@ -246,6 +246,17 @@ pub fn build_data_view_center(
                             "已载入 {} / {total_count}",
                             dv.result.as_ref().map_or(0, |r| r.rows.len())
                         )
+                    } else if let Some(source_count) = dv.board.source_count {
+                        let loaded = dv.result.as_ref().map_or(0, |r| r.rows.len());
+                        if dv.filter_text.text.trim().is_empty() {
+                            if (loaded as u64) < total_count {
+                                format!("已载入 {loaded} / {total_count}")
+                            } else {
+                                format!("{total_count} 篇")
+                            }
+                        } else {
+                            format!("{total_count} / {source_count} 篇")
+                        }
                     } else if dv.filter_text.text.trim().is_empty() {
                         format!("{total_count} 篇")
                     } else {
@@ -316,6 +327,7 @@ fn keyword_chip(
                         .and_then(|tab| tab.data_view.as_mut())
                 {
                     dv.filter_text.replace_text("");
+                    s.kb_board_search_changed(&id);
                     tx.instant();
                 }
             })
@@ -1415,7 +1427,7 @@ fn build_board_layout(
     let Some(res) = dv.result.as_ref() else {
         return (empty_view_placeholder("暂无看板数据", t), 0);
     };
-    let group_field = dv.view.group_by.clone().unwrap_or_else(|| "status".into());
+    let group_field = dv.board_group_field().to_owned();
 
     // Build ordered columns (merge authoritative Host groups with any empty Select schema options so
     // users can move cards to empty stages too!).
@@ -1477,7 +1489,7 @@ fn build_board_layout(
         );
     }
 
-    let cursor = t.interactive_cursor();
+    let remote = dv.board.source_count.is_some();
     if let Some(drag) = &dv.board_drag {
         layer.push(drag.preview(pane_idx, t));
     }
@@ -1495,8 +1507,12 @@ fn build_board_layout(
 
     let mut visible = 0;
     for (col_idx, grp) in columns.iter().enumerate() {
-        let matched = filter_rows_by_text(&grp.rows, &dv.filter_text.text);
-        visible += matched.len();
+        let count = if remote {
+            grp.total_count as usize
+        } else {
+            filter_rows_by_text(&grp.rows, &dv.filter_text.text).len()
+        };
+        visible += count;
         let color_key = schema_fields
             .get(&group_field)
             .and_then(|field| {
@@ -1527,12 +1543,14 @@ fn build_board_layout(
                     .grow(1.0),
             )
             .child(
-                text(matched.len().to_string())
+                text(count.to_string())
+                    .key(format!("kb-board-count-{pane_idx}-{col_idx}"))
                     .font(t.ty_small)
                     .color(t.text_muted),
             );
 
         let mut cards_col = col()
+            .key(format!("kb-dv-board-list-p{pane_idx}-{col_idx}"))
             .w_full()
             .grow(1.0)
             .shrink()
@@ -1543,147 +1561,102 @@ fn build_board_layout(
                 stick_bottom: false,
             });
 
-        for row_data in matched {
-            let rel_path = row_data.note.rel_path.clone();
-            let rev = row_data.note.revision;
-            let title = filename_stem_from_rel_path(&rel_path);
-            let hid = tab.host_id.clone();
-            let kid = tab.kb_id.clone();
-            let rel_open = rel_path.clone();
-            let tid_mv = tab.id.clone();
-            let move_key = format!("kb-dv-board-move-p{pane_idx}-{rel_path}");
-            let move_anchor = move_key.clone();
-            let cur_key = grp.key.clone();
-
-            let source = super::board_drag::Card {
-                pane: pane_idx,
-                tab_id: tab.id.clone(),
-                path: rel_path.clone(),
-                revision: rev,
-                field: group_field.clone(),
-                origin: cur_key.clone(),
-            };
-            let moving = dv
-                .board_drag
-                .as_ref()
-                .is_some_and(|drag| drag.path == rel_path);
-            let mut card = col()
-                .opacity(if moving { 0.50 } else { 1. })
-                .key(format!("kb-dv-board-card-p{pane_idx}-{rel_path}"))
+        if remote && col_idx < res.groups.len() {
+            let count = grp.rows.len();
+            let more = dv.board.columns.contains_key(&grp.key);
+            let tab_id = tab.id.clone();
+            let lookup = tab_id.clone();
+            let tid = tab.id.clone();
+            let theme = t.clone();
+            let fields = schema_fields.clone();
+            let key = grp.key.clone();
+            let version = dv.query_generation;
+            let tail = key.clone();
+            let slot = col()
+                .key(format!("kb-dv-board-content-p{pane_idx}-{col_idx}"))
                 .w_full()
-                .padding(12.0)
-                .gap(8.0)
-                .radius(9.0)
-                .fill(t.content_bg)
-                .border(0.5, t.hairline);
-
-            let top_row = row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(instant_interactive(
-                    el().key(format!("kb-dv-board-open-p{pane_idx}-{rel_path}"))
-                        .role("button")
-                        .label(format!("打开看板卡片 {title}"))
-                        .help(format!("{title} · 单击打开，拖到其他分组可移动"))
-                        .cursor(cursor)
-                        .w(0.)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .on_press_tx(move |s: &mut DesktopState, tx| {
-                            tx.instant();
-                            let pane_idx = s.kb_click_pane(pane_idx, tx);
-                            s.kb_open_note(
-                                hid.clone(),
-                                kid.clone(),
-                                rel_open.clone(),
-                                pane_idx,
-                                false,
+                .growth(GrowthSpec::default())
+                .gap(8.)
+                .virtual_rows(
+                    count + usize::from(more),
+                    86.,
+                    move |s: &DesktopState, i| {
+                        let name =
+                            s.kb.tab_by_id(&lookup)
+                                .and_then(|t| t.data_view.as_ref())
+                                .and_then(|d| d.result.as_ref())
+                                .and_then(|data| data.groups.get(col_idx))
+                                .and_then(|g| g.rows.get(i))
+                                .map_or("more", |row| row.note.note_key.as_str());
+                        Cow::Owned(format!("kb-dv-lane-{pane_idx}-{col_idx}-{name}"))
+                    },
+                    move |s: &DesktopState, i| {
+                        let Some(t) = s.kb.tab_by_id(&tab_id) else {
+                            return el();
+                        };
+                        let Some(d) = t
+                            .data_view
+                            .as_ref()
+                            .filter(|d| d.query_generation == version)
+                        else {
+                            return el();
+                        };
+                        if i == count {
+                            let Some(next) = d.board.columns.get(&tail) else {
+                                return el();
+                            };
+                            let label = if next.loading {
+                                "正在加载…"
+                            } else if next.stale {
+                                "内容有变动，刷新看板"
+                            } else if next.error.is_some() {
+                                "加载失败，重试本列"
+                            } else {
+                                "加载更多"
+                            };
+                            let target = tail.clone();
+                            let id = tab_id.clone();
+                            return row().w_full().center().py(4.).child(pill_secondary_btn(
+                                format!("kb-board-more-{pane_idx}-{col_idx}"),
+                                label,
                                 None,
-                            );
-                        })
-                        .child(
-                            text(title.clone())
-                                .w_full()
-                                .font(t.ty_ui)
-                                .color(t.text_primary)
-                                .wrap_anywhere()
-                                .max_lines(3),
-                        ),
-                ))
-                .child(instant_interactive(
-                    el().key(move_key)
-                        .role("button")
-                        .label(format!("移动 {title} 到其他分组列"))
-                        .help("移动到其他分组")
-                        .cursor(cursor)
-                        .size(24.0, 24.0)
-                        .radius(4.0)
-                        .center()
-                        .hover(t.hover)
-                        .on_press(move |s: &mut DesktopState| {
-                            if let Some(tb) = s.kb.tab_by_id_mut(&tid_mv)
-                                && let Some(d) = tb.data_view.as_mut()
-                            {
-                                d.board_move_menu = Some((
-                                    rel_path.clone(),
-                                    rev,
-                                    cur_key.clone(),
-                                    move_anchor.clone(),
-                                ));
-                            }
-                        })
-                        .child(
-                            icon(&icons::CHEVRON_RIGHT, 11.0)
-                                .color(t.text_muted)
-                                .a11y_hidden(),
-                        ),
+                                false,
+                                &theme,
+                                move |s| {
+                                    s.kb_board_more(&id, &target, version, true);
+                                },
+                            ));
+                        }
+                        let Some(g) = d.result.as_ref().and_then(|r| r.groups.get(col_idx)) else {
+                            return el();
+                        };
+                        let Some(item) = g.rows.get(i) else {
+                            return el();
+                        };
+                        el().w_full()
+                            .child(board_card(pane_idx, t, d, item, &g.key, &fields, &theme))
+                    },
+                )
+                .virtual_rows_version((version, count, more))
+                .virtual_overscan(0.4, 0.15)
+                .on_visible_rows(move |s: &mut DesktopState, range| {
+                    more && range.start > 0
+                        && range.end + 2 >= count
+                        && s.kb_board_more(&tid, &key, version, false)
+                });
+            cards_col = cards_col.child(slot);
+        } else {
+            for row_data in filter_rows_by_text(&grp.rows, &dv.filter_text.text) {
+                cards_col = cards_col.child(board_card(
+                    pane_idx,
+                    tab,
+                    dv,
+                    row_data,
+                    &grp.key,
+                    schema_fields,
+                    t,
                 ));
-
-            card = card.child(top_row);
-            let details: Vec<String> = dv
-                .view
-                .columns
-                .iter()
-                .filter(|k| {
-                    !k.starts_with('$')
-                        && !matches!(k.as_str(), "tags" | "type")
-                        && *k != &group_field
-                })
-                .filter_map(|k| {
-                    row_data.values.get(k).filter(|v| !v.is_null()).map(|v| {
-                        format!(
-                            "{} {}",
-                            column_display_label(k, schema_fields),
-                            format_cell_value_with_schema(k, v, schema_fields)
-                        )
-                    })
-                })
-                .take(2)
-                .collect();
-            if !details.is_empty() {
-                card = card.child(
-                    text(details.join("   ·   "))
-                        .font(t.ty_caption)
-                        .color(t.text_secondary)
-                        .truncate(),
-                );
             }
-            if !row_data.note.tags.is_empty() {
-                let mut tags_r = row().w_full().gap(4.0).flex_wrap();
-                for tg in row_data.note.tags.iter().take(2) {
-                    tags_r = tags_r.child(
-                        el().px(5.0).py(1.0).radius(4.0).fill(t.field_bg).child(
-                            text(format!("#{}", tg.trim_start_matches('#')))
-                                .font(t.ty_small)
-                                .color(t.text_muted),
-                        ),
-                    );
-                }
-                card = card.child(tags_r);
-            }
-            cards_col = cards_col.child(source.draggable(card));
         }
         let highlighted = dv
             .board_drag
@@ -1727,6 +1700,155 @@ fn build_board_layout(
     }
 
     (board_row, visible)
+}
+
+fn board_card(
+    pane_idx: usize,
+    tab: &KbTabState,
+    dv: &KbDataViewTabState,
+    row_data: &KbViewRow,
+    group: &Option<String>,
+    schema_fields: &BTreeMap<String, KbFieldDef>,
+    t: &PigcodeTheme,
+) -> El {
+    let cursor = t.interactive_cursor();
+    let group_field = dv.board_group_field();
+    let rel_path = row_data.note.rel_path.clone();
+    let rev = row_data.note.revision;
+    let title = filename_stem_from_rel_path(&rel_path);
+    let hid = tab.host_id.clone();
+    let kid = tab.kb_id.clone();
+    let rel_open = rel_path.clone();
+    let tid_mv = tab.id.clone();
+    let move_key = format!("kb-dv-board-move-p{pane_idx}-{rel_path}");
+    let move_anchor = move_key.clone();
+    let cur_key = group.clone();
+
+    let source = super::board_drag::Card {
+        pane: pane_idx,
+        tab_id: tab.id.clone(),
+        path: rel_path.clone(),
+        revision: rev,
+        field: group_field.to_owned(),
+        origin: cur_key.clone(),
+    };
+    let moving = dv
+        .board_drag
+        .as_ref()
+        .is_some_and(|drag| drag.path == rel_path);
+    let mut card = col()
+        .opacity(if moving { 0.50 } else { 1. })
+        .key(format!("kb-dv-board-card-p{pane_idx}-{rel_path}"))
+        .w_full()
+        .padding(12.0)
+        .gap(8.0)
+        .radius(9.0)
+        .fill(t.content_bg)
+        .border(0.5, t.hairline);
+
+    let top_row = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(instant_interactive(
+            el().key(format!("kb-dv-board-open-p{pane_idx}-{rel_path}"))
+                .role("button")
+                .label(format!("打开看板卡片 {title}"))
+                .help(format!("{title} · 单击打开，拖到其他分组可移动"))
+                .cursor(cursor)
+                .w(0.)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .on_press_tx(move |s: &mut DesktopState, tx| {
+                    tx.instant();
+                    let pane_idx = s.kb_click_pane(pane_idx, tx);
+                    s.kb_open_note(
+                        hid.clone(),
+                        kid.clone(),
+                        rel_open.clone(),
+                        pane_idx,
+                        false,
+                        None,
+                    );
+                })
+                .child(
+                    text(title.clone())
+                        .w_full()
+                        .font(t.ty_ui)
+                        .color(t.text_primary)
+                        .wrap_anywhere()
+                        .max_lines(3),
+                ),
+        ))
+        .child(instant_interactive(
+            el().key(move_key)
+                .role("button")
+                .label(format!("移动 {title} 到其他分组列"))
+                .help("移动到其他分组")
+                .cursor(cursor)
+                .size(24.0, 24.0)
+                .radius(4.0)
+                .center()
+                .hover(t.hover)
+                .on_press(move |s: &mut DesktopState| {
+                    if let Some(tb) = s.kb.tab_by_id_mut(&tid_mv)
+                        && let Some(d) = tb.data_view.as_mut()
+                    {
+                        d.board_move_menu =
+                            Some((rel_path.clone(), rev, cur_key.clone(), move_anchor.clone()));
+                    }
+                })
+                .child(
+                    icon(&icons::CHEVRON_RIGHT, 11.0)
+                        .color(t.text_muted)
+                        .a11y_hidden(),
+                ),
+        ));
+
+    card = card.child(top_row);
+    let details: Vec<String> = dv
+        .view
+        .columns
+        .iter()
+        .filter(|k| {
+            !k.starts_with('$')
+                && !matches!(k.as_str(), "tags" | "type")
+                && k.as_str() != group_field
+        })
+        .filter_map(|k| {
+            row_data.values.get(k).filter(|v| !v.is_null()).map(|v| {
+                format!(
+                    "{} {}",
+                    column_display_label(k, schema_fields),
+                    format_cell_value_with_schema(k, v, schema_fields)
+                )
+            })
+        })
+        .take(2)
+        .collect();
+    if !details.is_empty() {
+        card = card.child(
+            text(details.join("   ·   "))
+                .font(t.ty_caption)
+                .color(t.text_secondary)
+                .truncate(),
+        );
+    }
+    if !row_data.note.tags.is_empty() {
+        let mut tags_r = row().w_full().gap(4.0).flex_wrap();
+        for tg in row_data.note.tags.iter().take(2) {
+            tags_r = tags_r.child(
+                el().px(5.0).py(1.0).radius(4.0).fill(t.field_bg).child(
+                    text(format!("#{}", tg.trim_start_matches('#')))
+                        .font(t.ty_small)
+                        .color(t.text_muted),
+                ),
+            );
+        }
+        card = card.child(tags_r);
+    }
+    source.draggable(card)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1848,6 +1970,7 @@ fn mount_dv_filter_popover(
     layer: &mut Vec<El>,
 ) {
     let tid_inp = tab_id.to_owned();
+    let change_id = tab_id.to_owned();
     let tid_key = tab_id.to_owned();
     let tid_clear = tab_id.to_owned();
     let types = state
@@ -1900,6 +2023,10 @@ fn mount_dv_filter_popover(
                         })
                         .color(t.text_primary)
                         .caret(t.text_primary, t.selection_bg)
+                        .on_input_change(move |s: &mut DesktopState, tx| {
+                            s.kb_board_search_changed(&change_id);
+                            s.kb_wake_library_refresh(tx);
+                        })
                         .on_edit(edit_access(move |s: &mut DesktopState| {
                             if let Some(idx) = s.kb.tabs.iter().position(|tb| tb.id == tid_inp)
                                 && let Some(d) = s.kb.tabs[idx].data_view.as_mut()
@@ -1927,6 +2054,7 @@ fn mount_dv_filter_popover(
                                         .and_then(|tab| tab.data_view.as_mut())
                                 {
                                     dv.filter_text.replace_text("");
+                                    s.kb_board_search_changed(&tid_clear);
                                 }
                             })
                             .child(icon(&icons::CLOSE, 10.).color(t.text_muted).a11y_hidden()),

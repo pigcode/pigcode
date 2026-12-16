@@ -111,6 +111,7 @@ abstract interface class KbRpcClient {
   Future<KbViewListResult> listViews(KbViewListParams params);
 
   Future<KbViewQueryResult> queryView(KbViewQueryParams params);
+  Future<KbBoardPage> boardPage(KbBoardPageParams params);
 
   Future<KbViewUpsertResult> upsertView(KbViewUpsertParams params);
 
@@ -431,6 +432,13 @@ final class PigcodeKbRpcClient implements KbRpcClient {
     RpcMethods.kbViewList,
     params: params.toJson(),
     fromJson: KbViewListResult.fromJson,
+  );
+
+  @override
+  Future<KbBoardPage> boardPage(KbBoardPageParams params) => _invoke(
+    RpcMethods.kbBoardPage,
+    params: params.toJson(),
+    fromJson: KbBoardPage.fromJson,
   );
 
   @override
@@ -1213,6 +1221,7 @@ final class KbState {
     this._panelVersion,
     this.hostId,
     this.isOnline = false,
+    this.syncingDrafts = false,
     this.kbs = const <KbSummary>[],
     this.activeKbId,
     this.isLoadingKbs = false,
@@ -1264,6 +1273,7 @@ final class KbState {
   final Object? _panelVersion;
   final HostId? hostId;
   final bool isOnline;
+  final bool syncingDrafts;
   final List<KbSummary> kbs;
   final KbId? activeKbId;
   final bool isLoadingKbs;
@@ -1420,6 +1430,7 @@ final class KbState {
     HostId? hostId,
     bool clearHostId = false,
     bool? isOnline,
+    bool? syncingDrafts,
     List<KbSummary>? kbs,
     KbId? activeKbId,
     bool clearActiveKbId = false,
@@ -1481,6 +1492,7 @@ final class KbState {
       panelVersion: bodyOnly ? (_panelVersion ?? Object()) : Object(),
       hostId: clearHostId ? null : (hostId ?? this.hostId),
       isOnline: isOnline ?? this.isOnline,
+      syncingDrafts: syncingDrafts ?? this.syncingDrafts,
       kbs: kbs ?? this.kbs,
       activeKbId: clearActiveKbId ? null : (activeKbId ?? this.activeKbId),
       isLoadingKbs: isLoadingKbs ?? this.isLoadingKbs,
@@ -1693,6 +1705,7 @@ final class KbNotifier extends Notifier<KbState> {
           hostId: next.activeHostId,
           isOnline: next.isReady,
           pendingDrafts: nextCache.pendingDrafts,
+          conflictCopyNotices: nextCache.conflictCopies,
           cachedNoteCount: nextCache.cachedNoteCount,
           assetCacheBytes: assetCache.totalBytes,
         );
@@ -1705,6 +1718,7 @@ final class KbNotifier extends Notifier<KbState> {
         if (!_disposed) {
           state = state.copyWith(
             isOnline: false,
+            syncingDrafts: false,
             isSearching: false,
             clearSearchCursor: true,
           );
@@ -1790,6 +1804,7 @@ final class KbNotifier extends Notifier<KbState> {
     if (!_disposed) {
       state = state.copyWith(
         pendingDrafts: offlineCache.pendingDrafts,
+        conflictCopyNotices: offlineCache.conflictCopies,
         cachedNoteCount: offlineCache.cachedNoteCount,
         assetCacheBytes: assetCache.totalBytes,
       );
@@ -1918,11 +1933,10 @@ final class KbNotifier extends Notifier<KbState> {
   }
 
   Future<void> _onConnected() async {
-    await refreshKbs();
-    if (_disposed) {
-      return;
-    }
-    await flushPendingDrafts();
+    // Pending requests carry their original host, library, revision and hash.
+    // A slow directory or tag scan must not keep them waiting on reconnect.
+    if (_disposed) return;
+    await Future.wait<void>([flushPendingDrafts(), refreshKbs()]);
   }
 
   /// Refreshes the Host's registered Knowledge Bases (`kb.list`), automatically
@@ -2294,8 +2308,29 @@ final class KbNotifier extends Notifier<KbState> {
       return latest;
     }
     final pending = offlineCache.getDraft(targetKbId, relPath);
+    // A cached draft belongs to its own base. A fresh read must not silently
+    // upgrade it to the new remote revision before its next save.
+    final stale =
+        pending != null &&
+        (pending.baseRevision != detail.summary.revision ||
+            pending.baseSha256 != null &&
+                pending.baseSha256 != detail.contentSha256);
+    final conflict = stale
+        ? KbConflictDetail(
+            kbId: targetKbId,
+            noteKey: detail.summary.noteKey,
+            relPath: relPath,
+            expectedRevision: pending.baseRevision,
+            currentRevision: detail.summary.revision,
+            remoteNote: detail,
+          )
+        : null;
     final baseProps = _extractPropertiesMap(detail.properties);
-    final workingRaw = pending?.rawContent ?? detail.rawContent;
+    final workingRaw =
+        pending?.rawContent ??
+        (pending?.body != null
+            ? '${_notePrefix(detail)}${pending!.body}'
+            : detail.rawContent);
     final workingProps = {...baseProps, ...?pending?.properties}
       ..removeWhere((_, value) => value == null);
     final workingType =
@@ -2318,7 +2353,10 @@ final class KbNotifier extends Notifier<KbState> {
       },
       isDirty: pending != null,
       isOfflineCached: fromOfflineCache,
-      saveStatus: pending != null
+      activeConflict: conflict,
+      saveStatus: stale
+          ? KbSaveStatus.conflict
+          : pending != null
           ? KbSaveStatus.offlineQueued
           : KbSaveStatus.saved,
       editorReloadVersion: (existing?.editorReloadVersion ?? 0) + 1,
@@ -2586,6 +2624,19 @@ final class KbNotifier extends Notifier<KbState> {
     return saveTabNow(tabKey);
   }
 
+  // An online write interrupted after publication must use the same receipt
+  // when the editor is persisted as an offline draft. Keep the save trigger
+  // (manual, timer or reconnect) out of the identity.
+  KbNoteUpdateParams _withReceipt(KbNoteUpdateParams edit) {
+    final data = edit.toJson()..remove('snapshotReason');
+    return KbNoteUpdateParams.fromJson({
+      ...data,
+      if (edit.snapshotReason != null)
+        'snapshotReason': edit.snapshotReason!.toJson(),
+      'receiptId': kbSha256Utf8(jsonEncode(data)),
+    });
+  }
+
   /// Immediately persists the tab carrying `baseRevision` (no debounce delay).
   Future<bool> saveTabNow(
     String tabKey, {
@@ -2675,17 +2726,19 @@ final class KbNotifier extends Notifier<KbState> {
     final draftBeforeSave = cache.getDraft(tab.kbId, tab.relPath);
     try {
       final res = await client.updateNote(
-        KbNoteUpdateParams(
-          kbId: tab.kbId,
-          relPath: tab.relPath,
-          baseRevision: tab.baseRevision,
-          expectedSha256: tab.note.contentSha256,
-          rawContent: tab.workingRawContent,
-          properties: tab.pendingProperties.isEmpty
-              ? null
-              : tab.pendingProperties,
-          noteType: tab.pendingProperties['type'] as String?,
-          snapshotReason: snapshotReason,
+        _withReceipt(
+          KbNoteUpdateParams(
+            kbId: tab.kbId,
+            relPath: tab.relPath,
+            baseRevision: tab.baseRevision,
+            expectedSha256: tab.note.contentSha256,
+            rawContent: tab.workingRawContent,
+            properties: tab.pendingProperties.isEmpty
+                ? null
+                : tab.pendingProperties,
+            noteType: tab.pendingProperties['type'] as String?,
+            snapshotReason: snapshotReason,
+          ),
         ),
       );
       if (_disposed || !identical(client, _activeClient)) return false;
@@ -2867,12 +2920,18 @@ final class KbNotifier extends Notifier<KbState> {
       hostId: draftHostId,
       kbId: tab.kbId,
       relPath: tab.relPath,
-      baseRevision: tab.baseRevision,
-      baseSha256: tab.note.contentSha256,
+      baseRevision: tab.activeConflict?.expectedRevision ?? tab.baseRevision,
+      baseSha256: tab.activeConflict != null && existingDraft != null
+          ? existingDraft.baseSha256
+          : tab.note.contentSha256,
       rawContent: tab.workingRawContent,
       properties: mergedProps,
       noteType: mergedNoteType,
-      queuedAtIso: now.toUtc().toIso8601String(),
+      queuedAtIso:
+          existingDraft?.rawContent == tab.workingRawContent &&
+              existingDraft != null
+          ? existingDraft.queuedAtIso
+          : now.toUtc().toIso8601String(),
     );
     await cache.enqueueDraft(draft);
     if (!_disposed && state.hostId == draftHostId) {
@@ -3009,8 +3068,16 @@ final class KbNotifier extends Notifier<KbState> {
     if (client == null || _disposed) return Future<void>.value();
     final flush = _flushForClient(client);
     _flushingDrafts = flush;
+    if (state.pendingDraftCount > 0) {
+      state = state.copyWith(syncingDrafts: true);
+    }
     return flush.whenComplete(() {
-      if (identical(_flushingDrafts, flush)) _flushingDrafts = null;
+      if (identical(_flushingDrafts, flush)) {
+        _flushingDrafts = null;
+        if (_currentClient(client) && state.syncingDrafts) {
+          state = state.copyWith(syncingDrafts: false);
+        }
+      }
     });
   }
 
@@ -3033,23 +3100,34 @@ final class KbNotifier extends Notifier<KbState> {
         if (!connected()) {
           break;
         }
-        if (currentHostId == null || draft.hostId != currentHostId) {
+        if (currentHostId == null ||
+            draft.hostId != currentHostId ||
+            !identical(
+              offlineCache.getDraft(draft.kbId, draft.relPath),
+              draft,
+            )) {
           continue;
         }
         final draftKey = KbOfflineCache.noteKeyFor(draft.kbId, draft.relPath);
+        final sentProperties = {
+          ...?draft.properties,
+          if (draft.noteType != null) 'type': draft.noteType,
+        };
         _inFlightOwnWrites.add(draftKey);
         try {
           final res = await client.updateNote(
-            KbNoteUpdateParams(
-              kbId: draft.kbId,
-              relPath: draft.relPath,
-              baseRevision: draft.baseRevision,
-              expectedSha256: draft.baseSha256,
-              rawContent: draft.rawContent,
-              body: draft.rawContent == null ? draft.body : null,
-              properties: draft.properties,
-              noteType: draft.noteType,
-              snapshotReason: KbSnapshotReason.manual,
+            _withReceipt(
+              KbNoteUpdateParams(
+                kbId: draft.kbId,
+                relPath: draft.relPath,
+                baseRevision: draft.baseRevision,
+                expectedSha256: draft.baseSha256,
+                rawContent: draft.rawContent,
+                body: draft.rawContent == null ? draft.body : null,
+                properties: draft.properties,
+                noteType: draft.noteType,
+                snapshotReason: KbSnapshotReason.manual,
+              ),
             ),
           );
           if (!connected()) return;
@@ -3066,10 +3144,7 @@ final class KbNotifier extends Notifier<KbState> {
             draftKey,
             res.note,
             draft.rawContent ?? draft.body ?? '',
-            {
-              ...?draft.properties,
-              if (draft.noteType != null) 'type': draft.noteType,
-            },
+            sentProperties,
           );
         } on RpcRemoteException catch (err) {
           if (!connected()) return;
@@ -3082,19 +3157,20 @@ final class KbNotifier extends Notifier<KbState> {
               client: client,
               kbId: draft.kbId,
               originalRelPath: draft.relPath,
+              queuedAt: draft.queuedAtIso,
               rawContent: copyContent,
               properties: draft.properties,
               noteType: draft.noteType,
             );
             if (!connected()) return;
-            if (createdCopy != null) {
-              await offlineCache.removeDraft(
-                draft.kbId,
-                draft.relPath,
+            if (createdCopy == null) {
+              await offlineCache.enqueueDraft(
+                draft.copyWith(lastError: '冲突副本尚未确认，已保留草稿。请连接原主机后重试。'),
                 expected: draft,
               );
-              if (!connected()) return;
-              needsTreeRefresh = true;
+              continue;
+            }
+            {
               final notice = KbConflictCopyNotice(
                 kbId: draft.kbId,
                 originalRelPath: draft.relPath,
@@ -3104,6 +3180,15 @@ final class KbNotifier extends Notifier<KbState> {
                     .toUtc()
                     .toIso8601String(),
               );
+              await offlineCache.rememberConflict(notice);
+              if (!connected()) return;
+              await offlineCache.removeDraft(
+                draft.kbId,
+                draft.relPath,
+                expected: draft,
+              );
+              if (!connected()) return;
+              needsTreeRefresh = true;
               // Refresh original open tab to latest remote state if open.
               try {
                 final remoteRead = await client.readNote(
@@ -3115,8 +3200,16 @@ final class KbNotifier extends Notifier<KbState> {
                 final openTab = state.findTab(draft.kbId, draft.relPath);
                 if (connected() &&
                     openTab != null &&
+                    // Copy confirmation only belongs to this draft. A property
+                    // edit queued behind this flush may leave the text identical.
                     (!openTab.isDirty ||
-                        openTab.workingRawContent == copyContent)) {
+                        (openTab.workingRawContent == copyContent &&
+                            openTab.pendingProperties.entries.every(
+                              (field) =>
+                                  sentProperties.containsKey(field.key) &&
+                                  jsonEncode(sentProperties[field.key]) ==
+                                      jsonEncode(field.value),
+                            )))) {
                   _upsertTab(
                     openTab.copyWith(
                       note: remoteRead.note,
@@ -3142,12 +3235,7 @@ final class KbNotifier extends Notifier<KbState> {
               } catch (_) {}
               if (connected()) {
                 state = state.copyWith(
-                  conflictCopyNotices: List<KbConflictCopyNotice>.unmodifiable(
-                    <KbConflictCopyNotice>[
-                      ...state.conflictCopyNotices,
-                      notice,
-                    ],
-                  ),
+                  conflictCopyNotices: offlineCache.conflictCopies,
                   statusMessage:
                       '离线草稿发生冲突，已自动另存为「${createdCopy.summary.relPath}」',
                 );
@@ -3191,11 +3279,14 @@ final class KbNotifier extends Notifier<KbState> {
     required KbRpcClient client,
     required KbId kbId,
     required String originalRelPath,
+    String? queuedAt,
     required String rawContent,
     Map<String, Object?>? properties,
     String? noteType,
   }) async {
-    final now = ref.read(clockProvider)();
+    final now =
+        DateTime.tryParse(queuedAt ?? '')?.toLocal() ??
+        ref.read(clockProvider)();
     for (var attempt = 1; attempt <= 20; attempt++) {
       final copyPath = buildKbConflictCopyRelPath(
         originalRelPath,
@@ -3207,6 +3298,18 @@ final class KbNotifier extends Notifier<KbState> {
           KbNoteCreateParams(
             kbId: kbId,
             relPath: copyPath,
+            receiptId: queuedAt == null
+                ? null
+                : kbSha256Utf8(
+                    jsonEncode([
+                      kbId,
+                      copyPath,
+                      queuedAt,
+                      rawContent,
+                      properties,
+                      noteType,
+                    ]),
+                  ),
             body: rawContent,
             properties: properties,
             noteType: noteType,
@@ -3234,11 +3337,33 @@ final class KbNotifier extends Notifier<KbState> {
   }
 
   /// Dismisses a conflict-copy notification banner after user acknowledgement.
-  void dismissConflictCopyNotice(String conflictCopyRelPath) {
-    final next = state.conflictCopyNotices
-        .where((n) => n.conflictCopyRelPath != conflictCopyRelPath)
-        .toList(growable: false);
-    state = state.copyWith(conflictCopyNotices: next);
+  Future<void> dismissConflictCopyNotice(KbConflictCopyNotice notice) async {
+    final cache = offlineCache;
+    try {
+      await cache.dismissConflict(notice);
+      if (!_disposed && cache.hostId == state.hostId) {
+        state = state.copyWith(conflictCopyNotices: cache.conflictCopies);
+      }
+    } catch (_) {
+      if (!_disposed && cache.hostId == state.hostId) {
+        reportError('无法保存已读状态，请重试。');
+      }
+    }
+  }
+
+  Future<bool> clearReadCache() async {
+    final cache = offlineCache;
+    try {
+      await cache.clearReadCache();
+      if (_disposed || cache.hostId != state.hostId) return false;
+      state = state.copyWith(cachedNoteCount: cache.cachedNoteCount);
+      return true;
+    } catch (_) {
+      if (!_disposed && cache.hostId == state.hostId) {
+        reportError('无法清理阅读缓存，草稿仍保留。');
+      }
+      return false;
+    }
   }
 
   void clearStatusMessage() {
@@ -3532,17 +3657,17 @@ final class KbNotifier extends Notifier<KbState> {
           await offlineCache.removeDraft(kbId, cleanTo, expected: savedDraft);
         }
         if (_disposed || !identical(client, _activeClient)) return null;
+        final notice = KbConflictCopyNotice(
+          kbId: kbId,
+          originalRelPath: cleanTo,
+          conflictCopyRelPath: copy.summary.relPath,
+          createdAtIso: ref.read(clockProvider)().toUtc().toIso8601String(),
+        );
+        await offlineCache.rememberConflict(notice);
+        if (!_currentClient(client)) return null;
         state = state.copyWith(
           pendingDrafts: offlineCache.pendingDrafts,
-          conflictCopyNotices: [
-            ...state.conflictCopyNotices,
-            KbConflictCopyNotice(
-              kbId: kbId,
-              originalRelPath: cleanTo,
-              conflictCopyRelPath: copy.summary.relPath,
-              createdAtIso: ref.read(clockProvider)().toUtc().toIso8601String(),
-            ),
-          ],
+          conflictCopyNotices: offlineCache.conflictCopies,
         );
         if (!identical(state.findTab(kbId, cleanTo), destination)) return null;
       }

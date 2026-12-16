@@ -161,6 +161,7 @@ pub struct KbEngine {
     index: KbIndex,
     snapshots: SnapshotStore,
     trash: TrashStore,
+    pub(crate) boards: crate::views::BoardCache,
 }
 
 impl KbEngine {
@@ -188,6 +189,7 @@ impl KbEngine {
             index,
             snapshots,
             trash,
+            boards: Default::default(),
         })
     }
 

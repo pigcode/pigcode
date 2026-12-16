@@ -69,6 +69,7 @@ impl KbWorkspaceState {
             || self.quick_switcher.open
             || self.ask.open
             || self.review.open
+            || self.setup.is_some()
             || self.capture.open
             || self.deadline.is_some()
             || self.manage_modal.is_some()

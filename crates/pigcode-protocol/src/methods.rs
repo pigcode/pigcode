@@ -134,6 +134,7 @@ pub mod shared {
     pub const KB_REVIEW_REMOVE: &str = "kb.review.remove";
     pub const KB_REVIEW_CASE: &str = "kb.review.case";
     pub const KB_REVIEW_FILES: &str = "kb.review.files";
+    pub const KB_BOARD_PAGE: &str = "kb.board.page";
 }
 
 /// Real-time server-to-client JSON-RPC notification method names.
@@ -256,6 +257,8 @@ pub mod desktop_only {
     pub const KB_REINDEX: &str = "kb.reindex";
     pub const KB_IMPORT_EXTERNAL: &str = "kb.importExternal";
     pub const KB_ASK_INSTALL: &str = "kb.ask.install";
+    pub const KB_SETUP_PREVIEW: &str = "kb.setup.preview";
+    pub const KB_SETUP_CONFIRM: &str = "kb.setup.confirm";
 }
 
 /// Explicit Mobile RPC allowlist. Any Desktop-only method is rejected with [`ErrorCode::Forbidden`].
@@ -370,6 +373,7 @@ pub const MOBILE_ALLOWED_METHODS: &[&str] = &[
     shared::KB_REVIEW_REMOVE,
     shared::KB_REVIEW_CASE,
     shared::KB_REVIEW_FILES,
+    shared::KB_BOARD_PAGE,
 ];
 
 /// Full list of Desktop-only methods forbidden to Mobile clients.
@@ -463,6 +467,8 @@ pub const DESKTOP_ONLY_METHODS: &[&str] = &[
     desktop_only::KB_REINDEX,
     desktop_only::KB_IMPORT_EXTERNAL,
     desktop_only::KB_ASK_INSTALL,
+    desktop_only::KB_SETUP_PREVIEW,
+    desktop_only::KB_SETUP_CONFIRM,
 ];
 
 /// Extension namespaces reserved in `session.welcome.capabilities` / `extensions` for M2+.

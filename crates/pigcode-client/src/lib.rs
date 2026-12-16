@@ -423,6 +423,20 @@ pub trait KbRpcExt: HostRpcCaller {
         self.call_kb_typed(desktop_only::KB_IMPORT_EXTERNAL, params)
     }
 
+    fn kb_setup_preview<'a>(
+        &'a self,
+        params: &'a kb::KbSetupPreviewParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbSetupPlan, Self::Error>> {
+        self.call_kb_typed(desktop_only::KB_SETUP_PREVIEW, params)
+    }
+
+    fn kb_setup_confirm<'a>(
+        &'a self,
+        params: &'a kb::KbSetupConfirmParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbSetupResult, Self::Error>> {
+        self.call_kb_typed(desktop_only::KB_SETUP_CONFIRM, params)
+    }
+
     fn kb_tree<'a>(
         &'a self,
         params: &'a kb::KbTreeParams,
@@ -716,6 +730,13 @@ pub trait KbRpcExt: HostRpcCaller {
         params: &'a kb::KbReviewFilesParams,
     ) -> ClientRpcFuture<'a, Result<kb::KbReviewFilesResult, Self::Error>> {
         self.call_kb_typed(shared::KB_REVIEW_FILES, params)
+    }
+
+    fn kb_board_page<'a>(
+        &'a self,
+        params: &'a kb::KbBoardPageParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbBoardPage, Self::Error>> {
+        self.call_kb_typed(shared::KB_BOARD_PAGE, params)
     }
     fn kb_distill_preview<'a>(
         &'a self,

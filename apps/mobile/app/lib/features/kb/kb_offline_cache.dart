@@ -209,6 +209,7 @@ final class _OfflineFiles {
   final trees = <String, List<KbTreeNode>>{};
   final drafts = <_NoteLocation, KbPendingDraft>{};
   final unreadableRecords = <Object?>[];
+  final notices = <_NoteLocation, KbConflictCopyNotice>{};
   bool hydrated = false;
   bool draftReadFailed = false;
   Future<void>? hydration;
@@ -281,6 +282,25 @@ final class KbOfflineCache {
                     _files.recent[(entry.hostId, entry.kbId, entry.relPath)] =
                         entry;
                   }
+                }
+              }
+            }
+            final notices = decoded['conflictCopies'];
+            if (notices is List<Object?>) {
+              for (final entry in notices) {
+                if (entry case {
+                  'hostId': final String owner,
+                  'kbId': final String kb,
+                  'original': final String original,
+                  'copy': final String copy,
+                  'created': final String created,
+                }) {
+                  _files.notices[(owner, kb, copy)] = KbConflictCopyNotice(
+                    kbId: kb,
+                    originalRelPath: original,
+                    conflictCopyRelPath: copy,
+                    createdAtIso: created,
+                  );
                 }
               }
             }
@@ -479,6 +499,53 @@ final class KbOfflineCache {
     });
   }
 
+  List<KbConflictCopyNotice> get conflictCopies => List.unmodifiable(
+    _files.notices.entries.where((e) => e.key.$1 == hostId).map((e) => e.value),
+  );
+  Future<void> rememberConflict(KbConflictCopyNotice notice) async {
+    await hydrate();
+    if (hostId == null) return;
+    _files.notices[_key(notice.kbId, notice.conflictCopyRelPath)] = notice;
+    await _persistCache();
+  }
+
+  Future<void> dismissConflict(KbConflictCopyNotice notice) async {
+    await hydrate();
+    final key = _key(notice.kbId, notice.conflictCopyRelPath);
+    if (identical(_files.notices[key], notice)) {
+      _files.notices.remove(key);
+      try {
+        await _persistCache();
+      } catch (_) {
+        _files.notices.putIfAbsent(key, () => notice);
+        rethrow;
+      }
+    }
+  }
+
+  /// Drop replaceable snapshots, keeping pending drafts, unresolved copies
+  /// and the catalog needed to locate the library without a connection.
+  Future<void> clearReadCache() async {
+    await hydrate();
+    await _files.draftWrites;
+    if (draftReadFailed || hasDamagedRecords) throw StateError('请先恢复无法读取的草稿。');
+    final saved = Map.of(_files.recent);
+    _files.recent.removeWhere(
+      (key, _) =>
+          key.$1 == hostId &&
+          !_files.drafts.containsKey(key) &&
+          !_files.notices.containsKey(key),
+    );
+    try {
+      await _persistCache();
+    } catch (_) {
+      for (final entry in saved.entries) {
+        _files.recent.putIfAbsent(entry.key, () => entry.value);
+      }
+      rethrow;
+    }
+  }
+
   Future<void> clearAll() async {
     final inFlight = _files.hydration;
     if (inFlight != null) {
@@ -491,6 +558,7 @@ final class KbOfflineCache {
     _files.unreadableRecords.clear();
     _files.draftReadFailed = false;
     _files.recent.clear();
+    _files.notices.clear();
     _files.kbs.clear();
     _files.trees.clear();
     _files.drafts.clear();
@@ -502,6 +570,16 @@ final class KbOfflineCache {
   Future<void> _persistCache() async {
     final payload = <String, Object?>{
       'recentNotes': _files.recent.values.map((n) => n.toJson()).toList(),
+      'conflictCopies': [
+        for (final e in _files.notices.entries)
+          {
+            'hostId': e.key.$1,
+            'kbId': e.value.kbId,
+            'original': e.value.originalRelPath,
+            'copy': e.value.conflictCopyRelPath,
+            'created': e.value.createdAtIso,
+          },
+      ],
       'kbsByHost': <String, Object?>{
         for (final entry in _files.kbs.entries)
           entry.key: entry.value.map((k) => k.toJson()).toList(),

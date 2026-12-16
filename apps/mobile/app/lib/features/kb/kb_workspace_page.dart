@@ -9,6 +9,7 @@ import 'kb_browser_pane.dart';
 import 'kb_capture.dart';
 import 'kb_editor_view.dart';
 import 'kb_sheets.dart';
+import 'kb_sync_center.dart';
 import 'kb_template_sheet.dart';
 
 /// Top-level quiet Mobile Knowledge Base browser workspace.
@@ -390,6 +391,33 @@ class _KbWorkspacePageState extends ConsumerState<KbWorkspacePage> {
                             ),
                           ),
                   ),
+                  if (kbState.hostId != null &&
+                      (kbState.kbs.isNotEmpty ||
+                          kbState.pendingDraftCount > 0 ||
+                          kbState.conflictCopyNotices.isNotEmpty))
+                    IconButton(
+                      key: const ValueKey('kb-sync-center'),
+                      tooltip: '同步与离线',
+                      visualDensity: VisualDensity.compact,
+                      constraints: const BoxConstraints(
+                        minWidth: 38,
+                        minHeight: 38,
+                      ),
+                      padding: EdgeInsets.zero,
+                      onPressed: () =>
+                          KbSyncCenter.open(context, kbState.hostId!),
+                      icon: Icon(
+                        kbState.isOnline
+                            ? Icons.cloud_done_outlined
+                            : Icons.cloud_off_outlined,
+                        size: 19,
+                        color:
+                            kbState.pendingDraftCount > 0 ||
+                                kbState.conflictCopyNotices.isNotEmpty
+                            ? colors.warning
+                            : colors.textPrimary,
+                      ),
+                    ),
                   if (kbState.kbs.isNotEmpty) ...<Widget>[
                     IconButton(
                       key: const ValueKey<String>('kb-browser-search-button'),
@@ -444,6 +472,9 @@ class _KbWorkspacePageState extends ConsumerState<KbWorkspacePage> {
             KbSyncStatusStrip(
               kbState: kbState,
               onNavigateToHosts: widget.onNavigateToHosts,
+              onDetails: kbState.hostId == null
+                  ? null
+                  : () => KbSyncCenter.open(context, kbState.hostId!),
               onRetrySync: () => unawaited(notifier.flushPendingDrafts()),
             ),
           // Conflict-copy banners (only shown when an offline draft hit conflict).
@@ -613,7 +644,7 @@ class _EmptyKbView extends StatelessWidget {
             const SizedBox(height: 6),
             Text(
               isOnline
-                  ? '请在桌面端创建或注册本地目录为知识库，手机端即可实时同步阅读与编辑。'
+                  ? '先在这台主机的桌面端打开「知识库」，选择「试用发布手册」或「挂载项目 docs」。也可以新建或挂载已有目录。完成后点下方重新加载。'
                   : '请先在「主机」页面配对并连接主机，已打开过的笔记将自动缓存以便离线阅读。',
               textAlign: TextAlign.center,
               style: TextStyle(

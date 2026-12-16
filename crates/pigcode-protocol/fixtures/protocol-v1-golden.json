@@ -151,7 +151,8 @@
       "kb.review.verify",
       "kb.review.remove",
       "kb.review.case",
-      "kb.review.files"
+      "kb.review.files",
+      "kb.board.page"
     ],
     "notifications": [
       "project.changed",
@@ -269,7 +270,9 @@
       "kb.unmountProject",
       "kb.reindex",
       "kb.importExternal",
-      "kb.ask.install"
+      "kb.ask.install",
+      "kb.setup.preview",
+      "kb.setup.confirm"
     ],
     "admin": [
       "host.status",

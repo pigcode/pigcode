@@ -261,6 +261,7 @@ pub struct KbDataViewTabState {
     pub definition_error: Option<String>,
     pub result: Option<KbViewQueryResult>,
     pub query_generation: u64,
+    pub(super) board: super::board_pages::Window,
     pub query_error: Option<String>,
     pub loading: bool,
     pub filter_popover_open: bool,
@@ -277,6 +278,16 @@ pub struct KbDataViewTabState {
 }
 
 impl KbDataViewTabState {
+    /// Keep pagination and drag targets aligned on older boards with no explicit field.
+    pub(super) fn board_group_field(&self) -> &str {
+        self.view
+            .group_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("status")
+    }
+
     pub(crate) fn dismiss_menus(&mut self) -> bool {
         let was_open = self.filter_popover_open
             || self.confirming_deletion
@@ -1068,6 +1079,9 @@ pub struct KbTabState {
     pub save_after_ack: bool,
     pub close_after_ack: Option<usize>,
     pub next_save_seq: u64,
+    /// Preserve both the proposed file name and the operation identity
+    /// through a connection failure, including across a minute boundary.
+    pub(super) pending_copy: Option<(String, String)>,
     pub last_saved_at: Option<String>,
     pub save_error: Option<String>,
     pub(super) source_missing: bool,
@@ -1158,6 +1172,7 @@ impl KbTabState {
             save_after_ack: false,
             close_after_ack: None,
             next_save_seq: 1,
+            pending_copy: None,
             last_saved_at: Some(detail.summary.updated_at),
             save_error: None,
             source_missing: false,
@@ -1207,6 +1222,7 @@ impl KbTabState {
             save_after_ack: false,
             close_after_ack: None,
             next_save_seq: 1,
+            pending_copy: None,
             last_saved_at: None,
             save_error: None,
             source_missing: false,
@@ -1279,6 +1295,7 @@ impl KbTabState {
         let key = format!("__kb_view_{}__", slug.as_deref().unwrap_or("all"));
         Self {
             data_view: Some(KbDataViewTabState {
+                board: Default::default(),
                 query_generation: 0,
                 query_error: None,
                 saved_definition: view.clone(),
@@ -1333,6 +1350,7 @@ impl KbTabState {
 
     /// Updates tab metadata from a fresh `KbNoteDetail` after save or hot-reload.
     pub fn apply_saved_detail(&mut self, detail: KbNoteDetail, reload_editor: bool) {
+        self.pending_copy = None;
         let refresh = reload_editor
             && self.note_key == detail.summary.note_key
             && self.refresh_reference(&detail.raw_content);
@@ -1651,6 +1669,7 @@ pub struct KbWorkspaceState {
     pub quick_switcher: KbQuickSwitcherState,
     pub(crate) ask: super::ask::Panel,
     pub(crate) review: Box<super::review::Panel>,
+    pub(crate) setup: Option<Box<super::setup::Panel>>,
     pub(super) mention_lookup: super::mentions::Lookup,
     pub(crate) capture: super::capture::Capture,
     pub(crate) deadline: Option<super::deadline::Deadline>,
@@ -1733,6 +1752,7 @@ impl Default for KbWorkspaceState {
             quick_switcher: KbQuickSwitcherState::default(),
             ask: Default::default(),
             review: Default::default(),
+            setup: None,
             mention_lookup: Default::default(),
             capture: Default::default(),
             deadline: None,

@@ -27,6 +27,7 @@ import 'kb_frontmatter_editor.dart';
 import 'kb_note_find.dart';
 import 'kb_review_page.dart';
 import 'kb_sheets.dart';
+import 'kb_sync_center.dart';
 import 'kb_template_sheet.dart';
 
 /// Markdown 文件路径相对当前笔记解析，禁止越过知识库根目录。
@@ -2184,6 +2185,9 @@ class _KbEditorViewState extends ConsumerState<KbEditorView>
             KbSyncStatusStrip(
               kbState: kbState,
               onNavigateToHosts: widget.onNavigateToHosts,
+              onDetails: kbState.hostId == null
+                  ? null
+                  : () => KbSyncCenter.open(context, kbState.hostId!),
               onRetrySync: () =>
                   unawaited(ref.read(kbProvider.notifier).flushPendingDrafts()),
             ),

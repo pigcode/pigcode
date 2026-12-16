@@ -1087,6 +1087,11 @@ pub enum BridgeCommand {
         ticket: Uuid,
         request: Box<kb_manual::ManualCommand>,
     },
+    KbSetup {
+        host_id: HostId,
+        id: Uuid,
+        request: kb_setup::Command,
+    },
     KbReview {
         host_id: HostId,
         ticket: Uuid,
@@ -1135,6 +1140,7 @@ pub enum BridgeCommand {
         host_id: HostId,
         kb_id: KbId,
     },
+    KbBoard(Box<kb_board::Request>),
     KbViewQuery {
         host_id: HostId,
         params: KbViewQueryParams,
@@ -1996,6 +2002,11 @@ pub enum BridgeEvent {
         ticket: Uuid,
         result: Result<kb_manual::ManualReply, kb_manual::ManualFailure>,
     },
+    KbSetupReturned {
+        host_id: HostId,
+        id: Uuid,
+        result: Result<Box<kb_setup::Reply>, String>,
+    },
     KbReviewReturned {
         host_id: HostId,
         ticket: Uuid,
@@ -2039,6 +2050,7 @@ pub enum BridgeEvent {
         kb_id: KbId,
         views: Vec<KbDataView>,
     },
+    KbBoardReturned(Box<kb_board::Response>),
     KbViewQueried {
         tab_id: String,
         generation: u64,
@@ -5440,6 +5452,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     // distinguish a lost reply from a request that never arrived.
                     if let (Some(rel_path), Some(body)) = (legacy_path, params.body) {
                         let mut note = KbNoteCreateParams {
+                            receipt_id: None,
                             kb_id: kb_id.clone(),
                             rel_path,
                             body,
@@ -5492,6 +5505,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             params,
             request_seq,
         } => {
+            let params = with_write_receipt(params);
             let kb_id = params.kb_id.clone();
             match dispatch_typed_detailed::<_, KbNoteUpdateResult>(
                 ctx,
@@ -5757,6 +5771,11 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             ticket,
             request,
         } => kb_manual::dispatch(ctx, host_id, ticket, *request),
+        BridgeCommand::KbSetup {
+            host_id,
+            id,
+            request,
+        } => kb_setup::dispatch(ctx, host_id, id, request),
         BridgeCommand::KbReview {
             host_id,
             ticket,
@@ -5983,6 +6002,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 });
             }
         }
+        BridgeCommand::KbBoard(r) => kb_board::dispatch(ctx, *r),
         BridgeCommand::KbViewQuery {
             host_id,
             params,
@@ -6066,6 +6086,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             tab_id,
             seq,
         } => {
+            let params = with_write_receipt(params);
             let result = dispatch_typed::<_, KbNoteUpdateResult>(
                 ctx,
                 &host_id,
@@ -6409,6 +6430,19 @@ impl HostRpcCaller for RpcTarget {
     }
 }
 
+// A retry after an unacknowledged save is identical even if the retry is
+// manual rather than a timed autosave. Compute off the Rune rendering thread.
+fn with_write_receipt(mut p: KbNoteUpdateParams) -> KbNoteUpdateParams {
+    let reason = p.snapshot_reason.take();
+    if p.receipt_id.is_none()
+        && let Ok(payload) = serde_json::to_vec(&p)
+    {
+        p.receipt_id = Some(pigcode_host::kb::sha256_hex(&payload));
+    }
+    p.snapshot_reason = reason;
+    p
+}
+
 struct RpcCallError {
     code: Option<ErrorCode>,
     message: String,
@@ -6512,9 +6546,15 @@ async fn create_unique_note(
     params: &mut KbNoteCreateParams,
 ) -> Result<Box<KbNoteDetail>, String> {
     let stem = params.rel_path.trim_end_matches(".md").to_owned();
+    let operation = params.receipt_id.take();
     for attempt in 1..=20 {
         if attempt > 1 {
             params.rel_path = format!("{stem} {attempt}.md");
+        }
+        if let Some(id) = &operation {
+            params.receipt_id = None;
+            let data = serde_json::to_vec(&(id, &*params)).map_err(|e| e.to_string())?;
+            params.receipt_id = Some(pigcode_host::kb::sha256_hex(&data));
         }
         match dispatch_typed_detailed::<_, KbNoteCreateResult>(
             ctx,
@@ -6930,9 +6970,11 @@ mod agent_setup;
 mod connections;
 mod hydration;
 pub(crate) mod kb_ask;
+pub(crate) mod kb_board;
 mod kb_images;
 pub(crate) mod kb_manual;
 pub(crate) mod kb_review;
+pub(crate) mod kb_setup;
 mod remote_profiles;
 mod terminal;
 mod usage_warmup;

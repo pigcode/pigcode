@@ -7,6 +7,10 @@ mod manual;
 pub use manual::*;
 mod review;
 pub use review::*;
+mod board;
+pub use board::*;
+mod setup;
+pub use setup::*;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -1273,6 +1277,9 @@ pub struct KbNoteReadResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct KbNoteCreateParams {
+    /// Stable across retries of exactly this write. Scope includes the authenticated device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_id: Option<String>,
     pub kb_id: KbId,
     pub rel_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1299,6 +1306,9 @@ pub struct KbNoteCreateResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct KbNoteUpdateParams {
+    /// Stable across retries of exactly this write. Scope includes the authenticated device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_id: Option<String>,
     pub kb_id: KbId,
     pub rel_path: String,
     /// Required optimistic concurrency revision; mismatch fails with `ErrorCode::Conflict` + `KbConflictDetail`.

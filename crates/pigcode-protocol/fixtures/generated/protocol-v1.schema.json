@@ -8189,6 +8189,87 @@
       ],
       "type": "object"
     },
+    "KbBoardColumn": {
+      "properties": {
+        "group": {
+          "$ref": "#/$defs/KbViewGroup"
+        },
+        "nextCursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "group"
+      ],
+      "type": "object"
+    },
+    "KbBoardPage": {
+      "properties": {
+        "columns": {
+          "description": "All group headers on a fresh query, one group on continuation.",
+          "items": {
+            "$ref": "#/$defs/KbBoardColumn"
+          },
+          "type": "array"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "sourceCount": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "totalCount": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "columns",
+        "kbId",
+        "sourceCount",
+        "totalCount"
+      ],
+      "type": "object"
+    },
+    "KbBoardPageParams": {
+      "properties": {
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "text": {
+          "default": "",
+          "type": "string"
+        },
+        "view": {
+          "$ref": "#/$defs/KbDataView"
+        }
+      },
+      "required": [
+        "kbId",
+        "view"
+      ],
+      "type": "object"
+    },
     "KbBookmarkItem": {
       "description": "Host-persisted cross-device Knowledge Base bookmark entry.",
       "properties": {
@@ -10392,6 +10473,13 @@
             "null"
           ]
         },
+        "receiptId": {
+          "description": "Stable across retries of exactly this write. Scope includes the authenticated device.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "relPath": {
           "type": "string"
         },
@@ -10947,6 +11035,13 @@
           ]
         },
         "rawContent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "receiptId": {
+          "description": "Stable across retries of exactly this write. Scope includes the authenticated device.",
           "type": [
             "string",
             "null"
@@ -11998,6 +12093,117 @@
       "required": [
         "label",
         "value"
+      ],
+      "type": "object"
+    },
+    "KbSetupConfirmParams": {
+      "properties": {
+        "confirm": {
+          "type": "boolean"
+        },
+        "hostId": {
+          "$ref": "#/$defs/HostId"
+        },
+        "ticket": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "confirm",
+        "hostId",
+        "ticket"
+      ],
+      "type": "object"
+    },
+    "KbSetupKind": {
+      "enum": [
+        "example",
+        "project_docs"
+      ],
+      "type": "string"
+    },
+    "KbSetupPlan": {
+      "properties": {
+        "excerpt": {
+          "type": "string"
+        },
+        "globalEnabled": {
+          "type": "boolean"
+        },
+        "more": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "notes": {
+          "description": "Bounded preview, not a catalog. Preview never registers a directory.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "request": {
+          "$ref": "#/$defs/KbSetupPreviewParams"
+        },
+        "rootPath": {
+          "type": "string"
+        },
+        "ticket": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "excerpt",
+        "globalEnabled",
+        "more",
+        "name",
+        "notes",
+        "request",
+        "rootPath",
+        "ticket"
+      ],
+      "type": "object"
+    },
+    "KbSetupPreviewParams": {
+      "properties": {
+        "hostId": {
+          "$ref": "#/$defs/HostId"
+        },
+        "kind": {
+          "$ref": "#/$defs/KbSetupKind"
+        },
+        "projectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "hostId",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "KbSetupResult": {
+      "properties": {
+        "entry": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kb": {
+          "$ref": "#/$defs/KbSummary"
+        }
+      },
+      "required": [
+        "kb"
       ],
       "type": "object"
     },
@@ -19908,6 +20114,15 @@
     "kbBacklinkItem": {
       "$ref": "#/$defs/KbBacklinkItem"
     },
+    "kbBoardColumn": {
+      "$ref": "#/$defs/KbBoardColumn"
+    },
+    "kbBoardPage": {
+      "$ref": "#/$defs/KbBoardPage"
+    },
+    "kbBoardPageParams": {
+      "$ref": "#/$defs/KbBoardPageParams"
+    },
     "kbBookmarkItem": {
       "$ref": "#/$defs/KbBookmarkItem"
     },
@@ -20276,6 +20491,21 @@
     },
     "kbSelectOption": {
       "$ref": "#/$defs/KbSelectOption"
+    },
+    "kbSetupConfirmParams": {
+      "$ref": "#/$defs/KbSetupConfirmParams"
+    },
+    "kbSetupKind": {
+      "$ref": "#/$defs/KbSetupKind"
+    },
+    "kbSetupPlan": {
+      "$ref": "#/$defs/KbSetupPlan"
+    },
+    "kbSetupPreviewParams": {
+      "$ref": "#/$defs/KbSetupPreviewParams"
+    },
+    "kbSetupResult": {
+      "$ref": "#/$defs/KbSetupResult"
     },
     "kbSnapshotId": {
       "$ref": "#/$defs/KbSnapshotId"
@@ -21272,6 +21502,9 @@
     "kbAssetUploadChunkParams",
     "kbAssetUploadChunkResult",
     "kbBacklinkItem",
+    "kbBoardColumn",
+    "kbBoardPage",
+    "kbBoardPageParams",
     "kbBookmarkItem",
     "kbBookmarksListParams",
     "kbBookmarksListResult",
@@ -21395,6 +21628,11 @@
     "kbSearchQuery",
     "kbSearchResult",
     "kbSelectOption",
+    "kbSetupConfirmParams",
+    "kbSetupKind",
+    "kbSetupPlan",
+    "kbSetupPreviewParams",
+    "kbSetupResult",
     "kbSnapshotId",
     "kbSnapshotReason",
     "kbSnapshotSummary",

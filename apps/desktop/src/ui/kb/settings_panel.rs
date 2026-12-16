@@ -1152,7 +1152,7 @@ fn build_unregister_modal_body(state: &DesktopState, kb_name: &str, t: &PigcodeT
                 .color(t.text_primary),
         )
         .child(
-            text("移除后，本地笔记和附件会保留。此主机上的版本历史、回收站和书签将被清除，重新挂载也无法找回。")
+            text("默认保留本地笔记和附件。移除将清除这台主机上的版本历史、回收站、书签、复核记录、问题案例和写入回执。重新挂载无法找回这些记录。换机前请先同步手机草稿，复制含隐藏目录 .pigcode-kb 的完整文件夹，并在新主机核对。")
                 .font(t.ty_caption)
                 .color(t.text_secondary)
                 .wrap(),

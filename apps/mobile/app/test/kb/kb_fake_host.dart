@@ -455,6 +455,14 @@ tags:
             slug: p.slug,
           ).toJson(),
         );
+      case RpcMethods.kbBoardPage:
+        // This fixture represents an older host. Board-specific tests provide
+        // their own incremental responses.
+        t.respondFailure(
+          req.id,
+          code: ErrorCode.methodNotFound,
+          message: 'unsupported',
+        );
       case RpcMethods.kbViewQuery:
         final p = KbViewQueryParams.fromJson(params);
         final viewDef =

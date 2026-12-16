@@ -54,6 +54,15 @@ CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
 );
 
 -- Kept across index rebuilds. Never store a draft or a note body here.
+-- Only opaque hashes and a revision. Receipt lifetime follows this library,
+-- including an index rebuild. Replaying a delete must never recreate a file.
+CREATE TABLE IF NOT EXISTS note_write_receipts(
+    token TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    after_sha TEXT NOT NULL,
+    revision INTEGER NOT NULL
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS capture_receipts(
     capture_id TEXT PRIMARY KEY,
     body_hash TEXT NOT NULL,

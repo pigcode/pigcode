@@ -1,4 +1,4 @@
-//! Desktop full-access `kb.*` JSON-RPC 2.0 handlers (9 `desktop_only` + 57 `shared`) and
+//! Desktop full-access `kb.*` JSON-RPC 2.0 handlers (11 `desktop_only` + 58 `shared`) and
 //! role-aware shared dispatch helper reused by `rpc/mobile/kb.rs`.
 
 use pigcode_protocol::domain::DeviceRole;
@@ -35,7 +35,27 @@ pub(crate) async fn dispatch_desktop_kb(
 ) -> Option<RpcResult> {
     let kb = &inner.deps.kb_manager;
     let res = match method {
-        // --- 9 Desktop-only KB management methods ---
+        // --- 11 Desktop-only KB management methods ---
+        desktop_only::KB_SETUP_PREVIEW => {
+            let p = match decode_required_params(params) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            kb.setup_preview(ctx.device_id.clone(), p)
+                .await
+                .map_err(|e| e.to_rpc_error(DeviceRole::Desktop))
+                .and_then(|r| encode_result(&r))
+        }
+        desktop_only::KB_SETUP_CONFIRM => {
+            let p = match decode_required_params(params) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            kb.setup_confirm(ctx.device_id.clone(), p)
+                .await
+                .map_err(|e| e.to_rpc_error(DeviceRole::Desktop))
+                .and_then(|r| encode_result(&r))
+        }
         desktop_only::KB_CREATE => {
             let p: KbCreateParams = match decode_required_params(params) {
                 Ok(v) => v,
@@ -254,7 +274,7 @@ pub(crate) async fn dispatch_shared_kb_method(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            kb.create_note(p, actor)
+            kb.create_note_owned(p, actor, &owner())
                 .await
                 .map_err(map_err)
                 .and_then(|r| encode_result(&r))
@@ -264,7 +284,7 @@ pub(crate) async fn dispatch_shared_kb_method(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            kb.update_note(p, actor)
+            kb.update_note_owned(p, actor, &owner())
                 .await
                 .map_err(map_err)
                 .and_then(|r| encode_result(&r))
@@ -435,6 +455,16 @@ pub(crate) async fn dispatch_shared_kb_method(
                 Err(e) => return Some(Err(e)),
             };
             kb.list_views(p)
+                .await
+                .map_err(map_err)
+                .and_then(|r| encode_result(&r))
+        }
+        shared::KB_BOARD_PAGE => {
+            let p = match decode_required_params(params) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            kb.board_page(p)
                 .await
                 .map_err(map_err)
                 .and_then(|r| encode_result(&r))

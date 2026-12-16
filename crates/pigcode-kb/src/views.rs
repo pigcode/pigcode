@@ -18,6 +18,10 @@ use crate::meta::{
 };
 use crate::ulid::normalize_folder_prefix;
 
+mod board;
+pub(crate) use board::BoardCache;
+pub use board::BoardPage;
+
 /// Query execution options (pagination + optional timestamp anchor for deterministic tests).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -168,6 +172,7 @@ pub fn execute_data_view(
         needs_backlinks_for_eval,
         needs_outlinks_for_eval,
         needs_props_for_eval,
+        None,
     )?;
 
     // Apply declarative AST filter.
@@ -180,16 +185,7 @@ pub fn execute_data_view(
         })
         .collect();
 
-    // Multi-key sort.
-    if !view.sort.is_empty() {
-        matched.sort_by(|a, b| compare_records(a, b, &view.sort));
-    } else {
-        matched.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| a.rel_path.cmp(&b.rel_path))
-        });
-    }
+    sort_records(&mut matched, view);
 
     let total_count = matched.len();
     let page_end = options.offset.saturating_add(limit).min(total_count);
@@ -286,6 +282,7 @@ fn load_view_records(
     load_backlinks: bool,
     load_outlinks: bool,
     load_properties: bool,
+    only_keys: Option<&[&str]>,
 ) -> Result<Vec<NoteViewRecord>, EngineError> {
     let mut backlink_counts: HashMap<String, usize> = HashMap::new();
     if load_backlinks {
@@ -335,6 +332,11 @@ fn load_view_records(
          WHERE 1=1",
     );
     let mut sql_params: Vec<String> = Vec::new();
+
+    if let Some(keys) = only_keys {
+        sql_params.push(serde_json::to_string(keys)?);
+        sql.push_str(" AND n.note_key IN (SELECT value FROM json_each(?1))");
+    }
 
     if !view.source.note_types.is_empty() {
         let mut placeholders = Vec::with_capacity(view.source.note_types.len());
@@ -695,6 +697,29 @@ fn compare_records(a: &NoteViewRecord, b: &NoteViewRecord, rules: &[SortRule]) -
     a.rel_path.cmp(&b.rel_path)
 }
 
+fn sort_records(matched: &mut [NoteViewRecord], view: &DataViewDef) {
+    // Multi-key sort.
+    if !view.sort.is_empty() {
+        matched.sort_by(|a, b| compare_records(a, b, &view.sort));
+    } else {
+        matched.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+        });
+    }
+}
+fn group_key(rec: &NoteViewRecord, group_field: &str) -> String {
+    match rec.resolve_field(group_field) {
+        Some(Value::String(s)) if !s.trim().is_empty() => s,
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        // The wire layer maps an empty key to None. A display label
+        // must never leak into the user's property value or folder name.
+        _ => String::new(),
+    }
+}
+
 fn build_groups(
     records: &[NoteViewRecord],
     group_field: &str,
@@ -717,14 +742,7 @@ fn build_groups(
     }
 
     for (position, rec) in records.iter().enumerate() {
-        let key = match rec.resolve_field(group_field) {
-            Some(Value::String(s)) if !s.trim().is_empty() => s,
-            Some(Value::Number(n)) => n.to_string(),
-            Some(Value::Bool(b)) => b.to_string(),
-            // The wire layer maps an empty key to None. A display label
-            // must never leak into the user's property value or folder name.
-            _ => String::new(),
-        };
+        let key = group_key(rec, group_field);
         let (count, items) = buckets.entry(key).or_default();
         *count += 1;
         if page.contains(&position) {

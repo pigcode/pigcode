@@ -1012,11 +1012,13 @@ class KbSyncStatusStrip extends StatelessWidget {
     required this.kbState,
     this.onNavigateToHosts,
     this.onRetrySync,
+    this.onDetails,
   });
 
   final KbState kbState;
   final VoidCallback? onNavigateToHosts;
   final VoidCallback? onRetrySync;
+  final VoidCallback? onDetails;
 
   @override
   Widget build(BuildContext context) {
@@ -1030,7 +1032,9 @@ class KbSyncStatusStrip extends StatelessWidget {
         ? (draftCount > 0
               ? '离线模式 · $draftCount 份草稿待联网同步'
               : '离线模式 · 已缓存 ${kbState.cachedNoteCount} 篇笔记')
-        : '正在同步 $draftCount 份离线草稿…';
+        : kbState.syncingDrafts
+        ? '正在同步 $draftCount 份离线草稿…'
+        : '$draftCount 份草稿待同步';
 
     return Container(
       key: ValueKey<String>(
@@ -1058,6 +1062,23 @@ class KbSyncStatusStrip extends StatelessWidget {
               style: TextStyle(fontSize: 11.5, color: colors.textSecondary),
             ),
           ),
+          if (onDetails != null)
+            GestureDetector(
+              key: const ValueKey('kb-sync-details'),
+              behavior: HitTestBehavior.opaque,
+              onTap: onDetails,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
+                child: Text(
+                  '详情',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: colors.textPrimary,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ),
           if (isOffline && onNavigateToHosts != null)
             GestureDetector(
               key: const ValueKey<String>('kb-offline-connect-host'),
@@ -1075,7 +1096,10 @@ class KbSyncStatusStrip extends StatelessWidget {
                 ),
               ),
             )
-          else if (!isOffline && draftCount > 0 && onRetrySync != null)
+          else if (!isOffline &&
+              !kbState.syncingDrafts &&
+              draftCount > 0 &&
+              onRetrySync != null)
             GestureDetector(
               key: const ValueKey<String>('kb-sync-retry-button'),
               behavior: HitTestBehavior.opaque,
@@ -1110,7 +1134,7 @@ class KbConflictCopyBanners extends StatelessWidget {
 
   final List<KbConflictCopyNotice> notices;
   final ValueChanged<KbConflictCopyNotice> onOpenCopy;
-  final ValueChanged<String> onDismiss;
+  final ValueChanged<KbConflictCopyNotice> onDismiss;
 
   @override
   Widget build(BuildContext context) {
@@ -1122,7 +1146,7 @@ class KbConflictCopyBanners extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        for (final notice in notices)
+        for (final notice in notices.take(1))
           Container(
             key: ValueKey<String>(
               'kb-conflict-copy-banner-${notice.conflictCopyRelPath}',
@@ -1167,7 +1191,7 @@ class KbConflictCopyBanners extends StatelessWidget {
                     minHeight: 28,
                   ),
                   padding: EdgeInsets.zero,
-                  onPressed: () => onDismiss(notice.conflictCopyRelPath),
+                  onPressed: () => onDismiss(notice),
                   icon: Icon(
                     Icons.close_rounded,
                     size: 15,

@@ -395,6 +395,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     kb::ask::mount(state, &t, &mut layer);
     kb::distill_modal::mount_kb_distill_modal(state, &t, &mut layer);
     kb::review::mount(state, &t, &mut layer);
+    kb::setup::mount(state, &t, &mut layer);
     kb::capture::mount(state, &t, &mut layer);
     kb::deadline::mount(state, &t, &mut layer);
     onboarding::mount_onboarding_modal(state, &t, &mut layer);
@@ -1064,6 +1065,10 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.settings.agent_version_picker_open = false;
             return true;
         }
+        if state.kb.setup.is_some() {
+            state.kb_setup_close();
+            return true;
+        }
         if state.kb.review.open {
             state.kb_review_back();
             return true;
@@ -1274,6 +1279,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             && !state.kb.quick_switcher.open
             && !state.kb.ask.open
             && !state.kb.review.open
+            && state.kb.setup.is_none()
             && !state.kb.distill.open
             && state.kb.inline_rename.is_none()
             && !state

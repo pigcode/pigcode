@@ -18,6 +18,7 @@ Future<
 createWidgetHarness({
   InMemorySecureStore? credentials,
   InMemoryKbLocalStore? persistent,
+  void Function(FakeKbHostServer, FakeRpcTransport)? onAttach,
 }) async {
   final store = credentials ?? InMemorySecureStore();
   final localStore = persistent ?? InMemoryKbLocalStore();
@@ -30,6 +31,7 @@ createWidgetHarness({
     driverBuilder: (_) {
       currentTransport = FakeRpcTransport();
       server.attach(currentTransport);
+      onAttach?.call(server, currentTransport);
       return FakeHostConnectionDriver(
         transport: currentTransport,
         connectChannel: TransportChannel.lan,

@@ -509,6 +509,30 @@ enum KbSchemaChangeKind {
   String toJson() => wireValue;
 }
 
+enum KbSetupKind {
+  example('example'),
+  projectDocs('project_docs'),
+  unknown('unknown');
+
+  const KbSetupKind(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static KbSetupKind fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
 /// Trigger reason recorded on each zstd-compressed note history snapshot.
 enum KbSnapshotReason {
   periodic('periodic'),
@@ -1748,6 +1772,150 @@ final class KbBacklinkItem {
 
   @override
   String toString() => 'KbBacklinkItem(alias: $alias, contextSnippet: $contextSnippet, kind: $kind, lineNo: $lineNo, rawTarget: $rawTarget, sourceNoteKey: $sourceNoteKey, sourceRelPath: $sourceRelPath, sourceTitle: $sourceTitle, subpath: $subpath)';
+}
+
+final class KbBoardColumn {
+  const KbBoardColumn({
+    required this.group,
+    this.nextCursor,
+  });
+
+  factory KbBoardColumn.fromJson(Map<String, Object?> json) {
+    return KbBoardColumn(
+      group: KbViewGroup.fromJson(readJsonObject(json, 'group')),
+      nextCursor: readOptionalJsonString(json, 'nextCursor'),
+    );
+  }
+
+  final KbViewGroup group;
+  final String? nextCursor;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'group': group.toJson(),
+        if (nextCursor != null) 'nextCursor': nextCursor,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbBoardColumn &&
+          group == other.group &&
+          nextCursor == other.nextCursor);
+
+  @override
+  int get hashCode => Object.hash(
+        group.hashCode,
+        nextCursor.hashCode,
+      );
+
+  @override
+  String toString() => 'KbBoardColumn(group: $group, nextCursor: $nextCursor)';
+}
+
+final class KbBoardPage {
+  const KbBoardPage({
+    required this.columns,
+    required this.kbId,
+    required this.sourceCount,
+    required this.totalCount,
+  });
+
+  factory KbBoardPage.fromJson(Map<String, Object?> json) {
+    return KbBoardPage(
+      columns: readJsonList<KbBoardColumn>(json, 'columns', (item) => KbBoardColumn.fromJson(coerceJsonObject(item, 'columns'))),
+      kbId: readJsonString(json, 'kbId'),
+      sourceCount: readJsonInt(json, 'sourceCount'),
+      totalCount: readJsonInt(json, 'totalCount'),
+    );
+  }
+
+  final List<KbBoardColumn> columns;
+  final KbId kbId;
+  final int sourceCount;
+  final int totalCount;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'columns': columns.map((item) => item.toJson()).toList(),
+        'kbId': kbId,
+        'sourceCount': sourceCount,
+        'totalCount': totalCount,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbBoardPage &&
+          jsonDeepEquals(columns, other.columns) &&
+          kbId == other.kbId &&
+          sourceCount == other.sourceCount &&
+          totalCount == other.totalCount);
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(columns),
+        kbId.hashCode,
+        sourceCount.hashCode,
+        totalCount.hashCode,
+      );
+
+  @override
+  String toString() => 'KbBoardPage(columns: $columns, kbId: $kbId, sourceCount: $sourceCount, totalCount: $totalCount)';
+}
+
+final class KbBoardPageParams {
+  const KbBoardPageParams({
+    this.cursor,
+    required this.kbId,
+    this.limit,
+    this.text = '',
+    required this.view,
+  });
+
+  factory KbBoardPageParams.fromJson(Map<String, Object?> json) {
+    return KbBoardPageParams(
+      cursor: readOptionalJsonString(json, 'cursor'),
+      kbId: readJsonString(json, 'kbId'),
+      limit: readOptionalJsonInt(json, 'limit'),
+      text: readOptionalJsonString(json, 'text') ?? '',
+      view: KbDataView.fromJson(readJsonObject(json, 'view')),
+    );
+  }
+
+  final String? cursor;
+  final KbId kbId;
+  final int? limit;
+  final String text;
+  final KbDataView view;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (cursor != null) 'cursor': cursor,
+        'kbId': kbId,
+        if (limit != null) 'limit': limit,
+        'text': text,
+        'view': view.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbBoardPageParams &&
+          cursor == other.cursor &&
+          kbId == other.kbId &&
+          limit == other.limit &&
+          text == other.text &&
+          view == other.view);
+
+  @override
+  int get hashCode => Object.hash(
+        cursor.hashCode,
+        kbId.hashCode,
+        limit.hashCode,
+        text.hashCode,
+        view.hashCode,
+      );
+
+  @override
+  String toString() => 'KbBoardPageParams(cursor: $cursor, kbId: $kbId, limit: $limit, text: $text, view: $view)';
 }
 
 /// Host-persisted cross-device Knowledge Base bookmark entry.
@@ -5253,6 +5421,7 @@ final class KbNoteCreateParams {
     required this.kbId,
     this.noteType,
     this.properties,
+    this.receiptId,
     required this.relPath,
     this.source,
     this.tags = const <String>[],
@@ -5266,6 +5435,7 @@ final class KbNoteCreateParams {
       kbId: readJsonString(json, 'kbId'),
       noteType: readOptionalJsonString(json, 'noteType'),
       properties: json['properties'],
+      receiptId: readOptionalJsonString(json, 'receiptId'),
       relPath: readJsonString(json, 'relPath'),
       source: readOptionalJsonModel(json, 'source', KbNoteSource.fromJson),
       tags: readOptionalJsonList<String>(json, 'tags', (item) => coerceJsonString(item, 'tags')) ?? const <String>[],
@@ -5278,6 +5448,7 @@ final class KbNoteCreateParams {
   final KbId kbId;
   final String? noteType;
   final Object? properties;
+  final String? receiptId;
   final String relPath;
   final KbNoteSource? source;
   final List<String> tags;
@@ -5289,6 +5460,7 @@ final class KbNoteCreateParams {
         'kbId': kbId,
         if (noteType != null) 'noteType': noteType,
         if (properties != null) 'properties': properties,
+        if (receiptId != null) 'receiptId': receiptId,
         'relPath': relPath,
         if (source case final value?) 'source': value.toJson(),
         if (tags.isNotEmpty) 'tags': tags,
@@ -5304,6 +5476,7 @@ final class KbNoteCreateParams {
           kbId == other.kbId &&
           noteType == other.noteType &&
           jsonDeepEquals(properties, other.properties) &&
+          receiptId == other.receiptId &&
           relPath == other.relPath &&
           source == other.source &&
           jsonDeepEquals(tags, other.tags) &&
@@ -5316,6 +5489,7 @@ final class KbNoteCreateParams {
         kbId.hashCode,
         noteType.hashCode,
         jsonDeepHash(properties),
+        receiptId.hashCode,
         relPath.hashCode,
         source.hashCode,
         jsonDeepHash(tags),
@@ -5323,7 +5497,7 @@ final class KbNoteCreateParams {
       );
 
   @override
-  String toString() => 'KbNoteCreateParams(aliases: $aliases, body: $body, kbId: $kbId, noteType: $noteType, properties: $properties, relPath: $relPath, source: $source, tags: $tags, title: $title)';
+  String toString() => 'KbNoteCreateParams(aliases: $aliases, body: $body, kbId: $kbId, noteType: $noteType, properties: $properties, receiptId: $receiptId, relPath: $relPath, source: $source, tags: $tags, title: $title)';
 }
 
 final class KbNoteCreateResult {
@@ -6081,6 +6255,7 @@ final class KbNoteUpdateParams {
     this.noteType,
     this.properties,
     this.rawContent,
+    this.receiptId,
     required this.relPath,
     this.snapshotReason,
   });
@@ -6094,6 +6269,7 @@ final class KbNoteUpdateParams {
       noteType: readOptionalJsonString(json, 'noteType'),
       properties: json['properties'],
       rawContent: readOptionalJsonString(json, 'rawContent'),
+      receiptId: readOptionalJsonString(json, 'receiptId'),
       relPath: readJsonString(json, 'relPath'),
       snapshotReason: readOptionalJsonEnum(json, 'snapshotReason', KbSnapshotReason.fromJson),
     );
@@ -6106,6 +6282,7 @@ final class KbNoteUpdateParams {
   final String? noteType;
   final Object? properties;
   final String? rawContent;
+  final String? receiptId;
   final String relPath;
   final KbSnapshotReason? snapshotReason;
 
@@ -6117,6 +6294,7 @@ final class KbNoteUpdateParams {
         if (noteType != null) 'noteType': noteType,
         if (properties != null) 'properties': properties,
         if (rawContent != null) 'rawContent': rawContent,
+        if (receiptId != null) 'receiptId': receiptId,
         'relPath': relPath,
         if (snapshotReason case final value?) 'snapshotReason': value.toJson(),
       };
@@ -6132,6 +6310,7 @@ final class KbNoteUpdateParams {
           noteType == other.noteType &&
           jsonDeepEquals(properties, other.properties) &&
           rawContent == other.rawContent &&
+          receiptId == other.receiptId &&
           relPath == other.relPath &&
           snapshotReason == other.snapshotReason);
 
@@ -6144,12 +6323,13 @@ final class KbNoteUpdateParams {
         noteType.hashCode,
         jsonDeepHash(properties),
         rawContent.hashCode,
+        receiptId.hashCode,
         relPath.hashCode,
         snapshotReason.hashCode,
       );
 
   @override
-  String toString() => 'KbNoteUpdateParams(baseRevision: $baseRevision, body: $body, expectedSha256: $expectedSha256, kbId: $kbId, noteType: $noteType, properties: $properties, rawContent: $rawContent, relPath: $relPath, snapshotReason: $snapshotReason)';
+  String toString() => 'KbNoteUpdateParams(baseRevision: $baseRevision, body: $body, expectedSha256: $expectedSha256, kbId: $kbId, noteType: $noteType, properties: $properties, rawContent: $rawContent, receiptId: $receiptId, relPath: $relPath, snapshotReason: $snapshotReason)';
 }
 
 final class KbNoteUpdateResult {
@@ -7700,6 +7880,206 @@ final class KbSelectOption {
 
   @override
   String toString() => 'KbSelectOption(color: $color, label: $label, value: $value)';
+}
+
+final class KbSetupConfirmParams {
+  const KbSetupConfirmParams({
+    required this.confirm,
+    required this.hostId,
+    required this.ticket,
+  });
+
+  factory KbSetupConfirmParams.fromJson(Map<String, Object?> json) {
+    return KbSetupConfirmParams(
+      confirm: readJsonBool(json, 'confirm'),
+      hostId: readJsonString(json, 'hostId'),
+      ticket: readJsonString(json, 'ticket'),
+    );
+  }
+
+  final bool confirm;
+  final HostId hostId;
+  final String ticket;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'confirm': confirm,
+        'hostId': hostId,
+        'ticket': ticket,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbSetupConfirmParams &&
+          confirm == other.confirm &&
+          hostId == other.hostId &&
+          ticket == other.ticket);
+
+  @override
+  int get hashCode => Object.hash(
+        confirm.hashCode,
+        hostId.hashCode,
+        ticket.hashCode,
+      );
+
+  @override
+  String toString() => 'KbSetupConfirmParams(confirm: $confirm, hostId: $hostId, ticket: $ticket)';
+}
+
+final class KbSetupPlan {
+  const KbSetupPlan({
+    required this.excerpt,
+    required this.globalEnabled,
+    required this.more,
+    required this.name,
+    required this.notes,
+    required this.request,
+    required this.rootPath,
+    required this.ticket,
+  });
+
+  factory KbSetupPlan.fromJson(Map<String, Object?> json) {
+    return KbSetupPlan(
+      excerpt: readJsonString(json, 'excerpt'),
+      globalEnabled: readJsonBool(json, 'globalEnabled'),
+      more: readJsonBool(json, 'more'),
+      name: readJsonString(json, 'name'),
+      notes: readJsonList<String>(json, 'notes', (item) => coerceJsonString(item, 'notes')),
+      request: KbSetupPreviewParams.fromJson(readJsonObject(json, 'request')),
+      rootPath: readJsonString(json, 'rootPath'),
+      ticket: readJsonString(json, 'ticket'),
+    );
+  }
+
+  final String excerpt;
+  final bool globalEnabled;
+  final bool more;
+  final String name;
+  final List<String> notes;
+  final KbSetupPreviewParams request;
+  final String rootPath;
+  final String ticket;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'excerpt': excerpt,
+        'globalEnabled': globalEnabled,
+        'more': more,
+        'name': name,
+        'notes': notes,
+        'request': request.toJson(),
+        'rootPath': rootPath,
+        'ticket': ticket,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbSetupPlan &&
+          excerpt == other.excerpt &&
+          globalEnabled == other.globalEnabled &&
+          more == other.more &&
+          name == other.name &&
+          jsonDeepEquals(notes, other.notes) &&
+          request == other.request &&
+          rootPath == other.rootPath &&
+          ticket == other.ticket);
+
+  @override
+  int get hashCode => Object.hash(
+        excerpt.hashCode,
+        globalEnabled.hashCode,
+        more.hashCode,
+        name.hashCode,
+        jsonDeepHash(notes),
+        request.hashCode,
+        rootPath.hashCode,
+        ticket.hashCode,
+      );
+
+  @override
+  String toString() => 'KbSetupPlan(excerpt: $excerpt, globalEnabled: $globalEnabled, more: $more, name: $name, notes: $notes, request: $request, rootPath: $rootPath, ticket: $ticket)';
+}
+
+final class KbSetupPreviewParams {
+  const KbSetupPreviewParams({
+    required this.hostId,
+    required this.kind,
+    this.projectId,
+  });
+
+  factory KbSetupPreviewParams.fromJson(Map<String, Object?> json) {
+    return KbSetupPreviewParams(
+      hostId: readJsonString(json, 'hostId'),
+      kind: KbSetupKind.fromJson(readJsonString(json, 'kind')),
+      projectId: readOptionalJsonString(json, 'projectId'),
+    );
+  }
+
+  final HostId hostId;
+  final KbSetupKind kind;
+  final ProjectId? projectId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'hostId': hostId,
+        'kind': kind.toJson(),
+        if (projectId != null) 'projectId': projectId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbSetupPreviewParams &&
+          hostId == other.hostId &&
+          kind == other.kind &&
+          projectId == other.projectId);
+
+  @override
+  int get hashCode => Object.hash(
+        hostId.hashCode,
+        kind.hashCode,
+        projectId.hashCode,
+      );
+
+  @override
+  String toString() => 'KbSetupPreviewParams(hostId: $hostId, kind: $kind, projectId: $projectId)';
+}
+
+final class KbSetupResult {
+  const KbSetupResult({
+    this.entry,
+    required this.kb,
+  });
+
+  factory KbSetupResult.fromJson(Map<String, Object?> json) {
+    return KbSetupResult(
+      entry: readOptionalJsonString(json, 'entry'),
+      kb: KbSummary.fromJson(readJsonObject(json, 'kb')),
+    );
+  }
+
+  final String? entry;
+  final KbSummary kb;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (entry != null) 'entry': entry,
+        'kb': kb.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbSetupResult &&
+          entry == other.entry &&
+          kb == other.kb);
+
+  @override
+  int get hashCode => Object.hash(
+        entry.hashCode,
+        kb.hashCode,
+      );
+
+  @override
+  String toString() => 'KbSetupResult(entry: $entry, kb: $kb)';
 }
 
 /// Metadata summary of a zstd-compressed note history snapshot.

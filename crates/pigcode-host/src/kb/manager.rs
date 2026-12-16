@@ -3,10 +3,12 @@
 //! emission, and unified async service facade for Desktop/Mobile RPC and built-in MCP tools.
 
 mod ask;
+mod board;
 mod capture;
 mod manual;
 mod references;
 mod review;
+mod setup;
 mod tasks;
 
 use std::collections::{HashMap, HashSet};
@@ -432,6 +434,7 @@ fn apply_blank_note_defaults(
 struct ManagerInner {
     ask: ask::Sessions,
     manual: manual::Reviews,
+    setup: setup::Plans,
     run_references: Mutex<references::Bindings>,
     profile_dir: PathBuf,
     storage: StorageHandle,
@@ -494,6 +497,7 @@ impl KnowledgeBaseManager {
         let inner = Arc::new(ManagerInner {
             ask: ask::Sessions::new(&profile_dir),
             manual: manual::Reviews::default(),
+            setup: Default::default(),
             run_references: Mutex::default(),
             profile_dir,
             storage,
@@ -1750,6 +1754,21 @@ impl KnowledgeBaseManager {
         params: KbNoteCreateParams,
         actor: &str,
     ) -> Result<KbNoteCreateResult, KbManagerError> {
+        self.create_note_owned(params, actor, actor).await
+    }
+
+    pub(crate) async fn create_note_owned(
+        &self,
+        params: KbNoteCreateParams,
+        actor: &str,
+        owner: &str,
+    ) -> Result<KbNoteCreateResult, KbManagerError> {
+        let receipt = params
+            .receipt_id
+            .as_deref()
+            .map(|key| pigcode_kb::write_receipt::Receipt::for_write(owner, "create", key, &params))
+            .transpose()
+            .map_err(|e| map_engine_error(&params.kb_id, None, e))?;
         let (_, managed) = self.resolve_managed(&params.kb_id).await?;
         let (clean_rel, _) = resolve_confined_path(&managed.root_path, &params.rel_path)?;
         if is_reserved_internal_rel_path(&clean_rel) {
@@ -1791,30 +1810,33 @@ impl KnowledgeBaseManager {
         let engine_arc = Arc::clone(&managed.engine);
         let kb_id = params.kb_id.clone();
 
-        let note = tokio::task::spawn_blocking(move || {
+        let (note, replayed) = tokio::task::spawn_blocking(move || {
             let mut guard = engine_arc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let req = apply_blank_note_defaults(&guard, req)?;
-            let detail = guard.create_note(req)?;
-            Ok::<_, EngineError>(note_detail_to_wire(guard.index(), detail))
+            let (detail, replayed) = guard.write_once(&clean_rel, receipt, move |engine| {
+                let req = apply_blank_note_defaults(engine, req)?;
+                engine.create_note(req)
+            })?;
+            Ok::<_, EngineError>((note_detail_to_wire(guard.index(), detail), replayed))
         })
         .await
         .map_err(|err| KbManagerError::Internal(format!("KB create_note join error: {err}")))?
         .map_err(|err| map_engine_error(&kb_id, None, err))?;
 
-        self.suppress_write_sha(&kb_id, &note.summary.rel_path, &note.content_sha256);
-        self.emit_event(HostEvent::KbNoteChanged {
-            kb_id,
-            note_key: note.summary.note_key.clone(),
-            rel_path: note.summary.rel_path.clone(),
-            previous_rel_path: None,
-            revision: note.summary.revision,
-            kind: KbNoteChangeKind::Created,
-            actor: actor.to_owned(),
-            batch_group_id: None,
-        });
-
+        if !replayed {
+            self.suppress_write_sha(&kb_id, &note.summary.rel_path, &note.content_sha256);
+            self.emit_event(HostEvent::KbNoteChanged {
+                kb_id,
+                note_key: note.summary.note_key.clone(),
+                rel_path: note.summary.rel_path.clone(),
+                previous_rel_path: None,
+                revision: note.summary.revision,
+                kind: KbNoteChangeKind::Created,
+                actor: actor.to_owned(),
+                batch_group_id: None,
+            });
+        }
         Ok(KbNoteCreateResult { note })
     }
 
@@ -1825,6 +1847,22 @@ impl KnowledgeBaseManager {
         params: KbNoteUpdateParams,
         actor: &str,
     ) -> Result<KbNoteUpdateResult, KbManagerError> {
+        self.update_note_owned(params, actor, actor).await
+    }
+
+    pub(crate) async fn update_note_owned(
+        &self,
+        mut params: KbNoteUpdateParams,
+        actor: &str,
+        owner: &str,
+    ) -> Result<KbNoteUpdateResult, KbManagerError> {
+        let reason = params.snapshot_reason.take();
+        let receipt = params
+            .receipt_id
+            .as_deref()
+            .map(|key| pigcode_kb::write_receipt::Receipt::for_write(owner, "update", key, &params))
+            .transpose()
+            .map_err(|e| map_engine_error(&params.kb_id, None, e))?;
         let (_, managed) = self.resolve_managed(&params.kb_id).await?;
         let (clean_rel, _) = resolve_confined_path(&managed.root_path, &params.rel_path)?;
         if is_reserved_internal_rel_path(&clean_rel) {
@@ -1850,13 +1888,13 @@ impl KnowledgeBaseManager {
         let base_rev_i64 = i64::try_from(params.base_revision).map_err(|_| {
             KbManagerError::InvalidParams("baseRevision exceeds i64 range".to_owned())
         })?;
-        let reason = params.snapshot_reason.map(snapshot_reason_from_wire);
+        let reason = reason.map(snapshot_reason_from_wire);
         let actor_owned = actor.to_owned();
         let kb_id = params.kb_id.clone();
         let kb_id_bg = kb_id.clone();
         let engine_arc = Arc::clone(&managed.engine);
 
-        let (note, snapshot_id) = tokio::task::spawn_blocking(move || {
+        let (note, snapshot_id, replayed) = tokio::task::spawn_blocking(move || {
             let mut guard = engine_arc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1879,7 +1917,9 @@ impl KnowledgeBaseManager {
                 actor: actor_owned,
             };
 
-            let detail = match guard.update_note_if_match(req, expected_sha256.as_deref()) {
+            let (detail, replayed) = match guard.write_once(&clean_rel, receipt, move |engine| {
+                engine.update_note_if_match(req, expected_sha256.as_deref())
+            }) {
                 Ok(d) => d,
                 Err(err) => return Err(map_engine_error(&kb_id_bg, Some(&mut guard), err)),
             };
@@ -1894,23 +1934,24 @@ impl KnowledgeBaseManager {
                 None
             };
             let wire = note_detail_to_wire(guard.index(), detail);
-            Ok((wire, created_snap))
+            Ok((wire, created_snap, replayed))
         })
         .await
         .map_err(|err| KbManagerError::Internal(format!("KB update_note join error: {err}")))??;
 
-        self.suppress_write_sha(&kb_id, &note.summary.rel_path, &note.content_sha256);
-        self.emit_event(HostEvent::KbNoteChanged {
-            kb_id,
-            note_key: note.summary.note_key.clone(),
-            rel_path: note.summary.rel_path.clone(),
-            previous_rel_path: None,
-            revision: note.summary.revision,
-            kind: KbNoteChangeKind::Updated,
-            actor: actor.to_owned(),
-            batch_group_id: None,
-        });
-
+        if !replayed {
+            self.suppress_write_sha(&kb_id, &note.summary.rel_path, &note.content_sha256);
+            self.emit_event(HostEvent::KbNoteChanged {
+                kb_id,
+                note_key: note.summary.note_key.clone(),
+                rel_path: note.summary.rel_path.clone(),
+                previous_rel_path: None,
+                revision: note.summary.revision,
+                kind: KbNoteChangeKind::Updated,
+                actor: actor.to_owned(),
+                batch_group_id: None,
+            });
+        }
         Ok(KbNoteUpdateResult { note, snapshot_id })
     }
 
@@ -3415,6 +3456,7 @@ impl KnowledgeBaseManager {
         let created = self
             .create_note(
                 KbNoteCreateParams {
+                    receipt_id: None,
                     kb_id: params.kb_id,
                     rel_path: params.rel_path,
                     title: None,

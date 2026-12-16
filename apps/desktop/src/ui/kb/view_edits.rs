@@ -188,6 +188,7 @@ impl DesktopState {
             tab_id: id.into(),
             seq,
             params: KbNoteUpdateParams {
+                receipt_id: None,
                 kb_id: tab.kb_id.clone(),
                 rel_path: patch.path.clone(),
                 base_revision: patch.revision,

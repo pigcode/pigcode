@@ -3062,6 +3062,7 @@ impl DesktopState {
             | BridgeEvent::KbAskReturned { .. }
             | BridgeEvent::KbManualReturned { .. }
             | BridgeEvent::KbReviewReturned { .. }
+            | BridgeEvent::KbSetupReturned { .. }
             | BridgeEvent::KbListFailed { .. }
             | BridgeEvent::KbTreeFailed { .. }
             | BridgeEvent::KbFolderPicked { .. }
@@ -3103,6 +3104,7 @@ impl DesktopState {
             | BridgeEvent::KbTasksLoaded { .. }
             | BridgeEvent::KbTaskSaved { .. }
             | BridgeEvent::KbViewsLoaded { .. }
+            | BridgeEvent::KbBoardReturned(_)
             | BridgeEvent::KbViewQueried { .. }
             | BridgeEvent::KbViewMutated { .. }
             | BridgeEvent::KbViewSettingsSaved { .. }
