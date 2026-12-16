@@ -972,7 +972,7 @@ pub struct KbTabState {
     pub aliases: Vec<String>,
     pub diagnostics: Vec<KbPropertyDiagnostic>,
     pub dirty: bool,
-    pub dirty_since: Option<Instant>,
+    pub(super) autosave: Option<super::writes::AutosaveWindow>,
     pub save_in_flight_seq: Option<u64>,
     /// Retain patches until the host acknowledges the exact values sent.
     pub prop_draft: KbPropertyBarDraft,
@@ -1063,7 +1063,7 @@ impl KbTabState {
             aliases: detail.summary.aliases,
             diagnostics: detail.diagnostics,
             dirty: false,
-            dirty_since: None,
+            autosave: None,
             save_in_flight_seq: None,
             prop_draft: KbPropertyBarDraft::default(),
             pending_properties: BTreeMap::new(),
@@ -1112,7 +1112,7 @@ impl KbTabState {
             aliases: Vec::new(),
             diagnostics: Vec::new(),
             dirty: false,
-            dirty_since: None,
+            autosave: None,
             save_in_flight_seq: None,
             prop_draft: KbPropertyBarDraft::default(),
             pending_properties: BTreeMap::new(),
@@ -1272,7 +1272,7 @@ impl KbTabState {
                 self.mark_chapter(marker.ordinal, Some(marker.signature));
             }
             self.dirty = false;
-            self.dirty_since = None;
+            self.autosave = None;
         }
     }
 }

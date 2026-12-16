@@ -1262,3 +1262,78 @@ fn typing_then_page_down_in_the_same_frame_must_scroll_the_document() {
         "separate {separate}, together {together}"
     );
 }
+
+#[test]
+fn typing_without_an_idle_gap_saves_a_checkpoint_and_keeps_newer_input() {
+    let root = tempfile::tempdir().unwrap();
+    let file = "连续编辑.md";
+    let (_profile, mut rt, id) = live_note(root.path(), file, "起点");
+    let revision = rt.state.kb.tab_by_id(&id).unwrap().revision;
+    rt.ime(rune::Ime::Commit("甲".into()));
+    rt.frame(0.);
+    rt.update(|s, _| {
+        let tab = s.kb.tab_by_id_mut(&id).unwrap();
+        assert!(tab.dirty);
+        // Simulate an ongoing run. One further keystroke must not reset its limit.
+        tab.autosave = None;
+        tab.schedule_autosave(Instant::now() - Duration::from_secs(11));
+    });
+    rt.ime(rune::Ime::Commit("乙".into()));
+    rt.frame(0.);
+    rt.update(|s, _| {
+        assert!(
+            s.poll_kb_autosave(),
+            "continuous typing must not starve autosave"
+        );
+        assert!(!s.poll_kb_autosave(), "wait for the in-flight save");
+    });
+    rt.ime(rune::Ime::Commit("丙".into()));
+    rt.frame(0.);
+    assert!(poll_until(&mut rt, Duration::from_secs(10), |s| {
+        s.kb.tab_by_id(&id).is_some_and(|t| t.revision > revision)
+    }));
+    let tab = rt.state.kb.tab_by_id(&id).unwrap();
+    assert_eq!(tab.editor.current_body_markdown(), "起点甲乙丙");
+    assert!(
+        tab.dirty,
+        "the first reply must not mark the later input saved"
+    );
+    let path = root.path().join(file);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "起点甲乙");
+    assert!(poll_until(&mut rt, Duration::from_secs(10), |s| {
+        s.kb.tab_by_id(&id).is_some_and(|t| !t.dirty)
+    }));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "起点甲乙丙");
+}
+
+#[test]
+fn autosave_waits_for_composition_and_uses_the_earlier_deadline() {
+    let (mut rt, id) = writing_scene("正文");
+    let now = Instant::now();
+    rt.update(|s, _| {
+        let tab = s.kb.tab_by_id_mut(&id).unwrap();
+        tab.dirty = true;
+        tab.autosave = None;
+        tab.schedule_autosave(now);
+        assert_eq!(tab.autosave_delay(now), Some(Duration::from_millis(500)));
+        let at = now + Duration::from_millis(9750);
+        tab.schedule_autosave(at);
+        assert_eq!(tab.autosave_delay(at), Some(Duration::from_millis(250)));
+        tab.source_missing = true;
+        assert_eq!(tab.autosave_delay(now + Duration::from_secs(30)), None);
+        tab.source_missing = false;
+    });
+    rt.ime(rune::Ime::Preedit("shi".into(), Some((0, 3)), Vec::new()));
+    rt.frame(0.);
+    let tab = rt.state.kb.tab_by_id(&id).unwrap();
+    assert!(tab.editor.active_edit.preedit().is_some());
+    assert_eq!(tab.autosave_delay(now + Duration::from_secs(30)), None);
+    rt.ime(rune::Ime::Commit("试".into()));
+    rt.frame(0.);
+    let tab = rt.state.kb.tab_by_id(&id).unwrap();
+    assert_eq!(
+        tab.autosave_delay(now + Duration::from_secs(30)),
+        Some(Duration::ZERO)
+    );
+    assert_eq!(tab.editor.current_body_markdown(), "正文试");
+}

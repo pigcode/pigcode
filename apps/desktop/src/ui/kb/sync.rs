@@ -39,10 +39,10 @@ use crate::ui::kb::approval_card::encode_kb_batch_approval_reason;
 use crate::ui::kb::editor::{block_row_key, strip_md_ext};
 use crate::ui::kb::graph_view::{compute_force_directed_layout, fit_graph_camera};
 use crate::ui::kb::state::{
-    KB_AUTOSAVE_DEBOUNCE_MS, KbCachedAsset, KbDataViewTabState, KbDistillInputs,
-    KbDistillModalState, KbEmbedPreview, KbGraphCanvasState, KbImportModalState, KbInlineRename,
-    KbInspectorTab, KbManageModal, KbSettingsTab, KbSplitMode, KbTabKind, KbTabState,
-    KbTemplateApplyDraft, KbTypeEditorDraft, KbViewCreateDraft, filename_stem_from_rel_path,
+    KbCachedAsset, KbDataViewTabState, KbDistillInputs, KbDistillModalState, KbEmbedPreview,
+    KbGraphCanvasState, KbImportModalState, KbInlineRename, KbInspectorTab, KbManageModal,
+    KbSettingsTab, KbSplitMode, KbTabKind, KbTabState, KbTemplateApplyDraft, KbTypeEditorDraft,
+    KbViewCreateDraft, filename_stem_from_rel_path,
 };
 
 impl DesktopState {
@@ -1883,30 +1883,17 @@ impl DesktopState {
     // 500ms Debounced Autosave, `⌘S` Immediate Save & Optimistic Conflict Resolution
     // ------------------------------------------------------------------------
 
-    /// Polled every frame in `DesktopState::poll_runtime()`: triggers 500ms debounced autosave
-    /// for any dirty tab whose last edit occurred >= 500ms ago.
+    /// Use the same deadline as the native wake-up, even if typing never pauses.
     pub fn poll_kb_autosave(&mut self) -> bool {
         if !self.live_mode {
             return false;
         }
-        let threshold = Duration::from_millis(KB_AUTOSAVE_DEBOUNCE_MS);
+        let now = Instant::now();
         let due_ids: Vec<String> = self
             .kb
             .tabs
             .iter()
-            .filter(|tb| {
-                tb.dirty
-                    && tb.conflict.is_none()
-                    && tb.save_in_flight_seq.is_none()
-                    && !tb.renaming()
-                    && tb.editor.active_edit.preedit().is_none()
-                    && tb
-                        .editor
-                        .active_table_cell
-                        .as_ref()
-                        .is_none_or(|cell| cell.edit.preedit().is_none())
-                    && tb.dirty_since.is_some_and(|ts| ts.elapsed() >= threshold)
-            })
+            .filter(|tb| tb.autosave_delay(now) == Some(Duration::ZERO))
             .map(|tb| tb.id.clone())
             .collect();
         if due_ids.is_empty() {
@@ -1981,6 +1968,7 @@ impl DesktopState {
         let seq = tb.next_save_seq;
         tb.next_save_seq = tb.next_save_seq.saturating_add(1);
         tb.save_in_flight_seq = Some(seq);
+        tb.autosave = None;
         tb.save_after_ack = false;
         tb.save_error = None;
         let body = tb.editor.current_body_markdown();
@@ -4660,7 +4648,7 @@ impl DesktopState {
                     tab.apply_saved_detail(*note, false);
                     tab.inline_title_edit.replace_text(tab.title.clone());
                     tab.dirty = newer;
-                    tab.dirty_since = newer.then(Instant::now);
+                    tab.reconcile_autosave();
                     tab.save_after_ack = false;
                     self.kb_reveal_note_in_tree(&kb_id, &path);
                     self.kb_refresh_inspector_for_focused();
@@ -4719,7 +4707,7 @@ impl DesktopState {
                 let closing = tb.close_after_ack.take();
                 tb.apply_saved_detail(*note, body_changed && !newer_body);
                 tb.dirty = newer_body || !tb.pending_properties.is_empty();
-                tb.dirty_since = tb.dirty.then(Instant::now);
+                tb.reconcile_autosave();
                 if tb.pending_rename.is_some() {
                     tb.close_after_ack = closing;
                     self.kb_continue_rename(&tab_id);
@@ -4763,7 +4751,7 @@ impl DesktopState {
                 tb.close_after_ack = None;
                 tb.save_after_ack = false;
                 tb.dirty = true;
-                tb.dirty_since = None;
+                tb.autosave = None;
                 tb.save_error = Some(error.clone());
                 tb.cancel_pending_rename();
                 self.kb_comparison_save_finished(&tab_id, request_seq, false);

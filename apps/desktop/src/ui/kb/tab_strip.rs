@@ -248,7 +248,7 @@ fn item_icon(tab: &KbTabState) -> &'static Icon {
 }
 
 fn status_dot(tab: &KbTabState, t: &PigcodeTheme) -> Option<Color> {
-    if tab.conflict.is_some() || (tab.save_error.is_some() && tab.dirty_since.is_none()) {
+    if tab.conflict.is_some() || (tab.save_error.is_some() && tab.autosave.is_none()) {
         Some(t.danger)
     } else if tab.save_in_flight_seq.is_some() {
         Some(t.text_muted)

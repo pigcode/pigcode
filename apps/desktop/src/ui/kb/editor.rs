@@ -10,7 +10,7 @@
 //! - Real image asset loading via `kb.asset.readChunk` (local memory cache + `rune::Image`)
 //! - Live note embed transclusion previews + `on_link_hover` preview cards
 //! - Click navigation (opening existing notes OR creating ghost notes on click!)
-//! - Every user edit marks the owning tab dirty (`dirty_since = Some(Instant::now())`) for 500ms autosave.
+//! - Every user edit schedules a debounced save with a deadline during continuous typing.
 
 mod burst;
 pub(super) use burst::TextFrame;
@@ -2205,7 +2205,7 @@ impl KbNoteEditorState {
 }
 
 impl DesktopState {
-    /// Marks `tab_id` dirty after a user edit, updating `dirty_since` for 500ms autosave
+    /// Marks `tab_id` dirty after a user edit, scheduling autosave
     /// and ensuring any newly added image/note embeds start loading.
     pub fn kb_mark_tab_dirty(&mut self, tab_id: &str) {
         self.kb_record_input();
@@ -2214,7 +2214,7 @@ impl DesktopState {
             tb.dirty = true;
             tb.reference = None;
             tb.close_after_ack = None;
-            tb.dirty_since = Some(std::time::Instant::now());
+            tb.schedule_autosave(std::time::Instant::now());
             tb.save_error = None;
             let ed = &mut tb.editor;
             let previous = ed.derived_version;

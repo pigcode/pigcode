@@ -39,7 +39,8 @@ impl KbWorkspaceState {
                 tab.source_missing = false;
                 tab.save_error = None;
                 if tab.dirty {
-                    tab.dirty_since = Some(Instant::now());
+                    tab.autosave = None;
+                    tab.schedule_autosave(Instant::now());
                 }
             }
         }

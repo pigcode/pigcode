@@ -95,7 +95,7 @@ fn edits_in_a_split_block_stale_task_changes_and_home_does_not_close_tabs() {
     rt.update(|s, _| {
         let tab = s.kb.tab_by_id_mut(&id).unwrap();
         tab.dirty = true;
-        tab.dirty_since = None;
+        tab.autosave = None;
         tab.editor.reload_markdown("- [ ] 我正在输入");
     });
     rt.click("kb-task-toggle-p1-0");

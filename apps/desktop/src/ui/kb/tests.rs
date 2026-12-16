@@ -351,9 +351,9 @@ fn kb_live_host_full_e2e_crud_autosave_hot_reload_conflict_rename_history_trash_
                 .replace_block_raw(last_bid, "自动保存新增段落 ✅", None)
                 .expect("replace last block for autosave");
             tb.dirty = true;
-            // Backdate dirty_since past 500ms debounce so poll triggers immediately.
-            tb.dirty_since =
-                Some(Instant::now() - Duration::from_millis(KB_AUTOSAVE_DEBOUNCE_MS + 100));
+            tb.schedule_autosave(
+                Instant::now() - Duration::from_millis(KB_AUTOSAVE_DEBOUNCE_MS + 100),
+            );
         }
     });
     assert!(
@@ -3093,7 +3093,7 @@ fn kb_close_waits_for_ack_and_preserves_edits_after_a_failure() {
     assert!(tab.dirty);
     assert!(tab.save_in_flight_seq.is_none());
     assert!(
-        tab.dirty_since.is_none(),
+        tab.autosave.is_none(),
         "do not retry a failed save every frame"
     );
     assert!(tab.editor.current_body_markdown().contains("本地输入"));

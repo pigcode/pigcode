@@ -26,7 +26,57 @@ pub(crate) enum ExitIntent {
     Quit,
 }
 
+/// Autosave at the first of two deadlines. A continuing run keeps its
+/// original start; a pause can still dispatch much sooner.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AutosaveWindow {
+    first: Instant,
+    last: Instant,
+}
+
+const SAVE_WHILE_TYPING: Duration = Duration::from_secs(10);
+
 impl KbTabState {
+    pub(super) fn schedule_autosave(&mut self, now: Instant) {
+        let window = self.autosave.get_or_insert(AutosaveWindow {
+            first: now,
+            last: now,
+        });
+        window.last = now;
+    }
+
+    /// Edits made in flight already have a new window. Do not move the
+    /// start of that window forward when an earlier save is acknowledged.
+    pub(super) fn reconcile_autosave(&mut self) {
+        if !self.dirty {
+            self.autosave = None;
+        } else if self.autosave.is_none() {
+            self.schedule_autosave(Instant::now());
+        }
+    }
+
+    pub(super) fn autosave_delay(&self, now: Instant) -> Option<Duration> {
+        let window = self.autosave?;
+        if self.kind != KbTabKind::Note
+            || !self.dirty
+            || self.conflict.is_some()
+            || self.source_missing
+            || self.save_in_flight_seq.is_some()
+            || self.renaming()
+            || self.editor.active_edit.preedit().is_some()
+            || self
+                .editor
+                .active_table_cell
+                .as_ref()
+                .is_some_and(|cell| cell.edit.preedit().is_some())
+        {
+            return None;
+        }
+        let quiet = window.last + Duration::from_millis(KB_AUTOSAVE_DEBOUNCE_MS);
+        let due = quiet.min(window.first + SAVE_WHILE_TYPING);
+        Some(due.saturating_duration_since(now))
+    }
+
     pub(super) fn has_pending_changes(&self) -> bool {
         self.dirty
             || self.upload.is_some()
@@ -74,7 +124,7 @@ impl KbTabState {
         });
         self.save_error = None;
         self.dirty = true;
-        self.dirty_since = None;
+        self.autosave = None;
     }
 }
 
@@ -211,24 +261,11 @@ impl DesktopState {
                 }
             }
         }
-        let debounce = Duration::from_millis(KB_AUTOSAVE_DEBOUNCE_MS);
         if let Some(delay) = self
             .kb
             .tabs
             .iter()
-            .filter(|t| {
-                t.dirty
-                    && !t.renaming()
-                    && t.save_in_flight_seq.is_none()
-                    && t.conflict.is_none()
-                    && t.editor.active_edit.preedit().is_none()
-                    && t.editor
-                        .active_table_cell
-                        .as_ref()
-                        .is_none_or(|c| c.edit.preedit().is_none())
-            })
-            .filter_map(|t| t.dirty_since)
-            .map(|since| debounce.saturating_sub(since.elapsed()))
+            .filter_map(|t| t.autosave_delay(now))
             .min()
         {
             tx.wake_after(delay.max(Duration::from_millis(1)));

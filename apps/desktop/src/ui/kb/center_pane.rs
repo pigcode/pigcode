@@ -146,7 +146,7 @@ fn build_editor_pane(
                 if tab.conflict.is_none()
                     && tab.save_in_flight_seq.is_none()
                     && (tab.source_missing
-                        || (tab.dirty && tab.save_error.is_some() && tab.dirty_since.is_none()))
+                        || (tab.dirty && tab.save_error.is_some() && tab.autosave.is_none()))
                 {
                     pane_col = pane_col.child(save_failure(tab, pane_width, t));
                 }
