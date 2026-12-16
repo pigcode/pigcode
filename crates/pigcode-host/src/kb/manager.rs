@@ -4,6 +4,7 @@
 
 mod ask;
 mod capture;
+mod manual;
 mod references;
 mod tasks;
 
@@ -425,6 +426,7 @@ fn apply_blank_note_defaults(
 
 struct ManagerInner {
     ask: ask::Sessions,
+    manual: manual::Reviews,
     run_references: Mutex<references::Bindings>,
     profile_dir: PathBuf,
     storage: StorageHandle,
@@ -486,6 +488,7 @@ impl KnowledgeBaseManager {
 
         let inner = Arc::new(ManagerInner {
             ask: ask::Sessions::new(&profile_dir),
+            manual: manual::Reviews::default(),
             run_references: Mutex::default(),
             profile_dir,
             storage,

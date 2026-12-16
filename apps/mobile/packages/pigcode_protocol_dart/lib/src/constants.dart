@@ -163,6 +163,13 @@ abstract final class RpcMethods {
   static const String kbAskAnswer = 'kb.ask.answer';
   static const String kbAskOpen = 'kb.ask.open';
   static const String kbAskRelease = 'kb.ask.release';
+  static const String kbManualTargets = 'kb.manual.targets';
+  static const String kbManualOutline = 'kb.manual.outline';
+  static const String kbManualReview = 'kb.manual.review';
+  static const String kbManualCommit = 'kb.manual.commit';
+  static const String kbManualRevert = 'kb.manual.revert';
+  static const String kbManualRelease = 'kb.manual.release';
+  static const String kbManualRefine = 'kb.manual.refine';
 
   /// Explicit Mobile RPC allowlist.
   static const List<String> mobileAllowed = <String>[
@@ -264,6 +271,13 @@ abstract final class RpcMethods {
     'kb.ask.answer',
     'kb.ask.open',
     'kb.ask.release',
+    'kb.manual.targets',
+    'kb.manual.outline',
+    'kb.manual.review',
+    'kb.manual.commit',
+    'kb.manual.revert',
+    'kb.manual.release',
+    'kb.manual.refine',
   ];
 
   /// Extension namespaces reserved in `session.welcome` for M2+.

@@ -9785,6 +9785,456 @@
       ],
       "type": "object"
     },
+    "KbManualAction": {
+      "enum": [
+        "append",
+        "replace",
+        "end",
+        "revert"
+      ],
+      "type": "string"
+    },
+    "KbManualCommitParams": {
+      "description": "No path or content on commit. Confirm only the immutable host-generated diff.",
+      "properties": {
+        "confirm": {
+          "type": "boolean"
+        },
+        "key": {
+          "$ref": "#/$defs/KbManualKey"
+        }
+      },
+      "required": [
+        "confirm",
+        "key"
+      ],
+      "type": "object"
+    },
+    "KbManualCommitResult": {
+      "properties": {
+        "receipt": {
+          "$ref": "#/$defs/KbManualReceipt"
+        },
+        "replayed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "receipt",
+        "replayed"
+      ],
+      "type": "object"
+    },
+    "KbManualExcerpt": {
+      "properties": {
+        "seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "text": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "seq",
+        "text",
+        "truncated"
+      ],
+      "type": "object"
+    },
+    "KbManualKey": {
+      "description": "Only the issuing host, project, thread and device can confirm a review.",
+      "properties": {
+        "hostId": {
+          "$ref": "#/$defs/HostId"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "reviewId": {
+          "type": "string"
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "hostId",
+        "kbId",
+        "reviewId",
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "KbManualOutline": {
+      "properties": {
+        "sections": {
+          "items": {
+            "$ref": "#/$defs/KbManualSection"
+          },
+          "type": "array"
+        },
+        "target": {
+          "$ref": "#/$defs/KbManualTarget"
+        }
+      },
+      "required": [
+        "sections",
+        "target"
+      ],
+      "type": "object"
+    },
+    "KbManualOutlineParams": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "noteKey": {
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/KbNoteSource"
+        }
+      },
+      "required": [
+        "kbId",
+        "noteKey",
+        "source"
+      ],
+      "type": "object"
+    },
+    "KbManualReceipt": {
+      "description": "Private history. Source identifiers never enter the updated Markdown.",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/KbManualAction"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "current": {
+          "type": "boolean"
+        },
+        "headings": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "line": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reviewId": {
+          "type": "string"
+        },
+        "snapshotId": {
+          "$ref": "#/$defs/KbSnapshotId"
+        },
+        "source": {
+          "$ref": "#/$defs/KbNoteSource"
+        },
+        "target": {
+          "$ref": "#/$defs/KbManualTarget"
+        }
+      },
+      "required": [
+        "action",
+        "createdAt",
+        "current",
+        "headings",
+        "line",
+        "reviewId",
+        "snapshotId",
+        "source",
+        "target"
+      ],
+      "type": "object"
+    },
+    "KbManualRefineParams": {
+      "description": "Only this explicitly supplied draft may be sent to the isolated local reader.",
+      "properties": {
+        "body": {
+          "type": "string"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "source": {
+          "$ref": "#/$defs/KbNoteSource"
+        }
+      },
+      "required": [
+        "body",
+        "kbId",
+        "source"
+      ],
+      "type": "object"
+    },
+    "KbManualRefineResult": {
+      "properties": {
+        "excerpt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "excerpt"
+      ],
+      "type": "object"
+    },
+    "KbManualReleaseResult": {
+      "properties": {
+        "released": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "released"
+      ],
+      "type": "object"
+    },
+    "KbManualRevertParams": {
+      "properties": {
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "reviewId": {
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/KbNoteSource"
+        }
+      },
+      "required": [
+        "kbId",
+        "reviewId",
+        "source"
+      ],
+      "type": "object"
+    },
+    "KbManualReview": {
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/KbManualAction"
+        },
+        "addedLines": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "headings": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "key": {
+          "$ref": "#/$defs/KbManualKey"
+        },
+        "line": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "removedLines": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "target": {
+          "$ref": "#/$defs/KbManualTarget"
+        },
+        "unifiedDiff": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "addedLines",
+        "headings",
+        "key",
+        "line",
+        "removedLines",
+        "target",
+        "unifiedDiff"
+      ],
+      "type": "object"
+    },
+    "KbManualReviewParams": {
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/KbManualAction"
+        },
+        "body": {
+          "type": "string"
+        },
+        "confirmPartial": {
+          "default": false,
+          "type": "boolean"
+        },
+        "evidence": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sectionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/KbNoteSource"
+        },
+        "target": {
+          "$ref": "#/$defs/KbManualTarget"
+        },
+        "verification": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "action",
+        "body",
+        "source",
+        "target"
+      ],
+      "type": "object"
+    },
+    "KbManualSection": {
+      "description": "The id binds a heading occurrence to its file version, even for identical paths.",
+      "properties": {
+        "context": {
+          "type": "string"
+        },
+        "headings": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "line": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "context",
+        "headings",
+        "id",
+        "line"
+      ],
+      "type": "object"
+    },
+    "KbManualTarget": {
+      "description": "A pinned file identity. A name match cannot replace any of these preconditions.",
+      "properties": {
+        "contentSha256": {
+          "type": "string"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "noteKey": {
+          "type": "string"
+        },
+        "relPath": {
+          "type": "string"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "contentSha256",
+        "kbId",
+        "noteKey",
+        "relPath",
+        "revision"
+      ],
+      "type": "object"
+    },
+    "KbManualTargetsParams": {
+      "properties": {
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "query": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/KbNoteSource"
+        }
+      },
+      "required": [
+        "kbId",
+        "source"
+      ],
+      "type": "object"
+    },
+    "KbManualTargetsResult": {
+      "properties": {
+        "excerpts": {
+          "items": {
+            "$ref": "#/$defs/KbManualExcerpt"
+          },
+          "type": "array"
+        },
+        "kbId": {
+          "$ref": "#/$defs/KbId"
+        },
+        "model": {
+          "$ref": "#/$defs/KbAskModel"
+        },
+        "page": {
+          "$ref": "#/$defs/KbSearchResult"
+        },
+        "recent": {
+          "items": {
+            "$ref": "#/$defs/KbManualReceipt"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "excerpts",
+        "kbId",
+        "model",
+        "page",
+        "recent"
+      ],
+      "type": "object"
+    },
     "KbMentionScope": {
       "description": "A composer lookup is limited to a specific host and the libraries\navailable to its destination project. No project means global only.",
       "properties": {
@@ -19116,6 +19566,60 @@
     "kbManifest": {
       "$ref": "#/$defs/KbManifest"
     },
+    "kbManualAction": {
+      "$ref": "#/$defs/KbManualAction"
+    },
+    "kbManualCommitParams": {
+      "$ref": "#/$defs/KbManualCommitParams"
+    },
+    "kbManualCommitResult": {
+      "$ref": "#/$defs/KbManualCommitResult"
+    },
+    "kbManualExcerpt": {
+      "$ref": "#/$defs/KbManualExcerpt"
+    },
+    "kbManualKey": {
+      "$ref": "#/$defs/KbManualKey"
+    },
+    "kbManualOutline": {
+      "$ref": "#/$defs/KbManualOutline"
+    },
+    "kbManualOutlineParams": {
+      "$ref": "#/$defs/KbManualOutlineParams"
+    },
+    "kbManualReceipt": {
+      "$ref": "#/$defs/KbManualReceipt"
+    },
+    "kbManualRefineParams": {
+      "$ref": "#/$defs/KbManualRefineParams"
+    },
+    "kbManualRefineResult": {
+      "$ref": "#/$defs/KbManualRefineResult"
+    },
+    "kbManualReleaseResult": {
+      "$ref": "#/$defs/KbManualReleaseResult"
+    },
+    "kbManualRevertParams": {
+      "$ref": "#/$defs/KbManualRevertParams"
+    },
+    "kbManualReview": {
+      "$ref": "#/$defs/KbManualReview"
+    },
+    "kbManualReviewParams": {
+      "$ref": "#/$defs/KbManualReviewParams"
+    },
+    "kbManualSection": {
+      "$ref": "#/$defs/KbManualSection"
+    },
+    "kbManualTarget": {
+      "$ref": "#/$defs/KbManualTarget"
+    },
+    "kbManualTargetsParams": {
+      "$ref": "#/$defs/KbManualTargetsParams"
+    },
+    "kbManualTargetsResult": {
+      "$ref": "#/$defs/KbManualTargetsResult"
+    },
     "kbMentionScope": {
       "$ref": "#/$defs/KbMentionScope"
     },
@@ -20274,6 +20778,24 @@
     "kbListParams",
     "kbListResult",
     "kbManifest",
+    "kbManualAction",
+    "kbManualCommitParams",
+    "kbManualCommitResult",
+    "kbManualExcerpt",
+    "kbManualKey",
+    "kbManualOutline",
+    "kbManualOutlineParams",
+    "kbManualReceipt",
+    "kbManualRefineParams",
+    "kbManualRefineResult",
+    "kbManualReleaseResult",
+    "kbManualRevertParams",
+    "kbManualReview",
+    "kbManualReviewParams",
+    "kbManualSection",
+    "kbManualTarget",
+    "kbManualTargetsParams",
+    "kbManualTargetsResult",
     "kbMentionScope",
     "kbMountProjectParams",
     "kbMountProjectResult",

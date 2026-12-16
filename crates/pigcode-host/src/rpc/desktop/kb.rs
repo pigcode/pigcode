@@ -1,4 +1,4 @@
-//! Desktop full-access `kb.*` JSON-RPC 2.0 handlers (9 `desktop_only` + 45 `shared`) and
+//! Desktop full-access `kb.*` JSON-RPC 2.0 handlers (9 `desktop_only` + 52 `shared`) and
 //! role-aware shared dispatch helper reused by `rpc/mobile/kb.rs`.
 
 use pigcode_protocol::domain::DeviceRole;
@@ -616,6 +616,103 @@ pub(crate) async fn dispatch_shared_kb_method(
                 Err(e) => return Some(Err(e)),
             };
             encode_result(&kb.ask_release(&owner(), p))
+        }
+        shared::KB_MANUAL_TARGETS => {
+            let p = match decode_required_params(params) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            kb.manual_targets(&owner(), p)
+                .await
+                .map_err(map_err)
+                .and_then(|r| encode_result(&r))
+        }
+        shared::KB_MANUAL_OUTLINE => {
+            let p = match decode_required_params(params) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            kb.manual_outline(&owner(), p)
+                .await
+                .map_err(map_err)
+                .and_then(|r| encode_result(&r))
+        }
+        shared::KB_MANUAL_REVIEW => {
+            let p = match decode_required_params(params) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            kb.manual_review(&owner(), p)
+                .await
+                .map_err(map_err)
+                .and_then(|r| encode_result(&r))
+        }
+        shared::KB_MANUAL_COMMIT => {
+            // Protocol v1 tolerates new client metadata. Reject attempts to
+            // submit a second edit in place of the immutable reviewed one.
+            if params.as_ref().is_some_and(|p| {
+                std::iter::once(p).chain(p.get("key")).any(|part| {
+                    [
+                        "body",
+                        "content",
+                        "rawContent",
+                        "target",
+                        "noteKey",
+                        "relPath",
+                        "sectionId",
+                        "action",
+                        "source",
+                        "version",
+                        "verification",
+                        "evidence",
+                    ]
+                    .iter()
+                    .any(|field| part.get(field).is_some())
+                })
+            }) {
+                return Some(Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    "确认时不能更换正文、来源或目标，请重新核对差异。",
+                )));
+            }
+            let p = match decode_required_params(params) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            kb.manual_commit(&owner(), actor, p)
+                .await
+                .map_err(map_err)
+                .and_then(|r| encode_result(&r))
+        }
+        shared::KB_MANUAL_RELEASE => {
+            let p = match decode_required_params(params) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            kb.manual_release(&owner(), p)
+                .await
+                .map_err(map_err)
+                .and_then(|r| encode_result(&r))
+        }
+        shared::KB_MANUAL_REVERT => {
+            let p = match decode_required_params(params) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            kb.manual_revert(&owner(), p)
+                .await
+                .map_err(map_err)
+                .and_then(|r| encode_result(&r))
+        }
+        shared::KB_MANUAL_REFINE => {
+            let p = match decode_required_params(params) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            kb.manual_refine(&owner(), p)
+                .await
+                .map_err(map_err)
+                .and_then(|r| encode_result(&r))
         }
         shared::KB_DISTILL_PREVIEW => {
             let p: KbDistillPreviewParams = match decode_required_params(params) {

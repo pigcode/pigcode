@@ -61,6 +61,17 @@ CREATE TABLE IF NOT EXISTS capture_receipts(
     confirmed INTEGER NOT NULL DEFAULT 0
 );
 
+-- Private provenance and acknowledgements survive a full reindex. Contents
+-- live only in Markdown and the standard pre-write snapshot, never in receipts.
+CREATE TABLE IF NOT EXISTS manual_receipts(
+    review_id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    project TEXT NOT NULL,
+    receipt TEXT NOT NULL,
+    confirmed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_manual_receipts ON manual_receipts(owner,project);
+
 CREATE TABLE IF NOT EXISTS projection_versions(
     name TEXT PRIMARY KEY,
     version INTEGER NOT NULL

@@ -3060,6 +3060,7 @@ impl DesktopState {
             // All `BridgeEvent::Kb*` variants are intercepted earlier by `kb_apply_bridge_event`.
             BridgeEvent::KbListLoaded { .. }
             | BridgeEvent::KbAskReturned { .. }
+            | BridgeEvent::KbManualReturned { .. }
             | BridgeEvent::KbListFailed { .. }
             | BridgeEvent::KbTreeFailed { .. }
             | BridgeEvent::KbFolderPicked { .. }

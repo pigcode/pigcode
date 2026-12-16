@@ -30,6 +30,25 @@ fn position(p: SearchPassage) -> KbSearchPassage {
     }
 }
 
+fn annotate(source: &mut KbAskSource, note: &KbNoteDetail) {
+    source
+        .hit
+        .matched_fields
+        .retain(|field| field != "manual_conclusion");
+    source.version = version(&note.properties);
+    if let Some(loc) = &source.hit.passage
+        && let Some((conclusion, version)) =
+            pigcode_kb::manual::passage_context(&note.body, loc.block_index)
+    {
+        if conclusion {
+            source.hit.matched_fields.push("manual_conclusion".into());
+        }
+        if version.is_some() {
+            source.version = version;
+        }
+    }
+}
+
 fn within(scope: &KbAskScope, id: &KbId, note: &KbNoteSummary) -> bool {
     scope.kb_ids.contains(id)
         && scope
@@ -181,7 +200,7 @@ impl KnowledgeBaseManager {
             if !same_block(&note, &source) {
                 return Err(stale());
             }
-            source.version = version(&note.properties);
+            annotate(&mut source, &note);
             result.push(source);
         }
         Ok(result)
@@ -288,7 +307,7 @@ impl KnowledgeBaseManager {
                 newer.hit.matched_terms.clear();
                 newer.excerpt = quote;
                 newer.truncated = truncated;
-                newer.version = version(&note.properties);
+                annotate(&mut newer, &note);
                 result.latest = Some(newer);
             }
         }

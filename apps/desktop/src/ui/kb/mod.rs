@@ -31,6 +31,7 @@ pub mod left_pane;
 mod link_check;
 mod links;
 pub(crate) mod local;
+pub(crate) mod manual;
 mod mentions;
 mod navigation;
 mod pages;

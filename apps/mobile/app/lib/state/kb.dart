@@ -143,6 +143,14 @@ abstract interface class KbRpcClient {
   Future<KbAskOpenResult> askOpen(KbAskOpenParams params);
   Future<KbAskReleaseResult> askRelease(KbAskReleaseParams params);
 
+  Future<KbManualTargetsResult> manualTargets(KbManualTargetsParams params);
+  Future<KbManualOutline> manualOutline(KbManualOutlineParams params);
+  Future<KbManualReview> manualReview(KbManualReviewParams params);
+  Future<KbManualCommitResult> manualCommit(KbManualCommitParams params);
+  Future<KbManualReview> manualRevert(KbManualRevertParams params);
+  Future<KbManualReleaseResult> manualRelease(KbManualKey params);
+  Future<KbManualRefineResult> manualRefine(KbManualRefineParams params);
+
   Future<KbDistillPreviewResult> distillPreview(KbDistillPreviewParams params);
 
   Future<KbDistillCommitResult> distillCommit(KbDistillCommitParams params);
@@ -549,6 +557,59 @@ final class PigcodeKbRpcClient implements KbRpcClient {
     params: params.toJson(),
     fromJson: KbAskReleaseResult.fromJson,
   );
+
+  @override
+  Future<KbManualTargetsResult> manualTargets(KbManualTargetsParams params) =>
+      _invoke(
+        RpcMethods.kbManualTargets,
+        params: params.toJson(),
+        fromJson: KbManualTargetsResult.fromJson,
+      );
+
+  @override
+  Future<KbManualOutline> manualOutline(KbManualOutlineParams params) =>
+      _invoke(
+        RpcMethods.kbManualOutline,
+        params: params.toJson(),
+        fromJson: KbManualOutline.fromJson,
+      );
+
+  @override
+  Future<KbManualReview> manualReview(KbManualReviewParams params) => _invoke(
+    RpcMethods.kbManualReview,
+    params: params.toJson(),
+    fromJson: KbManualReview.fromJson,
+  );
+
+  @override
+  Future<KbManualCommitResult> manualCommit(KbManualCommitParams params) =>
+      _invoke(
+        RpcMethods.kbManualCommit,
+        params: params.toJson(),
+        fromJson: KbManualCommitResult.fromJson,
+      );
+
+  @override
+  Future<KbManualReview> manualRevert(KbManualRevertParams params) => _invoke(
+    RpcMethods.kbManualRevert,
+    params: params.toJson(),
+    fromJson: KbManualReview.fromJson,
+  );
+
+  @override
+  Future<KbManualReleaseResult> manualRelease(KbManualKey params) => _invoke(
+    RpcMethods.kbManualRelease,
+    params: params.toJson(),
+    fromJson: KbManualReleaseResult.fromJson,
+  );
+
+  @override
+  Future<KbManualRefineResult> manualRefine(KbManualRefineParams params) =>
+      _invoke(
+        RpcMethods.kbManualRefine,
+        params: params.toJson(),
+        fromJson: KbManualRefineResult.fromJson,
+      );
 
   @override
   Future<KbDistillPreviewResult> distillPreview(
@@ -4766,11 +4827,13 @@ final class KbNotifier extends Notifier<KbState> {
   // Slice 6: Thread ↔ KB Distill & Staged `@` Mentions
   // ---------------------------------------------------------------------------
 
-  /// A question belongs to one live host. Never reuse it after a reconnect.
-  KbRpcClient? askClient(HostId host) =>
+  /// A pending preview belongs to a single live host.
+  KbRpcClient? scopedClient(HostId host) =>
       !_disposed && state.isOnline && state.hostId == host
       ? _activeClient
       : null;
+
+  KbRpcClient? askClient(HostId host) => scopedClient(host);
 
   Future<KbOpenTab?> openAskCitation(
     KbAskSource source,

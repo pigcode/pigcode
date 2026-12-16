@@ -6,6 +6,7 @@ import 'package:pigcode_protocol_dart/pigcode_protocol.dart';
 
 import '../../app/theme.dart';
 import '../../state/kb.dart';
+import 'kb_manual_page.dart';
 
 /// Opens the one-click「沉淀到知识库」modal sheet (`kb.distill.preview` ->
 /// `kb.distill.commit`), returning the committed [KbNoteDetail] if saved.
@@ -274,6 +275,35 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
         _confirmed = false;
       });
     }
+  }
+
+  Future<void> _updateManual() async {
+    final draft = _draft;
+    if (draft == null || !_valid || _loadingPreview || _committing) return;
+    if (_hasPreedit) {
+      setState(() => _localError = '请先完成输入法选词。');
+      return;
+    }
+    final state = ref.read(kbProvider);
+    if (!state.canMention(draft.kbId, _sourceHost, draft.source.projectId) ||
+        _selectedKbId != draft.kbId ||
+        draft.source.hostId != _sourceHost) {
+      setState(() => _localError = '请选择此会话所属项目可用的知识库。');
+      return;
+    }
+    FocusScope.of(context).unfocus();
+    final changed = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => KbManualPage(
+          library: state.kbs.firstWhere((k) => k.id == draft.kbId),
+          source: draft.source,
+          editedBody: _bodyController.text == draft.body
+              ? null
+              : _bodyController.text,
+        ),
+      ),
+    );
+    if (mounted && changed == true) Navigator.of(context).pop();
   }
 
   Future<void> _commit() async {
@@ -746,17 +776,40 @@ class _KbDistillSheetState extends ConsumerState<KbDistillSheet> {
               top: false,
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(20, 10, 20, 12),
-                child: FilledButton(
-                  key: const ValueKey<String>('kb-distill-commit-button'),
-                  onPressed:
-                      (attached &&
-                          _valid &&
-                          (!_needsReview || _confirmed) &&
-                          !_loadingPreview &&
-                          !_committing)
-                      ? () => unawaited(_commit())
-                      : null,
-                  child: Text(_committing ? '正在写入知识库…' : '保存到知识库'),
+                child: Row(
+                  children: [
+                    if (draft?.extraction != null &&
+                        draft?.source.partial != null) ...[
+                      Expanded(
+                        child: OutlinedButton(
+                          key: const ValueKey('kb-distill-update'),
+                          onPressed:
+                              attached &&
+                                  _valid &&
+                                  !_loadingPreview &&
+                                  !_committing
+                              ? _updateManual
+                              : null,
+                          child: const Text('更新手册'),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                    ],
+                    Expanded(
+                      child: FilledButton(
+                        key: const ValueKey<String>('kb-distill-commit-button'),
+                        onPressed:
+                            (attached &&
+                                _valid &&
+                                (!_needsReview || _confirmed) &&
+                                !_loadingPreview &&
+                                !_committing)
+                            ? () => unawaited(_commit())
+                            : null,
+                        child: Text(_committing ? '正在写入…' : '新建笔记'),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),

@@ -3440,6 +3440,7 @@ mod images;
 mod input_bench;
 mod input_panels;
 mod link_check;
+mod manual;
 mod navigation;
 mod panels;
 mod recovery;

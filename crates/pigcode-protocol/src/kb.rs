@@ -3,6 +3,8 @@
 
 mod ask;
 pub use ask::*;
+mod manual;
+pub use manual::*;
 
 use std::collections::BTreeMap;
 use std::fmt;

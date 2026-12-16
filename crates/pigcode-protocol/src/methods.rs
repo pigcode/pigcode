@@ -122,6 +122,13 @@ pub mod shared {
     pub const KB_ASK_ANSWER: &str = "kb.ask.answer";
     pub const KB_ASK_OPEN: &str = "kb.ask.open";
     pub const KB_ASK_RELEASE: &str = "kb.ask.release";
+    pub const KB_MANUAL_TARGETS: &str = "kb.manual.targets";
+    pub const KB_MANUAL_OUTLINE: &str = "kb.manual.outline";
+    pub const KB_MANUAL_REVIEW: &str = "kb.manual.review";
+    pub const KB_MANUAL_COMMIT: &str = "kb.manual.commit";
+    pub const KB_MANUAL_REVERT: &str = "kb.manual.revert";
+    pub const KB_MANUAL_RELEASE: &str = "kb.manual.release";
+    pub const KB_MANUAL_REFINE: &str = "kb.manual.refine";
 }
 
 /// Real-time server-to-client JSON-RPC notification method names.
@@ -346,6 +353,13 @@ pub const MOBILE_ALLOWED_METHODS: &[&str] = &[
     shared::KB_ASK_ANSWER,
     shared::KB_ASK_OPEN,
     shared::KB_ASK_RELEASE,
+    shared::KB_MANUAL_TARGETS,
+    shared::KB_MANUAL_OUTLINE,
+    shared::KB_MANUAL_REVIEW,
+    shared::KB_MANUAL_COMMIT,
+    shared::KB_MANUAL_REVERT,
+    shared::KB_MANUAL_RELEASE,
+    shared::KB_MANUAL_REFINE,
 ];
 
 /// Full list of Desktop-only methods forbidden to Mobile clients.

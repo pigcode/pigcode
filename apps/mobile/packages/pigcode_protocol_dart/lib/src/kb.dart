@@ -346,6 +346,32 @@ enum KbLinkKind {
   String toJson() => wireValue;
 }
 
+enum KbManualAction {
+  append('append'),
+  replace('replace'),
+  end('end'),
+  revert('revert'),
+  unknown('unknown');
+
+  const KbManualAction(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static KbManualAction fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
 /// Category of individual note mutation broadcast via `kb.noteChanged`.
 enum KbNoteChangeKind {
   created('created'),
@@ -4109,6 +4135,858 @@ final class KbManifest {
 
   @override
   String toString() => 'KbManifest(assets: $assets, dailyNotes: $dailyNotes, description: $description, format: $format, ignoreGlobs: $ignoreGlobs, inbox: $inbox, links: $links, name: $name, schemaVersion: $schemaVersion)';
+}
+
+/// No path or content on commit. Confirm only the immutable host-generated diff.
+final class KbManualCommitParams {
+  const KbManualCommitParams({
+    required this.confirm,
+    required this.key,
+  });
+
+  factory KbManualCommitParams.fromJson(Map<String, Object?> json) {
+    return KbManualCommitParams(
+      confirm: readJsonBool(json, 'confirm'),
+      key: KbManualKey.fromJson(readJsonObject(json, 'key')),
+    );
+  }
+
+  final bool confirm;
+  final KbManualKey key;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'confirm': confirm,
+        'key': key.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbManualCommitParams &&
+          confirm == other.confirm &&
+          key == other.key);
+
+  @override
+  int get hashCode => Object.hash(
+        confirm.hashCode,
+        key.hashCode,
+      );
+
+  @override
+  String toString() => 'KbManualCommitParams(confirm: $confirm, key: $key)';
+}
+
+final class KbManualCommitResult {
+  const KbManualCommitResult({
+    required this.receipt,
+    required this.replayed,
+  });
+
+  factory KbManualCommitResult.fromJson(Map<String, Object?> json) {
+    return KbManualCommitResult(
+      receipt: KbManualReceipt.fromJson(readJsonObject(json, 'receipt')),
+      replayed: readJsonBool(json, 'replayed'),
+    );
+  }
+
+  final KbManualReceipt receipt;
+  final bool replayed;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'receipt': receipt.toJson(),
+        'replayed': replayed,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbManualCommitResult &&
+          receipt == other.receipt &&
+          replayed == other.replayed);
+
+  @override
+  int get hashCode => Object.hash(
+        receipt.hashCode,
+        replayed.hashCode,
+      );
+
+  @override
+  String toString() => 'KbManualCommitResult(receipt: $receipt, replayed: $replayed)';
+}
+
+final class KbManualExcerpt {
+  const KbManualExcerpt({
+    required this.seq,
+    required this.text,
+    required this.truncated,
+  });
+
+  factory KbManualExcerpt.fromJson(Map<String, Object?> json) {
+    return KbManualExcerpt(
+      seq: readJsonInt(json, 'seq'),
+      text: readJsonString(json, 'text'),
+      truncated: readJsonBool(json, 'truncated'),
+    );
+  }
+
+  final int seq;
+  final String text;
+  final bool truncated;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'seq': seq,
+        'text': text,
+        'truncated': truncated,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbManualExcerpt &&
+          seq == other.seq &&
+          text == other.text &&
+          truncated == other.truncated);
+
+  @override
+  int get hashCode => Object.hash(
+        seq.hashCode,
+        text.hashCode,
+        truncated.hashCode,
+      );
+
+  @override
+  String toString() => 'KbManualExcerpt(seq: $seq, text: $text, truncated: $truncated)';
+}
+
+/// Only the issuing host, project, thread and device can confirm a review.
+final class KbManualKey {
+  const KbManualKey({
+    required this.hostId,
+    required this.kbId,
+    required this.reviewId,
+    required this.threadId,
+  });
+
+  factory KbManualKey.fromJson(Map<String, Object?> json) {
+    return KbManualKey(
+      hostId: readJsonString(json, 'hostId'),
+      kbId: readJsonString(json, 'kbId'),
+      reviewId: readJsonString(json, 'reviewId'),
+      threadId: readJsonString(json, 'threadId'),
+    );
+  }
+
+  final HostId hostId;
+  final KbId kbId;
+  final String reviewId;
+  final ThreadId threadId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'hostId': hostId,
+        'kbId': kbId,
+        'reviewId': reviewId,
+        'threadId': threadId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbManualKey &&
+          hostId == other.hostId &&
+          kbId == other.kbId &&
+          reviewId == other.reviewId &&
+          threadId == other.threadId);
+
+  @override
+  int get hashCode => Object.hash(
+        hostId.hashCode,
+        kbId.hashCode,
+        reviewId.hashCode,
+        threadId.hashCode,
+      );
+
+  @override
+  String toString() => 'KbManualKey(hostId: $hostId, kbId: $kbId, reviewId: $reviewId, threadId: $threadId)';
+}
+
+final class KbManualOutline {
+  const KbManualOutline({
+    required this.sections,
+    required this.target,
+  });
+
+  factory KbManualOutline.fromJson(Map<String, Object?> json) {
+    return KbManualOutline(
+      sections: readJsonList<KbManualSection>(json, 'sections', (item) => KbManualSection.fromJson(coerceJsonObject(item, 'sections'))),
+      target: KbManualTarget.fromJson(readJsonObject(json, 'target')),
+    );
+  }
+
+  final List<KbManualSection> sections;
+  final KbManualTarget target;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'sections': sections.map((item) => item.toJson()).toList(),
+        'target': target.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbManualOutline &&
+          jsonDeepEquals(sections, other.sections) &&
+          target == other.target);
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(sections),
+        target.hashCode,
+      );
+
+  @override
+  String toString() => 'KbManualOutline(sections: $sections, target: $target)';
+}
+
+final class KbManualOutlineParams {
+  const KbManualOutlineParams({
+    required this.kbId,
+    required this.noteKey,
+    required this.source,
+  });
+
+  factory KbManualOutlineParams.fromJson(Map<String, Object?> json) {
+    return KbManualOutlineParams(
+      kbId: readJsonString(json, 'kbId'),
+      noteKey: readJsonString(json, 'noteKey'),
+      source: KbNoteSource.fromJson(readJsonObject(json, 'source')),
+    );
+  }
+
+  final KbId kbId;
+  final String noteKey;
+  final KbNoteSource source;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'kbId': kbId,
+        'noteKey': noteKey,
+        'source': source.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbManualOutlineParams &&
+          kbId == other.kbId &&
+          noteKey == other.noteKey &&
+          source == other.source);
+
+  @override
+  int get hashCode => Object.hash(
+        kbId.hashCode,
+        noteKey.hashCode,
+        source.hashCode,
+      );
+
+  @override
+  String toString() => 'KbManualOutlineParams(kbId: $kbId, noteKey: $noteKey, source: $source)';
+}
+
+/// Private history. Source identifiers never enter the updated Markdown.
+final class KbManualReceipt {
+  const KbManualReceipt({
+    required this.action,
+    required this.createdAt,
+    required this.current,
+    required this.headings,
+    required this.line,
+    required this.reviewId,
+    required this.snapshotId,
+    required this.source,
+    required this.target,
+  });
+
+  factory KbManualReceipt.fromJson(Map<String, Object?> json) {
+    return KbManualReceipt(
+      action: KbManualAction.fromJson(readJsonString(json, 'action')),
+      createdAt: readJsonString(json, 'createdAt'),
+      current: readJsonBool(json, 'current'),
+      headings: readJsonList<String>(json, 'headings', (item) => coerceJsonString(item, 'headings')),
+      line: readJsonInt(json, 'line'),
+      reviewId: readJsonString(json, 'reviewId'),
+      snapshotId: readJsonString(json, 'snapshotId'),
+      source: KbNoteSource.fromJson(readJsonObject(json, 'source')),
+      target: KbManualTarget.fromJson(readJsonObject(json, 'target')),
+    );
+  }
+
+  final KbManualAction action;
+  final String createdAt;
+  final bool current;
+  final List<String> headings;
+  final int line;
+  final String reviewId;
+  final KbSnapshotId snapshotId;
+  final KbNoteSource source;
+  final KbManualTarget target;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'action': action.toJson(),
+        'createdAt': createdAt,
+        'current': current,
+        'headings': headings,
+        'line': line,
+        'reviewId': reviewId,
+        'snapshotId': snapshotId,
+        'source': source.toJson(),
+        'target': target.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbManualReceipt &&
+          action == other.action &&
+          createdAt == other.createdAt &&
+          current == other.current &&
+          jsonDeepEquals(headings, other.headings) &&
+          line == other.line &&
+          reviewId == other.reviewId &&
+          snapshotId == other.snapshotId &&
+          source == other.source &&
+          target == other.target);
+
+  @override
+  int get hashCode => Object.hash(
+        action.hashCode,
+        createdAt.hashCode,
+        current.hashCode,
+        jsonDeepHash(headings),
+        line.hashCode,
+        reviewId.hashCode,
+        snapshotId.hashCode,
+        source.hashCode,
+        target.hashCode,
+      );
+
+  @override
+  String toString() => 'KbManualReceipt(action: $action, createdAt: $createdAt, current: $current, headings: $headings, line: $line, reviewId: $reviewId, snapshotId: $snapshotId, source: $source, target: $target)';
+}
+
+/// Only this explicitly supplied draft may be sent to the isolated local reader.
+final class KbManualRefineParams {
+  const KbManualRefineParams({
+    required this.body,
+    required this.kbId,
+    required this.source,
+  });
+
+  factory KbManualRefineParams.fromJson(Map<String, Object?> json) {
+    return KbManualRefineParams(
+      body: readJsonString(json, 'body'),
+      kbId: readJsonString(json, 'kbId'),
+      source: KbNoteSource.fromJson(readJsonObject(json, 'source')),
+    );
+  }
+
+  final String body;
+  final KbId kbId;
+  final KbNoteSource source;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'body': body,
+        'kbId': kbId,
+        'source': source.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbManualRefineParams &&
+          body == other.body &&
+          kbId == other.kbId &&
+          source == other.source);
+
+  @override
+  int get hashCode => Object.hash(
+        body.hashCode,
+        kbId.hashCode,
+        source.hashCode,
+      );
+
+  @override
+  String toString() => 'KbManualRefineParams(body: $body, kbId: $kbId, source: $source)';
+}
+
+final class KbManualRefineResult {
+  const KbManualRefineResult({
+    required this.excerpt,
+  });
+
+  factory KbManualRefineResult.fromJson(Map<String, Object?> json) {
+    return KbManualRefineResult(
+      excerpt: readJsonString(json, 'excerpt'),
+    );
+  }
+
+  final String excerpt;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'excerpt': excerpt,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbManualRefineResult &&
+          excerpt == other.excerpt);
+
+  @override
+  int get hashCode => excerpt.hashCode;
+
+  @override
+  String toString() => 'KbManualRefineResult(excerpt: $excerpt)';
+}
+
+final class KbManualReleaseResult {
+  const KbManualReleaseResult({
+    required this.released,
+  });
+
+  factory KbManualReleaseResult.fromJson(Map<String, Object?> json) {
+    return KbManualReleaseResult(
+      released: readJsonBool(json, 'released'),
+    );
+  }
+
+  final bool released;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'released': released,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbManualReleaseResult &&
+          released == other.released);
+
+  @override
+  int get hashCode => released.hashCode;
+
+  @override
+  String toString() => 'KbManualReleaseResult(released: $released)';
+}
+
+final class KbManualRevertParams {
+  const KbManualRevertParams({
+    required this.kbId,
+    required this.reviewId,
+    required this.source,
+  });
+
+  factory KbManualRevertParams.fromJson(Map<String, Object?> json) {
+    return KbManualRevertParams(
+      kbId: readJsonString(json, 'kbId'),
+      reviewId: readJsonString(json, 'reviewId'),
+      source: KbNoteSource.fromJson(readJsonObject(json, 'source')),
+    );
+  }
+
+  final KbId kbId;
+  final String reviewId;
+  final KbNoteSource source;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'kbId': kbId,
+        'reviewId': reviewId,
+        'source': source.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbManualRevertParams &&
+          kbId == other.kbId &&
+          reviewId == other.reviewId &&
+          source == other.source);
+
+  @override
+  int get hashCode => Object.hash(
+        kbId.hashCode,
+        reviewId.hashCode,
+        source.hashCode,
+      );
+
+  @override
+  String toString() => 'KbManualRevertParams(kbId: $kbId, reviewId: $reviewId, source: $source)';
+}
+
+final class KbManualReview {
+  const KbManualReview({
+    required this.action,
+    required this.addedLines,
+    required this.headings,
+    required this.key,
+    required this.line,
+    required this.removedLines,
+    required this.target,
+    required this.unifiedDiff,
+  });
+
+  factory KbManualReview.fromJson(Map<String, Object?> json) {
+    return KbManualReview(
+      action: KbManualAction.fromJson(readJsonString(json, 'action')),
+      addedLines: readJsonInt(json, 'addedLines'),
+      headings: readJsonList<String>(json, 'headings', (item) => coerceJsonString(item, 'headings')),
+      key: KbManualKey.fromJson(readJsonObject(json, 'key')),
+      line: readJsonInt(json, 'line'),
+      removedLines: readJsonInt(json, 'removedLines'),
+      target: KbManualTarget.fromJson(readJsonObject(json, 'target')),
+      unifiedDiff: readJsonString(json, 'unifiedDiff'),
+    );
+  }
+
+  final KbManualAction action;
+  final int addedLines;
+  final List<String> headings;
+  final KbManualKey key;
+  final int line;
+  final int removedLines;
+  final KbManualTarget target;
+  final String unifiedDiff;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'action': action.toJson(),
+        'addedLines': addedLines,
+        'headings': headings,
+        'key': key.toJson(),
+        'line': line,
+        'removedLines': removedLines,
+        'target': target.toJson(),
+        'unifiedDiff': unifiedDiff,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbManualReview &&
+          action == other.action &&
+          addedLines == other.addedLines &&
+          jsonDeepEquals(headings, other.headings) &&
+          key == other.key &&
+          line == other.line &&
+          removedLines == other.removedLines &&
+          target == other.target &&
+          unifiedDiff == other.unifiedDiff);
+
+  @override
+  int get hashCode => Object.hash(
+        action.hashCode,
+        addedLines.hashCode,
+        jsonDeepHash(headings),
+        key.hashCode,
+        line.hashCode,
+        removedLines.hashCode,
+        target.hashCode,
+        unifiedDiff.hashCode,
+      );
+
+  @override
+  String toString() => 'KbManualReview(action: $action, addedLines: $addedLines, headings: $headings, key: $key, line: $line, removedLines: $removedLines, target: $target, unifiedDiff: $unifiedDiff)';
+}
+
+final class KbManualReviewParams {
+  const KbManualReviewParams({
+    required this.action,
+    required this.body,
+    this.confirmPartial = false,
+    this.evidence,
+    this.sectionId,
+    required this.source,
+    required this.target,
+    this.verification,
+    this.version,
+  });
+
+  factory KbManualReviewParams.fromJson(Map<String, Object?> json) {
+    return KbManualReviewParams(
+      action: KbManualAction.fromJson(readJsonString(json, 'action')),
+      body: readJsonString(json, 'body'),
+      confirmPartial: readOptionalJsonBool(json, 'confirmPartial') ?? false,
+      evidence: readOptionalJsonString(json, 'evidence'),
+      sectionId: readOptionalJsonString(json, 'sectionId'),
+      source: KbNoteSource.fromJson(readJsonObject(json, 'source')),
+      target: KbManualTarget.fromJson(readJsonObject(json, 'target')),
+      verification: readOptionalJsonString(json, 'verification'),
+      version: readOptionalJsonString(json, 'version'),
+    );
+  }
+
+  final KbManualAction action;
+  final String body;
+  final bool confirmPartial;
+  final String? evidence;
+  final String? sectionId;
+  final KbNoteSource source;
+  final KbManualTarget target;
+  final String? verification;
+  final String? version;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'action': action.toJson(),
+        'body': body,
+        'confirmPartial': confirmPartial,
+        if (evidence != null) 'evidence': evidence,
+        if (sectionId != null) 'sectionId': sectionId,
+        'source': source.toJson(),
+        'target': target.toJson(),
+        if (verification != null) 'verification': verification,
+        if (version != null) 'version': version,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbManualReviewParams &&
+          action == other.action &&
+          body == other.body &&
+          confirmPartial == other.confirmPartial &&
+          evidence == other.evidence &&
+          sectionId == other.sectionId &&
+          source == other.source &&
+          target == other.target &&
+          verification == other.verification &&
+          version == other.version);
+
+  @override
+  int get hashCode => Object.hash(
+        action.hashCode,
+        body.hashCode,
+        confirmPartial.hashCode,
+        evidence.hashCode,
+        sectionId.hashCode,
+        source.hashCode,
+        target.hashCode,
+        verification.hashCode,
+        version.hashCode,
+      );
+
+  @override
+  String toString() => 'KbManualReviewParams(action: $action, body: $body, confirmPartial: $confirmPartial, evidence: $evidence, sectionId: $sectionId, source: $source, target: $target, verification: $verification, version: $version)';
+}
+
+/// The id binds a heading occurrence to its file version, even for identical paths.
+final class KbManualSection {
+  const KbManualSection({
+    required this.context,
+    required this.headings,
+    required this.id,
+    required this.line,
+  });
+
+  factory KbManualSection.fromJson(Map<String, Object?> json) {
+    return KbManualSection(
+      context: readJsonString(json, 'context'),
+      headings: readJsonList<String>(json, 'headings', (item) => coerceJsonString(item, 'headings')),
+      id: readJsonString(json, 'id'),
+      line: readJsonInt(json, 'line'),
+    );
+  }
+
+  final String context;
+  final List<String> headings;
+  final String id;
+  final int line;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'context': context,
+        'headings': headings,
+        'id': id,
+        'line': line,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbManualSection &&
+          context == other.context &&
+          jsonDeepEquals(headings, other.headings) &&
+          id == other.id &&
+          line == other.line);
+
+  @override
+  int get hashCode => Object.hash(
+        context.hashCode,
+        jsonDeepHash(headings),
+        id.hashCode,
+        line.hashCode,
+      );
+
+  @override
+  String toString() => 'KbManualSection(context: $context, headings: $headings, id: $id, line: $line)';
+}
+
+/// A pinned file identity. A name match cannot replace any of these preconditions.
+final class KbManualTarget {
+  const KbManualTarget({
+    required this.contentSha256,
+    required this.kbId,
+    required this.noteKey,
+    required this.relPath,
+    required this.revision,
+  });
+
+  factory KbManualTarget.fromJson(Map<String, Object?> json) {
+    return KbManualTarget(
+      contentSha256: readJsonString(json, 'contentSha256'),
+      kbId: readJsonString(json, 'kbId'),
+      noteKey: readJsonString(json, 'noteKey'),
+      relPath: readJsonString(json, 'relPath'),
+      revision: readJsonInt(json, 'revision'),
+    );
+  }
+
+  final String contentSha256;
+  final KbId kbId;
+  final String noteKey;
+  final String relPath;
+  final int revision;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'contentSha256': contentSha256,
+        'kbId': kbId,
+        'noteKey': noteKey,
+        'relPath': relPath,
+        'revision': revision,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbManualTarget &&
+          contentSha256 == other.contentSha256 &&
+          kbId == other.kbId &&
+          noteKey == other.noteKey &&
+          relPath == other.relPath &&
+          revision == other.revision);
+
+  @override
+  int get hashCode => Object.hash(
+        contentSha256.hashCode,
+        kbId.hashCode,
+        noteKey.hashCode,
+        relPath.hashCode,
+        revision.hashCode,
+      );
+
+  @override
+  String toString() => 'KbManualTarget(contentSha256: $contentSha256, kbId: $kbId, noteKey: $noteKey, relPath: $relPath, revision: $revision)';
+}
+
+final class KbManualTargetsParams {
+  const KbManualTargetsParams({
+    this.cursor,
+    required this.kbId,
+    this.query,
+    required this.source,
+  });
+
+  factory KbManualTargetsParams.fromJson(Map<String, Object?> json) {
+    return KbManualTargetsParams(
+      cursor: readOptionalJsonString(json, 'cursor'),
+      kbId: readJsonString(json, 'kbId'),
+      query: readOptionalJsonString(json, 'query'),
+      source: KbNoteSource.fromJson(readJsonObject(json, 'source')),
+    );
+  }
+
+  final String? cursor;
+  final KbId kbId;
+  final String? query;
+  final KbNoteSource source;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (cursor != null) 'cursor': cursor,
+        'kbId': kbId,
+        if (query != null) 'query': query,
+        'source': source.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbManualTargetsParams &&
+          cursor == other.cursor &&
+          kbId == other.kbId &&
+          query == other.query &&
+          source == other.source);
+
+  @override
+  int get hashCode => Object.hash(
+        cursor.hashCode,
+        kbId.hashCode,
+        query.hashCode,
+        source.hashCode,
+      );
+
+  @override
+  String toString() => 'KbManualTargetsParams(cursor: $cursor, kbId: $kbId, query: $query, source: $source)';
+}
+
+final class KbManualTargetsResult {
+  const KbManualTargetsResult({
+    required this.excerpts,
+    required this.kbId,
+    required this.model,
+    required this.page,
+    required this.recent,
+  });
+
+  factory KbManualTargetsResult.fromJson(Map<String, Object?> json) {
+    return KbManualTargetsResult(
+      excerpts: readJsonList<KbManualExcerpt>(json, 'excerpts', (item) => KbManualExcerpt.fromJson(coerceJsonObject(item, 'excerpts'))),
+      kbId: readJsonString(json, 'kbId'),
+      model: KbAskModel.fromJson(readJsonObject(json, 'model')),
+      page: KbSearchResult.fromJson(readJsonObject(json, 'page')),
+      recent: readJsonList<KbManualReceipt>(json, 'recent', (item) => KbManualReceipt.fromJson(coerceJsonObject(item, 'recent'))),
+    );
+  }
+
+  final List<KbManualExcerpt> excerpts;
+  final KbId kbId;
+  final KbAskModel model;
+  final KbSearchResult page;
+  final List<KbManualReceipt> recent;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'excerpts': excerpts.map((item) => item.toJson()).toList(),
+        'kbId': kbId,
+        'model': model.toJson(),
+        'page': page.toJson(),
+        'recent': recent.map((item) => item.toJson()).toList(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbManualTargetsResult &&
+          jsonDeepEquals(excerpts, other.excerpts) &&
+          kbId == other.kbId &&
+          model == other.model &&
+          page == other.page &&
+          jsonDeepEquals(recent, other.recent));
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(excerpts),
+        kbId.hashCode,
+        model.hashCode,
+        page.hashCode,
+        jsonDeepHash(recent),
+      );
+
+  @override
+  String toString() => 'KbManualTargetsResult(excerpts: $excerpts, kbId: $kbId, model: $model, page: $page, recent: $recent)';
 }
 
 /// A composer lookup is limited to a specific host and the libraries

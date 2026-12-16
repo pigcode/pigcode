@@ -30,6 +30,7 @@ pub mod fixtures;
 pub mod graph;
 pub mod importer;
 pub mod index;
+pub mod manual;
 pub mod meta;
 pub mod model;
 pub mod parser;

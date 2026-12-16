@@ -603,18 +603,34 @@ impl KbEngine {
             &current_content,
         )?;
 
-        atomic_write_checked(&abs, working.as_bytes(), || {
-            self.verify_original(&current_summary, &current_content)
+        self.publish_revision(&abs, &current_summary, &current_content, &working)
+    }
+
+    pub(crate) fn publish_revision(
+        &mut self,
+        abs: &Path,
+        current_summary: &NoteSummary,
+        current_content: &str,
+        working: &str,
+    ) -> Result<NoteDetail, EngineError> {
+        let rel_path = &current_summary.rel_path;
+        atomic_write_checked(abs, working.as_bytes(), || {
+            if resolve_path_within_root(&self.kb_root, rel_path)? != abs {
+                return Err(EngineError::PathTraversal {
+                    path: rel_path.clone(),
+                });
+            }
+            self.verify_original(current_summary, current_content)
         })?;
         if let Some(updated) = self.index.reindex_single_file(
             &self.kb_root,
-            &rel_path,
+            rel_path,
             Some(current_summary.revision + 1),
         )? {
             self.index
                 .retarget_history(&current_summary.note_key, &updated.note_key)?;
         }
-        self.read_note(&rel_path)
+        self.read_note(rel_path)
     }
 
     /// Renames or moves a note, automatically updating backlinks/relative links (unless overridden

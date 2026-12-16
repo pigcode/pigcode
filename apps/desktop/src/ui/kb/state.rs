@@ -373,6 +373,7 @@ pub enum DistillPicker {
 /// Modal state for Thread -> Knowledge Base one-click Distill (`kb.distill.{preview,commit}`).
 #[derive(Debug, Clone, Default)]
 pub struct KbDistillModalState {
+    pub(crate) manual: Box<super::manual::Panel>,
     pub request_id: Option<uuid::Uuid>,
     pub preview_baseline: Option<Box<KbDistillInputs>>,
     pub open: bool,

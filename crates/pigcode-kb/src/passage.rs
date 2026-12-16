@@ -35,7 +35,7 @@ fn block_id(block: &ParsedBlock) -> Option<&str> {
     split_trailing_block_id(&block.raw).map(|(_, id)| id)
 }
 
-fn heading(block: &ParsedBlock) -> Option<(u8, &str)> {
+pub(crate) fn heading(block: &ParsedBlock) -> Option<(u8, &str)> {
     let BlockKind::Heading {
         level,
         marker_range,

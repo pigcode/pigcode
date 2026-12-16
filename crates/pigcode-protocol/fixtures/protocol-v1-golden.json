@@ -139,7 +139,14 @@
       "kb.ask.prepare",
       "kb.ask.answer",
       "kb.ask.open",
-      "kb.ask.release"
+      "kb.ask.release",
+      "kb.manual.targets",
+      "kb.manual.outline",
+      "kb.manual.review",
+      "kb.manual.commit",
+      "kb.manual.revert",
+      "kb.manual.release",
+      "kb.manual.refine"
     ],
     "notifications": [
       "project.changed",

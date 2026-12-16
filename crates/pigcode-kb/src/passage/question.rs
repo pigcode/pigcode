@@ -225,6 +225,35 @@ impl KbIndex {
                 }
                 ranked.push((score, index, matches));
             }
+            // A manual's verification steps often repeat the symptoms more
+            // literally than its conclusion. Use the adjacent supporting
+            // fields as context, but never include their text in the quoted
+            // block. A field-specific lookup retains the original ordering.
+            if !["依据", "适用版本", "复测步骤", "修复提交", "回归测试"]
+                .iter()
+                .any(|k| lower.contains(k))
+            {
+                let mut conclusion = None;
+                let mut support = 0.0_f64;
+                for (score, index, terms) in ranked.iter_mut().rev() {
+                    let raw = blocks[*index].raw.trim();
+                    if crate::manual::supporting_field(raw) {
+                        support = support.max(*score);
+                        conclusion = Some(*index);
+                    } else {
+                        if let Some(field) = conclusion
+                            && !terms.is_empty()
+                            && blocks[*index + 1..field].iter().all(|b| {
+                                b.raw.trim().is_empty() || crate::manual::supporting_field(&b.raw)
+                            })
+                        {
+                            *score += support * 0.55;
+                        }
+                        support = 0.;
+                        conclusion = None;
+                    }
+                }
+            }
             ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
             for (score, index, matches) in ranked.into_iter().take(3) {
                 let raw = &blocks[index].raw;

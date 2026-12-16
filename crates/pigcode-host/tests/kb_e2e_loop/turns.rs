@@ -6,6 +6,8 @@ use pigcode_protocol::kb::KbId;
 
 #[path = "ask.rs"]
 mod ask;
+#[path = "manual.rs"]
+mod manual;
 #[path = "search.rs"]
 mod search;
 

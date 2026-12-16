@@ -857,8 +857,15 @@ fn kb_methods_role_authorization_and_mobile_redaction_are_strictly_enforced() {
         shared::KB_ASK_ANSWER,
         shared::KB_ASK_OPEN,
         shared::KB_ASK_RELEASE,
+        shared::KB_MANUAL_TARGETS,
+        shared::KB_MANUAL_OUTLINE,
+        shared::KB_MANUAL_REVIEW,
+        shared::KB_MANUAL_COMMIT,
+        shared::KB_MANUAL_REVERT,
+        shared::KB_MANUAL_RELEASE,
+        shared::KB_MANUAL_REFINE,
     ];
-    assert_eq!(kb_shared.len(), 45);
+    assert_eq!(kb_shared.len(), 52);
     let registered = MOBILE_ALLOWED_METHODS
         .iter()
         .copied()

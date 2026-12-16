@@ -641,6 +641,48 @@ pub trait KbRpcExt: HostRpcCaller {
     ) -> ClientRpcFuture<'a, Result<kb::KbAskModel, Self::Error>> {
         self.call_kb_typed(desktop_only::KB_ASK_INSTALL, params)
     }
+    fn kb_manual_targets<'a>(
+        &'a self,
+        params: &'a kb::KbManualTargetsParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbManualTargetsResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_MANUAL_TARGETS, params)
+    }
+    fn kb_manual_outline<'a>(
+        &'a self,
+        params: &'a kb::KbManualOutlineParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbManualOutline, Self::Error>> {
+        self.call_kb_typed(shared::KB_MANUAL_OUTLINE, params)
+    }
+    fn kb_manual_review<'a>(
+        &'a self,
+        params: &'a kb::KbManualReviewParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbManualReview, Self::Error>> {
+        self.call_kb_typed(shared::KB_MANUAL_REVIEW, params)
+    }
+    fn kb_manual_commit<'a>(
+        &'a self,
+        params: &'a kb::KbManualCommitParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbManualCommitResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_MANUAL_COMMIT, params)
+    }
+    fn kb_manual_revert<'a>(
+        &'a self,
+        params: &'a kb::KbManualRevertParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbManualReview, Self::Error>> {
+        self.call_kb_typed(shared::KB_MANUAL_REVERT, params)
+    }
+    fn kb_manual_release<'a>(
+        &'a self,
+        params: &'a kb::KbManualKey,
+    ) -> ClientRpcFuture<'a, Result<kb::KbManualReleaseResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_MANUAL_RELEASE, params)
+    }
+    fn kb_manual_refine<'a>(
+        &'a self,
+        params: &'a kb::KbManualRefineParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbManualRefineResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_MANUAL_REFINE, params)
+    }
     fn kb_distill_preview<'a>(
         &'a self,
         params: &'a kb::KbDistillPreviewParams,

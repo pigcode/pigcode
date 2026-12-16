@@ -391,6 +391,10 @@ pub fn mount_kb_distill_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
     if !d.open {
         return;
     }
+    if d.manual.open {
+        super::manual::mount(state, t, layer);
+        return;
+    }
     let cache = d.kb_id.as_ref().and_then(|id| state.kb.caches.get(id));
     let library = d
         .kb_id
@@ -663,7 +667,7 @@ pub fn mount_kb_distill_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
     } else if state.live_mode && d.draft.is_none() && !d.loading {
         "重试预览"
     } else {
-        "沉淀并打开"
+        "新建并打开"
     };
     let action = if blocked {
         el().key("kb-distill-commit-btn")
@@ -707,6 +711,24 @@ pub fn mount_kb_distill_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 t,
                 |s| s.kb_close_distill_modal(),
             ))
+            .children(
+                (!d.loading
+                    && !d.committing
+                    && !d.reviewing
+                    && d.draft
+                        .as_ref()
+                        .is_some_and(|dr| dr.extraction.is_some() && dr.source.partial.is_some()))
+                .then(|| {
+                    pill_secondary_btn(
+                        "kb-distill-update",
+                        "更新手册",
+                        None,
+                        false,
+                        t,
+                        DesktopState::kb_open_manual,
+                    )
+                }),
+            )
             .child(action),
     );
     layer.push(

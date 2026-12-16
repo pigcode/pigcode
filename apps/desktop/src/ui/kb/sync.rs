@@ -3586,6 +3586,10 @@ impl DesktopState {
     }
 
     pub fn kb_close_distill_modal(&mut self) {
+        if self.kb.distill.manual.open {
+            self.kb_manual_back();
+            return;
+        }
         if !self.kb.distill.committing {
             self.kb.distill = KbDistillModalState::default();
         }
@@ -3636,7 +3640,7 @@ impl DesktopState {
 
     pub fn kb_submit_distill_commit(&mut self) {
         let modal = &self.kb.distill;
-        if modal.committing || modal.loading || modal.reviewing {
+        if modal.manual.open || modal.committing || modal.loading || modal.reviewing {
             return;
         }
         if modal.has_preedit() {
@@ -5174,6 +5178,14 @@ impl DesktopState {
                 result,
             } => {
                 self.kb_ask_receive(host_id, ticket, result);
+                None
+            }
+            BridgeEvent::KbManualReturned {
+                host_id,
+                ticket,
+                result,
+            } => {
+                self.kb_manual_receive(host_id, ticket, result);
                 None
             }
             BridgeEvent::KbSearchLoaded {

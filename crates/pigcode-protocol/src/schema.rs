@@ -97,14 +97,18 @@ use crate::kb::{
     KbHistoryRestoreResult, KbId, KbImportExternalParams, KbImportExternalResult, KbImportReport,
     KbImportSourceKind, KbInboxConfig, KbLinkKind, KbLinksBacklinksParams, KbLinksBacklinksResult,
     KbLinksConfig, KbLinksOutlinksParams, KbLinksOutlinksResult, KbListParams, KbListResult,
-    KbManifest, KbMentionScope, KbMountProjectParams, KbMountProjectResult, KbNoteChangeKind,
-    KbNoteChangedParams, KbNoteCreateParams, KbNoteCreateResult, KbNoteDeleteParams,
-    KbNoteDeleteResult, KbNoteDetail, KbNoteReadParams, KbNoteReadResult, KbNoteRenameParams,
-    KbNoteRenameResult, KbNoteRestoreParams, KbNoteRestoreResult, KbNoteSource, KbNoteSummary,
-    KbNoteType, KbNoteUpdateParams, KbNoteUpdateResult, KbOutlinkItem, KbProjectMount,
-    KbPropertyDiagnostic, KbRegisterParams, KbRegisterResult, KbReindexParams, KbReindexResult,
-    KbSchemaChangeKind, KbSchemaChangedParams, KbSearchHit, KbSearchParams, KbSearchPassage,
-    KbSearchQuery, KbSearchResult, KbSelectOption, KbSnapshotId, KbSnapshotReason,
+    KbManifest, KbManualAction, KbManualCommitParams, KbManualCommitResult, KbManualExcerpt,
+    KbManualKey, KbManualOutline, KbManualOutlineParams, KbManualReceipt, KbManualRefineParams,
+    KbManualRefineResult, KbManualReleaseResult, KbManualRevertParams, KbManualReview,
+    KbManualReviewParams, KbManualSection, KbManualTarget, KbManualTargetsParams,
+    KbManualTargetsResult, KbMentionScope, KbMountProjectParams, KbMountProjectResult,
+    KbNoteChangeKind, KbNoteChangedParams, KbNoteCreateParams, KbNoteCreateResult,
+    KbNoteDeleteParams, KbNoteDeleteResult, KbNoteDetail, KbNoteReadParams, KbNoteReadResult,
+    KbNoteRenameParams, KbNoteRenameResult, KbNoteRestoreParams, KbNoteRestoreResult, KbNoteSource,
+    KbNoteSummary, KbNoteType, KbNoteUpdateParams, KbNoteUpdateResult, KbOutlinkItem,
+    KbProjectMount, KbPropertyDiagnostic, KbRegisterParams, KbRegisterResult, KbReindexParams,
+    KbReindexResult, KbSchemaChangeKind, KbSchemaChangedParams, KbSearchHit, KbSearchParams,
+    KbSearchPassage, KbSearchQuery, KbSearchResult, KbSelectOption, KbSnapshotId, KbSnapshotReason,
     KbSnapshotSummary, KbSortDirection, KbSortRule, KbSubscribeParams, KbSubscribeResult,
     KbSummary, KbTaskItem, KbTaskListParams, KbTaskListResult, KbTaskSetCheckedParams,
     KbTaskSetCheckedResult, KbTaskSetDueParams, KbTemplateApplyParams, KbTemplateApplyResult,
@@ -907,6 +911,24 @@ struct ProtocolV1Schema {
     kb_ask_open_result: KbAskOpenResult,
     kb_ask_release_params: KbAskReleaseParams,
     kb_ask_release_result: KbAskReleaseResult,
+    kb_manual_action: KbManualAction,
+    kb_manual_target: KbManualTarget,
+    kb_manual_section: KbManualSection,
+    kb_manual_excerpt: KbManualExcerpt,
+    kb_manual_targets_params: KbManualTargetsParams,
+    kb_manual_targets_result: KbManualTargetsResult,
+    kb_manual_outline_params: KbManualOutlineParams,
+    kb_manual_outline: KbManualOutline,
+    kb_manual_review_params: KbManualReviewParams,
+    kb_manual_key: KbManualKey,
+    kb_manual_review: KbManualReview,
+    kb_manual_commit_params: KbManualCommitParams,
+    kb_manual_receipt: KbManualReceipt,
+    kb_manual_commit_result: KbManualCommitResult,
+    kb_manual_revert_params: KbManualRevertParams,
+    kb_manual_release_result: KbManualReleaseResult,
+    kb_manual_refine_params: KbManualRefineParams,
+    kb_manual_refine_result: KbManualRefineResult,
 }
 
 /// Builds the canonicalized Draft 2020-12 JSON Schema for all Pigcode v1 protocol types.
@@ -1809,6 +1831,24 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "KbAskOpenResult"
         | "KbAskReleaseParams"
         | "KbAskReleaseResult"
+        | "KbManualAction"
+        | "KbManualTarget"
+        | "KbManualSection"
+        | "KbManualExcerpt"
+        | "KbManualTargetsParams"
+        | "KbManualTargetsResult"
+        | "KbManualOutlineParams"
+        | "KbManualOutline"
+        | "KbManualReviewParams"
+        | "KbManualKey"
+        | "KbManualReview"
+        | "KbManualCommitParams"
+        | "KbManualReceipt"
+        | "KbManualCommitResult"
+        | "KbManualRevertParams"
+        | "KbManualReleaseResult"
+        | "KbManualRefineParams"
+        | "KbManualRefineResult"
         | "KbSchemaChangedParams" => DartModule::Kb,
 
         other => {
@@ -3210,6 +3250,13 @@ fn render_dart_constants() -> String {
         ("kbAskAnswer", shared::KB_ASK_ANSWER),
         ("kbAskOpen", shared::KB_ASK_OPEN),
         ("kbAskRelease", shared::KB_ASK_RELEASE),
+        ("kbManualTargets", shared::KB_MANUAL_TARGETS),
+        ("kbManualOutline", shared::KB_MANUAL_OUTLINE),
+        ("kbManualReview", shared::KB_MANUAL_REVIEW),
+        ("kbManualCommit", shared::KB_MANUAL_COMMIT),
+        ("kbManualRevert", shared::KB_MANUAL_REVERT),
+        ("kbManualRelease", shared::KB_MANUAL_RELEASE),
+        ("kbManualRefine", shared::KB_MANUAL_REFINE),
     ];
     writeln!(
         out,
