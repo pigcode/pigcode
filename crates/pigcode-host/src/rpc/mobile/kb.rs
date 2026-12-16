@@ -1,7 +1,7 @@
 //! Mobile restricted-role `kb.*` JSON-RPC 2.0 handlers (`DeviceRole::Mobile`).
 //!
 //! Security invariants:
-//! - All 8 `desktop_only` `kb.*` methods are rejected with `ErrorCode::Forbidden` upstream by
+//! - All 9 `desktop_only` `kb.*` methods are rejected with `ErrorCode::Forbidden` upstream by
 //!   `authorize_method(DeviceRole::Mobile, method)` before reaching this module.
 //! - `kb.list` strictly redacts `rootPath = None` via `KbSummary::for_role(DeviceRole::Mobile)`.
 //! - Every `relPath` input is validated against path traversal, symlink escape, and reserved
@@ -106,9 +106,15 @@ pub(crate) async fn handle_mobile_kb(
                 }
                 return None;
             };
-            let result =
-                dispatch_shared_kb_method(&kb, DeviceRole::Mobile, "user_mobile", other, params)
-                    .await?;
+            let result = dispatch_shared_kb_method(
+                &kb,
+                DeviceRole::Mobile,
+                "user_mobile",
+                Some(&peer.device_id),
+                other,
+                params,
+            )
+            .await?;
             Some(match result {
                 Ok(value) => RpcMessage::Success(RpcSuccess::new(id, value)),
                 Err(err) => RpcMessage::Failure(RpcFailure::new(id, err)),

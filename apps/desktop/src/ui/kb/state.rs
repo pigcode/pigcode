@@ -1648,6 +1648,7 @@ pub struct KbWorkspaceState {
 
     // `⌘O` Quick Switcher
     pub quick_switcher: KbQuickSwitcherState,
+    pub(crate) ask: super::ask::Panel,
     pub(super) mention_lookup: super::mentions::Lookup,
     pub(crate) capture: super::capture::Capture,
     pub(crate) deadline: Option<super::deadline::Deadline>,
@@ -1728,6 +1729,7 @@ impl Default for KbWorkspaceState {
             distill: KbDistillModalState::default(),
             approval_ui: KbApprovalUiState::default(),
             quick_switcher: KbQuickSwitcherState::default(),
+            ask: Default::default(),
             mention_lookup: Default::default(),
             capture: Default::default(),
             deadline: None,

@@ -4,6 +4,8 @@ use pigcode_host::kb::prepare_run_kb_context;
 use pigcode_host::storage::{AgentSessionStatus, NewProject};
 use pigcode_protocol::kb::KbId;
 
+#[path = "ask.rs"]
+mod ask;
 #[path = "search.rs"]
 mod search;
 

@@ -158,6 +158,11 @@ abstract final class RpcMethods {
   static const String kbAssetReadChunk = 'kb.asset.readChunk';
   static const String kbDistillPreview = 'kb.distill.preview';
   static const String kbDistillCommit = 'kb.distill.commit';
+  static const String kbAskStatus = 'kb.ask.status';
+  static const String kbAskPrepare = 'kb.ask.prepare';
+  static const String kbAskAnswer = 'kb.ask.answer';
+  static const String kbAskOpen = 'kb.ask.open';
+  static const String kbAskRelease = 'kb.ask.release';
 
   /// Explicit Mobile RPC allowlist.
   static const List<String> mobileAllowed = <String>[
@@ -254,6 +259,11 @@ abstract final class RpcMethods {
     'kb.asset.readChunk',
     'kb.distill.preview',
     'kb.distill.commit',
+    'kb.ask.status',
+    'kb.ask.prepare',
+    'kb.ask.answer',
+    'kb.ask.open',
+    'kb.ask.release',
   ];
 
   /// Extension namespaces reserved in `session.welcome` for M2+.
@@ -382,6 +392,7 @@ abstract final class DesktopOnlyRpcMethods {
   static const String kbUnmountProject = 'kb.unmountProject';
   static const String kbReindex = 'kb.reindex';
   static const String kbImportExternal = 'kb.importExternal';
+  static const String kbAskInstall = 'kb.ask.install';
 
   /// Full list of Desktop-only methods.
   static const List<String> all = <String>[
@@ -473,6 +484,7 @@ abstract final class DesktopOnlyRpcMethods {
     'kb.unmountProject',
     'kb.reindex',
     'kb.importExternal',
+    'kb.ask.install',
   ];
 }
 

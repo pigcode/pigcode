@@ -1,6 +1,9 @@
 //! Canonical Pigcode Knowledge Base (`kb.*`) domain identifiers, enums, DTOs,
 //! JSON-RPC 2.0 request/response payloads, and real-time notification payloads.
 
+mod ask;
+pub use ask::*;
+
 use std::collections::BTreeMap;
 use std::fmt;
 

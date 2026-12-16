@@ -261,5 +261,17 @@ fn search_cost_with_ten_thousand_notes() {
             "query={text} owner={owner} count={expected} median={:?} median_with_locations={:?}",
             search[5], page[5]
         );
+        if !owner {
+            let mut evidence = Vec::new();
+            for _ in 0..11 {
+                let now = Instant::now();
+                let ranked = kb.index().answer_passages(text, None, None).unwrap();
+                evidence.push(now.elapsed());
+                assert_eq!(ranked.is_empty(), expected == 0, "{text}");
+                assert!(ranked.len() <= 8);
+            }
+            evidence.sort_unstable();
+            println!("ask={text} median={:?}", evidence[5]);
+        }
     }
 }

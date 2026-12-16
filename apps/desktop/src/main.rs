@@ -3406,6 +3406,16 @@ fn scene_kb_search(s: &mut DesktopState) {
     s.kb.quick_switcher.open = true;
 }
 
+fn scene_kb_ask(s: &mut DesktopState) {
+    scene_kb_workspace_light(s);
+    ui::kb::ask::scene(s, false);
+}
+
+fn scene_kb_ask_conflict(s: &mut DesktopState) {
+    scene_kb_workspace_dark(s);
+    ui::kb::ask::scene(s, true);
+}
+
 fn scene_kb_settings_wide(s: &mut DesktopState) {
     scene_kb_workspace_settings_light(s);
     s.appearance.full_width_page = true;
@@ -4270,6 +4280,8 @@ fn main() {
         ("kb-workspace-light", scene_kb_workspace_light),
         ("kb-note-find", scene_kb_note_find),
         ("kb-search", scene_kb_search),
+        ("kb-ask-light", scene_kb_ask),
+        ("kb-ask-conflict-dark", scene_kb_ask_conflict),
         ("kb-library", scene_kb_library),
         ("kb-properties", scene_kb_properties),
         ("kb-split", scene_kb_split),

@@ -1424,7 +1424,7 @@ impl DesktopState {
     }
 
     /// Queue a scroll once the virtualized rows for this note are mounted.
-    fn kb_reveal(&mut self, pane: usize, target: KbReveal, same_tab: bool) {
+    pub(super) fn kb_reveal(&mut self, pane: usize, target: KbReveal, same_tab: bool) {
         let Some(tab) = self.kb.pane_active_tab_mut(pane) else {
             return;
         };
@@ -5168,6 +5168,14 @@ impl DesktopState {
                 self.show_toast(format!("已恢复 {} 项{backup}", result.restored_count));
                 None
             }
+            BridgeEvent::KbAskReturned {
+                host_id,
+                ticket,
+                result,
+            } => {
+                self.kb_ask_receive(host_id, ticket, result);
+                None
+            }
             BridgeEvent::KbSearchLoaded {
                 host_id,
                 purpose,
@@ -5654,7 +5662,7 @@ impl DesktopState {
         }
     }
 
-    fn kb_mount_note_in_pane(
+    pub(super) fn kb_mount_note_in_pane(
         &mut self,
         host_id: HostId,
         kb_id: KbId,

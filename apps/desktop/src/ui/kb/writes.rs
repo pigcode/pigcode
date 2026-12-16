@@ -244,6 +244,7 @@ impl DesktopState {
     /// rendering loop for the last (debounced) write.
     pub(crate) fn kb_poll_write_deadlines(&mut self, tx: &mut Tx) -> bool {
         self.kb_schedule_workspace(tx);
+        self.kb_poll_ask(tx);
         self.kb_poll_tasks(tx);
         self.kb_wake_library_refresh(tx);
         self.kb_poll_graph_views(tx);

@@ -1077,6 +1077,11 @@ pub enum BridgeCommand {
         params: KbSearchParams,
         purpose: KbSearchPurpose,
     },
+    KbAsk {
+        host_id: HostId,
+        ticket: Uuid,
+        request: Box<kb_ask::AskCommand>,
+    },
     KbLinksRefresh {
         host_id: HostId,
         kb_id: KbId,
@@ -1970,6 +1975,11 @@ pub enum BridgeEvent {
         host_id: HostId,
         purpose: KbSearchPurpose,
         result: Result<KbSearchResult, String>,
+    },
+    KbAskReturned {
+        host_id: HostId,
+        ticket: Uuid,
+        result: Result<Box<kb_ask::AskReply>, String>,
     },
     KbLinksLoaded {
         kb_id: KbId,
@@ -5717,6 +5727,11 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     .send(BridgeEvent::Error(format!("回滚版本失败: {err}"))),
             }
         }
+        BridgeCommand::KbAsk {
+            host_id,
+            ticket,
+            request,
+        } => kb_ask::dispatch(ctx, host_id, ticket, *request),
         BridgeCommand::KbSearch {
             host_id,
             params,
@@ -6884,6 +6899,7 @@ fn spawn_workspace_git_refresh(
 mod agent_setup;
 mod connections;
 mod hydration;
+pub(crate) mod kb_ask;
 mod kb_images;
 mod remote_profiles;
 mod terminal;

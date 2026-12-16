@@ -11,6 +11,7 @@
 //! - Global overlays: `⌘O` Quick Switcher & KB management dialogs.
 
 pub mod approval_card;
+pub(crate) mod ask;
 mod board_drag;
 pub(crate) mod capture;
 pub mod center_pane;

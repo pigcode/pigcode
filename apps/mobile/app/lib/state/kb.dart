@@ -54,9 +54,10 @@ final class KbSchemaChangedEvent extends KbNotificationEvent {
 /// Strictly mobile-safe `kb.*` JSON-RPC 2.0 client contract.
 ///
 /// SECURITY INVARIANT: Exposes ONLY `shared` (`RpcMethods.mobileAllowed`)
-/// methods. None of the 8 `desktop_only` management methods (`kb.create`,
+/// methods. None of the 9 `desktop_only` management methods (`kb.create`,
 /// `kb.register`, `kb.unregister`, `kb.configure`, `kb.mountProject`,
-/// `kb.unmountProject`, `kb.reindex`, `kb.importExternal`) exist on this API.
+/// `kb.unmountProject`, `kb.reindex`, `kb.importExternal`, `kb.ask.install`)
+/// exist on this API.
 abstract interface class KbRpcClient {
   Stream<KbNotificationEvent> get notifications;
 
@@ -135,6 +136,12 @@ abstract interface class KbRpcClient {
   );
 
   Future<KbAssetReadChunkResult> readAssetChunk(KbAssetReadChunkParams params);
+
+  Future<KbAskModel> askStatus();
+  Future<KbAskPreview> askPrepare(KbAskPrepareParams params);
+  Future<KbAskResult> askAnswer(KbAskAnswerParams params);
+  Future<KbAskOpenResult> askOpen(KbAskOpenParams params);
+  Future<KbAskReleaseResult> askRelease(KbAskReleaseParams params);
 
   Future<KbDistillPreviewResult> distillPreview(KbDistillPreviewParams params);
 
@@ -513,6 +520,34 @@ final class PigcodeKbRpcClient implements KbRpcClient {
     RpcMethods.kbAssetReadChunk,
     params: params.toJson(),
     fromJson: KbAssetReadChunkResult.fromJson,
+  );
+
+  @override
+  Future<KbAskModel> askStatus() =>
+      _invoke(RpcMethods.kbAskStatus, fromJson: KbAskModel.fromJson);
+  @override
+  Future<KbAskPreview> askPrepare(KbAskPrepareParams params) => _invoke(
+    RpcMethods.kbAskPrepare,
+    params: params.toJson(),
+    fromJson: KbAskPreview.fromJson,
+  );
+  @override
+  Future<KbAskResult> askAnswer(KbAskAnswerParams params) => _invoke(
+    RpcMethods.kbAskAnswer,
+    params: params.toJson(),
+    fromJson: KbAskResult.fromJson,
+  );
+  @override
+  Future<KbAskOpenResult> askOpen(KbAskOpenParams params) => _invoke(
+    RpcMethods.kbAskOpen,
+    params: params.toJson(),
+    fromJson: KbAskOpenResult.fromJson,
+  );
+  @override
+  Future<KbAskReleaseResult> askRelease(KbAskReleaseParams params) => _invoke(
+    RpcMethods.kbAskRelease,
+    params: params.toJson(),
+    fromJson: KbAskReleaseResult.fromJson,
   );
 
   @override
@@ -2050,6 +2085,7 @@ final class KbNotifier extends Notifier<KbState> {
     KbId? kbId,
     bool activate = true,
     KbSearchHit? fromSearch,
+    KbNoteDetail? verifiedCitation,
   }) async {
     final generation = _attachGeneration;
     final requestedHost = state.hostId;
@@ -2094,11 +2130,14 @@ final class KbNotifier extends Notifier<KbState> {
 
     if (client != null) {
       try {
-        final res = await client.readNote(
-          KbNoteReadParams(kbId: targetKbId, relPath: relPath),
-        );
+        // kb.ask.open returns one verified version and its location together.
+        // Do not replace it with a later, unscoped read by path.
+        detail =
+            verifiedCitation ??
+            (await client.readNote(
+              KbNoteReadParams(kbId: targetKbId, relPath: relPath),
+            )).note;
         if (!_currentClient(client) || !currentSearch()) return null;
-        detail = res.note;
         if (fromSearch?.passage != null &&
             (detail.summary.noteKey != fromSearch!.note.noteKey ||
                 detail.contentSha256 != fromSearch.note.contentSha256)) {
@@ -4726,6 +4765,43 @@ final class KbNotifier extends Notifier<KbState> {
   // ---------------------------------------------------------------------------
   // Slice 6: Thread ↔ KB Distill & Staged `@` Mentions
   // ---------------------------------------------------------------------------
+
+  /// A question belongs to one live host. Never reuse it after a reconnect.
+  KbRpcClient? askClient(HostId host) =>
+      !_disposed && state.isOnline && state.hostId == host
+      ? _activeClient
+      : null;
+
+  Future<KbOpenTab?> openAskCitation(
+    KbAskSource source,
+    KbNoteDetail note,
+    KbAskScope scope,
+    KbRpcClient client,
+  ) async {
+    final hit = source.hit;
+    bool allowed() =>
+        identical(askClient(scope.hostId), client) &&
+        scope.kbIds.contains(hit.kbId) &&
+        state.canMention(hit.kbId, scope.hostId, scope.projectId);
+    if (!allowed() ||
+        hit.passage == null ||
+        hit.note.noteKey != note.summary.noteKey ||
+        hit.note.revision != note.summary.revision ||
+        hit.note.relPath != note.summary.relPath ||
+        hit.note.contentSha256 != note.contentSha256) {
+      return null;
+    }
+    if (state.activeKbId != hit.kbId) await selectKb(hit.kbId);
+    if (!allowed()) return null;
+    final tab = await openNote(
+      hit.note.relPath,
+      fromSearch: hit,
+      verifiedCitation: note,
+    );
+    if (tab == null || !allowed()) return null;
+    revealSourceBlock(tab, hit.passage!.blockIndex);
+    return tab;
+  }
 
   /// Calls `kb.distill.preview` to assemble a structured note draft from a
   /// Thread or Run with automatic `source` provenance.

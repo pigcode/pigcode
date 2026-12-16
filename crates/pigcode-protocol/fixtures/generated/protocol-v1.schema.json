@@ -7550,6 +7550,364 @@
       ],
       "type": "string"
     },
+    "KbAskAnswerParams": {
+      "description": "Allow only an explicit subset of the server-issued source IDs.",
+      "properties": {
+        "askId": {
+          "type": "string"
+        },
+        "sourceIds": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "askId",
+        "sourceIds"
+      ],
+      "type": "object"
+    },
+    "KbAskClaim": {
+      "description": "Every assertion must match one of the passages the model actually received.",
+      "properties": {
+        "sourceId": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sourceId",
+        "text"
+      ],
+      "type": "object"
+    },
+    "KbAskInstallParams": {
+      "description": "Only the local desktop can confirm a download.",
+      "properties": {
+        "confirmDownload": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "confirmDownload"
+      ],
+      "type": "object"
+    },
+    "KbAskModel": {
+      "properties": {
+        "downloadedBytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "message": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/KbAskModelState"
+        },
+        "totalBytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "downloadedBytes",
+        "message",
+        "name",
+        "state",
+        "totalBytes"
+      ],
+      "type": "object"
+    },
+    "KbAskModelState": {
+      "enum": [
+        "missing",
+        "installing",
+        "ready",
+        "failed",
+        "unsupported"
+      ],
+      "type": "string"
+    },
+    "KbAskOpenParams": {
+      "properties": {
+        "askId": {
+          "type": "string"
+        },
+        "sourceId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "askId",
+        "sourceId"
+      ],
+      "type": "object"
+    },
+    "KbAskOpenResult": {
+      "description": "Only Current has an editor payload. Changed may include a verified comparison.",
+      "properties": {
+        "askId": {
+          "type": "string"
+        },
+        "latest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbAskSource"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "note": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KbNoteDetail"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "notice": {
+          "type": "string"
+        },
+        "sourceId": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/KbAskSourceState"
+        }
+      },
+      "required": [
+        "askId",
+        "notice",
+        "sourceId",
+        "state"
+      ],
+      "type": "object"
+    },
+    "KbAskPrepareParams": {
+      "properties": {
+        "question": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/KbAskScope"
+        }
+      },
+      "required": [
+        "question",
+        "scope"
+      ],
+      "type": "object"
+    },
+    "KbAskPreview": {
+      "description": "Ephemeral, owner-scoped evidence. Preparing sources does not run the model.",
+      "properties": {
+        "askId": {
+          "type": "string"
+        },
+        "model": {
+          "$ref": "#/$defs/KbAskModel"
+        },
+        "notice": {
+          "type": "string"
+        },
+        "question": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/KbAskScope"
+        },
+        "sources": {
+          "items": {
+            "$ref": "#/$defs/KbAskSource"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "askId",
+        "model",
+        "notice",
+        "question",
+        "scope",
+        "sources"
+      ],
+      "type": "object"
+    },
+    "KbAskReleaseParams": {
+      "properties": {
+        "askId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "askId"
+      ],
+      "type": "object"
+    },
+    "KbAskReleaseResult": {
+      "properties": {
+        "released": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "released"
+      ],
+      "type": "object"
+    },
+    "KbAskResult": {
+      "properties": {
+        "askId": {
+          "type": "string"
+        },
+        "claims": {
+          "items": {
+            "$ref": "#/$defs/KbAskClaim"
+          },
+          "type": "array"
+        },
+        "modelUsed": {
+          "type": "boolean"
+        },
+        "notice": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/KbAskStatus"
+        }
+      },
+      "required": [
+        "askId",
+        "claims",
+        "modelUsed",
+        "notice",
+        "status"
+      ],
+      "type": "object"
+    },
+    "KbAskScope": {
+      "description": "Explicit library IDs on a single host. Empty is never shorthand for all libraries.",
+      "properties": {
+        "contentSha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "folderPrefix": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hostId": {
+          "$ref": "#/$defs/HostId"
+        },
+        "kbIds": {
+          "items": {
+            "$ref": "#/$defs/KbId"
+          },
+          "type": "array"
+        },
+        "noteKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "projectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "threadId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "hostId",
+        "kbIds"
+      ],
+      "type": "object"
+    },
+    "KbAskSource": {
+      "description": "A verified Markdown block and its location, bound to this request.",
+      "properties": {
+        "excerpt": {
+          "type": "string"
+        },
+        "hit": {
+          "$ref": "#/$defs/KbSearchHit"
+        },
+        "kbName": {
+          "type": "string"
+        },
+        "sourceId": {
+          "type": "string"
+        },
+        "truncated": {
+          "default": false,
+          "description": "Clipped blocks are available for inspection but cannot support an answer.",
+          "type": "boolean"
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "excerpt",
+        "hit",
+        "kbName",
+        "sourceId"
+      ],
+      "type": "object"
+    },
+    "KbAskSourceState": {
+      "enum": [
+        "current",
+        "changed",
+        "unavailable"
+      ],
+      "type": "string"
+    },
+    "KbAskStatus": {
+      "enum": [
+        "answered",
+        "insufficient",
+        "conflict",
+        "sources_only"
+      ],
+      "type": "string"
+    },
     "KbAssetConfig": {
       "description": "Asset storage policy stored in `.pigcode-kb/manifest.json`.",
       "properties": {
@@ -18521,6 +18879,54 @@
     "kbAnchorKind": {
       "$ref": "#/$defs/KbAnchorKind"
     },
+    "kbAskAnswerParams": {
+      "$ref": "#/$defs/KbAskAnswerParams"
+    },
+    "kbAskClaim": {
+      "$ref": "#/$defs/KbAskClaim"
+    },
+    "kbAskInstallParams": {
+      "$ref": "#/$defs/KbAskInstallParams"
+    },
+    "kbAskModel": {
+      "$ref": "#/$defs/KbAskModel"
+    },
+    "kbAskModelState": {
+      "$ref": "#/$defs/KbAskModelState"
+    },
+    "kbAskOpenParams": {
+      "$ref": "#/$defs/KbAskOpenParams"
+    },
+    "kbAskOpenResult": {
+      "$ref": "#/$defs/KbAskOpenResult"
+    },
+    "kbAskPrepareParams": {
+      "$ref": "#/$defs/KbAskPrepareParams"
+    },
+    "kbAskPreview": {
+      "$ref": "#/$defs/KbAskPreview"
+    },
+    "kbAskReleaseParams": {
+      "$ref": "#/$defs/KbAskReleaseParams"
+    },
+    "kbAskReleaseResult": {
+      "$ref": "#/$defs/KbAskReleaseResult"
+    },
+    "kbAskResult": {
+      "$ref": "#/$defs/KbAskResult"
+    },
+    "kbAskScope": {
+      "$ref": "#/$defs/KbAskScope"
+    },
+    "kbAskSource": {
+      "$ref": "#/$defs/KbAskSource"
+    },
+    "kbAskSourceState": {
+      "$ref": "#/$defs/KbAskSourceState"
+    },
+    "kbAskStatus": {
+      "$ref": "#/$defs/KbAskStatus"
+    },
     "kbAssetConfig": {
       "$ref": "#/$defs/KbAssetConfig"
     },
@@ -19789,6 +20195,22 @@
     "kbAgentPolicy",
     "kbAnchor",
     "kbAnchorKind",
+    "kbAskAnswerParams",
+    "kbAskClaim",
+    "kbAskInstallParams",
+    "kbAskModel",
+    "kbAskModelState",
+    "kbAskOpenParams",
+    "kbAskOpenResult",
+    "kbAskPrepareParams",
+    "kbAskPreview",
+    "kbAskReleaseParams",
+    "kbAskReleaseResult",
+    "kbAskResult",
+    "kbAskScope",
+    "kbAskSource",
+    "kbAskSourceState",
+    "kbAskStatus",
     "kbAssetConfig",
     "kbAssetReadChunkParams",
     "kbAssetReadChunkResult",

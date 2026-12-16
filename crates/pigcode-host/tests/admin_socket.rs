@@ -2710,13 +2710,13 @@ async fn desktop_rpc_management_methods_and_all_registered_methods_routed() {
     let fixture = build_test_host_fixture().await;
     let dispatcher = &fixture.dispatcher;
 
-    // Confirm total canonical Desktop method count is exactly 181 (93 shared + 88 desktop-only)
-    assert_eq!(MOBILE_ALLOWED_METHODS.len(), 93);
+    // Confirm total canonical Desktop method count is exactly 187 (98 shared + 89 desktop-only)
+    assert_eq!(MOBILE_ALLOWED_METHODS.len(), 98);
     assert!(MOBILE_ALLOWED_METHODS.contains(&"kb.task.setDue"));
     assert!(MOBILE_ALLOWED_METHODS.contains(&"kb.capture"));
     assert!(MOBILE_ALLOWED_METHODS.contains(&"kb.task.list"));
     assert!(MOBILE_ALLOWED_METHODS.contains(&"kb.task.setChecked"));
-    assert_eq!(DESKTOP_ONLY_METHODS.len(), 88);
+    assert_eq!(DESKTOP_ONLY_METHODS.len(), 89);
 
     for method in MOBILE_ALLOWED_METHODS
         .iter()

@@ -2,6 +2,7 @@
 //! (`<profileDir>/kb/<kb-id>/`), debounced FS watcher integration, real-time `HostEvent::Kb*`
 //! emission, and unified async service facade for Desktop/Mobile RPC and built-in MCP tools.
 
+mod ask;
 mod capture;
 mod references;
 mod tasks;
@@ -423,6 +424,7 @@ fn apply_blank_note_defaults(
 }
 
 struct ManagerInner {
+    ask: ask::Sessions,
     run_references: Mutex<references::Bindings>,
     profile_dir: PathBuf,
     storage: StorageHandle,
@@ -483,6 +485,7 @@ impl KnowledgeBaseManager {
         };
 
         let inner = Arc::new(ManagerInner {
+            ask: ask::Sessions::new(&profile_dir),
             run_references: Mutex::default(),
             profile_dir,
             storage,

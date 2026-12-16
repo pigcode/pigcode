@@ -605,6 +605,42 @@ pub trait KbRpcExt: HostRpcCaller {
         self.call_kb_typed(shared::KB_VIEW_DELETE, params)
     }
 
+    fn kb_ask_status<'a>(
+        &'a self,
+        params: &'a (),
+    ) -> ClientRpcFuture<'a, Result<kb::KbAskModel, Self::Error>> {
+        self.call_kb_typed(shared::KB_ASK_STATUS, params)
+    }
+    fn kb_ask_prepare<'a>(
+        &'a self,
+        params: &'a kb::KbAskPrepareParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbAskPreview, Self::Error>> {
+        self.call_kb_typed(shared::KB_ASK_PREPARE, params)
+    }
+    fn kb_ask_answer<'a>(
+        &'a self,
+        params: &'a kb::KbAskAnswerParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbAskResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_ASK_ANSWER, params)
+    }
+    fn kb_ask_open<'a>(
+        &'a self,
+        params: &'a kb::KbAskOpenParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbAskOpenResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_ASK_OPEN, params)
+    }
+    fn kb_ask_release<'a>(
+        &'a self,
+        params: &'a kb::KbAskReleaseParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbAskReleaseResult, Self::Error>> {
+        self.call_kb_typed(shared::KB_ASK_RELEASE, params)
+    }
+    fn kb_ask_install<'a>(
+        &'a self,
+        params: &'a kb::KbAskInstallParams,
+    ) -> ClientRpcFuture<'a, Result<kb::KbAskModel, Self::Error>> {
+        self.call_kb_typed(desktop_only::KB_ASK_INSTALL, params)
+    }
     fn kb_distill_preview<'a>(
         &'a self,
         params: &'a kb::KbDistillPreviewParams,

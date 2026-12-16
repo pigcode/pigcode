@@ -794,8 +794,9 @@ fn kb_methods_role_authorization_and_mobile_redaction_are_strictly_enforced() {
         desktop_only::KB_UNMOUNT_PROJECT,
         desktop_only::KB_REINDEX,
         desktop_only::KB_IMPORT_EXTERNAL,
+        desktop_only::KB_ASK_INSTALL,
     ];
-    assert_eq!(kb_desktop_only.len(), 8);
+    assert_eq!(kb_desktop_only.len(), 9);
     for method in kb_desktop_only {
         assert_eq!(
             authorize_method(DeviceRole::Desktop, method),
@@ -851,8 +852,13 @@ fn kb_methods_role_authorization_and_mobile_redaction_are_strictly_enforced() {
         shared::KB_ASSET_READ_CHUNK,
         shared::KB_DISTILL_PREVIEW,
         shared::KB_DISTILL_COMMIT,
+        shared::KB_ASK_STATUS,
+        shared::KB_ASK_PREPARE,
+        shared::KB_ASK_ANSWER,
+        shared::KB_ASK_OPEN,
+        shared::KB_ASK_RELEASE,
     ];
-    assert_eq!(kb_shared.len(), 40);
+    assert_eq!(kb_shared.len(), 45);
     let registered = MOBILE_ALLOWED_METHODS
         .iter()
         .copied()

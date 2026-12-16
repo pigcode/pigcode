@@ -66,6 +66,84 @@ enum KbAnchorKind {
   String toJson() => wireValue;
 }
 
+enum KbAskModelState {
+  missing('missing'),
+  installing('installing'),
+  ready('ready'),
+  failed('failed'),
+  unsupported('unsupported'),
+  unknown('unknown');
+
+  const KbAskModelState(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static KbAskModelState fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+enum KbAskSourceState {
+  current('current'),
+  changed('changed'),
+  unavailable('unavailable'),
+  unknown('unknown');
+
+  const KbAskSourceState(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static KbAskSourceState fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+enum KbAskStatus {
+  answered('answered'),
+  insufficient('insufficient'),
+  conflict('conflict'),
+  sourcesOnly('sources_only'),
+  unknown('unknown');
+
+  const KbAskStatus(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static KbAskStatus fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
 /// Storage placement strategy for newly uploaded Knowledge Base assets.
 enum KbAssetStrategy {
   centralFolder('central_folder'),
@@ -536,6 +614,621 @@ final class KbAnchor {
 
   @override
   String toString() => 'KbAnchor(anchorId: $anchorId, kind: $kind, label: $label, level: $level, lineNo: $lineNo)';
+}
+
+/// Allow only an explicit subset of the server-issued source IDs.
+final class KbAskAnswerParams {
+  const KbAskAnswerParams({
+    required this.askId,
+    required this.sourceIds,
+  });
+
+  factory KbAskAnswerParams.fromJson(Map<String, Object?> json) {
+    return KbAskAnswerParams(
+      askId: readJsonString(json, 'askId'),
+      sourceIds: readJsonList<String>(json, 'sourceIds', (item) => coerceJsonString(item, 'sourceIds')),
+    );
+  }
+
+  final String askId;
+  final List<String> sourceIds;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'askId': askId,
+        'sourceIds': sourceIds,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbAskAnswerParams &&
+          askId == other.askId &&
+          jsonDeepEquals(sourceIds, other.sourceIds));
+
+  @override
+  int get hashCode => Object.hash(
+        askId.hashCode,
+        jsonDeepHash(sourceIds),
+      );
+
+  @override
+  String toString() => 'KbAskAnswerParams(askId: $askId, sourceIds: $sourceIds)';
+}
+
+/// Every assertion must match one of the passages the model actually received.
+final class KbAskClaim {
+  const KbAskClaim({
+    required this.sourceId,
+    required this.text,
+  });
+
+  factory KbAskClaim.fromJson(Map<String, Object?> json) {
+    return KbAskClaim(
+      sourceId: readJsonString(json, 'sourceId'),
+      text: readJsonString(json, 'text'),
+    );
+  }
+
+  final String sourceId;
+  final String text;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'sourceId': sourceId,
+        'text': text,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbAskClaim &&
+          sourceId == other.sourceId &&
+          text == other.text);
+
+  @override
+  int get hashCode => Object.hash(
+        sourceId.hashCode,
+        text.hashCode,
+      );
+
+  @override
+  String toString() => 'KbAskClaim(sourceId: $sourceId, text: $text)';
+}
+
+/// Only the local desktop can confirm a download.
+final class KbAskInstallParams {
+  const KbAskInstallParams({
+    required this.confirmDownload,
+  });
+
+  factory KbAskInstallParams.fromJson(Map<String, Object?> json) {
+    return KbAskInstallParams(
+      confirmDownload: readJsonBool(json, 'confirmDownload'),
+    );
+  }
+
+  final bool confirmDownload;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'confirmDownload': confirmDownload,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbAskInstallParams &&
+          confirmDownload == other.confirmDownload);
+
+  @override
+  int get hashCode => confirmDownload.hashCode;
+
+  @override
+  String toString() => 'KbAskInstallParams(confirmDownload: $confirmDownload)';
+}
+
+final class KbAskModel {
+  const KbAskModel({
+    required this.downloadedBytes,
+    required this.message,
+    required this.name,
+    required this.state,
+    required this.totalBytes,
+  });
+
+  factory KbAskModel.fromJson(Map<String, Object?> json) {
+    return KbAskModel(
+      downloadedBytes: readJsonInt(json, 'downloadedBytes'),
+      message: readJsonString(json, 'message'),
+      name: readJsonString(json, 'name'),
+      state: KbAskModelState.fromJson(readJsonString(json, 'state')),
+      totalBytes: readJsonInt(json, 'totalBytes'),
+    );
+  }
+
+  final int downloadedBytes;
+  final String message;
+  final String name;
+  final KbAskModelState state;
+  final int totalBytes;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'downloadedBytes': downloadedBytes,
+        'message': message,
+        'name': name,
+        'state': state.toJson(),
+        'totalBytes': totalBytes,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbAskModel &&
+          downloadedBytes == other.downloadedBytes &&
+          message == other.message &&
+          name == other.name &&
+          state == other.state &&
+          totalBytes == other.totalBytes);
+
+  @override
+  int get hashCode => Object.hash(
+        downloadedBytes.hashCode,
+        message.hashCode,
+        name.hashCode,
+        state.hashCode,
+        totalBytes.hashCode,
+      );
+
+  @override
+  String toString() => 'KbAskModel(downloadedBytes: $downloadedBytes, message: $message, name: $name, state: $state, totalBytes: $totalBytes)';
+}
+
+final class KbAskOpenParams {
+  const KbAskOpenParams({
+    required this.askId,
+    required this.sourceId,
+  });
+
+  factory KbAskOpenParams.fromJson(Map<String, Object?> json) {
+    return KbAskOpenParams(
+      askId: readJsonString(json, 'askId'),
+      sourceId: readJsonString(json, 'sourceId'),
+    );
+  }
+
+  final String askId;
+  final String sourceId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'askId': askId,
+        'sourceId': sourceId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbAskOpenParams &&
+          askId == other.askId &&
+          sourceId == other.sourceId);
+
+  @override
+  int get hashCode => Object.hash(
+        askId.hashCode,
+        sourceId.hashCode,
+      );
+
+  @override
+  String toString() => 'KbAskOpenParams(askId: $askId, sourceId: $sourceId)';
+}
+
+/// Only Current has an editor payload. Changed may include a verified comparison.
+final class KbAskOpenResult {
+  const KbAskOpenResult({
+    required this.askId,
+    this.latest,
+    this.note,
+    required this.notice,
+    required this.sourceId,
+    required this.state,
+  });
+
+  factory KbAskOpenResult.fromJson(Map<String, Object?> json) {
+    return KbAskOpenResult(
+      askId: readJsonString(json, 'askId'),
+      latest: readOptionalJsonModel(json, 'latest', KbAskSource.fromJson),
+      note: readOptionalJsonModel(json, 'note', KbNoteDetail.fromJson),
+      notice: readJsonString(json, 'notice'),
+      sourceId: readJsonString(json, 'sourceId'),
+      state: KbAskSourceState.fromJson(readJsonString(json, 'state')),
+    );
+  }
+
+  final String askId;
+  final KbAskSource? latest;
+  final KbNoteDetail? note;
+  final String notice;
+  final String sourceId;
+  final KbAskSourceState state;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'askId': askId,
+        if (latest case final value?) 'latest': value.toJson(),
+        if (note case final value?) 'note': value.toJson(),
+        'notice': notice,
+        'sourceId': sourceId,
+        'state': state.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbAskOpenResult &&
+          askId == other.askId &&
+          latest == other.latest &&
+          note == other.note &&
+          notice == other.notice &&
+          sourceId == other.sourceId &&
+          state == other.state);
+
+  @override
+  int get hashCode => Object.hash(
+        askId.hashCode,
+        latest.hashCode,
+        note.hashCode,
+        notice.hashCode,
+        sourceId.hashCode,
+        state.hashCode,
+      );
+
+  @override
+  String toString() => 'KbAskOpenResult(askId: $askId, latest: $latest, note: $note, notice: $notice, sourceId: $sourceId, state: $state)';
+}
+
+final class KbAskPrepareParams {
+  const KbAskPrepareParams({
+    required this.question,
+    required this.scope,
+  });
+
+  factory KbAskPrepareParams.fromJson(Map<String, Object?> json) {
+    return KbAskPrepareParams(
+      question: readJsonString(json, 'question'),
+      scope: KbAskScope.fromJson(readJsonObject(json, 'scope')),
+    );
+  }
+
+  final String question;
+  final KbAskScope scope;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'question': question,
+        'scope': scope.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbAskPrepareParams &&
+          question == other.question &&
+          scope == other.scope);
+
+  @override
+  int get hashCode => Object.hash(
+        question.hashCode,
+        scope.hashCode,
+      );
+
+  @override
+  String toString() => 'KbAskPrepareParams(question: $question, scope: $scope)';
+}
+
+/// Ephemeral, owner-scoped evidence. Preparing sources does not run the model.
+final class KbAskPreview {
+  const KbAskPreview({
+    required this.askId,
+    required this.model,
+    required this.notice,
+    required this.question,
+    required this.scope,
+    required this.sources,
+  });
+
+  factory KbAskPreview.fromJson(Map<String, Object?> json) {
+    return KbAskPreview(
+      askId: readJsonString(json, 'askId'),
+      model: KbAskModel.fromJson(readJsonObject(json, 'model')),
+      notice: readJsonString(json, 'notice'),
+      question: readJsonString(json, 'question'),
+      scope: KbAskScope.fromJson(readJsonObject(json, 'scope')),
+      sources: readJsonList<KbAskSource>(json, 'sources', (item) => KbAskSource.fromJson(coerceJsonObject(item, 'sources'))),
+    );
+  }
+
+  final String askId;
+  final KbAskModel model;
+  final String notice;
+  final String question;
+  final KbAskScope scope;
+  final List<KbAskSource> sources;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'askId': askId,
+        'model': model.toJson(),
+        'notice': notice,
+        'question': question,
+        'scope': scope.toJson(),
+        'sources': sources.map((item) => item.toJson()).toList(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbAskPreview &&
+          askId == other.askId &&
+          model == other.model &&
+          notice == other.notice &&
+          question == other.question &&
+          scope == other.scope &&
+          jsonDeepEquals(sources, other.sources));
+
+  @override
+  int get hashCode => Object.hash(
+        askId.hashCode,
+        model.hashCode,
+        notice.hashCode,
+        question.hashCode,
+        scope.hashCode,
+        jsonDeepHash(sources),
+      );
+
+  @override
+  String toString() => 'KbAskPreview(askId: $askId, model: $model, notice: $notice, question: $question, scope: $scope, sources: $sources)';
+}
+
+final class KbAskReleaseParams {
+  const KbAskReleaseParams({
+    required this.askId,
+  });
+
+  factory KbAskReleaseParams.fromJson(Map<String, Object?> json) {
+    return KbAskReleaseParams(
+      askId: readJsonString(json, 'askId'),
+    );
+  }
+
+  final String askId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'askId': askId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbAskReleaseParams &&
+          askId == other.askId);
+
+  @override
+  int get hashCode => askId.hashCode;
+
+  @override
+  String toString() => 'KbAskReleaseParams(askId: $askId)';
+}
+
+final class KbAskReleaseResult {
+  const KbAskReleaseResult({
+    required this.released,
+  });
+
+  factory KbAskReleaseResult.fromJson(Map<String, Object?> json) {
+    return KbAskReleaseResult(
+      released: readJsonBool(json, 'released'),
+    );
+  }
+
+  final bool released;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'released': released,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbAskReleaseResult &&
+          released == other.released);
+
+  @override
+  int get hashCode => released.hashCode;
+
+  @override
+  String toString() => 'KbAskReleaseResult(released: $released)';
+}
+
+final class KbAskResult {
+  const KbAskResult({
+    required this.askId,
+    required this.claims,
+    required this.modelUsed,
+    required this.notice,
+    required this.status,
+  });
+
+  factory KbAskResult.fromJson(Map<String, Object?> json) {
+    return KbAskResult(
+      askId: readJsonString(json, 'askId'),
+      claims: readJsonList<KbAskClaim>(json, 'claims', (item) => KbAskClaim.fromJson(coerceJsonObject(item, 'claims'))),
+      modelUsed: readJsonBool(json, 'modelUsed'),
+      notice: readJsonString(json, 'notice'),
+      status: KbAskStatus.fromJson(readJsonString(json, 'status')),
+    );
+  }
+
+  final String askId;
+  final List<KbAskClaim> claims;
+  final bool modelUsed;
+  final String notice;
+  final KbAskStatus status;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'askId': askId,
+        'claims': claims.map((item) => item.toJson()).toList(),
+        'modelUsed': modelUsed,
+        'notice': notice,
+        'status': status.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbAskResult &&
+          askId == other.askId &&
+          jsonDeepEquals(claims, other.claims) &&
+          modelUsed == other.modelUsed &&
+          notice == other.notice &&
+          status == other.status);
+
+  @override
+  int get hashCode => Object.hash(
+        askId.hashCode,
+        jsonDeepHash(claims),
+        modelUsed.hashCode,
+        notice.hashCode,
+        status.hashCode,
+      );
+
+  @override
+  String toString() => 'KbAskResult(askId: $askId, claims: $claims, modelUsed: $modelUsed, notice: $notice, status: $status)';
+}
+
+/// Explicit library IDs on a single host. Empty is never shorthand for all libraries.
+final class KbAskScope {
+  const KbAskScope({
+    this.contentSha256,
+    this.folderPrefix,
+    required this.hostId,
+    required this.kbIds,
+    this.noteKey,
+    this.projectId,
+    this.threadId,
+  });
+
+  factory KbAskScope.fromJson(Map<String, Object?> json) {
+    return KbAskScope(
+      contentSha256: readOptionalJsonString(json, 'contentSha256'),
+      folderPrefix: readOptionalJsonString(json, 'folderPrefix'),
+      hostId: readJsonString(json, 'hostId'),
+      kbIds: readJsonList<KbId>(json, 'kbIds', (item) => coerceJsonString(item, 'kbIds')),
+      noteKey: readOptionalJsonString(json, 'noteKey'),
+      projectId: readOptionalJsonString(json, 'projectId'),
+      threadId: readOptionalJsonString(json, 'threadId'),
+    );
+  }
+
+  final String? contentSha256;
+  final String? folderPrefix;
+  final HostId hostId;
+  final List<KbId> kbIds;
+  final String? noteKey;
+  final ProjectId? projectId;
+  final ThreadId? threadId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (contentSha256 != null) 'contentSha256': contentSha256,
+        if (folderPrefix != null) 'folderPrefix': folderPrefix,
+        'hostId': hostId,
+        'kbIds': kbIds,
+        if (noteKey != null) 'noteKey': noteKey,
+        if (projectId != null) 'projectId': projectId,
+        if (threadId != null) 'threadId': threadId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbAskScope &&
+          contentSha256 == other.contentSha256 &&
+          folderPrefix == other.folderPrefix &&
+          hostId == other.hostId &&
+          jsonDeepEquals(kbIds, other.kbIds) &&
+          noteKey == other.noteKey &&
+          projectId == other.projectId &&
+          threadId == other.threadId);
+
+  @override
+  int get hashCode => Object.hash(
+        contentSha256.hashCode,
+        folderPrefix.hashCode,
+        hostId.hashCode,
+        jsonDeepHash(kbIds),
+        noteKey.hashCode,
+        projectId.hashCode,
+        threadId.hashCode,
+      );
+
+  @override
+  String toString() => 'KbAskScope(contentSha256: $contentSha256, folderPrefix: $folderPrefix, hostId: $hostId, kbIds: $kbIds, noteKey: $noteKey, projectId: $projectId, threadId: $threadId)';
+}
+
+/// A verified Markdown block and its location, bound to this request.
+final class KbAskSource {
+  const KbAskSource({
+    required this.excerpt,
+    required this.hit,
+    required this.kbName,
+    required this.sourceId,
+    this.truncated = false,
+    this.version,
+  });
+
+  factory KbAskSource.fromJson(Map<String, Object?> json) {
+    return KbAskSource(
+      excerpt: readJsonString(json, 'excerpt'),
+      hit: KbSearchHit.fromJson(readJsonObject(json, 'hit')),
+      kbName: readJsonString(json, 'kbName'),
+      sourceId: readJsonString(json, 'sourceId'),
+      truncated: readOptionalJsonBool(json, 'truncated') ?? false,
+      version: readOptionalJsonString(json, 'version'),
+    );
+  }
+
+  final String excerpt;
+  final KbSearchHit hit;
+  final String kbName;
+  final String sourceId;
+  final bool truncated;
+  final String? version;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'excerpt': excerpt,
+        'hit': hit.toJson(),
+        'kbName': kbName,
+        'sourceId': sourceId,
+        'truncated': truncated,
+        if (version != null) 'version': version,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KbAskSource &&
+          excerpt == other.excerpt &&
+          hit == other.hit &&
+          kbName == other.kbName &&
+          sourceId == other.sourceId &&
+          truncated == other.truncated &&
+          version == other.version);
+
+  @override
+  int get hashCode => Object.hash(
+        excerpt.hashCode,
+        hit.hashCode,
+        kbName.hashCode,
+        sourceId.hashCode,
+        truncated.hashCode,
+        version.hashCode,
+      );
+
+  @override
+  String toString() => 'KbAskSource(excerpt: $excerpt, hit: $hit, kbName: $kbName, sourceId: $sourceId, truncated: $truncated, version: $version)';
 }
 
 /// Asset storage policy stored in `.pigcode-kb/manifest.json`.

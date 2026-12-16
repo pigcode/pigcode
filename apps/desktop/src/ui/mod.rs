@@ -392,6 +392,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     }
     command_palette::mount_command_palette(state, &t, &mut layer);
     kb::quick_switcher::mount_kb_quick_switcher(state, &t, &mut layer);
+    kb::ask::mount(state, &t, &mut layer);
     kb::distill_modal::mount_kb_distill_modal(state, &t, &mut layer);
     kb::capture::mount(state, &t, &mut layer);
     kb::deadline::mount(state, &t, &mut layer);
@@ -1062,6 +1063,12 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.settings.agent_version_picker_open = false;
             return true;
         }
+        if state.kb.ask.open {
+            if state.kb.ask.menu.take().is_none() {
+                state.kb_close_ask();
+            }
+            return true;
+        }
         if state.kb.distill.open {
             if state.kb.distill.picker.take().is_some() {
                 return true;
@@ -1260,6 +1267,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             && !state.kb.settings_open
             && !state.palette.open
             && !state.kb.quick_switcher.open
+            && !state.kb.ask.open
             && !state.kb.distill.open
             && state.kb.inline_rename.is_none()
             && !state

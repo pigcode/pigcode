@@ -1,4 +1,4 @@
-//! Desktop full-access `kb.*` JSON-RPC 2.0 handlers (8 `desktop_only` + 36 `shared`) and
+//! Desktop full-access `kb.*` JSON-RPC 2.0 handlers (9 `desktop_only` + 45 `shared`) and
 //! role-aware shared dispatch helper reused by `rpc/mobile/kb.rs`.
 
 use pigcode_protocol::domain::DeviceRole;
@@ -35,7 +35,7 @@ pub(crate) async fn dispatch_desktop_kb(
 ) -> Option<RpcResult> {
     let kb = &inner.deps.kb_manager;
     let res = match method {
-        // --- 8 Desktop-only KB management methods ---
+        // --- 9 Desktop-only KB management methods ---
         desktop_only::KB_CREATE => {
             let p: KbCreateParams = match decode_required_params(params) {
                 Ok(v) => v,
@@ -171,12 +171,29 @@ pub(crate) async fn dispatch_desktop_kb(
             })
         }
 
-        // --- Remaining 34 shared KB methods ---
+        desktop_only::KB_ASK_INSTALL => {
+            if ctx.device_id.is_some() || ctx.peer_connection_id.is_some() {
+                return Some(Err(RpcError::new(
+                    ErrorCode::Forbidden,
+                    "请在本机桌面端安装问答模型。",
+                )));
+            }
+            let p = match decode_required_params(params) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            kb.ask_install(p)
+                .await
+                .map_err(|e| e.to_rpc_error(DeviceRole::Desktop))
+                .and_then(|r| encode_result(&r))
+        }
+        // --- Shared methods other than subscriptions ---
         other => {
             return dispatch_shared_kb_method(
                 kb,
                 DeviceRole::Desktop,
                 "user_desktop",
+                ctx.device_id.as_ref(),
                 other,
                 params,
             )
@@ -194,10 +211,12 @@ pub(crate) async fn dispatch_shared_kb_method(
     kb: &KnowledgeBaseManager,
     role: DeviceRole,
     actor: &str,
+    device_id: Option<&pigcode_protocol::DeviceId>,
     method: &str,
     params: Option<Value>,
 ) -> Option<RpcResult> {
     let map_err = |err: crate::kb::KbManagerError| err.to_rpc_error(role);
+    let owner = || device_id.map_or_else(|| "local".to_owned(), |id| format!("{role:?}:{}", id.0));
 
     let res = match method {
         shared::KB_LIST => {
@@ -559,6 +578,44 @@ pub(crate) async fn dispatch_shared_kb_method(
                 .await
                 .map_err(map_err)
                 .and_then(|r| encode_result(&r))
+        }
+        shared::KB_ASK_STATUS => encode_result(&kb.ask_status().await),
+        shared::KB_ASK_PREPARE => {
+            let p = match decode_required_params(params) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            kb.ask_prepare(&owner(), p)
+                .await
+                .map_err(map_err)
+                .and_then(|r| encode_result(&r))
+        }
+        shared::KB_ASK_ANSWER => {
+            let p = match decode_required_params(params) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            kb.ask_answer(&owner(), p)
+                .await
+                .map_err(map_err)
+                .and_then(|r| encode_result(&r))
+        }
+        shared::KB_ASK_OPEN => {
+            let p = match decode_required_params(params) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            kb.ask_open(&owner(), p)
+                .await
+                .map_err(map_err)
+                .and_then(|r| encode_result(&r))
+        }
+        shared::KB_ASK_RELEASE => {
+            let p = match decode_required_params(params) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            encode_result(&kb.ask_release(&owner(), p))
         }
         shared::KB_DISTILL_PREVIEW => {
             let p: KbDistillPreviewParams = match decode_required_params(params) {

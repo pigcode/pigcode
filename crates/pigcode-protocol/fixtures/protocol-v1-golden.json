@@ -134,7 +134,12 @@
       "kb.asset.uploadChunk",
       "kb.asset.readChunk",
       "kb.distill.preview",
-      "kb.distill.commit"
+      "kb.distill.commit",
+      "kb.ask.status",
+      "kb.ask.prepare",
+      "kb.ask.answer",
+      "kb.ask.open",
+      "kb.ask.release"
     ],
     "notifications": [
       "project.changed",
@@ -251,7 +256,8 @@
       "kb.mountProject",
       "kb.unmountProject",
       "kb.reindex",
-      "kb.importExternal"
+      "kb.importExternal",
+      "kb.ask.install"
     ],
     "admin": [
       "host.status",

@@ -111,6 +111,9 @@ pub use framing::{FrameReassembler, FramingError, encode_frames, encode_frames_f
 pub use kb::{
     KB_ASSET_MAX_CHUNK_BYTES, KB_DEFAULT_SEARCH_LIMIT, KB_DEFAULT_TRASH_RETENTION_DAYS,
     KB_DEFAULT_VIEW_PAGE_SIZE, KB_SCHEMA_VERSION, KbAgentPolicy, KbAnchor, KbAnchorKind,
+    KbAskAnswerParams, KbAskClaim, KbAskInstallParams, KbAskModel, KbAskModelState,
+    KbAskOpenParams, KbAskOpenResult, KbAskPrepareParams, KbAskPreview, KbAskReleaseParams,
+    KbAskReleaseResult, KbAskResult, KbAskScope, KbAskSource, KbAskSourceState, KbAskStatus,
     KbAssetConfig, KbAssetReadChunkParams, KbAssetReadChunkResult, KbAssetStrategy, KbAssetSummary,
     KbAssetUploadChunkParams, KbAssetUploadChunkResult, KbBacklinkItem, KbBookmarkItem,
     KbBookmarksListParams, KbBookmarksListResult, KbBookmarksSetParams, KbBookmarksSetResult,

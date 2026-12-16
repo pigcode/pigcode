@@ -541,6 +541,7 @@ pub fn mount_kb_quick_switcher(state: &DesktopState, t: &PigcodeTheme, layer: &m
         .center_y()
         .child(icon(&icons::SEARCH, 15.0).color(t.text_muted).a11y_hidden())
         .child(el().grow(1.0).shrink().min_w(0.0).child(search_input))
+        .children(state.kb.active_kb().map(|_| super::ask::entry(t)))
         .children(super::saved_search::note_pin(state, t))
         .child(instant_interactive(
             el().key("kb-qs-esc")

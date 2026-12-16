@@ -5,6 +5,8 @@ use crate::{
     parser::ParsedBlock, split_trailing_block_id,
 };
 use std::collections::HashMap;
+mod question;
+pub use question::{EvidenceBlock, compare_current_block};
 
 #[derive(Debug, Default)]
 pub struct SearchExplanation {
@@ -118,7 +120,15 @@ fn locate(body: &str, digest: &str, terms: &[String], query: &str) -> Option<Sea
             highest = score;
         }
     }
-    let index = best?;
+    describe(&blocks, best?, digest, terms)
+}
+
+fn describe(
+    blocks: &[ParsedBlock],
+    index: usize,
+    digest: &str,
+    terms: &[String],
+) -> Option<SearchPassage> {
     let selected = &blocks[index];
     let mut path = Vec::<(u8, String)>::new();
     for block in &blocks[..=index] {

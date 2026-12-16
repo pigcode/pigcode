@@ -7,6 +7,7 @@ import 'package:pigcode_protocol_dart/pigcode_protocol.dart';
 import '../../app/theme.dart';
 import '../../core/formatters.dart';
 import '../../state/kb.dart';
+import 'kb_ask_page.dart';
 import 'kb_capture.dart';
 import 'kb_data_view.dart';
 import 'kb_deadline.dart';
@@ -202,6 +203,22 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
       }
       widget.onNoteOpened(tab);
     }
+  }
+
+  Future<void> _ask(KbSummary library) async {
+    if (_searchController.composing) return;
+    FocusScope.of(context).unfocus();
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => KbAskPage(
+          library: library,
+          initialQuestion: widget.searchActive ? _searchController.query : '',
+          initialFolder: widget.searchActive
+              ? ref.read(kbProvider).searchFolderPrefix
+              : null,
+        ),
+      ),
+    );
   }
 
   Future<void> _chooseProperty(KbState state) async {
@@ -451,6 +468,13 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
                       );
                     }
                   },
+                ),
+                _buildQuietNavigationRow(
+                  key: const ValueKey('kb-section-ask'),
+                  colors: colors,
+                  icon: Icons.question_answer_outlined,
+                  label: '问当前库',
+                  onTap: () => unawaited(_ask(library)),
                 ),
                 _buildQuietNavigationRow(
                   key: const ValueKey('kb-section-tasks'),
@@ -1319,6 +1343,15 @@ class _KbBrowserPaneState extends ConsumerState<KbBrowserPane> {
             scrollDirection: Axis.horizontal,
             child: Row(
               children: <Widget>[
+                if (kbState.activeKb case final library?) ...[
+                  _FilterChip(
+                    key: const ValueKey('kb-search-ask'),
+                    label: '问当前库',
+                    selected: false,
+                    onTap: () => unawaited(_ask(library)),
+                  ),
+                  const SizedBox(width: 6),
+                ],
                 _FilterChip(
                   key: const ValueKey('kb-search-property'),
                   label: kbState.searchProperty?.caption ?? '筛选属性',

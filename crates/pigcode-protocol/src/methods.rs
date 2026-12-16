@@ -117,6 +117,11 @@ pub mod shared {
     pub const KB_ASSET_READ_CHUNK: &str = "kb.asset.readChunk";
     pub const KB_DISTILL_PREVIEW: &str = "kb.distill.preview";
     pub const KB_DISTILL_COMMIT: &str = "kb.distill.commit";
+    pub const KB_ASK_STATUS: &str = "kb.ask.status";
+    pub const KB_ASK_PREPARE: &str = "kb.ask.prepare";
+    pub const KB_ASK_ANSWER: &str = "kb.ask.answer";
+    pub const KB_ASK_OPEN: &str = "kb.ask.open";
+    pub const KB_ASK_RELEASE: &str = "kb.ask.release";
 }
 
 /// Real-time server-to-client JSON-RPC notification method names.
@@ -238,6 +243,7 @@ pub mod desktop_only {
     pub const KB_UNMOUNT_PROJECT: &str = "kb.unmountProject";
     pub const KB_REINDEX: &str = "kb.reindex";
     pub const KB_IMPORT_EXTERNAL: &str = "kb.importExternal";
+    pub const KB_ASK_INSTALL: &str = "kb.ask.install";
 }
 
 /// Explicit Mobile RPC allowlist. Any Desktop-only method is rejected with [`ErrorCode::Forbidden`].
@@ -335,6 +341,11 @@ pub const MOBILE_ALLOWED_METHODS: &[&str] = &[
     shared::KB_ASSET_READ_CHUNK,
     shared::KB_DISTILL_PREVIEW,
     shared::KB_DISTILL_COMMIT,
+    shared::KB_ASK_STATUS,
+    shared::KB_ASK_PREPARE,
+    shared::KB_ASK_ANSWER,
+    shared::KB_ASK_OPEN,
+    shared::KB_ASK_RELEASE,
 ];
 
 /// Full list of Desktop-only methods forbidden to Mobile clients.
@@ -427,6 +438,7 @@ pub const DESKTOP_ONLY_METHODS: &[&str] = &[
     desktop_only::KB_UNMOUNT_PROJECT,
     desktop_only::KB_REINDEX,
     desktop_only::KB_IMPORT_EXTERNAL,
+    desktop_only::KB_ASK_INSTALL,
 ];
 
 /// Extension namespaces reserved in `session.welcome.capabilities` / `extensions` for M2+.

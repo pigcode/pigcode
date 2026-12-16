@@ -81,6 +81,9 @@ use crate::framing::FRAGMENT_MARKER;
 use crate::kb::{
     KB_ASSET_MAX_CHUNK_BYTES, KB_DEFAULT_SEARCH_LIMIT, KB_DEFAULT_TRASH_RETENTION_DAYS,
     KB_DEFAULT_VIEW_PAGE_SIZE, KB_SCHEMA_VERSION, KbAgentPolicy, KbAnchor, KbAnchorKind,
+    KbAskAnswerParams, KbAskClaim, KbAskInstallParams, KbAskModel, KbAskModelState,
+    KbAskOpenParams, KbAskOpenResult, KbAskPrepareParams, KbAskPreview, KbAskReleaseParams,
+    KbAskReleaseResult, KbAskResult, KbAskScope, KbAskSource, KbAskSourceState, KbAskStatus,
     KbAssetConfig, KbAssetReadChunkParams, KbAssetReadChunkResult, KbAssetStrategy, KbAssetSummary,
     KbAssetUploadChunkParams, KbAssetUploadChunkResult, KbBacklinkItem, KbBookmarkItem,
     KbBookmarksListParams, KbBookmarksListResult, KbBookmarksSetParams, KbBookmarksSetResult,
@@ -888,6 +891,22 @@ struct ProtocolV1Schema {
     kb_changed_params: KbChangedParams,
     kb_note_changed_params: KbNoteChangedParams,
     kb_schema_changed_params: KbSchemaChangedParams,
+    kb_ask_scope: KbAskScope,
+    kb_ask_model_state: KbAskModelState,
+    kb_ask_model: KbAskModel,
+    kb_ask_install_params: KbAskInstallParams,
+    kb_ask_prepare_params: KbAskPrepareParams,
+    kb_ask_source: KbAskSource,
+    kb_ask_preview: KbAskPreview,
+    kb_ask_answer_params: KbAskAnswerParams,
+    kb_ask_status: KbAskStatus,
+    kb_ask_claim: KbAskClaim,
+    kb_ask_result: KbAskResult,
+    kb_ask_open_params: KbAskOpenParams,
+    kb_ask_source_state: KbAskSourceState,
+    kb_ask_open_result: KbAskOpenResult,
+    kb_ask_release_params: KbAskReleaseParams,
+    kb_ask_release_result: KbAskReleaseResult,
 }
 
 /// Builds the canonicalized Draft 2020-12 JSON Schema for all Pigcode v1 protocol types.
@@ -1774,6 +1793,22 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "KbDistillCommitResult"
         | "KbChangedParams"
         | "KbNoteChangedParams"
+        | "KbAskScope"
+        | "KbAskModelState"
+        | "KbAskModel"
+        | "KbAskInstallParams"
+        | "KbAskPrepareParams"
+        | "KbAskSource"
+        | "KbAskPreview"
+        | "KbAskAnswerParams"
+        | "KbAskStatus"
+        | "KbAskClaim"
+        | "KbAskResult"
+        | "KbAskOpenParams"
+        | "KbAskSourceState"
+        | "KbAskOpenResult"
+        | "KbAskReleaseParams"
+        | "KbAskReleaseResult"
         | "KbSchemaChangedParams" => DartModule::Kb,
 
         other => {
@@ -3170,6 +3205,11 @@ fn render_dart_constants() -> String {
         ("kbAssetReadChunk", shared::KB_ASSET_READ_CHUNK),
         ("kbDistillPreview", shared::KB_DISTILL_PREVIEW),
         ("kbDistillCommit", shared::KB_DISTILL_COMMIT),
+        ("kbAskStatus", shared::KB_ASK_STATUS),
+        ("kbAskPrepare", shared::KB_ASK_PREPARE),
+        ("kbAskAnswer", shared::KB_ASK_ANSWER),
+        ("kbAskOpen", shared::KB_ASK_OPEN),
+        ("kbAskRelease", shared::KB_ASK_RELEASE),
     ];
     writeln!(
         out,
@@ -3341,6 +3381,7 @@ fn render_dart_constants() -> String {
         ("kbUnmountProject", desktop_only::KB_UNMOUNT_PROJECT),
         ("kbReindex", desktop_only::KB_REINDEX),
         ("kbImportExternal", desktop_only::KB_IMPORT_EXTERNAL),
+        ("kbAskInstall", desktop_only::KB_ASK_INSTALL),
     ];
     writeln!(
         out,

@@ -3059,6 +3059,7 @@ impl DesktopState {
             BridgeEvent::Toast(msg) | BridgeEvent::Error(msg) => self.show_toast(msg),
             // All `BridgeEvent::Kb*` variants are intercepted earlier by `kb_apply_bridge_event`.
             BridgeEvent::KbListLoaded { .. }
+            | BridgeEvent::KbAskReturned { .. }
             | BridgeEvent::KbListFailed { .. }
             | BridgeEvent::KbTreeFailed { .. }
             | BridgeEvent::KbFolderPicked { .. }
