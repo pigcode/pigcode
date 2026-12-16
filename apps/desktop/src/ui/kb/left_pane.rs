@@ -744,6 +744,14 @@ fn build_unified_sidebar_list(state: &DesktopState, t: &PigcodeTheme, style: u64
         let panel = col()
             .key("kb-sections-scroll")
             .on_layout_tx(|s: &mut DesktopState, r, tx| {
+                if (s.kb.library_split.measured - r[3]).abs() > 0.5
+                    && s.kb.sidebar_tags_open
+                    && (s.kb.tag_query.focused
+                        || !s.kb.tag_query.text.is_empty()
+                        || s.kb.selected_tag.is_some())
+                {
+                    tx.scroll_into_view_in("kb-sections-scroll", "kb-section-tags-wrap");
+                }
                 s.kb.library_split.measured = r[3];
                 tx.live_only();
             });
@@ -979,6 +987,7 @@ fn tree_node(
                     .font(t.ty_ui_medium.lh(31.))
                     .color(t.text_primary)
                     .truncate()
+                    .shrink_by(0.)
                     .min_w(0.)
                     .role("button")
                     .label(format!(
@@ -1126,6 +1135,7 @@ fn tree_node(
                         t.text_secondary
                     })
                     .truncate()
+                    .shrink_by(0.)
                     .min_w(0.)
                     .role("button")
                     .label(format!("打开笔记 {display_title}"))
@@ -1333,6 +1343,8 @@ fn mount_kb_tree_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
 // Ultra-Quiet Collapsible Secondary Sections (Bookmarks / Tags / Trash)
 // ============================================================================
 
+// truncate() enables flex shrink. A full-width label in a column must
+// keep its row height: overflow belongs to the scroll viewport.
 pub(super) fn build_collapsible_section_header(
     key: &'static str,
     label: &'static str,
@@ -1350,6 +1362,7 @@ pub(super) fn build_collapsible_section_header(
                 t.text_secondary
             })
             .truncate()
+            .shrink_by(0.)
             .min_w(0.)
             .key(key)
             .role("button")
@@ -1727,6 +1740,7 @@ fn build_analysis_row(state: &DesktopState, kb_id: &KbId, kind: KbTabKind, t: &P
                 t.text_secondary
             })
             .truncate()
+            .shrink_by(0.)
             .min_w(0.)
             .key(key)
             .role("button")

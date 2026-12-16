@@ -826,3 +826,69 @@ fn flat_heading_actions_stay_clickable_and_move_without_jumping() {
             .is_some_and(|f| f.contains("-input-"))
     );
 }
+
+#[test]
+fn overflowing_sidebar_tools_scroll_instead_of_squeezing_adjacent_controls() {
+    use crate::ui::kb::saved_search::{SavedSearch, View};
+    let (mut rt, _) = panels(MANUAL);
+    rt.update(|s, _| {
+        let kb = s.kb.active_kb().unwrap().clone();
+        s.kb.local.toggle_search(SavedSearch {
+            host: kb.host_id,
+            kb: kb.id,
+            query: "交接 #夜班".into(),
+            view: View::Notes {
+                related: false,
+                all: false,
+            },
+        });
+        s.kb.sidebar_bookmarks_open = true;
+        s.kb.sidebar_views_open = true;
+        s.kb.sidebar_tags_open = true;
+        s.kb.sidebar_trash_open = true;
+    });
+    for (dark, width, height) in [
+        (false, 1360., 860.),
+        (true, 970., 570.),
+        (false, 1280., 740.),
+    ] {
+        rt.set_viewport((width, height), 1.);
+        rt.update(|s, _| {
+            s.theme_mode = if dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            }
+        });
+        settle(&mut rt);
+        for id in [
+            "kb-section-searches",
+            "kb-section-bookmarks",
+            "kb-section-views",
+            "kb-section-graph",
+            "kb-section-link-check",
+            "kb-section-tags",
+            "kb-section-trash",
+        ] {
+            rt.update(|_, tx| tx.scroll_into_view_in("kb-sections-scroll", id));
+            settle(&mut rt);
+            let area = element_rect(&rt, "kb-sections-scroll").unwrap();
+            let rect = element_rect(&rt, id).unwrap_or_else(|| panic!("missing {id}"));
+            assert!(
+                rect[3] >= 29.5
+                    && rect[1] >= area[1] - 1.
+                    && rect[1] + rect[3] <= area[1] + area[3] + 1.,
+                "{id} at {rect:?}, viewport {area:?}"
+            );
+        }
+        rt.update(|_, tx| tx.scroll_into_view_in("kb-sections-scroll", "kb-section-link-check"));
+        settle(&mut rt);
+        let g = element_rect(&rt, "kb-section-graph").unwrap();
+        let l = element_rect(&rt, "kb-section-link-check").unwrap();
+        let t = element_rect(&rt, "kb-section-tags").unwrap();
+        assert!(
+            g[1] + g[3] <= l[1] + 0.5 && l[1] + l[3] <= t[1] + 0.5,
+            "{g:?} {l:?} {t:?}"
+        );
+    }
+}

@@ -441,6 +441,7 @@ fn tag_item(
             .font(t.ty_caption.lh(27.))
             .color(t.text_secondary)
             .truncate()
+            .shrink_by(0.)
             .min_w(0.)
             .checked(selected)
             .role("button")
@@ -638,7 +639,9 @@ pub(super) fn build_tags_section(
     let list_box = col()
         .key(pane)
         .w_full()
-        .on_layout_tx(|_: &mut DesktopState, _, tx| {
+        // Revealing on every layout would pull the scroll view back to
+        // tags when the user tries to reach bookmarks or the trash.
+        .on_mount(|_: &mut DesktopState, tx| {
             tx.scroll_into_view_in("kb-sections-scroll", "kb-section-tags-wrap");
             tx.live_only();
         });

@@ -679,7 +679,7 @@ fn item(tab: &KbTabState, ord: usize, rows: &OutlineRows, selected: bool, t: &Pi
             let mut line = if tree {
                 row().children(branch.then(fold_button)).child(title)
             } else {
-                title
+                title.shrink_by(0.)
             }
             .w_full()
             .h(28.)
