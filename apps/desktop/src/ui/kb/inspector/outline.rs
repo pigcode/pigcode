@@ -40,6 +40,19 @@ fn entry(tab: &KbTabState, ord: usize) -> (u8, &str) {
     )
 }
 
+/// Homonymous titles in the find list need their enclosing section.
+/// Use the full hierarchy even if some outline rows are folded or filtered.
+pub(in crate::ui::kb) fn find_heading_path(tab: &KbTabState, ord: usize, wide: bool) -> String {
+    let rows = tab.editor.outline_cache.rows(tab);
+    let mut parts = rows
+        .ancestors(ord)
+        .take(if wide { 2 } else { 1 })
+        .map(|parent| super::super::chrome::excerpt(entry(tab, parent).1))
+        .collect::<Vec<_>>();
+    parts.reverse();
+    parts.join(" / ")
+}
+
 pub(in crate::ui::kb) fn comparison_caption(tab: &KbTabState) -> Option<(usize, String)> {
     let ord = tab.preview_ordinal()?;
     let doc = &tab.editor.doc;

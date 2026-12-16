@@ -556,7 +556,7 @@ fn build_outlinks_view(state: &DesktopState, groups: &[(usize, usize)], t: &Pigc
 // ============================================================================
 
 mod outline;
-pub(super) use outline::{OutlineCache, comparison_caption};
+pub(super) use outline::{OutlineCache, comparison_caption, find_heading_path};
 
 // ============================================================================
 // 4. Version History Timeline (`kb.history.{list,diff,restore}`)

@@ -532,7 +532,7 @@ fn preview(tab: &KbTabState, pane: usize, pos: usize, show_section: bool, t: &Pi
         .nth(48)
         .map_or(raw.len(), |(i, _)| i + range.end);
     let prefix = if before == start_of_text { "" } else { "…" };
-    let plain = format!(
+    let mut plain = format!(
         "{prefix}{}{}",
         raw[before..end].replace(['\n', '\r'], " "),
         if end < raw.len() { "…" } else { "" }
@@ -544,12 +544,28 @@ fn preview(tab: &KbTabState, pane: usize, pos: usize, show_section: bool, t: &Pi
     )
     .radius(2.);
     let headings = doc.heading_indices();
-    let section = headings
-        .partition_point(|i| i <= index)
-        .checked_sub(1)
-        .and_then(|i| doc.block_by_index(headings[i]))
-        .filter(|heading| show_section && heading.id != block.id)
-        .map(|heading| super::chrome::excerpt(heading.raw.trim_start_matches('#').trim()));
+    let snippet_end = plain.len();
+    let section = match headings.binary_search(index) {
+        Ok(ord) => {
+            let path = super::inspector::find_heading_path(tab, ord, show_section);
+            if !path.is_empty() {
+                plain.push_str(" · ");
+                plain.push_str(&path);
+            }
+            None
+        }
+        Err(n) if n > 0 && show_section => doc
+            .block_by_index(headings[n - 1])
+            .map(|heading| super::chrome::excerpt(heading.raw.trim_start_matches('#').trim())),
+        _ => None,
+    };
+    let snippet = if plain.len() == snippet_end {
+        text(plain.clone())
+    } else {
+        text(plain.clone()).spans(vec![
+            rune::Span::new(snippet_end, plain.len()).color(t.text_secondary),
+        ])
+    };
     let selected = pos == find.active;
     let source_line = doc
         .source_line(pigcode_kb::DocPos::new(block.id, range.start))
@@ -579,7 +595,7 @@ fn preview(tab: &KbTabState, pane: usize, pos: usize, show_section: bool, t: &Pi
                 .truncate(),
         )
         .child(
-            text(plain.clone())
+            snippet
                 .help_when_truncated(plain)
                 .font(t.ty_caption)
                 .color(t.text_primary)

@@ -1016,3 +1016,36 @@ fn short_tags_wrap_together_without_changing_their_markdown() {
     assert!(second <= prefix.len(), "tag starts inside word: {second}");
     assert_eq!(doc.body_markdown(), body);
 }
+
+#[test]
+fn same_title_matches_show_their_own_parent_even_in_a_narrow_pane() {
+    let raw = "草稿\n# 离线回归\n## **出门前**\n### 验收清单\n## 地铁里 🚇 ^station\n#### 验收清单\n# 验收清单\n";
+    let (mut rt, id) = scene(raw);
+    rt.update(|s, _| {
+        s.kb.inspector.open = false;
+        s.kb.left_open = false;
+    });
+    settle(&mut rt);
+    press(&mut rt, Key::Command('f'));
+    fill(&mut rt, "验收清单");
+    click(&mut rt, "kb-find-list-0");
+    let rows = rt.accessibility_json().to_string();
+    assert!(rows.contains("验收清单 · 离线回归 / 出门前"));
+    assert!(rows.contains("验收清单 · 离线回归 / 地铁里 🚇"));
+    assert!(!rows.contains("第 7 行 验收清单 ·"));
+    // Keep a laptop-sized window and narrow the editor with both sidebars.
+    rt.update(|s, _| {
+        s.kb.inspector.open = true;
+        s.kb.left_open = true;
+    });
+    rt.set_viewport((968., 720.), 1.);
+    settle(&mut rt);
+    let rows = rt.accessibility_json().to_string();
+    assert!(rows.contains("验收清单 · 出门前"));
+    assert!(rows.contains("验收清单 · 地铁里 🚇"));
+    assert!(rt.find("kb-find-beside-0-1").is_some());
+    click(&mut rt, "kb-find-hit-0-1");
+    let ed = &rt.state.kb.tab_by_id(&id).unwrap().editor;
+    assert_eq!(ed.find.selected_block(), Some(5));
+    assert_eq!(ed.current_raw_markdown(), raw);
+}
