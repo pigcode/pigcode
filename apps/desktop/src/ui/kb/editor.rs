@@ -712,15 +712,12 @@ fn build_block_row(
             return render();
         }
         let index = idx;
-        // Strategy D-1: Inactive textual blocks are cached via `memo`.
-        // Include `ed.structure_version`, `tab.revision`, and `block.raw` alongside `block.revision`
-        // because `reload_markdown()` rebuilds `DocumentBuffer` (resetting every `BlockId` to `1..N`
-        // and `block.revision` to `0`) on external FS hot-reload, rename backlink auto-refactor,
-        // conflict "采用远端", and history restore.
+        // A save acknowledgement advances tab.revision for the whole note.
+        // Only the changed paragraph needs to rebuild. A structural reload
+        // bumps structure_version even when the parser reuses all block IDs.
         let key = block_row_key(pane_idx, tab_id, bid);
         let mut hasher = row_style.clone();
         ed.structure_version.hash(&mut hasher);
-        tab.revision.hash(&mut hasher);
         block.revision.hash(&mut hasher);
         block.raw.hash(&mut hasher);
         ed.view_mode.hash(&mut hasher);

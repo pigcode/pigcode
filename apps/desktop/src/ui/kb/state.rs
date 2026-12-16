@@ -1699,8 +1699,8 @@ impl KbWorkspaceState {
 
     /// Returns the mutable active tab in pane `pane_idx`.
     pub fn pane_active_tab_mut(&mut self, pane_idx: usize) -> Option<&mut KbTabState> {
-        let tid = self.panes.get(pane_idx)?.active_tab_id.clone()?;
-        self.tab_by_id_mut(&tid)
+        let tid = self.panes.get(pane_idx)?.active_tab_id.as_deref()?;
+        self.tabs.iter_mut().find(|tab| tab.id == tid)
     }
 
     /// Returns the currently focused tab across the active split pane.

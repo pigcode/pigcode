@@ -11,6 +11,8 @@ pub(in crate::ui::kb) struct TextFrame {
     field: Option<(String, BlockId)>,
     expecting_text: bool,
     redraw: bool,
+    // One lazily created shaper for the whole workspace, not one per tab.
+    motion: Option<Box<rune::text::TextSystem>>,
 }
 
 impl TextFrame {
@@ -77,7 +79,16 @@ impl DesktopState {
         if !(text || motion) || self.kb.active_pane != pane || !tx.text_focused() {
             return false;
         }
-        let Some(tab) = self.kb.pane_active_tab_mut(pane).filter(|t| t.id == tab_id) else {
+        if self
+            .kb
+            .panes
+            .get(pane)
+            .and_then(|p| p.active_tab_id.as_deref())
+            != Some(tab_id)
+        {
+            return false;
+        }
+        let Some(tab) = self.kb.tabs.iter_mut().find(|t| t.id == tab_id) else {
             return false;
         };
         let ed = &mut tab.editor;
@@ -90,7 +101,6 @@ impl DesktopState {
         if text {
             // A change event immediately follows a key accepted by the
             // field. A paste or IME update does not arm this path.
-            let frame = &mut self.kb.text_frame;
             frame.field = Some(
                 previous
                     .filter(|(owner, bid)| owner == tab_id && *bid == id)
@@ -124,7 +134,11 @@ impl DesktopState {
             self.applied_mono_slot,
         );
         let _scope = rune::text::with_fonts(fonts, families);
-        let mut measure = rune::text::TextSystem::new(fonts, families);
+        let measure = frame
+            .motion
+            .get_or_insert_with(|| Box::new(rune::text::TextSystem::new(fonts, families)));
+        measure.set_families(families.0, families.1);
+        measure.begin_frame();
         let layout = measure.layout_rich_with(
             &edit.text,
             &[],
@@ -133,6 +147,9 @@ impl DesktopState {
             Some(rect[2] * scale),
             rune::text::RichLayoutOptions::new().wrap_anywhere(),
         );
+        // Keep the font context warm but release the previous paragraphs.
+        measure.end_commit();
+        measure.rest();
         if ev.key == Key::Up && layout.len() <= 1 {
             return false;
         }
