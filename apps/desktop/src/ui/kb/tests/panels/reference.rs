@@ -376,6 +376,26 @@ fn one_line_reader_expands_into_an_editable_find_with_a_single_click() {
     assert_eq!(rt.state.kb.active_pane, 0);
     assert_eq!(rt.presented_focus_key(), Some(original.as_str()));
     assert!(rt.accessibility_json().to_string().contains("2 / 2"));
+    let (x, y) = rt.find("kb-splitter-center").unwrap();
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + 420., y);
+    rt.frame(0.016);
+    rt.pointer_up(x + 420., y);
+    settle(&mut rt);
+    let bar = element_rect(&rt, "kb-find-bar-1").unwrap();
+    assert!(bar[2] < 315. && bar[3] < 42., "{bar:?}");
+    let mut left = bar[0];
+    for name in [
+        "summary", "original", "counter", "previous", "next", "list", "close",
+    ] {
+        let r = element_rect(&rt, &format!("kb-find-{name}-1")).unwrap();
+        assert!(
+            r[0] >= left - 0.5 && r[0] + r[2] <= bar[0] + bar[2] + 0.5,
+            "{name}: {r:?} in {bar:?}"
+        );
+        left = r[0] + r[2];
+    }
     rt.click("kb-find-summary-1");
     settle(&mut rt);
     assert!(rt.find("kb-find-input-1").is_some());

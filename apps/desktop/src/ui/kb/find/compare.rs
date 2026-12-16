@@ -184,13 +184,7 @@ impl DesktopState {
 }
 
 // Keep the full query and filter controls one click away while writing.
-pub(super) fn reader_field(
-    field: El,
-    tab: &KbTabState,
-    pane: usize,
-    width: f32,
-    t: &PigcodeTheme,
-) -> El {
+pub(super) fn reader_field(field: El, tab: &KbTabState, pane: usize, t: &PigcodeTheme) -> El {
     let ed = &tab.editor;
     let find = &ed.find;
     let mut limits = vec![];
@@ -214,11 +208,6 @@ pub(super) fn reader_field(
         format!("{scope} · {}", find.query.text)
     };
     let hint = format!("更改对照查找词和范围，{content}");
-    let shortcut = if cfg!(target_os = "macos") {
-        "⌘G"
-    } else {
-        "Ctrl+G"
-    };
     instant_interactive(
         field
             .key(format!("kb-find-summary-{pane}"))
@@ -238,16 +227,42 @@ pub(super) fn reader_field(
                     .truncate()
                     .a11y_hidden(),
             )
-            .children((width >= 385. && find.matches.len() > 1).then(|| {
-                text(format!("下一处 {shortcut}"))
-                    .font(t.ty_small)
-                    .color(t.text_secondary)
-                    .a11y_hidden()
-            }))
             .on_press_tx(move |s: &mut DesktopState, tx| {
                 s.kb_focus_pane(pane);
                 s.kb_open_find(pane, tx);
             }),
+    )
+}
+
+pub(super) fn next_button(pane: usize, label: &'static str, t: &PigcodeTheme) -> El {
+    let shortcut = if cfg!(target_os = "macos") {
+        "⌘G"
+    } else {
+        "Ctrl+G"
+    };
+    crate::ui::kb::chrome::control(
+        row()
+            .key(format!("kb-find-next-{pane}"))
+            .h(24.)
+            .px(5.)
+            .gap(3.)
+            .center_y()
+            .role("button")
+            .label(label)
+            .help(label)
+            .child(
+                icon(&icons::CHEVRON_DOWN, 13.)
+                    .color(t.text_secondary)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(shortcut)
+                    .font(t.ty_small)
+                    .color(t.text_secondary)
+                    .a11y_hidden(),
+            ),
+        false,
+        t,
     )
 }
 

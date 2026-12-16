@@ -110,7 +110,9 @@ pub(super) fn button(pane: usize, narrow: bool, t: &PigcodeTheme) -> El {
     let key = format!("kb-find-original-{pane}");
     let label = "在原稿中编辑这处文字，可后退回原位置";
     let button = if narrow {
-        action(key, label, &icons::PENCIL, t)
+        // The tab bar's pencil changes the reader to edit mode. Give
+        // this action its own name even at the minimum pane width.
+        chip(key, "改原稿", label, false, t).px(3.)
     } else {
         chip(key, "原稿编辑", label, false, t)
     };

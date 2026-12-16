@@ -896,7 +896,7 @@ fn find_bar(
                 .a11y_hidden(),
         );
     let field = if summary {
-        compare::reader_field(field, tab, pane, width, t)
+        compare::reader_field(field, tab, pane, t)
     } else {
         field
             .child(el().grow(1.).shrink().min_w(0.).child(input()))
@@ -952,12 +952,16 @@ fn find_bar(
             }),
         ))
         .child(when_matched(
-            action(
-                format!("kb-find-next-{pane}"),
-                next,
-                &icons::CHEVRON_DOWN,
-                t,
-            )
+            if summary && count > 1 && width >= 420. {
+                compare::next_button(pane, next, t)
+            } else {
+                action(
+                    format!("kb-find-next-{pane}"),
+                    next,
+                    &icons::CHEVRON_DOWN,
+                    t,
+                )
+            }
             .on_press_tx(move |s: &mut DesktopState, tx| {
                 s.kb_step_find(pane, false, tx);
                 if summary && s.kb.active_pane != pane {
