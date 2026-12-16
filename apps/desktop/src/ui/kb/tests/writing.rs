@@ -1337,3 +1337,48 @@ fn autosave_waits_for_composition_and_uses_the_earlier_deadline() {
     );
     assert_eq!(tab.editor.current_body_markdown(), "正文试");
 }
+
+#[test]
+fn queued_chinese_commits_keep_their_boundaries_and_pending_candidates() {
+    let (mut rt, id) = writing_scene("交班");
+    rt.poll = Some(|s, _, tx| s.kb_poll_write_deadlines(tx));
+    rt.frame(0.);
+    let chunks = ["先", "核对", "日期", "，", "再", "看", "最后一句", "。"];
+    for s in chunks {
+        rt.ime(rune::Ime::Commit(s.into()));
+    }
+    rt.frame(0.016);
+    let ed = &rt.state.kb.tab_by_id(&id).unwrap().editor;
+    let text = "交班先核对日期，再看最后一句。";
+    assert_eq!(ed.current_raw_markdown(), text);
+    assert_eq!(ed.active_edit.focus, text.len());
+    assert_eq!(ed.doc.undo_len(), chunks.len());
+    assert!(rt.accessibility_json().to_string().contains(text));
+    // Composition commits belong to the input method. Do not combine
+    // their individual undo records into one large replacement.
+    for n in (0..chunks.len()).rev() {
+        cmd(&mut rt, 'z', false);
+        let ed = &rt.state.kb.tab_by_id(&id).unwrap().editor;
+        assert_eq!(
+            ed.current_raw_markdown(),
+            format!("交班{}", chunks[..n].concat())
+        );
+    }
+    for _ in chunks {
+        cmd(&mut rt, 'z', true);
+    }
+    rt.ime(rune::Ime::Preedit("hao".into(), Some((0, 3)), Vec::new()));
+    rt.frame(0.016);
+    let tab = rt.state.kb.tab_by_id(&id).unwrap();
+    assert!(tab.editor.active_edit.preedit().is_some());
+    assert_eq!(tab.editor.current_raw_markdown(), text);
+    assert_eq!(
+        tab.autosave_delay(Instant::now() + Duration::from_secs(12)),
+        None
+    );
+    rt.ime(rune::Ime::Commit("好".into()));
+    rt.frame(0.016);
+    let ed = &rt.state.kb.tab_by_id(&id).unwrap().editor;
+    assert_eq!(ed.current_raw_markdown(), format!("{text}好"));
+    assert_eq!(ed.doc.undo_len(), chunks.len() + 1);
+}
