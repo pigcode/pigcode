@@ -78,6 +78,7 @@ fn steady_writing_does_not_mount_move_buttons_for_every_inactive_heading() {
     };
     let buttons = n("kb-outline-up-") + n("kb-outline-down-");
     assert!(n("kb-tag-item-") >= 5 && n("kb-outline-jump-") >= 20);
+    assert_eq!(n("kb-outline-item-"), 0, "flat headings should be direct actions");
     assert!(
         buttons <= 6,
         "{buttons} move controls on an idle outline, {} layout nodes",
@@ -782,4 +783,42 @@ fn a_local_section_move_and_undo_preserve_other_folded_branches() {
         MANUAL
     );
     assert!(rt.find("kb-outline-jump-1").is_none());
+}
+
+#[test]
+fn flat_heading_actions_stay_clickable_and_move_without_jumping() {
+    let (mut rt, id) = panels("## 甲\n出发。\n## 乙\n天气。\n## 丙\n结束。");
+    let key = "kb-outline-jump-1";
+    let (x, y) = rt.find(key).unwrap();
+    rt.pointer_move(x, y);
+    settle(&mut rt);
+    let rect = element_rect(&rt, key).unwrap();
+    let up = element_rect(&rt, "kb-outline-up-1").expect("move up");
+    let down = element_rect(&rt, "kb-outline-down-1").expect("move down");
+    assert!(up[0] + up[2] <= down[0] + 0.1, "{up:?} {down:?}");
+    assert!(down[0] + down[2] <= rect[0] + rect[2] + 0.5 && up[1] >= rect[1] - 0.5);
+    assert!(rt.accessibility_json().to_string().contains("下移章节 乙"));
+    let (x, y) = rt.find("kb-outline-down-1").unwrap();
+    rt.pointer_move(x, y);
+    settle(&mut rt);
+    rt.click("kb-outline-down-1");
+    settle(&mut rt);
+    let ed = &rt.state.kb.tab_by_id(&id).unwrap().editor;
+    assert_eq!(
+        ed.current_raw_markdown(),
+        "## 甲\n出发。\n## 丙\n结束。\n## 乙\n天气。"
+    );
+    assert_eq!(
+        ed.doc.heading_indices()[2],
+        ed.doc.block_index(ed.active_block.unwrap()).unwrap()
+    );
+    rt.update(|_, tx| tx.focus("kb-outline-jump-0", true));
+    settle(&mut rt);
+    assert!(rt.find("kb-outline-down-0").is_some());
+    assert_eq!(rt.presented_focus_key(), Some("kb-outline-jump-0"));
+    press(&mut rt, Key::Enter);
+    assert!(
+        rt.presented_focus_key()
+            .is_some_and(|f| f.contains("-input-"))
+    );
 }

@@ -53,6 +53,25 @@ pub(in crate::ui::kb) fn comparison_caption(tab: &KbTabState) -> Option<(usize, 
     Some((line, path))
 }
 
+impl OutlineRows {
+    // A flat heading is already the whole row. Keep its action and
+    // virtual key identical, including while keyboard focus is moving.
+    fn row_key(&self, ord: usize) -> String {
+        if self.filtering() {
+            format!("kb-outline-item-{ord}")
+        } else {
+            self.heading_key(ord)
+        }
+    }
+    fn heading_key(&self, ord: usize) -> String {
+        if self.nested {
+            format!("kb-outline-item-{ord}")
+        } else {
+            format!("kb-outline-jump-{ord}")
+        }
+    }
+}
+
 fn selection(tab: &KbTabState, visible: &[usize]) -> usize {
     let editor = &tab.editor;
     let default = || {
@@ -138,13 +157,11 @@ impl DesktopState {
                 } else {
                     let next =
                         (current + if *key == Key::Up { rows.len() - 1 } else { 1 }) % rows.len();
+                    let key = data.row_key(rows[next]);
                     if let Some(tab) = self.kb.pane_active_tab_mut(pane) {
                         tab.editor.outline_choice = Some(next);
                     }
-                    tx.scroll_into_view_in(
-                        "kb-inspector-outline",
-                        format!("kb-outline-item-{}", rows[next]),
-                    );
+                    tx.scroll_into_view_in("kb-inspector-outline", key);
                 }
             }
             _ => return false,
@@ -289,10 +306,11 @@ pub(super) fn view(state: &DesktopState, t: &PigcodeTheme) -> El {
         });
     let index = data.clone();
     let keys = data.keys;
+    let index_style = data.nested || data.filtering();
     let count = visible.len();
     let theme = t.clone();
     let height = if data.filtering() { 47. } else { 28. };
-    let focus_key = current.map(|i| format!("kb-outline-item-{i}"));
+    let focus_key = current.map(|i| data.row_key(i));
     let list = col()
         .w_full()
         .gap(2.)
@@ -300,7 +318,7 @@ pub(super) fn view(state: &DesktopState, t: &PigcodeTheme) -> El {
         .virtual_rows(
             count,
             height,
-            move |_: &DesktopState, i| Cow::Owned(format!("kb-outline-item-{}", index.indices[i])),
+            move |_: &DesktopState, i| Cow::Owned(index.row_key(index.indices[i])),
             move |s: &DesktopState, i| {
                 let Some(tab) = s.kb.focused_tab() else {
                     return el();
@@ -314,7 +332,7 @@ pub(super) fn view(state: &DesktopState, t: &PigcodeTheme) -> El {
                 item(tab, ord, &data, current == Some(ord), &theme)
             },
         )
-        .virtual_rows_version((tab.id.clone(), keys))
+        .virtual_rows_version((tab.id.clone(), keys, index_style))
         .virtual_selected_row(focus_key.as_deref())
         .reveal_selected(true)
         .virtual_overscan(0.12, 0.06);
@@ -390,11 +408,9 @@ impl DesktopState {
             .partition_point(|&i| i <= top)
             .saturating_sub(1);
         ed.outline_cache.expose(&ed.doc, &data, ord);
+        let target = data.heading_key(ord);
         self.kb_reset_outline(false, tx);
-        tx.scroll_center_unless_visible_in_instant(
-            "kb-inspector-outline",
-            format!("kb-outline-item-{ord}"),
-        );
+        tx.scroll_center_unless_visible_in_instant("kb-inspector-outline", target);
         self.kb_refocus_writer(tx);
     }
 
@@ -498,7 +514,7 @@ fn item(tab: &KbTabState, ord: usize, rows: &OutlineRows, selected: bool, t: &Pi
         t.text_secondary,
         t.text_muted,
     );
-    let key = format!("kb-outline-item-{ord}");
+    let key = rows.row_key(ord);
     if rows.filtering() {
         let line = ed
             .doc
@@ -561,7 +577,7 @@ fn item(tab: &KbTabState, ord: usize, rows: &OutlineRows, selected: bool, t: &Pi
                 col()
                     .w_full()
                     .child(action)
-                    .children(current_marker(tab, ord, selected))
+                    .children(current_marker(tab, rows, ord, selected))
             },
         );
     }
@@ -594,69 +610,8 @@ fn item(tab: &KbTabState, ord: usize, rows: &OutlineRows, selected: bool, t: &Pi
         || {
             let start =
                 if tree { 3. } else { 8. } + indent + if tree && !branch { 20. } else { 0. };
-            let mut line = row()
-                .w_full()
-                .h(28.)
-                .pl(start)
-                .pr(4.)
-                .center_y()
-                .radius(6.)
-                .fill(if selected {
-                    t.selected
-                } else {
-                    Color::TRANSPARENT
-                });
-            if up || down {
-                let hover_id = tab.id.clone();
-                let focus_id = tab.id.clone();
-                line = line
-                    .on_hover_change(move |s: &mut DesktopState, inside, tx| {
-                        if let Some(tab) = s.kb.tab_by_id_mut(&hover_id) {
-                            let slot = &mut tab.editor.outline_cache.hovered;
-                            if inside || *slot == Some(id) {
-                                *slot = inside.then_some(id);
-                                tx.instant();
-                                return;
-                            }
-                        }
-                        tx.live_only();
-                    })
-                    .on_focus_within_change(move |s: &mut DesktopState, inside, tx| {
-                        if let Some(tab) = s.kb.tab_by_id_mut(&focus_id) {
-                            let slot = &mut tab.editor.outline_cache.focused;
-                            if inside || *slot == Some(id) {
-                                *slot = inside.then_some(id);
-                                tx.instant();
-                                return;
-                            }
-                        }
-                        tx.live_only();
-                    });
-            }
-            if branch {
-                let (verb, glyph) = if collapsed {
-                    ("展开", &icons::CHEVRON_RIGHT)
-                } else {
-                    ("折叠", &icons::CHEVRON_DOWN)
-                };
-                line = line.child(instant_interactive(
-                    el().key(format!("kb-outline-fold-{ord}"))
-                        .role("button")
-                        .label(format!("{verb}章节 {label}"))
-                        .help(format!("{verb}子章节"))
-                        .cursor(t.interactive_cursor())
-                        .center()
-                        .radius(5.)
-                        .size(20., 22.)
-                        .hover(t.hover)
-                        .on_press_tx(move |s: &mut DesktopState, tx| {
-                            s.kb_outline_fold(Some(ord), tx)
-                        })
-                        .child(icon(glyph, 13.).a11y_hidden().color(t.text_secondary)),
-                ));
-            }
             let title = if branch { t.ty_ui_medium } else { t.ty_ui };
-            line = line.child(instant_interactive(
+            let title = instant_interactive(
                 text(label.to_owned())
                     .font(title.lh(28.))
                     .color(if selected || branch {
@@ -687,17 +642,91 @@ fn item(tab: &KbTabState, ord: usize, rows: &OutlineRows, selected: bool, t: &Pi
                     } else {
                         t.selected
                     })
+                    .on_key(move |s: &mut DesktopState, ev, tx| {
+                        if ev.key == Key::Enter {
+                            s.kb_outline_choose(ord, ev.mods.cmd || ev.mods.ctrl, tx);
+                            true
+                        } else {
+                            false
+                        }
+                    })
                     .on_press_tx(move |s: &mut DesktopState, tx| {
                         s.kb_outline_choose(ord, tx.mods().cmd || tx.mods().ctrl, tx)
                     }),
-            ));
+            );
+            let fold_button = || {
+                let (verb, glyph) = if collapsed {
+                    ("展开", &icons::CHEVRON_RIGHT)
+                } else {
+                    ("折叠", &icons::CHEVRON_DOWN)
+                };
+                instant_interactive(
+                    el().key(format!("kb-outline-fold-{ord}"))
+                        .role("button")
+                        .label(format!("{verb}章节 {label}"))
+                        .help(format!("{verb}子章节"))
+                        .cursor(t.interactive_cursor())
+                        .center()
+                        .radius(5.)
+                        .size(20., 22.)
+                        .hover(t.hover)
+                        .on_press_tx(move |s: &mut DesktopState, tx| {
+                            s.kb_outline_fold(Some(ord), tx)
+                        })
+                        .child(icon(glyph, 13.).a11y_hidden().color(t.text_secondary)),
+                )
+            };
+            let mut line = if tree {
+                row().children(branch.then(fold_button)).child(title)
+            } else {
+                title
+            }
+            .w_full()
+            .h(28.)
+            .pl(start)
+            .pr(4.)
+            .center_y()
+            .radius(6.)
+            .fill(if selected {
+                t.selected
+            } else {
+                Color::TRANSPARENT
+            });
+            if up || down {
+                let hover_id = tab.id.clone();
+                let focus_id = tab.id.clone();
+                line = line
+                    .on_hover_change(move |s: &mut DesktopState, inside, tx| {
+                        if let Some(tab) = s.kb.tab_by_id_mut(&hover_id) {
+                            let slot = &mut tab.editor.outline_cache.hovered;
+                            if inside || *slot == Some(id) {
+                                *slot = inside.then_some(id);
+                                tx.instant();
+                                return;
+                            }
+                        }
+                        tx.live_only();
+                    })
+                    .on_focus_within_change(move |s: &mut DesktopState, inside, tx| {
+                        if let Some(tab) = s.kb.tab_by_id_mut(&focus_id) {
+                            let slot = &mut tab.editor.outline_cache.focused;
+                            if inside || *slot == Some(id) {
+                                *slot = inside.then_some(id);
+                                tx.instant();
+                                return;
+                            }
+                        }
+                        tx.live_only();
+                    });
+            }
             if active {
+                let mut edge = 4.;
                 for (enabled, ascending, name, action, glyph) in [
                     (up, true, "up", "上移章节", &icons::ARROW_UP),
                     (down, false, "down", "下移章节", &icons::ARROW_DOWN),
                 ] {
                     if enabled {
-                        line = line.child(instant_interactive(
+                        let action = instant_interactive(
                             el().key(format!("kb-outline-{name}-{ord}"))
                                 .role("button")
                                 .label(format!("{action} {label}"))
@@ -711,23 +740,34 @@ fn item(tab: &KbTabState, ord: usize, rows: &OutlineRows, selected: bool, t: &Pi
                                     s.kb_reorder_heading(ord, ascending, tx)
                                 })
                                 .child(icon(glyph, 12.).color(t.text_secondary).a11y_hidden()),
-                        ));
+                        );
+                        line = line.child(if tree {
+                            action
+                        } else {
+                            edge += 22.;
+                            let right = if ascending && down { 26. } else { 4. };
+                            action.pin(None, Some(3.), Some(right), None)
+                        });
                     }
                 }
+                if !tree {
+                    line = line.pr(edge);
+                }
             }
-            line.children(current_marker(tab, ord, selected))
+            line.children(current_marker(tab, rows, ord, selected))
         },
     )
 }
 
-fn current_marker(tab: &KbTabState, ord: usize, selected: bool) -> Option<El> {
+fn current_marker(tab: &KbTabState, rows: &OutlineRows, ord: usize, selected: bool) -> Option<El> {
     selected.then(|| {
+        let target = rows.row_key(ord);
         el().key(format!("kb-outline-current-{}-{ord}", tab.id))
             .absolute(0., 0.)
             .size(0., 0.)
             .a11y_hidden()
             .on_mount(move |_: &mut DesktopState, tx| {
-                tx.scroll_into_view_in("kb-inspector-outline", format!("kb-outline-item-{ord}"))
+                tx.scroll_into_view_in("kb-inspector-outline", target.clone())
             })
     })
 }

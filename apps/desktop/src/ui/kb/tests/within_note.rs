@@ -924,7 +924,7 @@ fn narrowing_a_window_keeps_the_live_result_on_screen_without_chasing_it_after_m
     settle(&mut rt);
     visible(&rt);
     let toc = element_rect(&rt, "kb-inspector-outline").unwrap();
-    let item = element_rect(&rt, "kb-outline-item-99")
+    let item = element_rect(&rt, "kb-outline-jump-99")
         .expect("outline should keep the selected chapter mounted");
     assert!(
         item[1] >= toc[1] - 1. && item[1] + item[3] <= toc[1] + toc[3] + 1.,
