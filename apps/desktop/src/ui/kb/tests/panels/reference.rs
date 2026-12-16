@@ -38,7 +38,7 @@ fn closing_a_searched_reference_discards_only_the_temporary_reader_on_either_sid
         );
         rt.click("kb-btn-close-split-pane");
         settle(&mut rt);
-        assert_eq!(rt.state.kb.panes[0].tab_ids, [src.clone()]);
+        assert_eq!(rt.state.kb.panes[0].tab_ids, std::slice::from_ref(&src));
         assert_eq!(rt.state.kb.active_pane, 0);
         assert_eq!(rt.state.kb.focused_tab().unwrap().id, src);
         assert!(
