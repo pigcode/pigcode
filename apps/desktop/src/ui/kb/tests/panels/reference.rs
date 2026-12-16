@@ -569,3 +569,52 @@ fn a_search_reader_is_not_an_editor_after_pinning_or_switching_away() {
     settle(&mut rt);
     assert!(rt.find("kb-find-original-0").is_none());
 }
+
+#[test]
+fn every_search_result_can_open_its_own_occurrence_beside_the_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_profile, mut rt, writer) = writing::live_note(
+        dir.path(),
+        "交班.md",
+        "从这里开始。\n\n这里验收，再验收。\n\n下一站验收。",
+    );
+    let start = rt.presented_focus_key().unwrap().to_owned();
+    for shortcut in [false, true] {
+        rt.update(|s, tx| assert!(s.kb_open_find(0, tx)));
+        settle(&mut rt);
+        rt.paste("验收");
+        settle(&mut rt);
+        rt.click("kb-find-list-0");
+        settle(&mut rt);
+        if shortcut {
+            rt.physical_input(rune::PhysicalInput::Modifiers(Mods {
+                cmd: cfg!(target_os = "macos"),
+                ctrl: !cfg!(target_os = "macos"),
+                ..Mods::default()
+            }));
+            rt.click("kb-find-hit-0-1");
+            settle(&mut rt);
+            rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+        } else {
+            let button = "kb-find-beside-0-1";
+            assert!(rt.find(button).is_some());
+            rt.click(button);
+        }
+        settle(&mut rt);
+        assert!(
+            rt.state.kb.session.comparing(),
+            "comparison must be requested"
+        );
+        assert!(poll_until(&mut rt, Duration::from_secs(9), |s| s
+            .kb
+            .pane_active_tab(1)
+            .is_some()));
+        settle(&mut rt);
+        assert_eq!(rt.presented_focus_key(), Some(start.as_str()));
+        assert!(rt.accessibility_json().to_string().contains("2 / 3"));
+        assert!(rt.find("kb-find-hit-0-1").is_none());
+        rt.click("kb-btn-close-split-pane");
+        settle(&mut rt);
+        assert_eq!(rt.state.kb.focused_tab().unwrap().id, writer);
+    }
+}

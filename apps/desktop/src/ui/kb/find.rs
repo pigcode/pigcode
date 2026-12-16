@@ -481,6 +481,26 @@ fn filters(pane: usize, tab: &KbTabState, narrow: bool, t: &PigcodeTheme) -> El 
     )
 }
 
+fn choose_hit(s: &mut DesktopState, pane: usize, pos: usize, beside: bool, tx: &mut Tx) {
+    let Some(tab) = s.kb.pane_active_tab_mut(pane) else {
+        return;
+    };
+    let find = &mut tab.editor.find;
+    if find.composing() || pos >= find.matches.len() {
+        return;
+    }
+    find.active = pos;
+    find.pending_reveal = false;
+    if beside && tab.editor.find.can_compare(tab) {
+        s.kb_compare_hit(pane, tx);
+        return;
+    }
+    tab.editor.find.show_list = false;
+    s.kb_reveal_find(pane, tx);
+    tx.focus(input_key(pane), false);
+    tx.instant();
+}
+
 fn preview(tab: &KbTabState, pane: usize, pos: usize, show_section: bool, t: &PigcodeTheme) -> El {
     let find = &tab.editor.find;
     let Some((index, range)) = find.matches.get(pos) else {
@@ -542,16 +562,6 @@ fn preview(tab: &KbTabState, pane: usize, pos: usize, show_section: bool, t: &Pi
             "定位第 {} 处，第 {source_line} 行 {plain}",
             pos + 1
         ))
-        .help(if find.can_compare(tab) {
-            let modifier = if cfg!(target_os = "macos") {
-                "⌘"
-            } else {
-                "Ctrl"
-            };
-            format!("{plain} · 按住 {modifier} 点击，在另一侧对照")
-        } else {
-            plain.clone()
-        })
         .w_full()
         .h(32.)
         .px(9.)
@@ -569,7 +579,8 @@ fn preview(tab: &KbTabState, pane: usize, pos: usize, show_section: bool, t: &Pi
                 .truncate(),
         )
         .child(
-            text(plain)
+            text(plain.clone())
+                .help_when_truncated(plain)
                 .font(t.ty_caption)
                 .color(t.text_primary)
                 .text_highlight(highlight)
@@ -586,23 +597,18 @@ fn preview(tab: &KbTabState, pane: usize, pos: usize, show_section: bool, t: &Pi
                 .shrink()
                 .truncate()
         }))
+        .children(find.can_compare(tab).then(|| {
+            super::chrome::toolbar_button(
+                format!("kb-find-beside-{pane}-{pos}"),
+                &format!("在另一侧对照第 {} 处，第 {source_line} 行", pos + 1),
+                &super::ICON_SPLIT_H,
+                false,
+                t,
+            )
+            .on_press_tx(move |s: &mut DesktopState, tx| choose_hit(s, pane, pos, true, tx))
+        }))
         .on_press_tx(move |s: &mut DesktopState, tx| {
-            if let Some(tab) = s.kb.pane_active_tab_mut(pane) {
-                let find = &mut tab.editor.find;
-                if pos >= find.matches.len() {
-                    return;
-                }
-                find.active = pos;
-                find.pending_reveal = false;
-                if (tx.mods().cmd || tx.mods().ctrl) && tab.editor.find.can_compare(tab) {
-                    s.kb_compare_hit(pane, tx);
-                    return;
-                }
-                tab.editor.find.show_list = false;
-            }
-            s.kb_reveal_find(pane, tx);
-            tx.focus(input_key(pane), false);
-            tx.instant();
+            choose_hit(s, pane, pos, tx.mods().cmd || tx.mods().ctrl, tx)
         });
     super::chrome::control(row, selected, t)
 }
