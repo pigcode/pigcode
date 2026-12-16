@@ -168,7 +168,7 @@ impl NoteFind {
 impl DesktopState {
     // Before changing the split, remove the outgoing find highlight.
     // Otherwise the reflow pass would scroll the writer back to the hit.
-    pub(in crate::ui::kb) fn kb_transfer_find(&mut self, pane: usize) {
+    pub(in crate::ui::kb) fn kb_transfer_find(&mut self, pane: usize, reader: &mut NoteFind) {
         let Some(tab) = self.kb.pane_active_tab_mut(pane) else {
             return;
         };
@@ -188,6 +188,10 @@ impl DesktopState {
             .filter(|o| ed.doc.block(o.pos.block_id).is_some())
             .map(|o| (o.pos.block_id, o.top.unwrap_or_default()));
         let remembered = ed.find.remembered;
+        // Move the validated hit index only after a successful read. The
+        // source no longer needs it and a dense query can have many hits.
+        reader.matches = std::mem::take(&mut ed.find.matches);
+        reader.active = ed.find.active;
         ed.find.close();
         if remembered {
             self.kb.finish_lookup(pane);

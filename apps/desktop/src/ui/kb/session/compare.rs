@@ -36,7 +36,7 @@ impl Destination {
         }
     }
 
-    fn resolve(&self, tab: &KbTabState, owner: &str) -> Option<(BlockId, Option<NoteFind>)> {
+    fn resolve(&self, tab: &KbTabState, owner: &KbTabState) -> Option<(BlockId, Option<NoteFind>)> {
         match self {
             Self::Chapter {
                 ordinal, heading, ..
@@ -261,7 +261,7 @@ impl DesktopState {
         let other = 1 - req.source;
         let existing = self.kb_comparison_peer(src, other);
         let temporary = existing.is_none_or(|peer| peer.reference.is_some());
-        let (id, bid, transfer) = if let Some(peer) = existing {
+        let (id, bid, mut transfer) = if let Some(peer) = existing {
             if req.target.blocks_peer(peer)
                 || peer.source_missing
                 || peer.note_key != src.note_key
@@ -270,7 +270,7 @@ impl DesktopState {
                 self.show_toast("另一侧有不同版本，已保留那里的修改");
                 return;
             }
-            let Some((bid, transfer)) = req.target.resolve(peer, &req.owner) else {
+            let Some((bid, transfer)) = req.target.resolve(peer, src) else {
                 self.show_toast("对照位置已变更，请重新定位");
                 return;
             };
@@ -283,7 +283,7 @@ impl DesktopState {
                 src.kb_id.clone(),
                 *detail,
             );
-            let Some((bid, transfer)) = req.target.resolve(&tab, &req.owner) else {
+            let Some((bid, transfer)) = req.target.resolve(&tab, src) else {
                 self.show_toast("对照位置已变更，请重新定位");
                 return;
             };
@@ -308,8 +308,8 @@ impl DesktopState {
             let ed = &mut tab.editor;
             ed.resume_typing = ed.active_edit.focused && ed.visible_input().is_some();
         }
-        if transfer.is_some() {
-            self.kb_transfer_find(req.source);
+        if let Some(reader) = transfer.as_mut() {
+            self.kb_transfer_find(req.source, reader);
         }
         self.kb_other_pane(req.source);
         if req.peer.as_ref() == Some(&id) {

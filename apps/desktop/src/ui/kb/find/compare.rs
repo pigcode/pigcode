@@ -38,12 +38,25 @@ impl FindTarget {
     pub(in crate::ui::kb) fn reader(
         &self,
         tab: &KbTabState,
-        owner: &str,
+        owner: &KbTabState,
     ) -> Option<(BlockId, NoteFind)> {
         let doc = &tab.editor.doc;
         let bid = doc.block_by_index(self.row)?.id;
-        // Section block IDs are per editor. Recreate the scope against
-        // the freshly read document and check the exact repeated hit.
+        // Matches are indexed by row and byte, not by per-editor block IDs.
+        // Verify the partition as well as the saved version. Local edits can
+        // reparse a smaller Markdown window than a full load.
+        let source = &owner.editor.doc;
+        if source.block_count() != doc.block_count()
+            || source.heading_indices() != doc.heading_indices()
+            || !source
+                .blocks()
+                .iter()
+                .zip(doc.blocks())
+                .all(|(a, b)| a.raw == b.raw)
+        {
+            return None;
+        }
+        // Recreate only the section binding in the receiving document.
         let scope = if let Some(row) = self.section {
             Some(section::Section::starting_at(doc, row)?)
         } else {
@@ -55,18 +68,10 @@ impl FindTarget {
             match_case: self.match_case,
             headings_only: self.headings_only,
             section: scope,
-            return_writer: Some(owner.to_owned()),
+            return_writer: Some(owner.id.clone()),
             ..Default::default()
         };
         find.query.replace_text(&self.query);
-        find.refresh(doc);
-        find.active = find
-            .matches
-            .binary_search_by_key(&(self.row, self.bytes.start), |(i, r)| (*i, r.start))
-            .ok()?;
-        if find.matches[find.active].1 != self.bytes {
-            return None;
-        }
         Some((bid, find))
     }
 }
@@ -253,4 +258,41 @@ pub(super) fn reader_field(
                 s.kb_open_find(pane, tx);
             }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_verified_copy_takes_the_index_only_after_the_whole_note_matches() {
+        let mut state = DesktopState::default();
+        state.load_kb_workspace_scene_fixture(false);
+        state.kb.active_pane = 0;
+        let mut library = DesktopState::default();
+        library.load_kb_workspace_scene_fixture(false);
+        let reader = library.kb.pane_active_tab_mut(0).unwrap();
+        let raw = "项目 RUNE 和 Rune\n".repeat(5000);
+        let origin = state.kb.pane_active_tab_mut(0).unwrap();
+        let ed = &mut origin.editor;
+        ed.reload_markdown(&raw);
+        ed.find.open = true;
+        ed.find.query.replace_text("rune");
+        ed.find.refresh(&ed.doc);
+        ed.find.active = 7_011;
+        let ptr = ed.find.matches.as_ptr();
+        assert_eq!(ed.find.matches.len(), 10_000);
+        let hit = FindTarget::at(origin).unwrap();
+        reader.editor.reload_markdown(&format!("{raw}变化"));
+        assert!(hit.reader(reader, origin).is_none());
+        assert!(origin.editor.find.open);
+        assert_eq!(origin.editor.find.matches.as_ptr(), ptr);
+        reader.editor.reload_markdown(&raw);
+        let (_, mut lookup) = hit.reader(reader, origin).unwrap();
+        state.kb_transfer_find(0, &mut lookup);
+        assert_eq!(lookup.active, 7_011);
+        assert_eq!(lookup.matches.as_ptr(), ptr);
+        assert_eq!(lookup.matches.len(), 10_000);
+        assert!(!state.kb.focused_tab().unwrap().editor.find.open);
+    }
 }
