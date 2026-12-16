@@ -417,3 +417,135 @@ fn one_line_reader_expands_into_an_editable_find_with_a_single_click() {
         "甲段。\n\n目标。\n\n另一目标。"
     );
 }
+
+#[test]
+fn jump_to_the_exact_hit_in_the_original_then_go_back_without_forking_the_note() {
+    let root = tempfile::tempdir().unwrap();
+    let body = format!(
+        "原稿。\n\n{}先验收，再验收。最后交接。\n\n{}",
+        "沿途。\n".repeat(310),
+        "收尾。\n".repeat(80)
+    );
+    let (_profile, mut rt, id) = writing::live_note(root.path(), "途中.md", &body);
+    let original = rt.presented_focus_key().unwrap().to_owned();
+    rt.update(|s, tx| assert!(s.kb_open_find(0, tx)));
+    settle(&mut rt);
+    rt.paste("验收");
+    settle(&mut rt);
+    press(&mut rt, Key::Enter);
+    compare_from_find(&mut rt);
+    assert!(poll_until(&mut rt, Duration::from_secs(9), |s| s
+        .kb
+        .pane_active_tab(1)
+        .is_some()));
+    settle(&mut rt);
+    rt.ime(rune::Ime::Commit("未存。".into()));
+    settle(&mut rt);
+    let edit = "kb-find-original-1";
+    assert!(rt.find(edit).is_some());
+    rt.click(edit);
+    settle(&mut rt);
+    assert_eq!(rt.state.kb.active_pane, 0);
+    let writer = &rt.state.kb.tab_by_id(&id).unwrap().editor;
+    assert!(writer.visible_block_range.contains(&312));
+    assert_eq!(writer.active_edit.focus, "先验收，再验收".len());
+    assert_eq!(writer.active_edit.anchor, writer.active_edit.focus);
+    rt.ime(rune::Ime::Commit("一次".into()));
+    settle(&mut rt);
+    let expected = body
+        .replacen("原稿。", "原稿。未存。", 1)
+        .replacen("再验收", "再验收一次", 1);
+    assert_eq!(
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .current_raw_markdown(),
+        expected
+    );
+    assert_eq!(
+        rt.state
+            .kb
+            .pane_active_tab(1)
+            .unwrap()
+            .editor
+            .current_raw_markdown(),
+        body
+    );
+    rt.update(|s, tx| s.kb_navigate_history(0, false, tx));
+    settle(&mut rt);
+    assert_eq!(rt.presented_focus_key(), Some(original.as_str()));
+    let writer = &rt.state.kb.tab_by_id(&id).unwrap().editor;
+    assert_eq!(writer.active_edit.focus, "原稿。未存。".len());
+    // The prior hit changed before the reader received its update.
+    rt.click(edit);
+    settle(&mut rt);
+    assert_eq!(rt.presented_focus_key(), Some(original.as_str()));
+    assert!(
+        rt.state
+            .toast_message
+            .as_deref()
+            .is_some_and(|msg| msg.contains("变更"))
+    );
+    assert_eq!(
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .current_raw_markdown(),
+        expected
+    );
+    rt.update(|s, _| s.kb_save_tab_now(&id));
+    assert!(poll_until(&mut rt, Duration::from_secs(9), |s| s
+        .kb
+        .tab_by_id(&id)
+        .is_some_and(|t| !t.dirty)));
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("途中.md")).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn a_search_reader_is_not_an_editor_after_pinning_or_switching_away() {
+    let root = tempfile::tempdir().unwrap();
+    let (_profile, mut rt, id) = writing::live_note(root.path(), "交班.md", "第一行\n\n交接记录。");
+    rt.update(|s, tx| assert!(s.kb_open_find(0, tx)));
+    settle(&mut rt);
+    rt.paste("交接");
+    settle(&mut rt);
+    compare_from_find(&mut rt);
+    assert!(poll_until(&mut rt, Duration::from_secs(9), |s| s
+        .kb
+        .pane_active_tab(1)
+        .is_some()));
+    settle(&mut rt);
+    rt.update(|s, _| s.kb_swap_panes());
+    settle(&mut rt);
+    assert!(rt.find("kb-find-original-0").is_some());
+    rt.click("kb-find-summary-0");
+    settle(&mut rt);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods {
+            cmd: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            ..Default::default()
+        },
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.kb.active_pane, 1);
+    assert_eq!(rt.state.kb.focused_tab().unwrap().id, id);
+    assert_eq!(
+        rt.state.kb.focused_tab().unwrap().editor.active_edit.focus,
+        "交接".len()
+    );
+    rt.update(|s, _| {
+        let rid = s.kb.pane_active_tab(0).unwrap().id.clone();
+        s.kb_toggle_pin_tab(0, &rid);
+    });
+    settle(&mut rt);
+    assert!(rt.find("kb-find-original-0").is_none());
+}

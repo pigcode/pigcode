@@ -4,6 +4,7 @@
 mod compare;
 mod line;
 mod matching;
+mod original;
 mod replace;
 mod section;
 mod writing;
@@ -661,6 +662,7 @@ pub(super) fn bar(
     pane: usize,
     tab: &KbTabState,
     (width, height): (f32, f32),
+    original: bool,
     t: &PigcodeTheme,
 ) -> El {
     let find = &tab.editor.find;
@@ -676,7 +678,7 @@ pub(super) fn bar(
         + if find.replacement.is_some() { 36. } else { 0. };
     let rows = (((height - reserved - 40.) / HIT_HEIGHT).floor() as usize).min(4);
     if find.show_list || find.replacement.is_some() || find.query.focused {
-        return find_bar(pane, tab, width, rows, t).key(key);
+        return find_bar(pane, tab, width, rows, original, t).key(key);
     }
     // The article is taking input. Do not rebuild an idle toolbar on every
     // keystroke. Include the live section, resume and editing affordances.
@@ -712,15 +714,23 @@ pub(super) fn bar(
             width.to_bits(),
             rows,
             find.reader_compact,
+            original,
             find.can_compare(tab),
             matches!(tab.reference, Some(super::state::Reference::Search)),
         ),
         palette,
     );
-    rune::memo(key, state, || find_bar(pane, tab, width, rows, t))
+    rune::memo(key, state, || find_bar(pane, tab, width, rows, original, t))
 }
 
-fn find_bar(pane: usize, tab: &KbTabState, width: f32, rows: usize, t: &PigcodeTheme) -> El {
+fn find_bar(
+    pane: usize,
+    tab: &KbTabState,
+    width: f32,
+    rows: usize,
+    original: bool,
+    t: &PigcodeTheme,
+) -> El {
     let find = &tab.editor.find;
     let count = find.matches.len();
     let counter = if find.query.text.is_empty() {
@@ -757,7 +767,9 @@ fn find_bar(pane: usize, tab: &KbTabState, width: f32, rows: usize, t: &PigcodeT
                     s.kb_compare_hit(pane, tx);
                     true
                 }
-                Key::Enter if ev.mods.cmd || ev.mods.ctrl => s.kb_edit_find_hit(pane, tx),
+                Key::Enter if ev.mods.cmd || ev.mods.ctrl => {
+                    s.kb_edit_original(pane, tx) || s.kb_edit_find_hit(pane, tx)
+                }
                 Key::Enter => s.kb_step_find(pane, ev.mods.shift, tx),
                 Key::Escape => s.kb_close_find(pane, tx),
                 _ => false,
@@ -914,6 +926,7 @@ fn find_bar(pane: usize, tab: &KbTabState, width: f32, rows: usize, t: &PigcodeT
         .children(resume.filter(|_| !compact).map(back))
         .children((editable && !compact).then(write))
         .children(find.can_compare(tab).then(compare))
+        .children(original.then(|| original::button(pane, narrow, t)))
         .child(
             text(counter)
                 .key(format!("kb-find-counter-{pane}"))

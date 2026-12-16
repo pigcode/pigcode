@@ -42,18 +42,7 @@ impl FindTarget {
     ) -> Option<(BlockId, NoteFind)> {
         let doc = &tab.editor.doc;
         let bid = doc.block_by_index(self.row)?.id;
-        // Matches are indexed by row and byte, not by per-editor block IDs.
-        // Verify the partition as well as the saved version. Local edits can
-        // reparse a smaller Markdown window than a full load.
-        let source = &owner.editor.doc;
-        if source.block_count() != doc.block_count()
-            || source.heading_indices() != doc.heading_indices()
-            || !source
-                .blocks()
-                .iter()
-                .zip(doc.blocks())
-                .all(|(a, b)| a.raw == b.raw)
-        {
+        if !original::same_rows(&owner.editor.doc, doc, None) {
             return None;
         }
         // Recreate only the section binding in the receiving document.
@@ -113,6 +102,9 @@ impl DesktopState {
             && !self.kb.has_open_overlay()
             && let Some(tab) = self.kb.focused_tab()
             && !tab.editor.find.open
+            && !tab.editor.outline_query.focused
+            && !self.kb.tag_query.focused
+            && self.kb.inline_rename.is_none()
             && !tab.inline_title_focused
             && tab.editor.active_edit.preedit().is_none()
             && tab.editor.active_table_cell.is_none()
@@ -191,8 +183,7 @@ impl DesktopState {
     }
 }
 
-// A transferred result needs two actions while writing. Change the
-// lookup or step through its matches. Keep the full toolbar one click away.
+// Keep the full query and filter controls one click away while writing.
 pub(super) fn reader_field(
     field: El,
     tab: &KbTabState,

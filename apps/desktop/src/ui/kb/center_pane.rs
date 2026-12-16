@@ -134,6 +134,7 @@ fn build_editor_pane(
                         pane_idx,
                         tab,
                         (pane_width, pane_height),
+                        state.kb.find_original(pane_idx).is_some(),
                         t,
                     ));
                 }
