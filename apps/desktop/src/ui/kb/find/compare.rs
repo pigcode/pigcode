@@ -72,6 +72,14 @@ impl FindTarget {
 }
 
 impl NoteFind {
+    pub(in crate::ui::kb) fn summary(&self, tab: &KbTabState) -> bool {
+        self.open
+            && self.jump.is_none()
+            && self.reader_compact
+            && !self.query.focused
+            && matches!(tab.reference, Some(Reference::Search))
+    }
+
     pub(super) fn can_compare(&self, tab: &KbTabState) -> bool {
         self.is_live()
             && !self.matches.is_empty()
@@ -241,6 +249,7 @@ pub(super) fn reader_field(
                     .a11y_hidden()
             }))
             .on_press_tx(move |s: &mut DesktopState, tx| {
+                s.kb_focus_pane(pane);
                 s.kb_open_find(pane, tx);
             }),
     )

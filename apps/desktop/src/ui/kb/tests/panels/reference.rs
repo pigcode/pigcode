@@ -370,6 +370,12 @@ fn one_line_reader_expands_into_an_editable_find_with_a_single_click() {
     settle(&mut rt);
     assert!(element_rect(&rt, "kb-find-bar-1").unwrap()[3] < 42.);
     assert!(rt.accessibility_json().to_string().contains("下一处"));
+    let original = rt.presented_focus_key().unwrap().to_owned();
+    rt.click("kb-find-next-1");
+    settle(&mut rt);
+    assert_eq!(rt.state.kb.active_pane, 0);
+    assert_eq!(rt.presented_focus_key(), Some(original.as_str()));
+    assert!(rt.accessibility_json().to_string().contains("2 / 2"));
     rt.click("kb-find-summary-1");
     settle(&mut rt);
     assert!(rt.find("kb-find-input-1").is_some());

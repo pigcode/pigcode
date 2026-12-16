@@ -21,6 +21,7 @@ use crate::ui::icons;
 use crate::ui::settings::instant_interactive;
 use crate::ui::theme::PigcodeTheme;
 
+pub(super) const CONTROLS_HEIGHT: f32 = 40.;
 pub(super) const ACTIVE_HIT: &str = "kb-find-active-hit";
 
 #[derive(Default)]
@@ -307,11 +308,15 @@ impl DesktopState {
                     format!("kb-find-hit-{pane}-{}", find.active),
                 );
             }
-            tx.scroll_center_highlight_unless_visible_in_instant(
-                format!("kb-p{pane}-{}-viewport", tab.id),
-                block_row_key(pane, &tab.id, block.id),
-                ACTIVE_HIT,
-            );
+            let viewport = format!("kb-p{pane}-{}-viewport", tab.id);
+            let row = block_row_key(pane, &tab.id, block.id);
+            if find.summary(tab) {
+                // The reader is for context. Show some text on both sides
+                // even when the match just fits at the bottom of a pane.
+                tx.scroll_center_highlight_in_instant(viewport, row, ACTIVE_HIT);
+            } else {
+                tx.scroll_center_highlight_unless_visible_in_instant(viewport, row, ACTIVE_HIT);
+            }
         }
     }
 }
@@ -362,6 +367,7 @@ fn change(s: &mut DesktopState, pane: usize, action: Action, tx: &mut Tx) {
             find.show_list = !find.show_list;
             if find.show_list {
                 find.pending_reveal = false;
+                s.kb_focus_pane(pane);
                 s.kb_reveal_find(pane, tx);
             }
         }
@@ -665,7 +671,7 @@ pub(super) fn bar(
     let key = format!("kb-find-bar-{pane}");
     let reserved = super::chrome::BAR_HEIGHT
         + 2.
-        + 40.
+        + CONTROLS_HEIGHT
         + extra_toolbar_height(width)
         + if find.replacement.is_some() { 36. } else { 0. };
     let rows = (((height - reserved - 40.) / HIT_HEIGHT).floor() as usize).min(4);
@@ -761,7 +767,7 @@ fn find_bar(pane: usize, tab: &KbTabState, width: f32, rows: usize, t: &PigcodeT
             .focus_return("kb-workspace-root")
     };
     let reference = matches!(tab.reference, Some(super::state::Reference::Search));
-    let summary = reference && find.reader_compact && !find.query.focused;
+    let summary = find.summary(tab);
     let (previous, next) = if reference && cfg!(target_os = "macos") {
         ("上一处 (⌘⇧G)", "下一处 (⌘G)")
     } else if reference {
@@ -887,7 +893,7 @@ fn find_bar(pane: usize, tab: &KbTabState, width: f32, rows: usize, t: &PigcodeT
     let controls = row()
         .key(format!("kb-find-controls-{pane}"))
         .w_full()
-        .h(40.)
+        .h(CONTROLS_HEIGHT)
         .px(if width < 318. {
             4.
         } else if compact {
@@ -927,6 +933,9 @@ fn find_bar(pane: usize, tab: &KbTabState, width: f32, rows: usize, t: &PigcodeT
             )
             .on_press_tx(move |s: &mut DesktopState, tx| {
                 s.kb_step_find(pane, true, tx);
+                if summary && s.kb.active_pane != pane {
+                    s.kb_refocus_writer(tx);
+                }
             }),
         ))
         .child(when_matched(
@@ -938,6 +947,9 @@ fn find_bar(pane: usize, tab: &KbTabState, width: f32, rows: usize, t: &PigcodeT
             )
             .on_press_tx(move |s: &mut DesktopState, tx| {
                 s.kb_step_find(pane, false, tx);
+                if summary && s.kb.active_pane != pane {
+                    s.kb_refocus_writer(tx);
+                }
             }),
         ))
         .child(if rows == 0 {
@@ -954,6 +966,9 @@ fn find_bar(pane: usize, tab: &KbTabState, width: f32, rows: usize, t: &PigcodeT
             )
             .on_press_tx(move |s: &mut DesktopState, tx| {
                 s.kb_dismiss_find(pane, false, tx);
+                if summary && s.kb.active_pane != pane {
+                    s.kb_refocus_writer(tx);
+                }
             }),
         );
     rune::col()

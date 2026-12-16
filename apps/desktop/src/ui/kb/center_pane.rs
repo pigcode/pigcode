@@ -175,6 +175,14 @@ fn build_editor_pane(
         return pane;
     }
     let pane = pane.clip_rounded(0.);
+    // Stepping through a compact reference is a toolbar action. Editing
+    // its query and opening the list explicitly opt into reader focus.
+    let body_start = BAR_HEIGHT
+        + if active_tab.is_some_and(|t| t.editor.find.summary(t)) {
+            super::find::CONTROLS_HEIGHT + 1.
+        } else {
+            0.
+        };
     let targeted = state
         .kb
         .split
@@ -196,7 +204,7 @@ fn build_editor_pane(
         let pad = crate::ui::divider::PAD;
         if p.x >= pad
             && p.x < p.w - pad
-            && p.y >= BAR_HEIGHT
+            && p.y >= body_start
             && p.y < p.h - pad
             && !s.kb.has_open_overlay()
         {
