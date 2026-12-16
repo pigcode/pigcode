@@ -4299,6 +4299,14 @@ fn main() {
         .on_reopen(handle_app_reopen)
         .on_ime(DesktopState::on_ime);
 
+    let start_in_kb = !is_snap_mode
+        && std::env::var("PIGCODE_KB_INITIAL")
+            .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true"));
+    // The dedicated editor favours keystroke latency. Other launches
+    // retain Rune's standard frame queue, including animation-heavy views.
+    if cfg!(target_os = "macos") && start_in_kb {
+        app = app.frame_latency(1);
+    }
     // Enable native transparent window surface on macOS (for `NSVisualEffectView(.sidebar)`)
     // and Windows 11 (for `WindowBackdrop::Mica`).
     if cfg!(target_os = "macos") || cfg!(target_os = "windows") {
@@ -4389,10 +4397,7 @@ fn main() {
                     Some(cua_visual_bus),
                 );
                 s.attach_host_bridge(bridge);
-                if std::env::var("PIGCODE_KB_INITIAL")
-                    .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true"))
-                    && s.kb_feature_enabled()
-                {
+                if start_in_kb && s.kb_feature_enabled() {
                     s.nav = state::PrimaryNav::KnowledgeBase;
                 }
             }
