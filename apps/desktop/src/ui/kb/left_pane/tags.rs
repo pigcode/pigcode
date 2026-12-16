@@ -437,31 +437,35 @@ fn tag_item(
         tag.rsplit('/').next().unwrap_or(tag)
     };
     chrome::control(
-        row()
+        text(label.to_string())
+            .font(t.ty_caption.lh(27.))
+            .color(t.text_secondary)
+            .truncate()
+            .min_w(0.)
             .checked(selected)
             .role("button")
             .label(format!("按标签 #{tag} 筛选，{count} 篇"))
             .help(format!("#{tag}"))
             .w_full()
             .h(27.)
-            .pl(18. + indent)
-            .pr(8.)
-            .gap(6.)
-            .center_y()
+            .pl(36. + indent)
+            .pr(16. + (count.max(1).ilog10() + 1) as f32 * t.ty_small.size)
             .on_press_tx(move |s: &mut DesktopState, tx| {
                 s.kb_tag_choose(name.clone(), index, tx);
             })
-            .child(icon(&ICON_TAG, 12.).color(t.text_muted).a11y_hidden())
             .child(
-                text(label.to_string())
-                    .font(t.ty_caption)
-                    .color(t.text_secondary)
-                    .truncate()
-                    .grow(1.)
-                    .shrink()
-                    .min_w(0.),
+                icon(&ICON_TAG, 12.)
+                    .color(t.text_muted)
+                    .absolute(18. + indent, 7.5)
+                    .a11y_hidden(),
             )
-            .child(text(count.to_string()).font(t.ty_small).color(t.text_muted)),
+            .child(
+                text(count.to_string())
+                    .font(t.ty_small.lh(27.))
+                    .color(t.text_muted)
+                    .h(27.)
+                    .pin(None, Some(0.), Some(8.), None),
+            ),
         selected,
         t,
     )

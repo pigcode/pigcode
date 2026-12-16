@@ -975,7 +975,11 @@ fn tree_node(
             let folder_ctx = node.rel_path.clone();
 
             instant_interactive(
-                row()
+                text(node.name.clone())
+                    .font(t.ty_ui_medium.lh(31.))
+                    .color(t.text_primary)
+                    .truncate()
+                    .min_w(0.)
                     .role("button")
                     .label(format!(
                         "{}文件夹 {}",
@@ -985,10 +989,8 @@ fn tree_node(
                     .cursor(cursor)
                     .w_full()
                     .h(31.0)
-                    .pl(indent)
+                    .pl(indent + 33.5)
                     .pr(8.0)
-                    .gap(5.0)
-                    .center_y()
                     .radius(6.0)
                     .hover(t.hover)
                     .press(t.selected)
@@ -1020,6 +1022,7 @@ fn tree_node(
                             },
                             10.5,
                         )
+                        .absolute(indent, 10.25)
                         .color(t.text_muted)
                         .a11y_hidden(),
                     )
@@ -1032,17 +1035,9 @@ fn tree_node(
                             },
                             13.0,
                         )
+                        .absolute(indent + 15.5, 9.)
                         .color(t.text_muted)
                         .a11y_hidden(),
-                    )
-                    .child(
-                        text(node.name.clone())
-                            .font(t.ty_ui_medium)
-                            .color(t.text_primary)
-                            .truncate()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0),
                     ),
             )
         }
@@ -1119,9 +1114,19 @@ fn tree_node(
             let path_ctx = node.rel_path.clone();
             let title_ctx = display_title.clone();
 
-            // Pure single-line Obsidian tree row — ZERO permanent per-row buttons!
+            // The label is the focus and hit target. Pin the decorative
+            // glyph in its leading padding, keeping the full path as help.
             let item = instant_interactive(
-                row()
+                text(display_title.clone())
+                    .help_when_truncated(node.rel_path.clone())
+                    .font(t.ty_ui.lh(31.))
+                    .color(if selected {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .truncate()
+                    .min_w(0.)
                     .role("button")
                     .label(format!("打开笔记 {display_title}"))
                     .checked(selected)
@@ -1129,10 +1134,8 @@ fn tree_node(
                     .cursor(cursor)
                     .w_full()
                     .h(31.0)
-                    .pl(indent + 6.0)
+                    .pl(indent + 25.0)
                     .pr(8.0)
-                    .gap(6.0)
-                    .center_y()
                     .radius(6.0)
                     .fill(if selected {
                         t.surface_active
@@ -1165,26 +1168,13 @@ fn tree_node(
                     })
                     .child(
                         icon(&icons::FILE_TEXT, 13.0)
+                            .absolute(indent + 6., 9.)
                             .color(if selected {
                                 t.text_primary
                             } else {
                                 t.text_muted
                             })
                             .a11y_hidden(),
-                    )
-                    .child(
-                        text(display_title)
-                            .help_when_truncated(node.rel_path.clone())
-                            .font(t.ty_ui)
-                            .color(if selected {
-                                t.text_primary
-                            } else {
-                                t.text_secondary
-                            })
-                            .truncate()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0),
                     ),
             );
             if selected {
@@ -1352,16 +1342,23 @@ pub(super) fn build_collapsible_section_header(
     on_press: fn(&mut DesktopState),
 ) -> El {
     instant_interactive(
-        row()
+        text(label)
+            .font(t.ty_ui.lh(30.))
+            .color(if expanded {
+                t.text_primary
+            } else {
+                t.text_secondary
+            })
+            .truncate()
+            .min_w(0.)
             .key(key)
             .role("button")
             .label(format!("{}{label}", if expanded { "收起" } else { "展开" }))
             .cursor(t.interactive_cursor())
             .w_full()
             .h(30.0)
-            .px(8.0)
-            .gap(7.0)
-            .center_y()
+            .pl(45.)
+            .pr(if count > 0 { 64. } else { 8. })
             .radius(6.0)
             .hover(t.hover)
             .press(t.selected)
@@ -1378,6 +1375,7 @@ pub(super) fn build_collapsible_section_header(
                     },
                     10.0,
                 )
+                .absolute(8., 10.)
                 .color(t.text_muted)
                 .a11y_hidden(),
             )
@@ -1392,22 +1390,17 @@ pub(super) fn build_collapsible_section_header(
                     },
                     13.,
                 )
+                .absolute(25., 8.5)
                 .color(t.text_muted)
                 .a11y_hidden(),
             )
-            .child(
-                text(label)
-                    .font(t.ty_ui)
-                    .color(if expanded {
-                        t.text_primary
-                    } else {
-                        t.text_secondary
-                    })
-                    .grow(1.0),
-            )
-            .children(
-                (count > 0).then(|| text(count.to_string()).font(t.ty_small).color(t.text_muted)),
-            ),
+            .children((count > 0).then(|| {
+                text(count.to_string())
+                    .font(t.ty_small.lh(30.))
+                    .color(t.text_muted)
+                    .h(30.)
+                    .pin(None, Some(0.), Some(8.), None)
+            })),
     )
 }
 
@@ -1726,7 +1719,15 @@ fn build_analysis_row(state: &DesktopState, kb_id: &KbId, kind: KbTabKind, t: &P
         .focused_tab()
         .is_some_and(|tb| tb.kb_id == *kb_id && tb.kind == kind);
     let mut r = instant_interactive(
-        row()
+        text(label)
+            .font(t.ty_ui.lh(30.))
+            .color(if active {
+                t.text_primary
+            } else {
+                t.text_secondary
+            })
+            .truncate()
+            .min_w(0.)
             .key(key)
             .role("button")
             .label(if check { "链接检查" } else { tooltip })
@@ -1734,9 +1735,8 @@ fn build_analysis_row(state: &DesktopState, kb_id: &KbId, kind: KbTabKind, t: &P
             .cursor(t.interactive_cursor())
             .w_full()
             .h(30.0)
-            .px(8.0)
-            .gap(7.0)
-            .center_y()
+            .pl(45.)
+            .pr(8.)
             .radius(6.0)
             .fill(if active {
                 t.selected
@@ -1752,21 +1752,11 @@ fn build_analysis_row(state: &DesktopState, kb_id: &KbId, kind: KbTabKind, t: &P
                     s.kb_open_global_graph(pane);
                 }
             })
-            .child(el().w(10.).a11y_hidden())
             .child(
                 icon(glyph, 13.)
+                    .absolute(25., 8.5)
                     .color(if active { t.text_primary } else { t.text_muted })
                     .a11y_hidden(),
-            )
-            .child(
-                text(label)
-                    .font(t.ty_ui)
-                    .color(if active {
-                        t.text_primary
-                    } else {
-                        t.text_secondary
-                    })
-                    .grow(1.0),
             ),
     );
     if !active {
