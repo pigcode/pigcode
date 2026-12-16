@@ -571,3 +571,47 @@ fn an_earlier_settings_ack_does_not_overwrite_subsequent_input_or_move_the_caret
     s.kb_select_active(other.id);
     assert_eq!(s.kb.draft.settings_desc.text, other.description);
 }
+
+#[test]
+fn a_clipped_tab_bar_has_a_picker_without_disabling_the_tab_strip() {
+    let mut rt = board(false);
+    assert!(rt.find("kb-tab-picker-0").is_none());
+    rt.update(|s, _| {
+        let tab = s.kb.focused_tab().unwrap();
+        let (host, kb) = (tab.host_id.clone(), tab.kb_id.clone());
+        for i in 0..12 {
+            let id = format!("extra-{i}");
+            let tab = KbTabState::new_global_graph(
+                id.clone(),
+                host.clone(),
+                kb.clone(),
+                &format!("线路验收记录 {i}"),
+            );
+            s.kb.tabs.push(tab);
+            s.kb.panes[0].tab_ids.push(id);
+        }
+    });
+    settle(&mut rt);
+    assert!(rt.find("kb-tab-list-0").is_some());
+    let button = "kb-tab-picker-0";
+    assert!(
+        rt.find(button).is_some(),
+        "wide screen still clips the title strip"
+    );
+    rt.click(button);
+    settle(&mut rt);
+    let choice = "kb-tab-choice-p0-extra-0";
+    assert!(rt.find(choice).is_some());
+    rt.click(choice);
+    settle(&mut rt);
+    assert_eq!(rt.state.kb.focused_tab().unwrap().id, "extra-0");
+    assert!(rt.find("kb-tab-choices-0").is_none());
+    assert!(rt.find("kb-tab-list-0").is_some());
+    rt.update(|s, _| {
+        for i in 0..12 {
+            s.kb_close_tab(0, &format!("extra-{i}"));
+        }
+    });
+    settle(&mut rt);
+    assert!(rt.find(button).is_none());
+}

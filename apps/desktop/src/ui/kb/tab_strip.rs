@@ -10,6 +10,33 @@ use crate::ui::icons;
 use crate::ui::settings::instant_interactive;
 use crate::ui::theme::PigcodeTheme;
 
+/// Measure the whole slot before reserving the picker. Measuring just
+/// the scroll area instead would leave the button stuck after a resize.
+#[derive(Default, Debug, Clone)]
+pub(super) struct TabWidths {
+    available: f32,
+    content: f32,
+}
+impl TabWidths {
+    fn overflow(&self) -> bool {
+        self.available > 0. && self.content > self.available + 0.5
+    }
+
+    fn measured(&mut self, available: bool, width: f32, tx: &mut Tx) {
+        let previous = self.overflow();
+        if available {
+            self.available = width;
+        } else {
+            self.content = width;
+        }
+        if self.overflow() == previous {
+            tx.live_only();
+        } else {
+            tx.instant();
+        }
+    }
+}
+
 fn display_title(tab: &KbTabState) -> String {
     tab.tasks
         .as_ref()
@@ -43,7 +70,7 @@ pub(super) fn build(
                 .map(|tab| tab_item(state, tab, pane, true, width, t)),
         );
     }
-    if width < 480. || state.kb.tab_picker == Some(pane) {
+    if width < 480. {
         return strip.gap(2.).child(picker(state, pane, t, layer)).children(
             state.kb.pane_active_tab(pane).map(|tab| {
                 tab_item(state, tab, pane, true, width, t)
@@ -64,7 +91,10 @@ pub(super) fn build(
         let active = tabs.active_tab_id.as_ref() == Some(tab_id);
         items = items.child(tab_item(state, tab, pane, active, width, t));
     }
-    strip
+    let items = items.on_layout_tx(move |s: &mut DesktopState, rect, tx| {
+        s.kb.panes[pane].tab_widths.measured(false, rect[2], tx);
+    });
+    let strip = strip
         .scroll_x()
         .scroll_edge_fade(10.)
         .on_layout_tx(move |s: &mut DesktopState, rect, tx| {
@@ -72,11 +102,27 @@ pub(super) fn build(
                 reveal(s, pane, tx);
             }
         })
-        .child(items)
+        .child(items);
+    row()
+        .key(format!("kb-tab-slot-{pane}"))
+        .grow(1.)
+        .shrink()
+        .min_w(0.)
+        .h_full()
+        .gap(2.)
+        .center_y()
+        .on_layout_tx(move |s: &mut DesktopState, rect, tx| {
+            s.kb.panes[pane].tab_widths.measured(true, rect[2], tx);
+        })
+        .children(
+            (tabs.tab_widths.overflow() || state.kb.tab_picker == Some(pane))
+                .then(|| picker(state, pane, t, layer)),
+        )
+        .child(strip)
 }
 
-/// Show a single title and a menu instead of leaving a few trailing
-/// characters of the previous tab pressed against a narrow pane edge.
+/// Narrow panes show the current title. Wider panes keep their
+/// scrollable strip and offer this menu only when some tabs are clipped.
 fn picker(state: &DesktopState, pane: usize, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     use rune_kit::{Placement, popover, scrim};
     let group = &state.kb.panes[pane];

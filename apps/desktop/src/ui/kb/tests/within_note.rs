@@ -995,3 +995,24 @@ fn reordering_siblings_cancels_an_armed_section_replacement() {
     );
     assert!(rt.find("kb-replace-confirm-0").is_none());
 }
+
+#[test]
+fn short_tags_wrap_together_without_changing_their_markdown() {
+    let prefix = "地".repeat(36) + " ";
+    let tag = "#线路/回归";
+    let body = format!("开头。\n{prefix}{tag}\n");
+    let (rt, id) = scene(&body);
+    let doc = &rt.state.kb.tab_by_id(&id).unwrap().editor.doc;
+    let key = crate::ui::kb::editor::block_text_key(0, &id, doc.blocks()[1].id);
+    let [x, y, w, h] = element_rect(&rt, &key).unwrap();
+    let end_of_first = rt.text_offset_at(&key, x + w - 1., y + 5.).unwrap();
+    let second = rt.text_offset_at(&key, x + 1., y + h - 6.).unwrap();
+    assert!(h > 36., "row: {x} {y} {w} {h}");
+    assert!(
+        end_of_first <= prefix.len(),
+        "tag split at {end_of_first}, after {} on width={w}",
+        prefix.len()
+    );
+    assert!(second <= prefix.len(), "tag starts inside word: {second}");
+    assert_eq!(doc.body_markdown(), body);
+}

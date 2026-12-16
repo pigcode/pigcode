@@ -991,6 +991,20 @@ fn build_textual_block(
     .replace_ranges(dec.replacements)
     .strikes(dec.strikes)
     .line_fills(dec.line_fills);
+    // Keep short tag chips whole in rendered paragraphs. The narrowest
+    // split has 240 pt of body space. Long paths still wrap normally.
+    // Never insert invisible characters into the note or its selection.
+    if plain && view_mode != ViewMode::Source {
+        for span in &proj.links {
+            if span.kind == pigcode_kb::LinkKind::Tag
+                && let Some(tag) = block.raw.get(span.range.start..span.range.end)
+                && tag.len() <= 48
+                && tag.chars().count() as f32 * dec.base_style.size <= 192.
+            {
+                txt = txt.no_wrap_range(span.range.start..span.range.end);
+            }
+        }
+    }
     txt = super::links::bind_links(txt, pane_idx, tab, bid, proj.links, dec.links);
     txt = ed.find.decorate(txt, index, pt);
     // Flashing the entire row only helps for the first moment. Keep a
