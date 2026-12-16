@@ -873,7 +873,7 @@ impl DesktopState {
             .expanded_folders
             .extend(path.match_indices('/').map(|(i, _)| path[..i].to_owned()));
         if cache.expanded_folders.len() != before {
-            cache.invalidate_tree_rows();
+            cache.expansion_changed();
         }
     }
 
@@ -1018,7 +1018,7 @@ impl DesktopState {
         if !prefix.is_empty() {
             let cache = self.kb.caches.entry(kb.id.clone()).or_default();
             if cache.expanded_folders.insert(prefix.to_owned()) {
-                cache.invalidate_tree_rows();
+                cache.expansion_changed();
             }
         }
         self.kb.settings_open = false;
@@ -4416,7 +4416,11 @@ impl DesktopState {
                     && !cache.explicit_folders
                     && cache.expanded_folders.is_empty();
                 cache.tree = root;
-                cache.invalidate_tree_rows();
+                if first_load {
+                    cache.expansion_changed();
+                } else {
+                    cache.invalidate_tree_rows();
+                }
                 cache.total_notes = total_notes;
                 cache.tree_loaded = true;
                 cache.tree_error = None;

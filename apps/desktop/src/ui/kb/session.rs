@@ -148,7 +148,7 @@ impl Workspace {
             let cache = kb.caches.entry(id.clone()).or_default();
             cache.explicit_folders = true;
             cache.expanded_folders = expanded.iter().cloned().collect();
-            cache.invalidate_tree_rows();
+            cache.expansion_changed();
         }
     }
 }
@@ -617,10 +617,11 @@ fn repeated_checkpoints_share_sorted_folder_paths_until_expansion_changes() {
         .expanded_folders
         .extend((0..10_000).map(|i| format!("项目/{i}")));
     let first = folder_paths(&cache);
+    cache.invalidate_tree_rows();
     let again = folder_paths(&cache);
     assert_eq!(first.as_ptr(), again.as_ptr());
     cache.expanded_folders.remove("项目/100");
-    cache.invalidate_tree_rows();
+    cache.expansion_changed();
     let next = folder_paths(&cache);
     assert_ne!(first.as_ptr(), next.as_ptr());
     assert!(first.len() == 10000 && next.len() == 9999);

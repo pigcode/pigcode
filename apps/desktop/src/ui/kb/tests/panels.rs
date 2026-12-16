@@ -78,7 +78,11 @@ fn steady_writing_does_not_mount_move_buttons_for_every_inactive_heading() {
     };
     let buttons = n("kb-outline-up-") + n("kb-outline-down-");
     assert!(n("kb-tag-item-") >= 5 && n("kb-outline-jump-") >= 20);
-    assert_eq!(n("kb-outline-item-"), 0, "flat headings should be direct actions");
+    assert_eq!(
+        n("kb-outline-item-"),
+        0,
+        "flat headings should be direct actions"
+    );
     assert!(
         buttons <= 6,
         "{buttons} move controls on an idle outline, {} layout nodes",

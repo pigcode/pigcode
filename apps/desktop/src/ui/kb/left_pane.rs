@@ -841,9 +841,14 @@ pub(super) struct TreeRow {
 }
 
 impl KbDataCache {
-    pub(super) fn invalidate_tree_rows(&mut self) {
-        self.tree_rows.take();
+    pub(super) fn expansion_changed(&mut self) {
         self.folder_snapshot.take();
+        self.invalidate_tree_rows();
+    }
+
+    pub(super) fn invalidate_tree_rows(&mut self) {
+        // Receiving new index data need not sort the user's expanded paths.
+        self.tree_rows.take();
         self.tree_version = self.tree_version.wrapping_add(1);
     }
     fn visible_tree(&self) -> &[TreeRow] {
@@ -990,7 +995,7 @@ fn tree_node(
                     .on_press(move |s: &mut DesktopState| {
                         s.kb.tree_context_menu = None;
                         let cache = s.kb.caches.entry(kid.clone()).or_default();
-                        cache.invalidate_tree_rows();
+                        cache.expansion_changed();
                         cache.explicit_folders = true;
                         let set = &mut cache.expanded_folders;
                         if !set.remove(&folder_path) {
