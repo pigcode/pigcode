@@ -3534,6 +3534,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "nix 0.32.0",
  "pigcode-browser-engine",
  "pigcode-client",
  "pigcode-computer-use",

@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import sys
 import threading
 import time
 import zlib
@@ -105,7 +106,8 @@ def desktop_rows(
             row[f"p{percentile}Us"] = values[math.ceil(percentile * len(values) / 100) - 1]
         row.update(
             verified=True, workers=workers, maxUs=values[-1],
-            over50=sum(value >= 50000 for value in values), passed=row["p99Us"] < 50000,
+            over50=sum(value >= 50000 for value in values),
+            passed=(values[-1] if panels else row["p99Us"]) < 50000,
         )
     return rows
 
@@ -129,9 +131,19 @@ def main() -> int:
     scene.add_argument("--bursts", action="store_true", help="多面板开启查找，每一帧投递 8 次文本按键，共 960 次")
     scene.add_argument("--panels", action="store_true", help="运行桌面端同时展开千个标签和五千个章节的场景")
     parser.add_argument("--workers", type=int, choices=range(max_workers + 1), default=0)
-    parser.add_argument("--runs", type=int, choices=range(1, 11), default=1)
+    parser.add_argument("--pacing", choices=("auto", "sleep", "kqueue"), default="auto",
+                        help="固定节奏的定时方式。macOS 默认使用 kqueue，sleep 可复测历史数据")
+    parser.add_argument("--runs", type=int, default=1, help="重复轮数，1 至 150")
     parser.add_argument("--output", type=Path, help="写入每次输入的微秒测量值")
     opts = parser.parse_args()
+    if not 1 <= opts.runs <= 150:
+        parser.error("--runs 需要在 1 至 150 之间")
+    if opts.pacing != "auto" and not opts.sustained:
+        parser.error("--pacing 只适用于 --sustained")
+    if opts.pacing == "kqueue" and sys.platform != "darwin":
+        parser.error("kqueue 定时目前只支持 macOS")
+    if opts.sustained:
+        os.environ["PIGCODE_KB_BENCH_PACING"] = opts.pacing
     payload = sample_notes()
     rows = []
     for i in range(opts.runs):
@@ -160,7 +172,7 @@ def main() -> int:
         for row in batch:
             seek = f" · 跳转 {row['seekUs']/1000:.2f} ms" if "seekUs" in row else ""
             peak = f" · 最长 {duration(row['maxUs'])}" if "maxUs" in row else ""
-            phase = "文档模型 · " if "editUs" in row else "含排队 · " if opts.sustained else ""
+            phase = "文档模型 · " if "editUs" in row else f"含排队 · {row['pacing']} · " if opts.sustained else ""
             count = f"{row['n']} 组 × {row['keysPerFrame']} 次按键" if opts.bursts else f"{row['n']} 次输入"
             print(
                 f"轮次 {i + 1} · {phase}{row.get('phase','手机正文')} · {count}"

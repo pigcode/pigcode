@@ -1,6 +1,7 @@
 //! Fixed arrival times keep queueing visible instead of postponing all
 //! subsequent inputs after a slow frame. The 16 s run spans the startup
 //! quota warm-up's CPU-only timeout. Keep the unpaced benchmark separate.
+mod clock;
 use super::*;
 
 #[test]
@@ -32,6 +33,7 @@ fn measure(count: usize) {
     let bid = doc.blocks()[index].id;
     let raw = doc.blocks()[index].raw.clone();
     let mut next = raw.clone();
+    let timer = clock::InputClock::new();
     let mut measurements = Vec::new();
     for phase in ["先写", "续写"] {
         if phase == "续写" {
@@ -69,7 +71,7 @@ fn measure(count: usize) {
         let epoch = Instant::now();
         for i in 0..count as u64 {
             let due = epoch + Duration::from_nanos(i * 1_000_000_000 / HZ);
-            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            timer.wait(due);
             let mark = rune::thread_cpu_mark();
             let start = Instant::now();
             rt.ime(rune::Ime::Commit("字".into()));
@@ -88,7 +90,7 @@ fn measure(count: usize) {
             source.replacen(&raw, &next, 1)
         );
         measurements.push(serde_json::json!({
-            "phase":phase,"block":index,"rate":HZ,"n":frame.len(),
+            "phase":phase,"block":index,"rate":HZ,"n":frame.len(),"pacing":timer.name(),
             "frameUs":frame,"readyUs":ready,"responseUs":response,"cpuUs":cpu,
         }));
     }

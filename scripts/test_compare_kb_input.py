@@ -85,6 +85,13 @@ class FrameComparison(unittest.TestCase):
         together[1]["frameUs"][-1] = 50_001
         self.assertFalse(passes(samples(2), together))
 
+    def test_one_longer_panel_stall_does_not_hide_behind_a_faster_p99(self):
+        old,new=panels(),panels()
+        old[0]["frameUs"][:2] = [80_518, 56_628]
+        new[0]["frameUs"][0] = 101_556
+        self.assertFalse(passes(old, new))
+        self.assertFalse(passes(new, new))
+
     def test_panels_check_pooled_p99_and_variation_between_runs(self):
         uniform = panels()
         for row in uniform:
@@ -128,6 +135,19 @@ class FrameComparison(unittest.TestCase):
         extended[-1]["responseUs"].pop()
         with self.assertRaises(ValueError):
             read(extended)
+
+    def test_deadline_mode_cannot_be_mistaken_for_a_product_speedup(self):
+        regular = sustained()
+        exact = [row | {"pacing": "kqueue"} for row in regular]
+        self.assertTrue(passes(regular, [r | {"pacing": "sleep"} for r in regular]))
+        self.assertTrue(passes(exact, exact))
+        with self.assertRaises(ValueError):
+            passes(regular, exact)
+        with self.assertRaises(ValueError):
+            read([regular[0], exact[1]])
+        for name in ("", "unknown", None, []):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                read([r | {"pacing": name} for r in regular])
 
     def test_reject_invalid_queue_timing_rate_or_scenario(self):
         for patch in (dict(rate=0), dict(readyUs=None), dict(responseUs=[500] * 120),

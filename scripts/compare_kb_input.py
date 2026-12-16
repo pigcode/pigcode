@@ -31,6 +31,7 @@ class Run(NamedTuple):
     phases: dict[str, list[list[int]]]
     peaks: dict[str, Peak]
     rate: int = 0
+    pacing: str = ""
 
 
 def samples_ok(samples, size: int) -> bool:
@@ -68,6 +69,7 @@ def read_run(path: Path) -> Run:
         ):
             raise ValueError(f"{path} 第 {i + 1} 项的线程耗时与输入记录不对应")
         rate = 0
+        pacing = ""
         if groups == BURSTS and (
             type(row.get("keysPerFrame")) is not int or row["keysPerFrame"] != 8
             or not samples_ok(row.get("commits"), size) or min(row["commits"]) == 0
@@ -75,6 +77,10 @@ def read_run(path: Path) -> Run:
             raise ValueError(f"{path} 第 {i + 1} 项的按键批次或界面提交计数无效")
         if groups == SUSTAINED:
             rate = row.get("rate")
+            # Older samples used thread::sleep exclusively.
+            pacing = row.get("pacing", "sleep")
+            if pacing not in ("sleep", "kqueue"):
+                raise ValueError(f"{path} 第 {i + 1} 项的定时方式无效")
             wait, elapsed = row.get("readyUs"), row.get("responseUs")
             if (type(rate) is not int or rate <= 0 or not samples_ok(elapsed, size)
                     or not samples_ok(wait, size)
@@ -91,11 +97,11 @@ def read_run(path: Path) -> Run:
                 cpu[position] if cpu is not None else None,
             )
         phases[phase].append(samples)
-        conditions.add((row["workers"], row["block"], rate))
+        conditions.add((row["workers"], row["block"], rate, pacing))
     if len(conditions) != 1:
-        raise ValueError(f"{path} 混用了不同负载、段落或输入频率")
-    workers, block, rate = conditions.pop()
-    return Run(workers, block, phases, peaks, rate)
+        raise ValueError(f"{path} 混用了不同负载、段落、输入频率或定时方式")
+    workers, block, rate, pacing = conditions.pop()
+    return Run(workers, block, phases, peaks, rate, pacing)
 
 
 def percentile(ordered: list[int], ratio: float) -> int:
@@ -107,6 +113,8 @@ def compare(before: Run, after: Run) -> bool:
         raise ValueError("两版的后台线程数或输入段落不同")
     if before.phases.keys() != after.phases.keys() or before.rate != after.rate:
         raise ValueError("两版的输入场景或输入频率不同")
+    if before.pacing != after.pacing:
+        raise ValueError("两版的定时方式不同，请用相同的 --pacing 复测")
     groups = tuple(before.phases)
     rounds = len(before.phases[groups[0]])
     if len(before.phases[groups[0]][0]) != len(after.phases[groups[0]][0]):
@@ -116,7 +124,7 @@ def compare(before: Run, after: Run) -> bool:
     print(f"两版各 {rounds} 轮，{before.workers} 个后台线程，第 {before.block + 1} 个段落")
     passed = True
     if before.rate:
-        print(f"每秒 {before.rate} 次，按计划输入时刻计时，包含系统排队")
+        print(f"每秒 {before.rate} 次，定时方式 {before.pacing}，按计划输入时刻计时，包含系统排队")
     for phase in groups:
         current = after.phases[phase]
         # 始终从每帧数据重算。单轮的分位数不能用来合并分位数。
@@ -136,6 +144,9 @@ def compare(before: Run, after: Run) -> bool:
             print(f"  {name}峰值在第 {peak.run} 轮第 {peak.index} 次{wait}"
                   f" · 处理耗时 {peak.frame / 1000:.3f} ms · 其中线程 CPU {cpu}")
         if groups in (PANELS, BURSTS):
+            if new[-1] >= LIMIT_US:
+                print("  多面板单次更新达到或超过 50 ms，请检查峰值所在的输入")
+                passed = False
             deviations = [
                 statistics.pstdev(percentile(sorted(r), .99) for r in run.phases[phase])
                 for run in (before, after)
