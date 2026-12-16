@@ -107,7 +107,7 @@ def desktop_rows(
         row.update(
             verified=True, workers=workers, maxUs=values[-1],
             over50=sum(value >= 50000 for value in values),
-            passed=(values[-1] if panels else row["p99Us"]) < 50000,
+            passed=(values[-1] if panels or sustained else row["p99Us"]) < 50000,
         )
     return rows
 

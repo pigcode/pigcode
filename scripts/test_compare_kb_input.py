@@ -86,7 +86,7 @@ class FrameComparison(unittest.TestCase):
         self.assertFalse(passes(samples(2), together))
 
     def test_one_longer_panel_stall_does_not_hide_behind_a_faster_p99(self):
-        old,new=panels(),panels()
+        old, new = panels(), panels()
         old[0]["frameUs"][:2] = [80_518, 56_628]
         new[0]["frameUs"][0] = 101_556
         self.assertFalse(passes(old, new))
@@ -120,6 +120,28 @@ class FrameComparison(unittest.TestCase):
             rows[k]["responseUs"][0] = 15_001  # rounded microseconds
             self.assertFalse(passes(sustained(), rows))
             self.assertTrue(passes(rows, sustained()))
+
+    def test_queue_backlog_is_not_counted_twice_or_joined_across_rounds(self):
+        rows = sustained() + sustained()
+        for row, index, waiting, active in [
+            (rows[1], -3, 302_948, 47_933),
+            (rows[1], -2, 100_804, 77_391),
+            (rows[1], -1, 31_644, 136_336),
+            (rows[3], 0, 25_000, 25_000),
+        ]:
+            row["readyUs"][index] = waiting
+            row["frameUs"][index] = active
+            row["responseUs"][index] = waiting + active
+        self.assertEqual(read(rows).stalls["续写"], [
+            bench.Stalls(2, 1, 0, 3), bench.Stalls(0, 0, 1, 1)])
+        self.assertFalse(passes(rows, rows))
+
+    def test_a_single_missed_deadline_cannot_hide_behind_the_old_peak(self):
+        rows = sustained()
+        rows[0]["readyUs"][90] = 48_500
+        rows[0]["responseUs"][90] = 50_000
+        self.assertFalse(passes(rows, rows))
+        self.assertTrue(passes(rows, sustained()))
 
     def test_extended_samples_cannot_be_mixed_with_short_or_truncated_runs(self):
         extended = sustained()

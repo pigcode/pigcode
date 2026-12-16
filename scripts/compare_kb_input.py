@@ -25,11 +25,37 @@ class Peak(NamedTuple):
     cpu: int | None
 
 
+class Stalls(NamedTuple):
+    late: int
+    frame: int
+    combined: int
+    longest: int
+
+
+def count_stalls(wait: list[int], frame: list[int], elapsed: list[int]) -> Stalls:
+    """按首次越过阈值的阶段计数，连续等待不能跨越两轮或两个阶段。"""
+    late = processing = combined = streak = longest = 0
+    for ready, active, total in zip(wait, frame, elapsed, strict=True):
+        if total < LIMIT_US:
+            streak = 0
+            continue
+        streak += 1
+        longest = max(streak, longest)
+        if ready >= LIMIT_US:
+            late += 1
+        elif active >= LIMIT_US:
+            processing += 1
+        else:
+            combined += 1
+    return Stalls(late, processing, combined, longest)
+
+
 class Run(NamedTuple):
     workers: int
     block: int
     phases: dict[str, list[list[int]]]
     peaks: dict[str, Peak]
+    stalls: dict[str, list[Stalls]]
     rate: int = 0
     pacing: str = ""
 
@@ -48,6 +74,7 @@ def read_run(path: Path) -> Run:
         raise ValueError(f"{path} 没有识别到完整的桌面输入场景")
     phases: dict[str, list[list[int]]] = {phase: [] for phase in groups}
     peaks: dict[str, Peak] = {}
+    stalls: dict[str, list[Stalls]] = {phase: [] for phase in groups}
     conditions = set()
     size = 480 if groups == SUSTAINED and rows[0].get("n") == 480 else 120
     for i, row in enumerate(rows):
@@ -86,6 +113,7 @@ def read_run(path: Path) -> Run:
                     or not samples_ok(wait, size)
                     or any(c - a - b not in (0, 1) for a, b, c in zip(wait, samples, elapsed))):
                 raise ValueError(f"{path} 第 {i + 1} 项缺少有效的输入频率、排队或完整响应计时")
+            stalls[phase].append(count_stalls(wait, samples, elapsed))
             samples = elapsed
         # Only break down the actual peak. The longest CPU sample and
         # longest wait may have happened on entirely different keystrokes.
@@ -101,7 +129,7 @@ def read_run(path: Path) -> Run:
     if len(conditions) != 1:
         raise ValueError(f"{path} 混用了不同负载、段落、输入频率或定时方式")
     workers, block, rate, pacing = conditions.pop()
-    return Run(workers, block, phases, peaks, rate, pacing)
+    return Run(workers, block, phases, peaks, stalls, rate, pacing)
 
 
 def percentile(ordered: list[int], ratio: float) -> int:
@@ -143,6 +171,12 @@ def compare(before: Run, after: Run) -> bool:
             cpu = f"{peak.cpu / 1000:.3f} ms" if peak.cpu is not None else "无数据"
             print(f"  {name}峰值在第 {peak.run} 轮第 {peak.index} 次{wait}"
                   f" · 处理耗时 {peak.frame / 1000:.3f} ms · 其中线程 CPU {cpu}")
+            if run.rate and peak.elapsed >= LIMIT_US:
+                stats = run.stalls[phase]
+                print(f"  {name}达到阈值的输入 · 开始前已超时 {sum(s.late for s in stats)}"
+                      f" · 开始未超时但处理超时 {sum(s.frame for s in stats)}"
+                      f" · 仅合计超时 {sum(s.combined for s in stats)}"
+                      f" · 最长连续 {max(s.longest for s in stats)} 次")
         if groups in (PANELS, BURSTS):
             if new[-1] >= LIMIT_US:
                 print("  多面板单次更新达到或超过 50 ms，请检查峰值所在的输入")
@@ -159,6 +193,9 @@ def compare(before: Run, after: Run) -> bool:
             if percentile(new, .99) > percentile(old, .99):
                 print("  多面板 P99 上升，请交替复测")
                 passed = False
+        if groups == SUSTAINED and new[-1] >= LIMIT_US:
+            print("  固定节奏下有单次响应达到或超过 50 ms，请检查等待和处理时间")
+            passed = False
         if groups == SUSTAINED and max(new) > max(old):
             print("  含排队的响应峰值上升，请交替复测")
             passed = False
