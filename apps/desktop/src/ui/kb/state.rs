@@ -916,6 +916,14 @@ pub struct KbConflictState {
     pub(super) notified_revision: u64,
 }
 
+/// Only a temporary reader can be dismissed when the split is closed.
+/// A find reader persists its reading position, never its query.
+#[derive(Clone, Copy)]
+pub(super) enum Reference {
+    Chapter(ChapterPreview),
+    Search,
+}
+
 /// A heading ordinal alone can point to a different section after a file
 /// refresh. Keep the temporary reader dismissible even if its target is lost.
 #[derive(Clone, Copy)]
@@ -953,9 +961,9 @@ pub struct KbTabState {
     /// Guards against duplicate `kb.note.rename` dispatch when `Enter` immediately blurs the title.
     pub(super) pending_rename: Option<super::writes::PendingRename>,
     pub pinned: bool,
-    /// Only a fresh chapter comparison can be dismissed on pane merge.
+    /// Only a temporary comparison can be dismissed on pane merge.
     /// Explicit pinning or editing promotes it to an ordinary tab.
-    pub(super) chapter_preview: Option<ChapterPreview>,
+    pub(super) reference: Option<Reference>,
     pub revision: u64,
     pub content_sha256: String,
     pub note_type: Option<String>,
@@ -990,15 +998,22 @@ impl KbTabState {
     pub(super) fn mark_chapter(&mut self, ordinal: usize, saved: Option<u64>) {
         let now = ChapterPreview::signature(&self.editor.doc, ordinal);
         let signature = saved.or(now).unwrap_or_default();
-        self.chapter_preview = Some(ChapterPreview {
+        self.reference = Some(Reference::Chapter(ChapterPreview {
             ordinal,
             signature,
             matched: now == Some(signature),
-        });
+        }));
+    }
+
+    pub(super) fn chapter_preview(&self) -> Option<ChapterPreview> {
+        match self.reference? {
+            Reference::Chapter(chapter) => Some(chapter),
+            Reference::Search => None,
+        }
     }
 
     pub(super) fn preview_ordinal(&self) -> Option<usize> {
-        self.chapter_preview
+        self.chapter_preview()
             .filter(|p| p.matched)
             .map(|p| p.ordinal)
     }
@@ -1039,7 +1054,7 @@ impl KbTabState {
             inline_title_focused: false,
             pending_rename: None,
             pinned: false,
-            chapter_preview: None,
+            reference: None,
             revision: detail.summary.revision,
             content_sha256: detail.content_sha256,
             note_type: detail.summary.note_type,
@@ -1088,7 +1103,7 @@ impl KbTabState {
             inline_title_focused: false,
             pending_rename: None,
             pinned: false,
-            chapter_preview: None,
+            reference: None,
             revision: 0,
             content_sha256: String::new(),
             note_type: None,
@@ -1221,7 +1236,7 @@ impl KbTabState {
         self.conflict = None;
         if reload_editor {
             self.editor.reload_markdown(&detail.raw_content);
-            if let Some(marker) = self.chapter_preview {
+            if let Some(marker) = self.chapter_preview() {
                 self.mark_chapter(marker.ordinal, Some(marker.signature));
             }
             self.dirty = false;

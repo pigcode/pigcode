@@ -1,4 +1,5 @@
 //! Keyboard workflows, visible composition and bounded side-panel work.
+mod reference;
 mod typing;
 use super::*;
 use crate::ui::kb::editor::{active_input_key, block_row_key};
@@ -612,7 +613,7 @@ fn comparison_is_symmetric_but_a_pinned_reader_stays_open() {
             s.kb_focus_pane(0);
             if pin {
                 s.kb_toggle_pin_tab(0, &peer);
-                assert!(s.kb.tab_by_id(&peer).unwrap().chapter_preview.is_none());
+                assert!(s.kb.tab_by_id(&peer).unwrap().reference.is_none());
                 s.kb_set_split_mode(KbSplitMode::Single);
             } else {
                 s.kb_close_tab(0, &peer);
@@ -738,7 +739,7 @@ fn comparison_after_refresh_must_not_label_an_unrelated_heading() {
     let tab = rt.state.kb.tab_by_id_mut(&id).unwrap();
     tab.editor.view_mode = ViewMode::Reading;
     tab.mark_chapter(1, None);
-    let saved = tab.chapter_preview.unwrap();
+    let saved = tab.chapter_preview().unwrap();
     assert_eq!(comparison_caption(tab), Some((5, "归档 / 核验".into())));
     tab.editor
         .reload_markdown("新增一段\n# 归档\n## 核验 ^id\n正文");
@@ -748,7 +749,7 @@ fn comparison_after_refresh_must_not_label_an_unrelated_heading() {
     tab.mark_chapter(1, Some(saved.signature));
     assert!(comparison_caption(tab).is_none());
     assert!(!tab.reference_heading(1));
-    assert!(tab.chapter_preview.is_some(), "still a dismissible reader");
+    assert!(tab.reference.is_some(), "still a dismissible reader");
 }
 
 #[test]

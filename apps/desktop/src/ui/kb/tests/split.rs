@@ -867,6 +867,7 @@ fn search_actions_do_not_shift_the_text_or_overlap_in_a_minimal_split() {
         "line-jump",
         "resume",
         "edit",
+        "compare",
         "list",
         "counter",
     ] {

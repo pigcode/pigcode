@@ -19,7 +19,11 @@ fn heading_at(doc: &DocumentBuffer, index: usize) -> Option<usize> {
 }
 
 impl Section {
-    fn starting_at(doc: &DocumentBuffer, start: usize) -> Option<Self> {
+    pub(super) fn start_row(&self) -> usize {
+        self.rows.start
+    }
+
+    pub(super) fn starting_at(doc: &DocumentBuffer, start: usize) -> Option<Self> {
         let heading = doc.block_by_index(start)?;
         let BlockKind::Heading { level, .. } = heading.kind else {
             return None;

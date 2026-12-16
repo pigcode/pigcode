@@ -1,11 +1,13 @@
 //! In-note find. Match against the current buffer, including unsaved text.
 //! Byte ranges use the same Unicode matching rules as the file viewer.
 
+mod compare;
 mod line;
 mod matching;
 mod replace;
 mod section;
 mod writing;
+pub(super) use compare::FindTarget;
 use std::ops::Range;
 
 use pigcode_kb::{BlockProjection, ByteRange, DocumentBuffer};
@@ -34,6 +36,7 @@ pub(crate) struct NoteFind {
     origin: Option<writing::Origin>,
     section: Option<section::Section>,
     pending_reveal: bool,
+    pub(super) return_writer: Option<String>,
     jump: Option<line::LineQuery>,
     replacement: Option<replace::Replacement>,
     pub(super) line_mark: Option<(usize, Range<usize>)>,
@@ -44,7 +47,7 @@ impl NoteFind {
         self.open && self.jump.is_none() && !self.query.text.is_empty()
     }
 
-    fn composing(&self) -> bool {
+    pub(super) fn composing(&self) -> bool {
         self.query.preedit().is_some()
             || self
                 .jump
@@ -122,7 +125,8 @@ impl NoteFind {
         }
     }
 
-    fn close(&mut self) {
+    pub(super) fn close(&mut self) {
+        self.return_writer = None;
         self.jump = None;
         self.line_mark = None;
         self.replacement = None;
@@ -242,6 +246,7 @@ impl DesktopState {
     }
 
     pub(crate) fn kb_step_find(&mut self, pane: usize, backwards: bool, tx: &mut Tx) -> bool {
+        let pane = self.kb_find_destination(pane);
         let Some(tab) = self.kb.pane_active_tab_mut(pane) else {
             return false;
         };
@@ -526,7 +531,16 @@ fn preview(tab: &KbTabState, pane: usize, pos: usize, show_section: bool, t: &Pi
             "定位第 {} 处，第 {source_line} 行 {plain}",
             pos + 1
         ))
-        .help(plain.clone())
+        .help(if find.can_compare(tab) {
+            let modifier = if cfg!(target_os = "macos") {
+                "⌘"
+            } else {
+                "Ctrl"
+            };
+            format!("{plain} · 按住 {modifier} 点击，在另一侧对照")
+        } else {
+            plain.clone()
+        })
         .w_full()
         .h(32.)
         .px(9.)
@@ -569,7 +583,11 @@ fn preview(tab: &KbTabState, pane: usize, pos: usize, show_section: bool, t: &Pi
                 }
                 find.active = pos;
                 find.pending_reveal = false;
-                find.show_list = false;
+                if (tx.mods().cmd || tx.mods().ctrl) && tab.editor.find.can_compare(tab) {
+                    s.kb_compare_hit(pane, tx);
+                    return;
+                }
+                tab.editor.find.show_list = false;
             }
             s.kb_reveal_find(pane, tx);
             tx.focus(input_key(pane), false);
@@ -680,7 +698,12 @@ pub(super) fn bar(
             find.section_target(&tab.editor.doc),
             find.section.as_ref().map(|s| s.title(&tab.editor.doc)),
         ),
-        (width.to_bits(), rows),
+        (
+            width.to_bits(),
+            rows,
+            find.can_compare(tab),
+            matches!(tab.reference, Some(super::state::Reference::Search)),
+        ),
         palette,
     );
     rune::memo(key, state, || find_bar(pane, tab, width, rows, t))
@@ -718,6 +741,10 @@ fn find_bar(pane: usize, tab: &KbTabState, width: f32, rows: usize, t: &PigcodeT
         })
         .on_change(move |s: &mut DesktopState, tx| s.kb_change_find(pane, tx))
         .on_key(move |s: &mut DesktopState, ev, tx| match ev.key {
+            Key::Enter if ev.mods.shift && (ev.mods.cmd || ev.mods.ctrl) => {
+                s.kb_compare_hit(pane, tx);
+                true
+            }
             Key::Enter if ev.mods.cmd || ev.mods.ctrl => s.kb_edit_find_hit(pane, tx),
             Key::Enter => s.kb_step_find(pane, ev.mods.shift, tx),
             Key::Escape => s.kb_close_find(pane, tx),
@@ -726,6 +753,14 @@ fn find_bar(pane: usize, tab: &KbTabState, width: f32, rows: usize, t: &PigcodeT
         .build(&t.kit)
         .key(input_key(pane))
         .focus_return("kb-workspace-root");
+    let reference = matches!(tab.reference, Some(super::state::Reference::Search));
+    let (previous, next) = if reference && cfg!(target_os = "macos") {
+        ("上一处 (⌘⇧G)", "下一处 (⌘G)")
+    } else if reference {
+        ("上一处 (Ctrl+Shift+G)", "下一处 (Ctrl+G)")
+    } else {
+        ("上一处 (Shift+Enter)", "下一处 (Enter)")
+    };
     let resume = find.resume_line(tab);
     let editable = find.edit_target(tab).is_some();
     // The result changing line must not push the article down mid-query.
@@ -783,6 +818,22 @@ fn find_bar(pane: usize, tab: &KbTabState, width: f32, rows: usize, t: &PigcodeT
             s.kb_edit_find_hit(pane, tx);
         })
     };
+    let compare = || {
+        let label = if cfg!(target_os = "macos") {
+            "在另一侧对照当前结果 (⌘⇧Enter)"
+        } else {
+            "在另一侧对照当前结果 (Ctrl+Shift+Enter)"
+        };
+        let key = format!("kb-find-compare-{pane}");
+        let button = if narrow || (!compact && width < 744.) {
+            action(key, label, &super::ICON_SPLIT_H, t)
+        } else {
+            chip(key, "对照", label, false, t)
+        };
+        button.on_press_tx(move |s: &mut DesktopState, tx| {
+            s.kb_compare_hit(pane, tx);
+        })
+    };
     let back = |line: usize| {
         let label = format!("回到第 {line} 行继续写作 (Esc)");
         let title = format!("回到 {line} 行");
@@ -824,13 +875,26 @@ fn find_bar(pane: usize, tab: &KbTabState, width: f32, rows: usize, t: &PigcodeT
         .key(format!("kb-find-controls-{pane}"))
         .w_full()
         .h(40.)
-        .px(if compact { 7. } else { 11. })
-        .gap(if narrow { 1. } else { 3. })
+        .px(if width < 318. {
+            4.
+        } else if compact {
+            7.
+        } else {
+            11.
+        })
+        .gap(if width < 318. {
+            0.
+        } else if narrow {
+            1.
+        } else {
+            3.
+        })
         .center_y()
         .child(field)
         .children((!compact).then(|| filters(pane, tab, narrow, t)))
         .children(resume.filter(|_| !compact).map(back))
         .children((editable && !compact).then(write))
+        .children(find.can_compare(tab).then(compare))
         .child(
             text(counter)
                 .key(format!("kb-find-counter-{pane}"))
@@ -844,7 +908,7 @@ fn find_bar(pane: usize, tab: &KbTabState, width: f32, rows: usize, t: &PigcodeT
         .child(when_matched(
             action(
                 format!("kb-find-previous-{pane}"),
-                "上一处 (Shift+Enter)",
+                previous,
                 &icons::CHEVRON_UP,
                 t,
             )
@@ -855,7 +919,7 @@ fn find_bar(pane: usize, tab: &KbTabState, width: f32, rows: usize, t: &PigcodeT
         .child(when_matched(
             action(
                 format!("kb-find-next-{pane}"),
-                "下一处 (Enter)",
+                next,
                 &icons::CHEVRON_DOWN,
                 t,
             )

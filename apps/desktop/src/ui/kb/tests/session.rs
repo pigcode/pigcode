@@ -695,3 +695,41 @@ fn restart_remembers_inactive_libraries_even_when_folder_names_match() {
         assert_eq!(rt.find(nested).is_some(), visible);
     }
 }
+
+#[test]
+fn a_search_reader_restores_the_position_without_persisting_search_text() {
+    let root = tempfile::tempdir().unwrap();
+    let body = format!(
+        "我的原稿。\n\n{}只在文档出现的关键词。\n\n{}",
+        "起程。\n".repeat(180),
+        "下车。\n".repeat(95)
+    );
+    let (profile, mut rt, _) = writing::live_note(root.path(), "原稿.md", &body);
+    rt.update(|s, tx| assert!(s.kb_open_find(0, tx)));
+    paint(&mut rt);
+    rt.paste("只在文档出现的关键词");
+    paint(&mut rt);
+    rt.click("kb-find-compare-0");
+    assert!(poll_until(&mut rt, WAIT, |s| s
+        .kb
+        .pane_active_tab(1)
+        .is_some()));
+    paint(&mut rt);
+    let peer = rt.state.kb.pane_active_tab(1).unwrap();
+    assert!(peer.editor.visible_block_range.contains(&182));
+    exit(&mut rt);
+    drop(rt);
+    let config = std::fs::read_to_string(profile.path().join("settings.json")).unwrap();
+    assert!(!config.contains("只在文档出现的关键词"));
+    let mut rt = desktop(profile.path());
+    assert!(poll_until(&mut rt, WAIT, |s| s.kb.tabs.len() == 2));
+    paint(&mut rt);
+    let peer = rt.state.kb.pane_active_tab(1).unwrap();
+    assert!(peer.reference.is_some());
+    assert!(peer.editor.visible_block_range.contains(&182));
+    assert!(!peer.editor.find.open);
+    let writer = rt.state.kb.pane_active_tab(0).unwrap().id.clone();
+    rt.click("kb-btn-close-split-pane");
+    paint(&mut rt);
+    assert_eq!(rt.state.kb.panes[0].tab_ids, [writer]);
+}

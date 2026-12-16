@@ -1693,7 +1693,7 @@ impl DesktopState {
     pub fn kb_toggle_pin_tab(&mut self, pane_idx: usize, tab_id: &str) {
         if let Some(tb) = self.kb.tab_by_id_mut(tab_id) {
             tb.pinned = !tb.pinned;
-            tb.chapter_preview = None;
+            tb.reference = None;
         }
         self.kb_sort_pinned(pane_idx.min(1));
     }
@@ -4727,7 +4727,7 @@ impl DesktopState {
                 } else if let Some(pane) = closing {
                     self.kb_close_tab(pane, &tab_id);
                 }
-                self.kb_chapter_save_finished(&tab_id, request_seq, true);
+                self.kb_comparison_save_finished(&tab_id, request_seq, true);
                 self.kb_refresh_inspector_for_focused();
                 None
             }
@@ -4742,7 +4742,7 @@ impl DesktopState {
                     .filter(|t| t.save_in_flight_seq == Some(request_seq))?;
                 tb.save_in_flight_seq = None;
                 tb.keep_conflict(*conflict);
-                self.kb_chapter_save_finished(&tab_id, request_seq, false);
+                self.kb_comparison_save_finished(&tab_id, request_seq, false);
                 self.show_toast("笔记有新版本，已保留本地修改");
                 None
             }
@@ -4762,7 +4762,7 @@ impl DesktopState {
                 tb.dirty_since = None;
                 tb.save_error = Some(error.clone());
                 tb.cancel_pending_rename();
-                self.kb_chapter_save_finished(&tab_id, request_seq, false);
+                self.kb_comparison_save_finished(&tab_id, request_seq, false);
                 self.show_toast(format!("笔记未保存：{error}"));
                 None
             }

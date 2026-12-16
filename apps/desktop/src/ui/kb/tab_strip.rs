@@ -225,11 +225,19 @@ fn reference_badge(
     let id = &tab.id;
     let key = format!("kb-preview-label-{id}");
     let tag = |caption: String| text(caption).font(t.ty_small).color(t.text_secondary);
-    let target = (active && !tab.editor.find.open)
-        .then(|| super::inspector::comparison_caption(tab))
-        .flatten();
+    let search = matches!(tab.reference, Some(super::state::Reference::Search));
+    let target = if !active {
+        None
+    } else if search {
+        tab.editor
+            .find
+            .active_line(&tab.editor.doc)
+            .map(|line| (line, tab.editor.find.query.text.clone()))
+    } else {
+        super::inspector::comparison_caption(tab)
+    };
     let Some((line, path)) = target else {
-        let help = if tab.preview_ordinal().is_none() {
+        let help = if !search && tab.preview_ordinal().is_none() {
             "章节结构已变化，请从大纲重新选择对照章节"
         } else {
             "关闭分屏回到原稿，钉选或编辑可保留此页"
@@ -247,7 +255,11 @@ fn reference_badge(
     } else {
         format!("对照 · 第 {line} 行")
     };
-    let label = format!("回到对照章节，第 {line} 行，{path}");
+    let label = if search {
+        format!("回到查找结果，第 {line} 行，{path}")
+    } else {
+        format!("回到对照章节，第 {line} 行，{path}")
+    };
     let owner = id.clone();
     instant_interactive(
         el().key(key)
@@ -262,18 +274,7 @@ fn reference_badge(
             .fill(t.hover)
             .hover(t.selected)
             .on_press_tx(move |s: &mut DesktopState, tx| {
-                if let Some(reader) = s.kb.pane_active_tab_mut(pane)
-                    && reader.id == owner
-                    && !reader.editor.find.open
-                    && let Some(ordinal) = reader.preview_ordinal()
-                    && let Some(pos) = reader.editor.doc.heading_caret(ordinal)
-                {
-                    reader.editor.pending_anchor = Some(pos.block_id);
-                    if s.kb.active_pane != pane {
-                        s.kb_refocus_writer(tx);
-                    }
-                    tx.instant();
-                }
+                s.kb_return_to_reference(pane, &owner, tx);
             })
             .child(tag(caption).a11y_hidden()),
     )
@@ -310,7 +311,9 @@ fn tab_item(
     } else {
         format!("kb-tab-p{pane}-{id}")
     };
-    let label = if tab.chapter_preview.is_some() {
+    let label = if matches!(tab.reference, Some(super::state::Reference::Search)) {
+        format!("查找对照 {title}")
+    } else if tab.reference.is_some() {
         format!("章节对照 {title}")
     } else if single && note {
         format!("当前笔记 {title}")
@@ -397,7 +400,7 @@ fn tab_item(
         leading
     };
     item = item.child(leading);
-    if tab.chapter_preview.is_some() {
+    if tab.reference.is_some() {
         item = item.child(reference_badge(tab, pane, active, width, t));
     }
     if let Some(kb) = kb.filter(|_| different && (width > 420. || !single)) {

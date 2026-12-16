@@ -440,7 +440,7 @@ pub fn build_live_editor_body(
     let resume_id = tab_id.clone();
     let restore_y = ed.scroll_y_cell.get();
     let restoring = ed.pending_anchor.is_none() && restore_y > 0.;
-    let place = ed.reading_anchor();
+    let place = ed.resume_row.or_else(|| ed.reading_anchor());
     let hit = ed.find.reflow_target(tab);
     let preview = tab.preview_target();
 
@@ -459,7 +459,7 @@ pub fn build_live_editor_body(
                 if tab.editor.view_mode != ViewMode::Reading
                     && let Some(bid) = tab.editor.active_block
                 {
-                    tx.focus(active_input_key(pane_idx, &resume_id, bid), false);
+                    tx.focus_when_shown(active_input_key(pane_idx, &resume_id, bid), false);
                 } else {
                     tx.focus("kb-workspace-root", false);
                 }
@@ -581,6 +581,10 @@ pub fn build_live_editor_body(
                         && tab.editor.pending_anchor == Some(bid)
                     {
                         tab.editor.pending_anchor = None;
+                        if let Some(owner) = tab.editor.find.return_writer.take() {
+                            s.kb_match_mounted(pane_idx, &owner, tx);
+                            return;
+                        }
                         let duration = std::time::Duration::from_millis(1700);
                         tab.editor.reveal_mark = Some((bid, std::time::Instant::now() + duration));
                         tx.wake_after(duration);
@@ -2197,7 +2201,7 @@ impl DesktopState {
         self.kb.pending_exit = None;
         if let Some(tb) = self.kb.tab_by_id_mut(tab_id) {
             tb.dirty = true;
-            tb.chapter_preview = None;
+            tb.reference = None;
             tb.close_after_ack = None;
             tb.dirty_since = Some(std::time::Instant::now());
             tb.save_error = None;
@@ -2775,7 +2779,7 @@ impl DesktopState {
             .get(&anchor_block_id)
             .map_or(0.0, |r| (r[1] - ed.viewport_rect[1]).clamp(-200.0, 200.0));
 
-        tb.chapter_preview = None;
+        tb.reference = None;
         ed.view_mode = next;
         ed.hovered_link = None;
         ed.bump_structure();

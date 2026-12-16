@@ -1,6 +1,7 @@
 //! Only locators and UI state cross the preferences boundary. Files and
 //! named views are re-read through the host, including on "reopen closed".
 use super::*;
+use crate::ui::kb::state::Reference;
 use pigcode_kb::ViewMode;
 use pigcode_protocol::kb::KbViewLayout;
 
@@ -23,6 +24,8 @@ enum Page {
         preview: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preview_signature: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        search_reader: bool,
         y: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         row: Option<ReadingRow>,
@@ -85,8 +88,9 @@ impl SavedTab {
                 key: tab.note_key.clone(),
                 path: tab.rel_path.clone(),
                 mode: ed.view_mode,
-                preview: tab.chapter_preview.map(|p| p.ordinal),
-                preview_signature: tab.chapter_preview.map(|p| p.signature),
+                preview: tab.chapter_preview().map(|p| p.ordinal),
+                preview_signature: tab.chapter_preview().map(|p| p.signature),
+                search_reader: matches!(tab.reference, Some(Reference::Search)),
                 y: ed.scroll_y_cell.get().round() as u32,
                 row: ReadingRow::capture(tab),
                 expanded: ed.frontmatter_expanded,
@@ -160,6 +164,7 @@ impl SavedTab {
                     mode,
                     preview,
                     preview_signature,
+                    search_reader,
                     y,
                     row,
                     expanded,
@@ -177,6 +182,8 @@ impl SavedTab {
                 if let Some(ordinal) = preview.filter(|_| mode == ViewMode::Reading && !self.pinned)
                 {
                     tab.mark_chapter(ordinal, preview_signature);
+                } else if search_reader && mode == ViewMode::Reading && !self.pinned {
+                    tab.reference = Some(Reference::Search);
                 }
                 let ed = &mut tab.editor;
                 ed.view_mode = mode;

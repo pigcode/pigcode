@@ -13,24 +13,29 @@ enum Page<'a> {
     Tasks(Filter, String, u32),
 }
 
+fn can_detach(tab: &KbTabState) -> bool {
+    !tab.has_pending_changes()
+        && tab.save_error.is_none()
+        && tab.close_after_ack.is_none()
+        && !tab.source_missing
+}
+
+fn clean_note(tab: &KbTabState) -> bool {
+    !tab.inline_title_focused
+        && tab.editor.active_table_cell.is_none()
+        && !tab.editor.doc.can_undo()
+        && !tab.editor.doc.can_redo()
+        && !tab.content_sha256.is_empty()
+}
+
 fn replaceable(tab: &KbTabState) -> Option<Page<'_>> {
-    if tab.has_pending_changes()
-        || tab.save_error.is_some()
-        || tab.close_after_ack.is_some()
-        || tab.source_missing
-    {
+    if !can_detach(tab) {
         return None;
     }
     match tab.kind {
         KbTabKind::Note => {
             let editor = &tab.editor;
-            if tab.inline_title_focused
-                || editor.find.open
-                || editor.active_table_cell.is_some()
-                || editor.doc.can_undo()
-                || editor.doc.can_redo()
-                || tab.content_sha256.is_empty()
-            {
+            if editor.find.open || !clean_note(tab) {
                 return None;
             }
             Some(Page::Note(
@@ -93,23 +98,27 @@ impl KbWorkspaceState {
     }
 }
 
-// A temporary reader is created by the outline, never inferred from
+// A temporary reader is opened explicitly, never inferred from
 // matching file names or modes. A normal split still keeps both editors.
 impl KbWorkspaceState {
     pub(in crate::ui::kb) fn preview_pair(&self) -> Option<(usize, usize)> {
         (0..2).find_map(|reader| {
             let tab = self.pane_active_tab(reader)?;
-            if tab.chapter_preview.is_none()
+            if tab.reference.is_none()
                 || tab.pinned
                 || tab.editor.view_mode != ViewMode::Reading
-                || replaceable(tab).is_none()
+                // A search in the temporary reader belongs to it. Opening
+                // Find must not turn it into an independent, editable tab.
+                || tab.kind != KbTabKind::Note
+                || !can_detach(tab)
+                || !clean_note(tab)
             {
                 return None;
             }
             let writer = 1 - reader;
             let source = self.pane_active_tab(writer)?;
             (source.kind == KbTabKind::Note
-                && source.chapter_preview.is_none()
+                && source.reference.is_none()
                 && source.id != tab.id
                 && source.host_id == tab.host_id
                 && source.kb_id == tab.kb_id
@@ -136,7 +145,7 @@ impl KbWorkspaceState {
         // Keep inactive references and independent tabs when the user
         // has already moved on. They now belong to the merged group.
         for tab in &mut self.tabs {
-            tab.chapter_preview = None;
+            tab.reference = None;
         }
     }
 }

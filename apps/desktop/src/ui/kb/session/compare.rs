@@ -1,9 +1,54 @@
-//! A chapter reference is a private read. Keep the source pane active,
+//! A reference starts with a private read. Keep the source pane active,
 //! and do not create a split until the exact saved version is available.
 use super::{
     BridgeCommand, DesktopState, KbPageContent, KbPageRead, KbTabKind, KbTabState, PrimaryNav,
 };
-use pigcode_kb::ViewMode;
+use crate::ui::kb::{
+    find::{FindTarget, NoteFind},
+    state::Reference,
+};
+use pigcode_kb::{BlockId, ViewMode};
+
+enum Destination {
+    Chapter {
+        ordinal: usize,
+        heading: String,
+        query: String,
+    },
+    Match(FindTarget),
+}
+
+impl Destination {
+    fn blocks_peer(&self, peer: &KbTabState) -> bool {
+        peer.has_pending_changes()
+            || peer.editor.find.composing()
+            || peer.close_after_ack.is_some()
+            || (peer.reference.is_none() && peer.editor.find.open && matches!(self, Self::Match(_)))
+    }
+
+    fn current(&self, tab: &KbTabState) -> bool {
+        match self {
+            Self::Chapter { query, .. } => {
+                tab.editor.outline_query.preedit().is_none()
+                    && tab.editor.outline_query.text == *query
+            }
+            Self::Match(hit) => FindTarget::at(tab).as_ref() == Some(hit),
+        }
+    }
+
+    fn resolve(&self, tab: &KbTabState, owner: &str) -> Option<(BlockId, Option<NoteFind>)> {
+        match self {
+            Self::Chapter {
+                ordinal, heading, ..
+            } => {
+                let doc = &tab.editor.doc;
+                let block = doc.block_by_index(*doc.heading_indices().get(*ordinal)?)?;
+                (block.raw == *heading).then_some((block.id, None))
+            }
+            Self::Match(target) => target.reader(tab, owner).map(|(id, find)| (id, Some(find))),
+        }
+    }
+}
 
 #[derive(PartialEq, Eq)]
 enum Waiting {
@@ -16,8 +61,7 @@ pub(super) struct Comparison {
     source: usize,
     owner: String,
     peer: Option<String>,
-    ordinal: usize,
-    heading: String,
+    target: Destination,
 }
 
 impl Comparison {
@@ -26,9 +70,9 @@ impl Comparison {
             && !s.kb.settings_open
             && !s.kb.has_open_overlay()
             && s.kb.active_pane == self.source
-            && s.kb
-                .focused_tab()
-                .is_some_and(|t| t.id == self.owner && t.close_after_ack.is_none())
+            && s.kb.focused_tab().is_some_and(|t| {
+                t.id == self.owner && t.close_after_ack.is_none() && self.target.current(t)
+            })
             && s.kb.panes[1 - self.source].active_tab_id == self.peer
     }
 
@@ -39,6 +83,25 @@ impl Comparison {
 
 impl DesktopState {
     pub(in crate::ui::kb) fn kb_compare_chapter(&mut self, ordinal: usize) -> bool {
+        let Some(tab) = self.kb.focused_tab() else {
+            return false;
+        };
+        let Some(&index) = tab.editor.doc.heading_indices().get(ordinal) else {
+            return false;
+        };
+        let target = Destination::Chapter {
+            ordinal,
+            heading: tab.editor.doc.blocks()[index].raw.clone(),
+            query: tab.editor.outline_query.text.clone(),
+        };
+        self.kb_start_comparison(target)
+    }
+
+    pub(in crate::ui::kb) fn kb_request_match(&mut self, hit: FindTarget) -> bool {
+        self.kb_start_comparison(Destination::Match(hit))
+    }
+
+    fn kb_start_comparison(&mut self, target: Destination) -> bool {
         self.kb.session.comparison = None;
         let Some(tab) = self.kb.focused_tab() else {
             return false;
@@ -59,18 +122,14 @@ impl DesktopState {
             self.show_toast("请先处理当前笔记的未完成操作，再打开对照");
             return false;
         }
-        let Some(&i) = tab.editor.doc.heading_indices().get(ordinal) else {
-            return false;
-        };
-        let heading = tab.editor.doc.blocks()[i].raw.clone();
         let source = self.kb.active_pane;
         let owner = tab.id.clone();
         let peer = self.kb.panes[1 - source].active_tab_id.clone();
         if self
-            .kb_chapter_peer(tab, 1 - source)
-            .is_some_and(KbTabState::has_pending_changes)
+            .kb_comparison_peer(tab, 1 - source)
+            .is_some_and(|peer| target.blocks_peer(peer))
         {
-            self.show_toast("另一侧有未完成的编辑，已保留原位置");
+            self.show_toast("另一侧正在编辑或查找，已保留原位置");
             return false;
         }
         if tab.has_pending_changes() {
@@ -94,13 +153,12 @@ impl DesktopState {
             source,
             owner,
             peer,
-            ordinal,
-            heading,
+            target,
         };
-        self.kb_request_chapter(request)
+        self.kb_request_reference(request)
     }
 
-    fn kb_chapter_peer(&self, src: &KbTabState, other: usize) -> Option<&KbTabState> {
+    fn kb_comparison_peer(&self, src: &KbTabState, other: usize) -> Option<&KbTabState> {
         self.kb.panes[other].tab_ids.iter().find_map(|id| {
             self.kb.tab_by_id(id).filter(|tab| {
                 tab.kind == KbTabKind::Note
@@ -111,7 +169,7 @@ impl DesktopState {
         })
     }
 
-    fn kb_request_chapter(&mut self, request: Comparison) -> bool {
+    fn kb_request_reference(&mut self, request: Comparison) -> bool {
         if !request.current(self) {
             return false;
         }
@@ -133,7 +191,7 @@ impl DesktopState {
         true
     }
 
-    pub(in crate::ui::kb) fn kb_chapter_save_finished(
+    pub(in crate::ui::kb) fn kb_comparison_save_finished(
         &mut self,
         id: &str,
         seq: u64,
@@ -166,10 +224,10 @@ impl DesktopState {
                 ticket: self.kb.session.ticket(),
             };
         }
-        self.kb_request_chapter(request);
+        self.kb_request_reference(request);
     }
 
-    pub(super) fn kb_chapter_loaded(&mut self, content: Option<KbPageContent>) {
+    pub(super) fn kb_comparison_loaded(&mut self, content: Option<KbPageContent>) {
         let Some(req) = self
             .kb
             .session
@@ -197,20 +255,14 @@ impl DesktopState {
             || src.note_key != detail.summary.note_key
             || src.rel_path != detail.summary.rel_path
         {
-            self.show_toast("笔记版本已变更，请重新选择章节");
+            self.show_toast("笔记版本已变更，请重新选择对照位置");
             return;
         }
         let other = 1 - req.source;
-        let existing = self.kb_chapter_peer(src, other);
-        let target = |tab: &KbTabState| {
-            let doc = &tab.editor.doc;
-            let index = *doc.heading_indices().get(req.ordinal)?;
-            let block = doc.block_by_index(index)?;
-            (block.raw == req.heading).then_some(block.id)
-        };
-        let temporary = existing.is_none_or(|peer| peer.chapter_preview.is_some());
-        let (id, bid) = if let Some(peer) = existing {
-            if peer.has_pending_changes()
+        let existing = self.kb_comparison_peer(src, other);
+        let temporary = existing.is_none_or(|peer| peer.reference.is_some());
+        let (id, bid, transfer) = if let Some(peer) = existing {
+            if req.target.blocks_peer(peer)
                 || peer.source_missing
                 || peer.note_key != src.note_key
                 || peer.content_sha256 != detail.content_sha256
@@ -218,8 +270,11 @@ impl DesktopState {
                 self.show_toast("另一侧有不同版本，已保留那里的修改");
                 return;
             }
-            let Some(bid) = target(peer) else { return };
-            (peer.id.clone(), bid)
+            let Some((bid, transfer)) = req.target.resolve(peer, &req.owner) else {
+                self.show_toast("对照位置已变更，请重新定位");
+                return;
+            };
+            (peer.id.clone(), bid, transfer)
         } else {
             let id = format!("kbtab-{}", self.kb.next_tab_seq);
             let mut tab = KbTabState::from_detail(
@@ -228,16 +283,23 @@ impl DesktopState {
                 src.kb_id.clone(),
                 *detail,
             );
-            let Some(bid) = target(&tab) else {
-                self.show_toast("原章节已变更，请重新定位");
+            let Some((bid, transfer)) = req.target.resolve(&tab, &req.owner) else {
+                self.show_toast("对照位置已变更，请重新定位");
                 return;
             };
             tab.editor.view_mode = ViewMode::Reading;
             self.kb.next_tab_seq = self.kb.next_tab_seq.saturating_add(1);
             self.kb.tabs.push(tab);
             self.kb.panes[other].tab_ids.push(id.clone());
-            (id, bid)
+            (id, bid, transfer)
         };
+        // A rejected or stale request never consumes the user's filter.
+        if matches!(req.target, Destination::Chapter { .. })
+            && let Some(tab) = self.kb.tab_by_id_mut(&req.owner)
+        {
+            tab.editor.outline_query.replace_text("");
+            tab.editor.outline_choice = None;
+        }
         // Changing from a single or maximised pane remounts the source
         // viewport. Restore only a live body caret, never another input.
         if (self.kb.split_mode == super::KbSplitMode::Single || self.kb.split.zoomed)
@@ -246,14 +308,23 @@ impl DesktopState {
             let ed = &mut tab.editor;
             ed.resume_typing = ed.active_edit.focused && ed.visible_input().is_some();
         }
+        if transfer.is_some() {
+            self.kb_transfer_find(req.source);
+        }
         self.kb_other_pane(req.source);
         if req.peer.as_ref() == Some(&id) {
             self.kb.remember_position(other);
         }
         self.kb.activate(other, &id);
         if let Some(tab) = self.kb.tab_by_id_mut(&id) {
-            if temporary {
-                tab.mark_chapter(req.ordinal, None);
+            if let Some(find) = transfer {
+                tab.editor.find = find;
+                if temporary {
+                    tab.reference = Some(Reference::Search);
+                }
+            } else if temporary && let Destination::Chapter { ordinal, .. } = req.target {
+                tab.editor.find.close();
+                tab.mark_chapter(ordinal, None);
             }
             tab.editor.pending_anchor = Some(bid);
         }

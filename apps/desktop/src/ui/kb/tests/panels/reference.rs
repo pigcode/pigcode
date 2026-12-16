@@ -1,0 +1,302 @@
+//! Compare a live note without replacing a draft or promoting a search to a full tab.
+use super::*;
+
+#[test]
+fn closing_a_searched_reference_discards_only_the_temporary_reader_on_either_side() {
+    let root = tempfile::tempdir().unwrap();
+    let (_profile, mut rt, src) = writing::live_note(
+        root.path(),
+        "协作.md",
+        "我在这里写。\n## 后续\n核对后续工作",
+    );
+    for swap in [false, true] {
+        rt.update(|s, _| assert!(s.kb_compare_chapter(0)));
+        assert!(poll_until(&mut rt, Duration::from_secs(9), |s| s
+            .kb
+            .pane_active_tab(1)
+            .is_some()));
+        settle(&mut rt);
+        let reader = usize::from(!swap);
+        rt.update(|s, tx| {
+            if swap {
+                s.kb_swap_panes();
+            }
+            s.kb_focus_pane(reader);
+            assert!(s.kb_open_find(reader, tx));
+        });
+        settle(&mut rt);
+        rt.paste("核对");
+        settle(&mut rt);
+        assert!(
+            rt.state
+                .kb
+                .pane_active_tab(reader)
+                .unwrap()
+                .editor
+                .find
+                .open
+        );
+        rt.click("kb-btn-close-split-pane");
+        settle(&mut rt);
+        assert_eq!(rt.state.kb.panes[0].tab_ids, [src.clone()]);
+        assert_eq!(rt.state.kb.active_pane, 0);
+        assert_eq!(rt.state.kb.focused_tab().unwrap().id, src);
+        assert!(
+            rt.presented_focus_key()
+                .is_some_and(|key| key.contains("-input-"))
+        );
+    }
+}
+
+fn compare_from_find(rt: &mut Desk) {
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods {
+            cmd: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            shift: true,
+            ..Mods::default()
+        },
+    });
+    settle(rt);
+}
+
+#[test]
+fn compare_find_result_resumes_the_writer_and_routes_next_to_the_reader() {
+    let root = tempfile::tempdir().unwrap();
+    let raw = format!(
+        "这里继续写。\n\n{}## 地铁里的续写\n\n先验收，再验收。\n\n{}到站验收。\n\n{}",
+        "准备工作。\n".repeat(270),
+        "沿途记录。\n".repeat(240),
+        "收尾。\n".repeat(65)
+    );
+    let (_profile, mut rt, id) = writing::live_note(root.path(), "写作.md", &raw);
+    let key = rt.presented_focus_key().unwrap().to_owned();
+    rt.update(|s, tx| assert!(s.kb_open_find(0, tx)));
+    settle(&mut rt);
+    rt.paste("验收");
+    settle(&mut rt);
+    press(&mut rt, Key::Enter);
+    assert!(rt.find("kb-find-compare-0").is_some());
+    compare_from_find(&mut rt);
+    assert!(poll_until(&mut rt, Duration::from_secs(8), |s| s
+        .kb
+        .pane_active_tab(1)
+        .is_some()));
+    settle(&mut rt);
+    assert_eq!(rt.state.kb.active_pane, 0);
+    assert_eq!(rt.presented_focus_key(), Some(key.as_str()));
+    assert!(rt.find("kb-find-input-0").is_none());
+    assert!(rt.accessibility_json().to_string().contains("2 / 3"));
+    let peer = rt.state.kb.pane_active_tab(1).unwrap();
+    let rid = peer.id.clone();
+    assert_eq!(peer.editor.view_mode, ViewMode::Reading);
+    assert!(peer.editor.visible_block_range.contains(&274));
+    assert!(
+        rt.state
+            .kb
+            .focused_tab()
+            .unwrap()
+            .editor
+            .visible_block_range
+            .contains(&0)
+    );
+    rt.ime(rune::Ime::Commit("追加。".into()));
+    settle(&mut rt);
+    let next = |rt: &mut Desk, shift| {
+        rt.update(|s, tx| {
+            assert!(crate::ui::handle_global_shortcut(
+                s,
+                &KeyEvent {
+                    key: Key::Command('g'),
+                    mods: Mods {
+                        cmd: cfg!(target_os = "macos"),
+                        ctrl: !cfg!(target_os = "macos"),
+                        shift,
+                        ..Default::default()
+                    }
+                },
+                tx
+            ))
+        });
+        settle(rt);
+    };
+    next(&mut rt, false);
+    assert!(rt.accessibility_json().to_string().contains("3 / 3"));
+    assert_eq!(rt.presented_focus_key(), Some(key.as_str()));
+    assert!(
+        rt.state
+            .kb
+            .tab_by_id(&rid)
+            .unwrap()
+            .editor
+            .visible_block_range
+            .contains(&516)
+    );
+    next(&mut rt, true);
+    assert!(rt.accessibility_json().to_string().contains("2 / 3"));
+    assert_eq!(rt.presented_focus_key(), Some(key.as_str()));
+    rt.click("kb-btn-close-split-pane");
+    settle(&mut rt);
+    assert_eq!(rt.state.kb.panes[0].tab_ids, [id]);
+    assert_eq!(rt.presented_focus_key(), Some(key.as_str()));
+    assert_eq!(
+        rt.state
+            .kb
+            .focused_tab()
+            .unwrap()
+            .editor
+            .current_raw_markdown(),
+        raw.replacen("这里继续写。", "这里继续写。追加。", 1)
+    );
+}
+
+#[test]
+fn comparison_keeps_the_outline_filter_until_the_requested_read_succeeds() {
+    let root = tempfile::tempdir().unwrap();
+    let (_profile, mut rt, id) =
+        writing::live_note(root.path(), "复查.md", "开场。\n\n## 归档\n\n正文");
+    open_outline(&mut rt);
+    rt.paste("归档");
+    settle(&mut rt);
+    rt.click("kb-outline-beside");
+    rt.frame(0.);
+    assert_eq!(
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .outline_query
+            .text,
+        "归档"
+    );
+    assert!(poll_until(&mut rt, Duration::from_secs(8), |s| s
+        .kb
+        .pane_active_tab(1)
+        .is_some()));
+    settle(&mut rt);
+    assert!(
+        rt.state
+            .kb
+            .tab_by_id(&id)
+            .unwrap()
+            .editor
+            .outline_query
+            .text
+            .is_empty()
+    );
+}
+
+#[test]
+fn an_outdated_match_cannot_steal_focus_or_discard_the_new_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_profile, mut rt, id) =
+        writing::live_note(dir.path(), "写作.md", "正文\n\n查找甲\n\n查找乙");
+    rt.update(|s, tx| assert!(s.kb_open_find(0, tx)));
+    settle(&mut rt);
+    rt.paste("查找");
+    settle(&mut rt);
+    rt.click("kb-find-compare-0");
+    settle(&mut rt);
+    assert!(rt.state.kb.session.comparing());
+    rt.paste("乙");
+    settle(&mut rt);
+    assert!(poll_until(&mut rt, Duration::from_secs(8), |s| !s
+        .kb
+        .session
+        .comparing()));
+    settle(&mut rt);
+    assert_eq!(rt.state.kb.split_mode, KbSplitMode::Single);
+    let find = &rt.state.kb.tab_by_id(&id).unwrap().editor.find;
+    assert_eq!(find.query.text, "查找乙");
+    assert!(find.open && find.query.focused);
+    compare_from_find(&mut rt);
+    assert!(rt.state.kb.session.comparing());
+    press(&mut rt, Key::Escape);
+    assert!(poll_until(&mut rt, Duration::from_secs(8), |s| !s
+        .kb
+        .session
+        .comparing()));
+    assert_eq!(rt.state.kb.split_mode, KbSplitMode::Single);
+    assert!(
+        rt.presented_focus_key()
+            .is_some_and(|key| key.contains("-input-"))
+    );
+}
+
+#[test]
+fn compare_rebuilds_the_section_and_case_on_the_saved_copy_and_reuses_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = "# 交接\n平台 A 和 a\n\n## 子节\n先检查 A。\n\n# 结束\n平台 A";
+    let (_profile, mut rt, id) = writing::live_note(dir.path(), "交接.md", body);
+    let bid = rt.state.kb.focused_tab().unwrap().editor.doc.blocks()[1].id;
+    rt.update(|s, tx| s.kb_editor_focus_block_from_doc(0, &id, bid, 0, 0, tx));
+    settle(&mut rt);
+    rt.ime(rune::Ime::Commit("原稿".into()));
+    settle(&mut rt);
+    let key = rt.presented_focus_key().unwrap().to_owned();
+    rt.update(|s, tx| assert!(s.kb_open_find(0, tx)));
+    settle(&mut rt);
+    rt.paste("A");
+    settle(&mut rt);
+    for key in ["case", "section", "next", "compare"] {
+        rt.click(&format!("kb-find-{key}-0"));
+        settle(&mut rt);
+    }
+    assert!(poll_until(&mut rt, Duration::from_secs(9), |s| s
+        .kb
+        .pane_active_tab(1)
+        .is_some()));
+    settle(&mut rt);
+    assert_eq!(rt.presented_focus_key(), Some(key.as_str()));
+    assert!(rt.accessibility_json().to_string().contains("2 / 2"));
+    let peer = rt.state.kb.pane_active_tab(1).unwrap();
+    let read_id = peer.id.clone();
+    assert_eq!(peer.editor.find.selected_block(), Some(4));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("交接.md")).unwrap(),
+        body.replacen("平台", "原稿平台", 1)
+    );
+    rt.update(|s, tx| assert!(s.kb_open_find(0, tx)));
+    settle(&mut rt);
+    rt.paste("结束");
+    settle(&mut rt);
+    rt.click("kb-find-heading-0");
+    settle(&mut rt);
+    compare_from_find(&mut rt);
+    assert!(poll_until(&mut rt, Duration::from_secs(9), |s| !s
+        .kb
+        .session
+        .comparing()));
+    settle(&mut rt);
+    let reader = rt.state.kb.pane_active_tab(1).unwrap();
+    assert_eq!(reader.id, read_id);
+    assert_eq!(reader.editor.find.selected_block(), Some(6));
+    assert_eq!(rt.state.kb.panes[1].tab_ids.len(), 1);
+    assert_eq!(rt.presented_focus_key(), Some(key.as_str()));
+    rt.update(|s, tx| {
+        s.kb_toggle_pin_tab(1, &read_id);
+        assert!(!s.kb_step_find(0, false, tx));
+        assert!(s.kb_open_find(0, tx));
+    });
+    settle(&mut rt);
+    rt.paste("原稿");
+    settle(&mut rt);
+    compare_from_find(&mut rt);
+    assert!(!rt.state.kb.session.comparing());
+    assert!(rt.state.kb.focused_tab().unwrap().editor.find.open);
+    assert_eq!(
+        rt.state
+            .kb
+            .pane_active_tab(1)
+            .unwrap()
+            .editor
+            .find
+            .query
+            .text,
+        "结束"
+    );
+    rt.update(|s, _| s.kb_set_split_mode(KbSplitMode::Single));
+    assert!(rt.state.kb.panes[0].tab_ids.contains(&read_id));
+}

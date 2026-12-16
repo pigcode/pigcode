@@ -463,7 +463,7 @@ impl DesktopState {
             .as_ref()
             .is_some_and(|r| r.receives(ticket))
         {
-            self.kb_chapter_loaded(content);
+            self.kb_comparison_loaded(content);
             return;
         }
         let Some(load) = self.kb.session.load.as_mut() else {
@@ -612,15 +612,17 @@ impl DesktopState {
 
 #[test]
 fn repeated_checkpoints_share_sorted_folder_paths_until_expansion_changes() {
-    let mut cache=KbDataCache::default();
-    cache.expanded_folders.extend((0..10_000).map(|i|format!("项目/{i}")));
-    let first=folder_paths(&cache);
-    let again=folder_paths(&cache);
-    assert_eq!(first.as_ptr(),again.as_ptr());
+    let mut cache = KbDataCache::default();
+    cache
+        .expanded_folders
+        .extend((0..10_000).map(|i| format!("项目/{i}")));
+    let first = folder_paths(&cache);
+    let again = folder_paths(&cache);
+    assert_eq!(first.as_ptr(), again.as_ptr());
     cache.expanded_folders.remove("项目/100");
     cache.invalidate_tree_rows();
-    let next=folder_paths(&cache);
-    assert_ne!(first.as_ptr(),next.as_ptr());
-    assert!(first.len()==10000 && next.len()==9999);
-    assert!(next.windows(2).all(|a|a[0]<a[1]));
+    let next = folder_paths(&cache);
+    assert_ne!(first.as_ptr(), next.as_ptr());
+    assert!(first.len() == 10000 && next.len() == 9999);
+    assert!(next.windows(2).all(|a| a[0] < a[1]));
 }

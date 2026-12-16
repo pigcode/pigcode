@@ -362,7 +362,6 @@ impl DesktopState {
         if beside {
             let filtering = !tab.editor.outline_query.text.is_empty();
             if self.kb_compare_chapter(ord) {
-                self.kb_reset_outline(false, tx);
                 self.kb_refocus_writer(tx);
             } else if filtering {
                 tx.focus("kb-outline-filter", false);

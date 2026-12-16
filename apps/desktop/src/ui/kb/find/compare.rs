@@ -1,0 +1,178 @@
+//! Compare the selected match without transferring edit state or serializing
+//! search terms. The host read can race another query, a change of scope,
+//! an edit or cancellation. In that case the new intent wins.
+use super::*;
+use crate::ui::kb::state::Reference;
+use pigcode_kb::{BlockId, DocPos};
+
+#[derive(PartialEq, Eq)]
+pub(in crate::ui::kb) struct FindTarget {
+    version: u64,
+    row: usize,
+    bytes: Range<usize>,
+    query: String,
+    match_case: bool,
+    headings_only: bool,
+    section: Option<usize>,
+}
+
+impl FindTarget {
+    pub(in crate::ui::kb) fn at(tab: &KbTabState) -> Option<Self> {
+        let ed = &tab.editor;
+        let find = &ed.find;
+        if !find.can_compare(tab) {
+            return None;
+        }
+        let (row, range) = find.matches.get(find.active)?;
+        Some(Self {
+            version: ed.doc.version(),
+            row: *row,
+            bytes: range.clone(),
+            query: find.query.text.clone(),
+            match_case: find.match_case,
+            headings_only: find.headings_only,
+            section: find.section.as_ref().map(|s| s.start_row()),
+        })
+    }
+
+    pub(in crate::ui::kb) fn reader(
+        &self,
+        tab: &KbTabState,
+        owner: &str,
+    ) -> Option<(BlockId, NoteFind)> {
+        let doc = &tab.editor.doc;
+        let bid = doc.block_by_index(self.row)?.id;
+        // Section block IDs are per editor. Recreate the scope against
+        // the freshly read document and check the exact repeated hit.
+        let scope = if let Some(row) = self.section {
+            Some(section::Section::starting_at(doc, row)?)
+        } else {
+            None
+        };
+        let mut find = NoteFind {
+            open: true,
+            match_case: self.match_case,
+            headings_only: self.headings_only,
+            section: scope,
+            return_writer: Some(owner.to_owned()),
+            ..Default::default()
+        };
+        find.query.replace_text(&self.query);
+        find.refresh(doc);
+        find.active = find
+            .matches
+            .binary_search_by_key(&(self.row, self.bytes.start), |(i, r)| (*i, r.start))
+            .ok()?;
+        if find.matches[find.active].1 != self.bytes {
+            return None;
+        }
+        Some((bid, find))
+    }
+}
+
+impl NoteFind {
+    pub(super) fn can_compare(&self, tab: &KbTabState) -> bool {
+        self.is_live()
+            && !self.matches.is_empty()
+            && !self.composing()
+            && self.replacement.is_none()
+            && tab.reference.is_none()
+            && tab.editor.active_edit.preedit().is_none()
+            && tab.editor.active_table_cell.is_none()
+    }
+
+    pub(in crate::ui::kb) fn active_line(&self, doc: &DocumentBuffer) -> Option<usize> {
+        if !self.is_live() {
+            return None;
+        }
+        let (row, range) = self.matches.get(self.active)?;
+        doc.source_line(DocPos::new(doc.block_by_index(*row)?.id, range.start))
+    }
+}
+
+impl DesktopState {
+    // Keep ⌘G local whenever a find bar is open. Only forward from the
+    // original writer to its visible search reader, never to a pinned tab.
+    pub(super) fn kb_find_destination(&self, pane: usize) -> usize {
+        if self.kb.active_pane == pane
+            && !self.kb.split.zoomed
+            && !self.kb.has_open_overlay()
+            && let Some(tab) = self.kb.focused_tab()
+            && !tab.editor.find.open
+            && !tab.inline_title_focused
+            && tab.editor.active_edit.preedit().is_none()
+            && tab.editor.active_table_cell.is_none()
+            && let Some((reader, writer)) = self.kb.preview_pair()
+            && writer == pane
+            && self.kb.pane_active_tab(reader).is_some_and(|t| {
+                matches!(t.reference, Some(Reference::Search)) && t.editor.find.is_live()
+            })
+        {
+            return reader;
+        }
+        pane
+    }
+
+    pub(super) fn kb_compare_hit(&mut self, pane: usize, tx: &mut Tx) -> bool {
+        if self.kb.active_pane != pane {
+            return false;
+        }
+        let Some(target) = self.kb.pane_active_tab(pane).and_then(FindTarget::at) else {
+            return false;
+        };
+        let accepted = self.kb_request_match(target);
+        // A failed read leaves the current query and caret available.
+        tx.focus(input_key(pane), false);
+        tx.instant();
+        accepted
+    }
+
+    pub(in crate::ui::kb) fn kb_match_mounted(&mut self, reader: usize, owner: &str, tx: &mut Tx) {
+        let writer = 1 - reader;
+
+        if self.kb.active_pane == writer
+            && !self.kb.has_open_overlay()
+            && let Some(tab) = self
+                .kb
+                .pane_active_tab_mut(writer)
+                .filter(|t| t.id == owner)
+        {
+            // A new split already consumed the resume position at mount.
+            // An existing split only remounts the destination row.
+            let ed = &mut tab.editor;
+            if let Some((bid, top)) = ed.resume_row.take() {
+                tx.scroll_key_to(block_row_key(writer, owner, bid), top);
+            }
+            if std::mem::take(&mut ed.resume_typing)
+                && let Some(bid) = ed.active_block
+            {
+                tx.focus_when_shown(active_input_key(writer, owner, bid), false);
+            }
+            tx.instant();
+        }
+        self.kb_reveal_find(reader, tx);
+    }
+
+    pub(in crate::ui::kb) fn kb_return_to_reference(&mut self, pane: usize, id: &str, tx: &mut Tx) {
+        let Some(tab) = self.kb.pane_active_tab_mut(pane).filter(|t| t.id == id) else {
+            return;
+        };
+        if tab.editor.find.composing() {
+            return;
+        }
+        if let Some(ordinal) = tab.preview_ordinal()
+            && let Some(pos) = tab.editor.doc.heading_caret(ordinal)
+        {
+            tab.editor.find.close();
+            tab.editor.pending_anchor = Some(pos.block_id);
+        } else if matches!(tab.reference, Some(Reference::Search)) {
+            self.kb_reveal_find(pane, tx);
+        } else {
+            return;
+        }
+        if self.kb.active_pane != pane {
+            self.kb_refocus_writer(tx);
+        }
+        tx.instant();
+    }
+}

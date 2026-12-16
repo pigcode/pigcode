@@ -155,6 +155,7 @@ impl NoteFind {
     }
 
     pub(in crate::ui::kb) fn reset_targets(&mut self) {
+        self.return_writer = None;
         self.origin = None;
         self.remembered = false;
         self.pending_reveal = false;
@@ -165,6 +166,34 @@ impl NoteFind {
 }
 
 impl DesktopState {
+    // Before changing the split, remove the outgoing find highlight.
+    // Otherwise the reflow pass would scroll the writer back to the hit.
+    pub(in crate::ui::kb) fn kb_transfer_find(&mut self, pane: usize) {
+        let Some(tab) = self.kb.pane_active_tab_mut(pane) else {
+            return;
+        };
+        let writable = replace::allowed(tab);
+        let ed = &mut tab.editor;
+        let origin = if ed.active_edit.focused && ed.visible_input().is_some() {
+            Origin::capture(ed)
+        } else {
+            ed.find.origin
+        };
+        // During a split reflow the old hit's rectangles still describe
+        // the single pane. Do not let them supply a stale reading anchor
+        // between mounting the source and measuring its new viewport.
+        ed.viewport_rect = [0.; 4];
+        ed.resume_typing = origin.is_some_and(|o| o.resumable(ed)) && writable;
+        ed.resume_row = origin
+            .filter(|o| ed.doc.block(o.pos.block_id).is_some())
+            .map(|o| (o.pos.block_id, o.top.unwrap_or_default()));
+        let remembered = ed.find.remembered;
+        ed.find.close();
+        if remembered {
+            self.kb.finish_lookup(pane);
+        }
+    }
+
     pub(super) fn kb_edit_find_hit(&mut self, pane: usize, tx: &mut Tx) -> bool {
         let Some(tab) = self.kb.pane_active_tab_mut(pane) else {
             return false;
