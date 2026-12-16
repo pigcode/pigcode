@@ -615,3 +615,54 @@ fn a_clipped_tab_bar_has_a_picker_without_disabling_the_tab_strip() {
     settle(&mut rt);
     assert!(rt.find(button).is_none());
 }
+
+#[test]
+fn reused_note_tabs_follow_renames_status_updates_and_selection() {
+    let mut rt = board(false);
+    let id = "kbtab-1";
+    let item = "kb-tab-p0-kbtab-1";
+    let title = "kb-tab-title-p0-kbtab-1";
+    let close = "kb-tab-close-p0-kbtab-1";
+    // The file name can change while another tab remains selected.
+    rt.update(|s, _| {
+        let tab = s.kb.tab_by_id_mut(id).unwrap();
+        assert_eq!(tab.kind, KbTabKind::Note);
+        tab.rel_path = "交接/晚班.md".into();
+        tab.title = "晚班".into();
+        tab.dirty = false;
+        tab.autosave = None;
+        tab.save_error = None;
+        tab.pinned = false;
+    });
+    settle(&mut rt);
+    let label = |rt: &Runtime<DesktopState>| {
+        rt.elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some(title))
+            .unwrap()
+            .text
+            .clone()
+    };
+    assert_eq!(label(&rt).as_deref(), Some("晚班"));
+    let clean = element_rect(&rt, item).unwrap();
+    rt.update(|s, _| s.kb_mark_tab_dirty(id));
+    settle(&mut rt);
+    assert!(element_rect(&rt, item).unwrap()[2] > clean[2]);
+    rt.update(|s, _| {
+        let tab = s.kb.tab_by_id_mut(id).unwrap();
+        tab.rel_path = "交接/早班.md".into();
+        tab.title = "早班".into();
+        tab.dirty = false;
+        tab.autosave = None;
+    });
+    settle(&mut rt);
+    assert_eq!(label(&rt).as_deref(), Some("早班"));
+    assert_eq!(element_rect(&rt, item).unwrap()[2], clean[2]);
+    rt.click(item);
+    settle(&mut rt);
+    assert_eq!(rt.state.kb.focused_tab().unwrap().id, id);
+    assert!(rt.find(close).is_some());
+    rt.click(close);
+    settle(&mut rt);
+    assert!(rt.state.kb.tab_by_id(id).is_none());
+}

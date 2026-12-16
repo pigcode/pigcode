@@ -51,6 +51,8 @@ pub(super) fn build(
     layer: &mut Vec<El>,
 ) -> El {
     let tabs = &state.kb.panes[pane];
+    let style = super::chrome::navigation_style(t);
+    let item = |tab: &KbTabState, active| tab_item(state, tab, pane, active, width, t, style);
     let multi =
         tabs.tab_ids.len() > 1 || (!tabs.tab_ids.is_empty() && tabs.active_tab_id.is_none());
     let strip = row()
@@ -63,20 +65,14 @@ pub(super) fn build(
         .h_full()
         .center_y();
     if !multi {
-        return strip.children(
-            state
-                .kb
-                .pane_active_tab(pane)
-                .map(|tab| tab_item(state, tab, pane, true, width, t)),
-        );
+        return strip.children(state.kb.pane_active_tab(pane).map(|tab| item(tab, true)));
     }
     if width < 480. {
         return strip.gap(2.).child(picker(state, pane, t, layer)).children(
-            state.kb.pane_active_tab(pane).map(|tab| {
-                tab_item(state, tab, pane, true, width, t)
-                    .shrink()
-                    .min_w(0.)
-            }),
+            state
+                .kb
+                .pane_active_tab(pane)
+                .map(|tab| item(tab, true).shrink().min_w(0.)),
         );
     }
     let mut items = row()
@@ -89,7 +85,7 @@ pub(super) fn build(
             continue;
         };
         let active = tabs.active_tab_id.as_ref() == Some(tab_id);
-        items = items.child(tab_item(state, tab, pane, active, width, t));
+        items = items.child(item(tab, active));
     }
     let items = items.on_layout_tx(move |s: &mut DesktopState, rect, tx| {
         s.kb.panes[pane].tab_widths.measured(false, rect[2], tx);
@@ -333,6 +329,51 @@ fn tab_item(
     active: bool,
     width: f32,
     t: &PigcodeTheme,
+    style: u64,
+) -> El {
+    let id = &tab.id;
+    let single = active && state.kb.panes[pane].tab_ids.len() == 1;
+    let key = if single {
+        format!("kb-crumb-p{pane}-{id}")
+    } else {
+        format!("kb-tab-p{pane}-{id}")
+    };
+    let build = || render_tab(state, tab, pane, active, width, t);
+    // A reader's line changes as we step through its hits. Only ordinary
+    // note tabs depend exclusively on their path, status and pane.
+    if tab.kind != KbTabKind::Note || tab.reference.is_some() {
+        return build().key(key);
+    }
+    let foreign_name = if state.kb.active_kb_id.as_ref() == Some(&tab.kb_id) {
+        None
+    } else {
+        state.kb.kb_by_id(&tab.kb_id).map(|kb| &kb.name)
+    };
+    rune::memo(
+        key,
+        (
+            &tab.rel_path,
+            foreign_name,
+            active,
+            state.kb.active_pane == pane,
+            state.kb.split_mode != super::state::KbSplitMode::Single,
+            state.kb.split.zoomed,
+            tab.pinned,
+            status_dot(tab, t),
+            width.to_bits(),
+            style,
+        ),
+        build,
+    )
+}
+
+fn render_tab(
+    state: &DesktopState,
+    tab: &KbTabState,
+    pane: usize,
+    active: bool,
+    width: f32,
+    t: &PigcodeTheme,
 ) -> El {
     let id = &tab.id;
     let single = active && state.kb.panes[pane].tab_ids.len() == 1;
@@ -352,11 +393,6 @@ fn tab_item(
     if let Some(kb) = kb.filter(|_| different) {
         path = format!("{} / {path}", kb.name);
     }
-    let key = if single {
-        format!("kb-crumb-p{pane}-{id}")
-    } else {
-        format!("kb-tab-p{pane}-{id}")
-    };
     let label = if matches!(tab.reference, Some(super::state::Reference::Search)) {
         format!("查找对照 {title}")
     } else if tab.reference.is_some() {
@@ -368,7 +404,6 @@ fn tab_item(
     };
     let select = id.clone();
     let mut item = row()
-        .key(key)
         .role("tab")
         .focus_return("kb-workspace-root")
         .checked(active)
