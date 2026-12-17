@@ -2475,8 +2475,9 @@ fn build_details_running_section(state: &DesktopState, t: &PigcodeTheme) -> Opti
                 {
                     let label = tool
                         .command
-                        .clone()
-                        .or_else(|| tool.summary.clone())
+                        .as_deref()
+                        .or(tool.summary.as_deref())
+                        .and_then(super::transcript::single_line_preview)
                         .unwrap_or_else(|| tool.name.clone());
                     active_items.push(("命令", label));
                 }
@@ -2485,9 +2486,10 @@ fn build_details_running_section(state: &DesktopState, t: &PigcodeTheme) -> Opti
                 {
                     let label = subagent
                         .name
-                        .clone()
-                        .or_else(|| subagent.prompt.clone())
-                        .unwrap_or_else(|| "子 Agent".into());
+                        .as_deref()
+                        .or(subagent.prompt.as_deref())
+                        .and_then(super::transcript::single_line_preview)
+                        .unwrap_or_else(|| "子 Agent".to_owned());
                     active_items.push(("子 Agent", label));
                 }
                 _ => {}

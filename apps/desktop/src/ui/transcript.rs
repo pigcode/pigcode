@@ -3496,9 +3496,7 @@ fn build_live_tail_snapshot(items: &[TurnWorkItem]) -> SummaryPreviewSnapshot {
             let detail = tool
                 .summary
                 .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
+                .and_then(single_line_preview)
                 .unwrap_or_else(|| display_tool_target(tool));
             SummaryPreviewSnapshot {
                 item_key: format!("t-{}", tool.id),
@@ -4632,15 +4630,36 @@ fn tool_status_color(tool: &TurnToolCall, t: &PigcodeTheme) -> Color {
     }
 }
 
+/// Returns the first non-empty trimmed line of `raw` for single-line `.truncate()` rows.
+///
+/// Rune's `El::truncate()` disables soft wrapping (`wrap = false`) with `max_lines = 0`, so hard
+/// line breaks would still expand the row vertically and bypass line-0 ellipsis detection. When
+/// `raw` contains additional non-empty lines, a trailing ` …` marks the omitted continuation.
+pub(crate) fn single_line_preview(raw: &str) -> Option<String> {
+    let mut lines = raw
+        .split(|c| {
+            matches!(
+                c,
+                '\r' | '\n' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+            )
+        })
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let first = lines.next()?;
+    if lines.next().is_some() && !first.ends_with('…') {
+        Some(format!("{first} …"))
+    } else {
+        Some(first.to_owned())
+    }
+}
+
 fn display_tool_target(tool: &TurnToolCall) -> String {
     tool.command
         .as_deref()
         .or(tool.file_path.as_deref())
         .or(tool.summary.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| pigcode_client::timeline::strip_mcp_tool_prefix(&tool.name))
-        .to_owned()
+        .and_then(single_line_preview)
+        .unwrap_or_else(|| pigcode_client::timeline::strip_mcp_tool_prefix(&tool.name).to_owned())
 }
 
 fn display_file_target(tool: &TurnToolCall) -> String {
@@ -4788,10 +4807,8 @@ fn render_search_tool_row(
     let target = tool
         .summary
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(tool.name.as_str())
-        .to_owned();
+        .and_then(single_line_preview)
+        .unwrap_or_else(|| tool.name.clone());
     let has_output = tool
         .output
         .as_deref()
@@ -5073,6 +5090,7 @@ fn render_shell_tool_row(
         .filter(|s| !s.is_empty())
         .unwrap_or(tool.name.as_str())
         .to_owned();
+    let command_preview = single_line_preview(&command).unwrap_or_else(|| command.clone());
     let has_detail =
         !command.is_empty() || tool.output.as_deref().is_some_and(|o| !o.trim().is_empty());
     // Inside `SummaryGroup` (`!show_icon`), all tool cards default-collapse cleanly even on error
@@ -5121,7 +5139,7 @@ fn render_shell_tool_row(
             .group_color(t.text_primary)
     };
     line = line.child(verb_el).child(
-        text(format!("$ {command}"))
+        text(format!("$ {command_preview}"))
             .font(t.ty_tool_code)
             .color(t.cv_subtle)
             .group_color(t.text_primary)
@@ -5448,15 +5466,10 @@ fn human_automation_tool_verb(
 }
 
 fn clean_automation_summary(tool: &TurnToolCall, short_name: &str) -> Option<String> {
-    if let Some(s) = tool
-        .summary
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(s) = tool.summary.as_deref().and_then(single_line_preview) {
         // Hide raw redundant tool names when summary only echoes the raw MCP tool name.
         if s != tool.name && s != short_name {
-            return Some(s.to_owned());
+            return Some(s);
         }
     }
     // Extract a concise one-line target hint from structured JSON output when available.
@@ -5743,14 +5756,9 @@ fn render_other_tool_row(
             .color(t.cv_subtlest)
             .group_color(t.text_primary),
     );
-    if let Some(s) = tool
-        .summary
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(s) = tool.summary.as_deref().and_then(single_line_preview) {
         line = line.child(
-            text(s.to_owned())
+            text(s)
                 .font(t.ty_cv_ui)
                 .color(t.cv_subtle)
                 .group_color(t.text_primary)
@@ -7201,5 +7209,336 @@ mod tests {
         assert_eq!(&pair_display[pair_pills[0].0.clone()], "computer-use");
         assert_eq!(&pair_display[pair_pills[1].0.clone()], "browser-use");
         assert!(pair_rem.is_empty());
+    }
+
+    fn make_tool(
+        id: &str,
+        name: &str,
+        command: Option<&str>,
+        summary: Option<&str>,
+        output: Option<&str>,
+    ) -> pigcode_client::TurnToolCall {
+        pigcode_client::TurnToolCall {
+            id: id.into(),
+            name: name.into(),
+            summary: summary.map(str::to_owned),
+            command: command.map(str::to_owned),
+            file_path: None,
+            output: output.map(str::to_owned),
+            status: pigcode_client::ToolStatus::Completed,
+            pending_approval: false,
+        }
+    }
+
+    #[test]
+    fn multiline_shell_tool_row_collapses_header_to_single_line_and_keeps_full_command_when_expanded()
+     {
+        use crate::state::DesktopState;
+        use crate::ui::theme::{
+            BUNDLED_FACE_WEIGHTS, BUNDLED_FONT_FAMILIES, BUNDLED_FONTS, PigcodeTheme,
+        };
+
+        rune::text::set_face_weights(BUNDLED_FACE_WEIGHTS);
+        let _fonts = rune::text::with_fonts(BUNDLED_FONTS, BUNDLED_FONT_FAMILIES);
+
+        const HEREDOC: &str = "python3 - <<'EOF'\nfrom playwright.sync_api import sync_playwright\nimport pathlib\nurl = pathlib.Path('index.html').resolve().as_uri()\nwith sync_playwright() as p:\n    b = p.chromium.launch(executable_path='/Applications/Chromium.app/Contents/MacOS/Chromium')\nEOF";
+        fn view(s: &DesktopState, _: &mut rune::Cx<DesktopState>) -> rune::El {
+            let t = PigcodeTheme::build_with_appearance(false, s.accent, &s.appearance);
+            let tool = make_tool(
+                "cmd-heredoc",
+                "Bash",
+                Some(HEREDOC),
+                Some("Run playwright screenshot check"),
+                Some("logs: []\n"),
+            );
+            rune::col()
+                .w_full()
+                .child(super::render_shell_tool_row("th_test", &tool, false, s, &t))
+        }
+
+        let mut rt = rune::Runtime::new(
+            DesktopState::default(),
+            view,
+            (560.0, 480.0),
+            rune::Env::new(false, 2.0),
+        );
+        rt.frame(0.0);
+
+        let elems = rt.elements();
+        let header = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("live-tool-row-cmd-heredoc"))
+            .expect("shell header row must render");
+        assert!(
+            header.rect[3] <= 28.0,
+            "collapsed shell header must stay single-line height, got {}",
+            header.rect[3]
+        );
+        assert!(
+            elems
+                .iter()
+                .any(|e| e.text.as_deref() == Some("$ python3 - <<'EOF' …")),
+            "collapsed shell header must show first line with ellipsis indicator"
+        );
+        assert!(
+            !elems.iter().any(|e| {
+                e.text
+                    .as_deref()
+                    .is_some_and(|txt| txt.contains("sync_playwright"))
+            }),
+            "collapsed shell header must not leak subsequent lines of the heredoc"
+        );
+
+        // Clicking the header expands the unified Shell card with the full multiline command intact.
+        let (hx, hy) = rt
+            .find("live-tool-row-cmd-heredoc")
+            .expect("shell header clickable");
+        rt.pointer_move(hx, hy);
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(1.0 / 60.0);
+
+        let expanded_elems = rt.elements();
+        let expanded_header = expanded_elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("live-tool-row-cmd-heredoc"))
+            .expect("shell header must remain rendered when expanded");
+        assert!(
+            expanded_header.rect[3] <= 28.0,
+            "expanded shell header must remain single-line height, got {}",
+            expanded_header.rect[3]
+        );
+        assert!(
+            expanded_elems
+                .iter()
+                .any(|e| e.key.as_deref() == Some("tool-inset-cmd-heredoc")),
+            "clicking shell header must open expanded Shell card"
+        );
+        assert!(
+            expanded_elems
+                .iter()
+                .any(|e| e.text.as_deref() == Some(HEREDOC)),
+            "expanded Shell card must preserve the full multiline command verbatim"
+        );
+    }
+
+    #[test]
+    fn shell_tool_row_handles_single_line_trailing_blanks_crlf_and_long_first_line() {
+        use crate::state::DesktopState;
+        use crate::ui::theme::{
+            BUNDLED_FACE_WEIGHTS, BUNDLED_FONT_FAMILIES, BUNDLED_FONTS, PigcodeTheme,
+        };
+
+        rune::text::set_face_weights(BUNDLED_FACE_WEIGHTS);
+        let _fonts = rune::text::with_fonts(BUNDLED_FONTS, BUNDLED_FONT_FAMILIES);
+
+        fn view(s: &DesktopState, _: &mut rune::Cx<DesktopState>) -> rune::El {
+            let t = PigcodeTheme::build_with_appearance(false, s.accent, &s.appearance);
+            let single_trailing = make_tool(
+                "cmd-single",
+                "Bash",
+                Some("\n  cargo test  \n\n"),
+                None,
+                None,
+            );
+            let crlf_multi = make_tool(
+                "cmd-crlf",
+                "Bash",
+                Some("echo hi\r\n\r\necho bye"),
+                None,
+                None,
+            );
+            let unicode_sep = make_tool("cmd-ls", "Bash", Some("echo a\u{2028}echo b"), None, None);
+            let already_elided =
+                make_tool("cmd-elided", "Bash", Some("echo a …\necho b"), None, None);
+            let long_first = format!(
+                "python3 -c 'print(\"{}\")'\necho second_line",
+                "x".repeat(160)
+            );
+            let long_tool = make_tool("cmd-long", "Bash", Some(&long_first), None, None);
+            rune::col()
+                .w_full()
+                .child(super::render_shell_tool_row(
+                    "th_test",
+                    &single_trailing,
+                    false,
+                    s,
+                    &t,
+                ))
+                .child(super::render_shell_tool_row(
+                    "th_test",
+                    &crlf_multi,
+                    false,
+                    s,
+                    &t,
+                ))
+                .child(super::render_shell_tool_row(
+                    "th_test",
+                    &unicode_sep,
+                    false,
+                    s,
+                    &t,
+                ))
+                .child(super::render_shell_tool_row(
+                    "th_test",
+                    &already_elided,
+                    false,
+                    s,
+                    &t,
+                ))
+                .child(super::render_shell_tool_row(
+                    "th_test", &long_tool, false, s, &t,
+                ))
+        }
+
+        let mut rt = rune::Runtime::new(
+            DesktopState::default(),
+            view,
+            (420.0, 480.0),
+            rune::Env::new(false, 2.0),
+        );
+        rt.frame(0.0);
+
+        let elems = rt.elements();
+        assert!(
+            elems
+                .iter()
+                .any(|e| e.text.as_deref() == Some("$ cargo test"))
+        );
+        assert!(
+            elems
+                .iter()
+                .any(|e| e.text.as_deref() == Some("$ echo hi …"))
+        );
+        assert!(
+            elems
+                .iter()
+                .any(|e| e.text.as_deref() == Some("$ echo a …"))
+        );
+        assert!(
+            !elems
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|txt| txt.contains("… …"))),
+            "must not double-append ellipsis when first line already ends with ellipsis"
+        );
+        for key in [
+            "live-tool-row-cmd-single",
+            "live-tool-row-cmd-crlf",
+            "live-tool-row-cmd-ls",
+            "live-tool-row-cmd-elided",
+            "live-tool-row-cmd-long",
+        ] {
+            let row = elems
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing row `{key}`"));
+            assert!(
+                row.rect[3] <= 28.0,
+                "row `{key}` must stay single-line, got height {}",
+                row.rect[3]
+            );
+        }
+        let long_text = elems
+            .iter()
+            .find(|e| {
+                e.text
+                    .as_deref()
+                    .is_some_and(|txt| txt.starts_with("$ python3 -c 'print(\""))
+            })
+            .expect("long first line text must render");
+        assert!(
+            long_text.text_cut,
+            "overlong first line must be ellipsized by Rune truncate"
+        );
+    }
+
+    #[test]
+    fn live_tail_snapshot_and_sibling_tool_rows_normalize_multiline_summaries() {
+        use crate::state::DesktopState;
+        use crate::ui::theme::{
+            BUNDLED_FACE_WEIGHTS, BUNDLED_FONT_FAMILIES, BUNDLED_FONTS, PigcodeTheme,
+        };
+        use pigcode_client::TurnWorkItem;
+
+        rune::text::set_face_weights(BUNDLED_FACE_WEIGHTS);
+        let _fonts = rune::text::with_fonts(BUNDLED_FONTS, BUNDLED_FONT_FAMILIES);
+
+        let shell_with_multiline_summary = make_tool(
+            "t-sum",
+            "Bash",
+            Some("python3 - <<'EOF'\nprint(1)\nEOF"),
+            Some("python3 - <<'EOF'\nprint(1)\nEOF"),
+            None,
+        );
+        let snap1 = super::build_live_tail_snapshot(&[TurnWorkItem::Tool {
+            key: "tool-t-sum".into(),
+            tool: shell_with_multiline_summary,
+        }]);
+        assert_eq!(snap1.detail, "python3 - <<'EOF' …");
+
+        let shell_without_summary =
+            make_tool("t-cmd", "Bash", Some("echo line1\necho line2"), None, None);
+        let snap2 = super::build_live_tail_snapshot(&[TurnWorkItem::Tool {
+            key: "tool-t-cmd".into(),
+            tool: shell_without_summary,
+        }]);
+        assert_eq!(snap2.detail, "echo line1 …");
+
+        let auto_tool = make_tool("t-auto", "browser_run", None, Some("open\nclick"), None);
+        assert_eq!(
+            super::clean_automation_summary(&auto_tool, "browser_run").as_deref(),
+            Some("open …")
+        );
+
+        fn view(s: &DesktopState, _: &mut rune::Cx<DesktopState>) -> rune::El {
+            let t = PigcodeTheme::build_with_appearance(false, s.accent, &s.appearance);
+            let search_tool = make_tool("t-grep", "Grep", None, Some("foo\nbar"), None);
+            let other_tool = make_tool("t-mcp", "mcp__demo__run", None, Some("step1\nstep2"), None);
+            rune::col()
+                .w_full()
+                .child(super::render_search_tool_row(
+                    "th_test",
+                    &search_tool,
+                    false,
+                    s,
+                    &t,
+                ))
+                .child(super::render_other_tool_row(
+                    "th_test",
+                    &other_tool,
+                    false,
+                    &icons::PLUG,
+                    s,
+                    &t,
+                ))
+        }
+
+        let mut rt = rune::Runtime::new(
+            DesktopState::default(),
+            view,
+            (560.0, 240.0),
+            rune::Env::new(false, 2.0),
+        );
+        rt.frame(0.0);
+
+        let elems = rt.elements();
+        for (key, expected) in [
+            ("live-tool-row-t-grep", "foo …"),
+            ("live-tool-row-t-mcp", "step1 …"),
+        ] {
+            let row = elems
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing row `{key}`"));
+            assert!(
+                row.rect[3] <= 28.0,
+                "row `{key}` must stay single-line, got {}",
+                row.rect[3]
+            );
+            assert!(
+                elems.iter().any(|e| e.text.as_deref() == Some(expected)),
+                "row `{key}` must display normalized single-line summary `{expected}`"
+            );
+        }
     }
 }
