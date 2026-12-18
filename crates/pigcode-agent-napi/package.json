@@ -5,7 +5,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/pigcode/pigcode.git",
+    "url": "git+https://github.com/pigcode/pigcode.git",
     "directory": "crates/pigcode-agent-napi"
   },
   "main": "index.js",
