@@ -56,6 +56,40 @@ jobs:
         run: cargo test --workspace
       - name: Verify schema & Dart protocol drift
         run: cargo run -p pigcode-protocol --bin export_schema -- --check
+      - name: Verify pigcode-agents dependency cleanliness
+        shell: bash
+        run: |
+          set -euo pipefail
+          if cargo tree -p pigcode-agents --edges normal | grep -E 'rusqlite|portable-pty|pigcode-browser-engine|pigcode-computer-use|rune'; then
+            echo "::error::pigcode-agents pulled in a forbidden host/UI dependency"
+            exit 1
+          fi
+
+  agent-napi:
+    name: Build & smoke-test @pigcode/agent-native
+    needs: rune-pins
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify @pigcode/agent-native dto.d.ts drift
+        run: node scripts/export-agent-native-dto.mjs --check
+      - name: Install @napi-rs/cli
+        working-directory: crates/pigcode-agent-napi
+        run: pnpm install --frozen-lockfile
+      - name: Build native addon (release)
+        working-directory: crates/pigcode-agent-napi
+        run: pnpm run build
+      - name: Run Node smoke tests
+        working-directory: crates/pigcode-agent-napi
+        run: pnpm test
 
   mobile:
     name: Mobile Dart & Flutter analyze & test

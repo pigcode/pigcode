@@ -13,6 +13,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use chrono::{SecondsFormat, Utc};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sysinfo::{Pid as SysPid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
 use thiserror::Error;
@@ -137,7 +138,8 @@ pub enum TerminateOutcome {
 }
 
 /// Summary returned by [`sweep_orphaned_processes`] or [`ProcessTreeRegistry::terminate_all`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct SweepReport {
     pub terminated_gracefully: Vec<u32>,
     pub killed_forcibly: Vec<u32>,

@@ -24,6 +24,7 @@ hyper-util = { workspace = true }
 memchr = { workspace = true }
 pigcode-protocol = { workspace = true }
 rustls = { workspace = true }
+schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

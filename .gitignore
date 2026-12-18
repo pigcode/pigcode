@@ -10,3 +10,7 @@
 /apps/mobile/build/
 /poc-artifacts/
 **/.omc/
+/crates/pigcode-agent-napi/*.node
+/crates/pigcode-agent-napi/node_modules/
+/crates/pigcode-agent-napi/npm/
+/crates/pigcode-agent-napi/artifacts/

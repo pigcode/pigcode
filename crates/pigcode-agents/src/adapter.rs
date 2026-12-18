@@ -14,6 +14,7 @@ use pigcode_protocol::{
     DeltaKind, ErrorCode, ImageAttachmentRef, NoticeLevel, PermissionMode, PlanStep,
     QuestionAnswer, QuestionItem, RunId, SkillRef, ThreadId,
 };
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -29,7 +30,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub const AGENT_FEATURE_FLAG_COUNT: usize = 14;
 
 /// 14 UI and orchestration capability flags declared by each [`AgentAdapter`] (RFC 02 §5.1).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentFeatures {
     /// Emits incremental assistant text deltas (`DeltaKind::Text`).
@@ -90,7 +91,7 @@ impl AgentFeatures {
 /// Combines the four canonical [`PermissionMode`] tiers (`approval-required`,
 /// `auto-accept-edits`, `auto`, `full-access`) with the orthogonal `plan_mode` boolean
 /// plus optional model and reasoning effort overrides.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionPolicySnapshot {
     pub permission_mode: PermissionMode,
@@ -205,7 +206,7 @@ pub struct AgentLaunchConfig {
 }
 
 /// Authentication state discovered during [`AgentAdapter::detect`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentAuthStatus {
     pub logged_in: bool,
@@ -218,7 +219,7 @@ pub struct AgentAuthStatus {
 }
 
 /// Availability and diagnostic probe returned by [`AgentAdapter::detect`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentDetection {
     pub available: bool,
@@ -233,7 +234,7 @@ pub struct AgentDetection {
 }
 
 /// Slash command metadata advertised by an [`AgentAdapter`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSlashCommand {
     pub name: String,
@@ -359,7 +360,7 @@ impl CancelController {
 }
 
 /// Interactive tool approval request raised by an [`AgentAdapter`] mid-turn.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalRequest {
     /// Adapter-native request identifier (e.g. Claude `control_request.request_id` or ACP RPC id).
@@ -383,7 +384,7 @@ pub struct ApprovalRequest {
 }
 
 /// Resolution returned to an [`AgentAdapter`] after an approval callback settles.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalResolution {
     pub decision: ApprovalDecision,
@@ -437,7 +438,7 @@ impl ApprovalResolution {
 
 /// Interactive user question request raised by an [`AgentAdapter`] mid-turn
 /// (e.g. Claude `AskUserQuestion` or ACP `interaction_` permission prompt).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct QuestionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -446,7 +447,7 @@ pub struct QuestionRequest {
 }
 
 /// Resolution returned to an [`AgentAdapter`] after a user question callback settles.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct QuestionResolution {
     /// `true` when the user supplied answers; `false` when cancelled/interrupted/shutting down.
@@ -516,7 +517,8 @@ pub trait AgentInteractionHandler: Send + Sync {
 pub const DEFAULT_IMAGE_ONLY_PROMPT: &str = "请查看附带的图片";
 
 /// Resolved image attachment metadata paired with its host-local file path for adapter delivery.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct TurnImageAttachment {
     pub meta: ImageAttachmentRef,
     pub path: PathBuf,
@@ -552,7 +554,8 @@ pub fn format_prompt_with_attachment_fallback(
 
 /// Native `/compact` capability declaration for an [`AgentAdapter`] (aligned with Orca's
 /// `AgentSessionCapabilities.compact` & `compactInstructions`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentCompactionSupport {
     /// Whether the Agent supports invoking native context compaction (`compact_turn`).
     pub supported: bool,
@@ -687,7 +690,12 @@ impl fmt::Debug for SendTurnRequest {
 }
 
 /// Normalized event emitted by an [`AgentAdapter`] during [`AgentAdapter::send`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
 pub enum AgentEvent {
     /// Emitted as soon as the native CLI/protocol assigns or confirms a session ID.
     SessionStarted {
@@ -782,7 +790,8 @@ pub enum AgentEvent {
 }
 
 /// Token & cost telemetry captured during or on completion of an agent turn.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct TurnUsageStats {
     pub prompt_cache_expires_at_ms: Option<i64>,
     pub input_tokens: u64,
@@ -868,7 +877,8 @@ pub trait RunEventSink: Send + Sync {
 }
 
 /// Terminal summary returned by [`AgentAdapter::send`] when a turn completes normally.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct TurnOutcome {
     /// Final native session ID (if created or updated during the turn).
     pub native_session_id: Option<String>,
