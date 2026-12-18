@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/pigcode-protocol",
     "crates/pigcode-agents",
+    "crates/pigcode-agent-napi",
     "crates/pigcode-host",
     "crates/pigcode-client",
     "crates/pigcode-terminal",
@@ -49,6 +50,9 @@ hyper = { version = "1", features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1", "server", "client"] }
 if-addrs = "0.15"
 memchr = "2"
+napi = { version = "3", default-features = false, features = ["napi9", "async", "tokio_rt", "serde-json"] }
+napi-build = "2"
+napi-derive = "3"
 portable-pty = "0.9"
 qrcode = { version = "0.15", default-features = false }
 rand = "0.8"

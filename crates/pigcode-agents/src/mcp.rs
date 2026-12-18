@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -57,7 +58,7 @@ pub const BUILTIN_AUTO_APPROVE_TOOLS: &[&str] = &[
 ];
 
 /// Public connection metadata for a running local Streamable HTTP MCP bridge.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct McpBridgeEndpoint {
     /// Bound loopback socket address (`127.0.0.1:<ephemeral_port>`).
@@ -118,20 +119,30 @@ impl McpBridgeEndpoint {
 
 /// Unsealed, runtime-ready MCP transport compiled in memory for Agent launch.
 /// Custom `Debug` redacts `env` and `headers` values so secrets never leak to tracing logs.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
 pub enum CompiledMcpTransport {
     Stdio {
         command: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         env: BTreeMap<String, String>,
     },
     Http {
         url: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         headers: BTreeMap<String, String>,
     },
     Sse {
         url: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         headers: BTreeMap<String, String>,
     },
 }
@@ -166,12 +177,14 @@ impl fmt::Debug for CompiledMcpTransport {
 }
 
 /// One resolved, enabled MCP server compiled for an Agent session/turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct CompiledMcpServer {
     pub id: String,
     pub name: String,
     /// Optional wire-level server key sent to coding agents instead of `name` (e.g. when a CLI
     /// reserves the user-facing display name such as `computer-use` -> `desktop-control`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire_name: Option<String>,
     pub transport: CompiledMcpTransport,
 }
