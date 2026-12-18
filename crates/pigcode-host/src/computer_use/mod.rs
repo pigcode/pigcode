@@ -75,11 +75,19 @@ pub const BUILTIN_COMPUTER_USE_SERVER_NAME: &str = "computer-use";
 /// user-facing `"computer-use"` name with zero `pigcode-` prefix.
 pub const BUILTIN_COMPUTER_USE_WIRE_NAME: &str = "desktop-control";
 
+/// Returns the explicit agent MCP wire-key override for `server_id`, if any.
+#[must_use]
+pub fn mcp_wire_name_override(server_id: &str) -> Option<String> {
+    (server_id == BUILTIN_COMPUTER_USE_MCP_ID).then(|| BUILTIN_COMPUTER_USE_WIRE_NAME.to_owned())
+}
+
 /// Returns the MCP server key sent over the wire to Coding Agents (Claude Code, Codex, ACP) for
 /// `server`, keeping user-facing [`crate::capabilities::CompiledMcpServer::name`] unchanged.
 #[must_use]
 pub fn compiled_mcp_wire_name(server: &crate::capabilities::CompiledMcpServer) -> &str {
-    if server.id == BUILTIN_COMPUTER_USE_MCP_ID {
+    if let Some(wire_name) = server.wire_name.as_deref() {
+        wire_name
+    } else if server.id == BUILTIN_COMPUTER_USE_MCP_ID {
         BUILTIN_COMPUTER_USE_WIRE_NAME
     } else {
         server.name.as_str()

@@ -51,7 +51,7 @@ use crate::capabilities::extract_installed_registry_info;
 use crate::config::{ConfigError, ensure_private_dir, write_private_file_atomic};
 
 /// Subdirectory under `<profileDir>` holding Host-managed per-instance isolated directories (`0o700`).
-pub const INSTANCES_DIR_NAME: &str = "instances";
+pub use pigcode_agents::support::fs::{INSTANCES_DIR_NAME, sanitize_instance_dir_slug};
 
 /// Fixed `--app-data-dir` subdirectory inside an isolated Antigravity profile directory.
 pub const ANTIGRAVITY_APP_DATA_DIR: &str = "antigravity-acp";
@@ -2826,35 +2826,6 @@ pub fn detect_instance_provider(
     }
 
     InstanceProviderKind::Other
-}
-
-/// Sanitizes an `instanceId` into a filesystem-safe ASCII slug for `<profileDir>/instances/<provider>/<slug>`.
-#[must_use]
-pub fn sanitize_instance_dir_slug(instance_id: &str) -> String {
-    // Do not fold distinct portable IDs such as work-a and work--a onto the same home.
-    if pigcode_protocol::methods::valid_new_instance_id(instance_id) {
-        return instance_id.to_ascii_lowercase();
-    }
-    let mut out = String::with_capacity(instance_id.len().min(64));
-    let mut prev_dash = false;
-    for ch in instance_id.trim().chars() {
-        if out.len() >= 64 {
-            break;
-        }
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    let trimmed = out.trim_matches('-').to_owned();
-    if trimmed.is_empty() {
-        "instance".to_owned()
-    } else {
-        trimmed
-    }
 }
 
 /// Computes `<profileDir>/instances/<provider>/<sanitized_instance_id>`.

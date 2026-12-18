@@ -1,17 +1,29 @@
 //! Host configuration, platform `profileDir` resolution, `host.sock` short-path fallback,
 //! and process-env-safe `PATH` augmentation.
 
-use std::collections::HashSet;
-use std::ffi::{OsStr, OsString};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::ffi::OsString;
+#[cfg(unix)]
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
+use pigcode_agents::support::fs::SupportFsError;
+#[cfg(unix)]
+use pigcode_agents::support::fs::normalize_dir_path_no_trailing_slash;
 use pigcode_protocol::HostId;
 use pigcode_protocol::admin::UNIX_SOCK_MAX_PATH_BYTES;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use uuid::Uuid;
+
+pub use pigcode_agents::support::fs::{
+    AGENT_PROCESSES_FILE_NAME, build_augmented_path, default_extra_path_dirs,
+};
+pub(crate) use pigcode_agents::support::fs::{
+    ExclusiveCreateOutcome, TempFileGuard, create_private_file_exclusive, sync_parent_dir,
+    tighten_private_file_permissions, write_private_file_atomic,
+};
+#[cfg(unix)]
+pub use pigcode_agents::support::fs::{PRIVATE_DIR_MODE, PRIVATE_FILE_MODE};
 
 /// Environment variable that overrides the default platform `profileDir`.
 pub const ENV_PROFILE_DIR: &str = "PIGCODE_PROFILE_DIR";
@@ -39,18 +51,6 @@ pub const HOST_LOCK_FILE_NAME: &str = "host.lock";
 
 /// Canonical filename for the local Unix admin socket inside `profileDir`.
 pub const HOST_SOCKET_FILE_NAME: &str = "host.sock";
-
-/// Canonical filename for the tracked live Agent process snapshot inside `profileDir`.
-pub const AGENT_PROCESSES_FILE_NAME: &str = "agent-processes.json";
-
-/// Directory permissions enforced on POSIX profile and socket fallback directories.
-#[cfg(unix)]
-pub const PRIVATE_DIR_MODE: u32 = 0o700;
-
-/// File permissions enforced on POSIX private host files (`settings.json`, `credential.key`,
-/// `host.lock`, `agents/.secrets/<uuid>`).
-#[cfg(unix)]
-pub const PRIVATE_FILE_MODE: u32 = 0o600;
 
 /// Target platform classification used for deterministic `profileDir` resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +131,18 @@ pub enum ConfigError {
         #[source]
         source: io::Error,
     },
+}
+
+impl From<SupportFsError> for ConfigError {
+    fn from(err: SupportFsError) -> Self {
+        match err {
+            SupportFsError::EmptyProfileDir => Self::EmptyProfileDir,
+            SupportFsError::ProfilePathNotDirectory { path } => {
+                Self::ProfilePathNotDirectory { path }
+            }
+            SupportFsError::Io { path, source } => Self::Io { path, source },
+        }
+    }
 }
 
 /// Runtime configuration for a Pigcode host instance.
@@ -358,107 +370,14 @@ where
     Ok(base.join("Pigcode").join("profiles").join("desktop"))
 }
 
-/// Strips trailing path separators (preserving root `"/"`) so POSIX `lstat`/`O_NOFOLLOW` never
-/// transparently resolves a symlinked directory path ending in `/`.
-fn normalize_dir_path_no_trailing_slash(path: &Path) -> PathBuf {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::{OsStrExt, OsStringExt};
-        let bytes = path.as_os_str().as_bytes();
-        let mut end = bytes.len();
-        while end > 1 && bytes[end - 1] == b'/' {
-            end -= 1;
-        }
-        if end < bytes.len() {
-            return PathBuf::from(std::ffi::OsString::from_vec(bytes[..end].to_vec()));
-        }
-    }
-    path.to_path_buf()
-}
-
 /// Creates `profile_dir` (including missing parents) and enforces `0o700` permissions on POSIX.
 pub fn ensure_profile_dir(profile_dir: &Path) -> Result<(), ConfigError> {
-    if profile_dir.as_os_str().is_empty() {
-        return Err(ConfigError::EmptyProfileDir);
-    }
-    let normalized = normalize_dir_path_no_trailing_slash(profile_dir);
-    let profile_dir = normalized.as_path();
-
-    match fs::symlink_metadata(profile_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(ConfigError::ProfilePathNotDirectory {
-                    path: profile_dir.to_path_buf(),
-                });
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            create_dir_all_private(profile_dir)?;
-        }
-        Err(source) => {
-            return Err(ConfigError::Io {
-                path: profile_dir.to_path_buf(),
-                source,
-            });
-        }
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut opts = fs::OpenOptions::new();
-        opts.read(true);
-        let mut flags = 0i32;
-        if let Some(nofollow_flag) = crate::bots::routine_scheduler::unix_o_nofollow_flag() {
-            flags |= nofollow_flag;
-        }
-        if let Some(dir_flag) = crate::bots::routine_scheduler::unix_o_directory_flag() {
-            flags |= dir_flag;
-        }
-        if let Some(nonblock_flag) = crate::bots::routine_scheduler::unix_o_nonblock_flag() {
-            flags |= nonblock_flag;
-        }
-        if flags != 0 {
-            opts.custom_flags(flags);
-        }
-        let dir_fd = opts.open(profile_dir).map_err(|source| {
-            if source.raw_os_error() == crate::bots::routine_scheduler::unix_eloop_errno()
-                || source.kind() == io::ErrorKind::NotADirectory
-            {
-                return ConfigError::ProfilePathNotDirectory {
-                    path: profile_dir.to_path_buf(),
-                };
-            }
-            ConfigError::Io {
-                path: profile_dir.to_path_buf(),
-                source,
-            }
-        })?;
-        let meta = dir_fd.metadata().map_err(|source| ConfigError::Io {
-            path: profile_dir.to_path_buf(),
-            source,
-        })?;
-        if !meta.is_dir() {
-            return Err(ConfigError::ProfilePathNotDirectory {
-                path: profile_dir.to_path_buf(),
-            });
-        }
-        if meta.permissions().mode() & 0o777 != PRIVATE_DIR_MODE {
-            dir_fd
-                .set_permissions(fs::Permissions::from_mode(PRIVATE_DIR_MODE))
-                .map_err(|source| ConfigError::Io {
-                    path: profile_dir.to_path_buf(),
-                    source,
-                })?;
-        }
-    }
-
-    Ok(())
+    pigcode_agents::support::fs::ensure_profile_dir(profile_dir).map_err(Into::into)
 }
 
 /// Creates a private subdirectory (such as `<profileDir>/agents/.secrets`) with `0o700` on POSIX.
 pub fn ensure_private_dir(dir: &Path) -> Result<(), ConfigError> {
-    ensure_profile_dir(dir)
+    pigcode_agents::support::fs::ensure_private_dir(dir).map_err(Into::into)
 }
 
 /// Computes the deterministic lowercase SHA-256 hex digest of a path.
@@ -655,54 +574,6 @@ pub fn resolve_admin_socket_path(profile_dir: &Path) -> Result<String, ConfigErr
     resolve_admin_socket_endpoint(profile_dir)?.to_lock_socket_path()
 }
 
-/// Returns common user CLI tool directories to append to a child process `PATH`.
-#[must_use]
-pub fn default_extra_path_dirs(home_dir: Option<&Path>) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(home) = home_dir {
-        dirs.push(home.join(".local").join("bin"));
-        dirs.push(home.join(".bun").join("bin"));
-        dirs.push(home.join(".cargo").join("bin"));
-        dirs.push(home.join(".opencode").join("bin"));
-    }
-    #[cfg(target_os = "macos")]
-    {
-        dirs.push(PathBuf::from("/opt/homebrew/bin"));
-        dirs.push(PathBuf::from("/opt/homebrew/sbin"));
-        dirs.push(PathBuf::from("/usr/local/bin"));
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        dirs.push(PathBuf::from("/usr/local/bin"));
-    }
-    dirs
-}
-
-/// Builds a deduplicated `PATH` value by appending `extra_dirs` to `base_path` without ever
-/// mutating global process environment variables.
-#[must_use]
-pub fn build_augmented_path(base_path: Option<&OsStr>, extra_dirs: &[PathBuf]) -> OsString {
-    let mut entries: Vec<PathBuf> = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-
-    if let Some(base) = base_path {
-        for dir in std::env::split_paths(base) {
-            if !dir.as_os_str().is_empty() && seen.insert(dir.clone()) {
-                entries.push(dir);
-            }
-        }
-    }
-
-    for dir in extra_dirs {
-        if !dir.as_os_str().is_empty() && seen.insert(dir.clone()) {
-            entries.push(dir.clone());
-        }
-    }
-
-    std::env::join_paths(entries)
-        .unwrap_or_else(|_| base_path.map(ToOwned::to_owned).unwrap_or_default())
-}
-
 fn env_non_empty(key: &str) -> Option<String> {
     std::env::var(key)
         .ok()
@@ -721,195 +592,6 @@ fn canonical_hash_bytes(path: &Path) -> &[u8] {
 
 fn path_byte_len(path: &Path) -> usize {
     path.as_os_str().as_encoded_bytes().len()
-}
-
-fn create_dir_all_private(dir: &Path) -> Result<(), ConfigError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(PRIVATE_DIR_MODE)
-            .create(dir)
-            .map_err(|source| ConfigError::Io {
-                path: dir.to_path_buf(),
-                source,
-            })?;
-    }
-
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(dir).map_err(|source| ConfigError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-    }
-
-    Ok(())
-}
-
-/// Outcome of an atomic exclusive (`O_EXCL` + `hard_link`) file creation attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExclusiveCreateOutcome {
-    Created,
-    AlreadyExists,
-}
-
-/// RAII cleanup guard for same-directory temporary files.
-pub(crate) struct TempFileGuard {
-    path: PathBuf,
-    active: bool,
-}
-
-impl TempFileGuard {
-    pub(crate) fn new(path: PathBuf) -> Self {
-        Self { path, active: true }
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub(crate) fn disarm(&mut self) {
-        self.active = false;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if self.active
-            && let Err(err) = fs::remove_file(&self.path)
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            tracing::debug!(
-                path = %self.path.display(),
-                error = %err,
-                "failed to remove temporary file on drop"
-            );
-        }
-    }
-}
-
-/// Creates a unique temporary file in the same directory as `target`, writes `contents`,
-/// enforces `0o600` on POSIX, and calls `sync_all()`.
-pub(crate) fn create_synced_private_temp_file(
-    target: &Path,
-    contents: &[u8],
-) -> io::Result<TempFileGuard> {
-    let parent = target.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("path `{}` has no parent directory", target.display()),
-        )
-    })?;
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-
-    let tmp_name = format!(
-        ".{file_name}.tmp-{}-{}",
-        std::process::id(),
-        Uuid::new_v4().simple()
-    );
-    let tmp_path = parent.join(tmp_name);
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(PRIVATE_FILE_MODE);
-    }
-
-    let mut file = opts.open(&tmp_path)?;
-    let guard = TempFileGuard::new(tmp_path);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
-    }
-
-    file.write_all(contents)?;
-    file.sync_all()?;
-    drop(file);
-
-    Ok(guard)
-}
-
-/// Atomically writes `target` via same-directory temp file (`O_EXCL` + `0o600` + `sync_all`) + `rename`.
-pub(crate) fn write_private_file_atomic(target: &Path, contents: &[u8]) -> io::Result<()> {
-    let mut guard = create_synced_private_temp_file(target, contents)?;
-    fs::rename(guard.path(), target)?;
-    guard.disarm();
-    sync_parent_dir(target);
-    Ok(())
-}
-
-/// Atomically creates `target` exclusively via same-directory temp file
-/// (`O_EXCL` + `0o600` + `sync_all`) + `hard_link`.
-///
-/// The temporary file is always removed before returning. If `target` already exists,
-/// returns `Ok(ExclusiveCreateOutcome::AlreadyExists)` without modifying `target`.
-pub(crate) fn create_private_file_exclusive(
-    target: &Path,
-    contents: &[u8],
-) -> io::Result<ExclusiveCreateOutcome> {
-    let guard = create_synced_private_temp_file(target, contents)?;
-    match fs::hard_link(guard.path(), target) {
-        Ok(()) => {
-            drop(guard);
-            sync_parent_dir(target);
-            Ok(ExclusiveCreateOutcome::Created)
-        }
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            drop(guard);
-            Ok(ExclusiveCreateOutcome::AlreadyExists)
-        }
-        Err(err) => {
-            drop(guard);
-            Err(err)
-        }
-    }
-}
-
-/// Best-effort tightens POSIX file permissions to `0o600` if group/other bits are set.
-pub(crate) fn tighten_private_file_permissions(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = fs::metadata(path)?;
-        if meta.permissions().mode() & 0o077 != 0 {
-            fs::set_permissions(path, fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-    Ok(())
-}
-
-/// Best-effort fsync of the parent directory on POSIX after atomic `rename` or `hard_link`.
-pub(crate) fn sync_parent_dir(path: &Path) {
-    #[cfg(unix)]
-    {
-        if let Some(parent) = path.parent()
-            && let Ok(dir) = fs::File::open(parent)
-            && let Err(err) = dir.sync_all()
-        {
-            tracing::debug!(
-                dir = %parent.display(),
-                error = %err,
-                "best-effort parent directory fsync failed"
-            );
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
 }
 
 #[cfg(test)]

@@ -494,6 +494,27 @@ impl AgentSecretStore {
     }
 }
 
+impl pigcode_agents::probes::ProbeSnapshotStore for AgentSecretStore {
+    fn load_snapshot(&self, instance_id: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        let slot = self.command_fingerprint("model-list-id", instance_id.as_bytes());
+        let meta = self.secret_path(&slot).ok()?.symlink_metadata().ok()?;
+        if !meta.is_file() || meta.len() > max_bytes as u64 {
+            return None;
+        }
+        self.unseal_slot(&slot).ok()?.map(|bytes| bytes.to_vec())
+    }
+
+    fn save_snapshot(&self, instance_id: &str, encoded: &[u8]) -> bool {
+        let slot = self.command_fingerprint("model-list-id", instance_id.as_bytes());
+        self.seal_slot(&slot, encoded).is_ok()
+    }
+
+    fn delete_snapshot(&self, instance_id: &str) -> bool {
+        let slot = self.command_fingerprint("model-list-id", instance_id.as_bytes());
+        self.delete_slot(&slot).is_ok()
+    }
+}
+
 struct ParsedEnvelope {
     nonce: [u8; NONCE_BYTES],
     tag: [u8; TAG_BYTES],

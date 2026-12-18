@@ -9186,6 +9186,7 @@ mod tests {
         let rewritten = rewriter.rewrite(vec![CompiledMcpServer {
             id: "srv_gh".to_owned(),
             name: "github".to_owned(),
+            wire_name: None,
             transport: CompiledMcpTransport::Http {
                 url: format!("http://{upstream_addr}/mcp"),
                 headers: BTreeMap::from([(

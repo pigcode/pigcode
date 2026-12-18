@@ -1,18 +1,17 @@
 //! Agent adapter layer (`AgentAdapter`), concurrent run scheduler, interactive approval bridge,
 //! rule-based 16k-token context handoff, zero-`unsafe` process tree cleanup, local Streamable
-//! HTTP MCP bridge, and reserved `claude`/`acp` adapter module slots (RFC 02 §5.1).
+//! HTTP MCP bridge, and native/ACP adapter re-exports from [`pigcode_agents`] (RFC 02 §5.1).
 
-pub mod acp;
-pub mod adapter;
 pub mod approval;
-pub mod claude;
-pub mod codex;
 pub mod delegation;
 pub mod handoff;
 pub mod instances;
 pub mod mcp_bridge;
-pub mod process_tree;
 pub mod scheduler;
+
+pub use pigcode_agents::{
+    acp, adapter, claude, codex, grok, muse, opencode, pi, probes, process_tree,
+};
 
 pub use adapter::{
     AGENT_FEATURE_FLAG_COUNT, ALL_PERMISSION_MODES, AdapterSessionHandle, AgentAdapter,
@@ -59,14 +58,3 @@ pub use scheduler::{
     RunScheduler, SESSION_HANDOFF_NOTICE_KEY, SameThreadPolicy, SchedulerConfig, SchedulerError,
     SchedulerMetrics, StartRunRequest, StartedRun, SteerRunRequest,
 };
-
-mod model_cache;
-pub mod opencode;
-mod probes;
-mod runtime;
-
-pub mod pi;
-
-pub mod muse;
-
-pub mod grok;

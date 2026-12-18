@@ -3349,6 +3349,7 @@ impl RunScheduler {
                     compiled_mcp.push(crate::capabilities::CompiledMcpServer {
                         id: super::delegation::ORCHESTRATOR_MCP_SERVER_ID.to_owned(),
                         name: ORCHESTRATOR_MCP_SERVER_NAME.to_owned(),
+                        wire_name: None,
                         transport: crate::capabilities::CompiledMcpTransport::Http {
                             url: all_guard.endpoint().url.clone(),
                             headers: Default::default(),

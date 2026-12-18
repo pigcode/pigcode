@@ -3,8 +3,11 @@
 
 use std::collections::BTreeMap;
 
-/// MCP server name exposed to Claude Code and ACP agents for cross-agent orchestration tools.
-pub const ORCHESTRATOR_MCP_SERVER_NAME: &str = "pigcode-orchestrator";
+pub use pigcode_agents::mcp::{
+    ALL_DELEGATION_TOOLS, ORCHESTRATOR_MCP_SERVER_NAME, TOOL_CHILD_QUESTION_RESPOND,
+    TOOL_DELEGATE_TASK, TOOL_ORCHESTRATOR_CAPABILITIES, TOOL_TASK_CANCEL, TOOL_TASK_MESSAGE,
+    TOOL_TASK_STATUS,
+};
 
 /// Sub-route prefix exposing all 6 delegation tools (Claude Code & ACP).
 pub const DELEGATION_SUBROUTE_ALL: &str = "delegation";
@@ -12,24 +15,6 @@ pub const DELEGATION_SUBROUTE_ALL: &str = "delegation";
 /// Codex `turn/start` `additionalContext` per-entry byte safety ceiling (strictly `< 4,000` bytes
 /// so Codex never truncates or spills orchestration instructions).
 pub const CODEX_MAX_ADDITIONAL_CONTEXT_ENTRY_BYTES: usize = 3_900;
-
-/// Tool names exposed on the delegation MCP server / Codex dynamic tools.
-pub const TOOL_ORCHESTRATOR_CAPABILITIES: &str = "orchestrator_capabilities";
-pub const TOOL_DELEGATE_TASK: &str = "delegate_task";
-pub const TOOL_TASK_MESSAGE: &str = "task_message";
-pub const TOOL_TASK_STATUS: &str = "task_status";
-pub const TOOL_TASK_CANCEL: &str = "task_cancel";
-pub const TOOL_CHILD_QUESTION_RESPOND: &str = "child_question_respond";
-
-/// All 6 built-in delegation tool names.
-pub const ALL_DELEGATION_TOOLS: &[&str] = &[
-    TOOL_ORCHESTRATOR_CAPABILITIES,
-    TOOL_DELEGATE_TASK,
-    TOOL_TASK_MESSAGE,
-    TOOL_TASK_STATUS,
-    TOOL_TASK_CANCEL,
-    TOOL_CHILD_QUESTION_RESPOND,
-];
 
 const CORE_DELEGATION_GUIDE: &str = "\
 You have Pigcode cross-agent subagent orchestration tools: `delegate_task`, `task_message`, `task_status`, `task_cancel`, `child_question_respond`, and `orchestrator_capabilities`.

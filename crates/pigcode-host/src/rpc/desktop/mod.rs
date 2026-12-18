@@ -439,10 +439,9 @@ impl DesktopRpcDispatcher {
     /// [`RunScheduler::subscribe_events`] onto this dispatcher's full unredacted event bus.
     #[must_use]
     pub fn new(mut deps: DesktopRpcDeps) -> Self {
-        deps.scheduler
-            .registry()
-            .probes
-            .attach(deps.secret_store.model_snapshots(&deps.profile_dir));
+        deps.scheduler.registry().probes.attach(Arc::new(
+            deps.secret_store.model_snapshots(&deps.profile_dir),
+        ));
         if deps.event_bus_capacity == 0 {
             deps.event_bus_capacity = DEFAULT_DESKTOP_EVENT_BUS_CAPACITY;
         }

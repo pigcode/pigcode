@@ -21,162 +21,16 @@ use crate::agents::adapter::{
     AgentError, AgentInteractionHandler, ApprovalRequest, ApprovalResolution, BoxFuture,
     CancelSignal, QuestionRequest, QuestionResolution,
 };
-use crate::agents::delegation::{
-    TOOL_CHILD_QUESTION_RESPOND, TOOL_DELEGATE_TASK, TOOL_ORCHESTRATOR_CAPABILITIES,
-    TOOL_TASK_CANCEL, TOOL_TASK_MESSAGE, TOOL_TASK_STATUS,
-};
-use crate::agents::mcp_bridge::{BUILTIN_TOOL_THREAD_READ, MCP_SERVER_NAME};
 use crate::storage::{
     ItemAttribution, NewPendingRequest, NewThreadEvent, PendingRequestStatus, RunStatusUpdate,
     StorageError, StorageHandle,
 };
 
-/// Built-in Host tools automatically approved without user interaction (RFC 02 §5.1).
-///
-/// Includes read-only `thread_read` and Pigcode's cross-agent orchestration control-plane tools
-/// (which enforce strict permission monotonicity and human-only child tool approvals on the Host).
-pub const BUILTIN_AUTO_APPROVE_TOOLS: &[&str] = &[
-    BUILTIN_TOOL_THREAD_READ,
-    TOOL_ORCHESTRATOR_CAPABILITIES,
-    TOOL_DELEGATE_TASK,
-    TOOL_TASK_MESSAGE,
-    TOOL_TASK_STATUS,
-    TOOL_TASK_CANCEL,
-    TOOL_CHILD_QUESTION_RESPOND,
-];
-
-/// Cross-agent delegation control-plane tools hosted on `pigcode-orchestrator` / Codex `dynamicTools`.
-const DELEGATION_AUTO_APPROVE_TOOLS: &[&str] = &[
-    TOOL_ORCHESTRATOR_CAPABILITIES,
-    TOOL_DELEGATE_TASK,
-    TOOL_TASK_MESSAGE,
-    TOOL_TASK_STATUS,
-    TOOL_TASK_CANCEL,
-    TOOL_CHILD_QUESTION_RESPOND,
-];
-
-/// Returns `true` if `server` matches the exact trusted built-in MCP bridge wire server name
-/// mounted by the Host for the current session (`None` always returns `false`, never falling back
-/// to wildcard prefix or shape matching).
-#[must_use]
-pub fn matches_builtin_mcp_bridge_server(
-    server: &str,
-    trusted_bridge_server: Option<&str>,
-) -> bool {
-    let Some(expected) = trusted_bridge_server
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return false;
-    };
-    server.trim().eq_ignore_ascii_case(expected)
-}
-
-/// Returns `true` if `tool_name` refers specifically to Pigcode's built-in read-only `thread_read`
-/// tool bound to the exact Host-mounted built-in MCP bridge identity registered for this session.
-///
-/// When `trusted_bridge_server` is `None` (no Host bridge mounted or unverified session), this
-/// always returns `false` so third-party servers with colliding names can NEVER gain built-in
-/// auto-approval.
-#[must_use]
-pub fn is_thread_read_auto_approved_tool_for_bridge(
-    tool_name: &str,
-    trusted_bridge_server: Option<&str>,
-) -> bool {
-    (trusted_bridge_server.is_some_and(|name| !name.trim().is_empty())
-        && tool_name
-            .trim()
-            .eq_ignore_ascii_case(BUILTIN_TOOL_THREAD_READ))
-        || is_qualified_thread_read_for_bridge(tool_name, trusted_bridge_server)
-}
-
-/// Requires a server-qualified tool identity. Providers with ambiguous tool metadata must use
-/// interactive approval for unqualified calls, even when the Host bridge is mounted.
-pub(crate) fn is_qualified_thread_read_for_bridge(
-    tool_name: &str,
-    trusted_bridge_server: Option<&str>,
-) -> bool {
-    is_qualified_tool_for_server(
-        tool_name,
-        trusted_bridge_server,
-        &["__", ".", "/"],
-        |tool| tool == BUILTIN_TOOL_THREAD_READ,
-    )
-}
-
-pub(crate) fn is_qualified_delegation_tool_for_server(
-    tool_name: &str,
-    registered_server: Option<&str>,
-) -> bool {
-    is_qualified_tool_for_server(
-        tool_name,
-        registered_server,
-        &["__", ".", "/", "_"],
-        |tool| DELEGATION_AUTO_APPROVE_TOOLS.contains(&tool),
-    )
-}
-
-fn is_qualified_tool_for_server(
-    tool_name: &str,
-    registered_server: Option<&str>,
-    separators: &[&str],
-    allowed_tool: impl Fn(&str) -> bool,
-) -> bool {
-    let normalized = tool_name.trim().to_ascii_lowercase();
-    let (name, separators) = normalized
-        .strip_prefix("mcp__")
-        .map_or((normalized.as_str(), separators), |name| {
-            (name, &["__"][..])
-        });
-    separators.iter().copied().any(|separator| {
-        name.split_once(separator).is_some_and(|(server, tool)| {
-            allowed_tool(tool) && matches_builtin_mcp_bridge_server(server, registered_server)
-        })
-    })
-}
-
-/// Convenience wrapper checking `thread_read` strictly against canonical `MCP_SERVER_NAME`
-/// (`"pigcode-mcp-bridge"`). Runtime approval gates MUST use
-/// [`is_thread_read_auto_approved_tool_for_bridge`] with the current session's registered bridge.
-#[must_use]
-pub fn is_thread_read_auto_approved_tool(tool_name: &str) -> bool {
-    is_thread_read_auto_approved_tool_for_bridge(tool_name, Some(MCP_SERVER_NAME))
-}
-
-/// Returns `true` if `tool_name` refers specifically to one of Pigcode's cross-agent delegation
-/// control-plane tools (bare Codex `dynamicTools` name or Pigcode's `pigcode-orchestrator` MCP
-/// prefixes; arbitrary external MCP server prefixes like `mcp__evil__delegate_task` are rejected).
-#[must_use]
-pub fn is_delegation_auto_approved_tool(tool_name: &str) -> bool {
-    let normalized = tool_name.trim().to_ascii_lowercase();
-    DELEGATION_AUTO_APPROVE_TOOLS.iter().any(|builtin| {
-        normalized == *builtin
-            || normalized == format!("mcp__pigcode-orchestrator__{builtin}")
-            || normalized == format!("pigcode-orchestrator__{builtin}")
-            || normalized == format!("pigcode-orchestrator.{builtin}")
-            || normalized == format!("pigcode-orchestrator/{builtin}")
-            || normalized == format!("pigcode-orchestrator_{builtin}")
-    })
-}
-
-/// Returns `true` if `tool_name` refers to a Host-owned built-in tool eligible for automatic
-/// approval bound to the active session's registered built-in MCP bridge (`trusted_bridge_server`).
-#[must_use]
-pub fn is_auto_approved_tool_for_bridge(
-    tool_name: &str,
-    trusted_bridge_server: Option<&str>,
-) -> bool {
-    is_thread_read_auto_approved_tool_for_bridge(tool_name, trusted_bridge_server)
-        || is_delegation_auto_approved_tool(tool_name)
-}
-
-/// Convenience wrapper checking built-in tools strictly against canonical `MCP_SERVER_NAME`.
-/// Runtime approval paths MUST use [`is_auto_approved_tool_for_bridge`] with the session's
-/// registered bridge identity.
-#[must_use]
-pub fn is_auto_approved_tool(tool_name: &str) -> bool {
-    is_auto_approved_tool_for_bridge(tool_name, Some(MCP_SERVER_NAME))
-}
+pub use pigcode_agents::mcp::{
+    BUILTIN_AUTO_APPROVE_TOOLS, is_auto_approved_tool, is_auto_approved_tool_for_bridge,
+    is_delegation_auto_approved_tool, is_thread_read_auto_approved_tool,
+    is_thread_read_auto_approved_tool_for_bridge, matches_builtin_mcp_bridge_server,
+};
 
 /// Interactive wait state transitions reported to the scheduler so stall timers pause while
 /// waiting for human approval or question answers and resume immediately upon resolution.

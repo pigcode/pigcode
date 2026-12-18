@@ -18,11 +18,8 @@ pub mod transport;
 
 pub use config::HostConfig;
 
-use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
-#[cfg(unix)]
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -70,10 +67,6 @@ use crate::transport::{
     RelayTimingConfig, TransportConfig, TransportError, TransportService,
     ensure_rustls_ring_provider,
 };
-
-/// Timeout applied when probing the user's login shell for `PATH` on POSIX hosts.
-#[cfg(unix)]
-const SHELL_PATH_CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Errors produced during [`HostRuntime`] bootstrap or lifecycle management.
 #[derive(Debug, Error)]
@@ -228,61 +221,7 @@ impl HostStartOptions {
     }
 }
 
-/// Captures the user's login shell `PATH` without mutating global process environment variables.
-///
-/// On POSIX systems, runs `<$SHELL> -lc 'printf "%s" "$PATH"'` with a bounded 2-second timeout.
-/// On non-Unix platforms (Windows) or on probe failure, returns `None` so [`HostConfig::effective_path`]
-/// falls back cleanly to the inherited `PATH` plus common tool directories.
-pub async fn capture_login_shell_path() -> Option<OsString> {
-    #[cfg(unix)]
-    {
-        let shell = std::env::var("SHELL")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "/bin/sh".to_owned());
-
-        let mut cmd = tokio::process::Command::new(&shell);
-        cmd.args(["-lc", "printf '%s' \"$PATH\""])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-
-        let output = match tokio::time::timeout(SHELL_PATH_CAPTURE_TIMEOUT, cmd.output()).await {
-            Ok(Ok(output)) => output,
-            Ok(Err(err)) => {
-                debug!(shell = %shell, error = %err, "failed to invoke login shell for PATH capture");
-                return None;
-            }
-            Err(_) => {
-                debug!(shell = %shell, "login shell PATH capture timed out");
-                return None;
-            }
-        };
-
-        if !output.status.success() {
-            debug!(
-                shell = %shell,
-                status = ?output.status.code(),
-                "login shell PATH capture exited with non-zero status"
-            );
-            return None;
-        }
-
-        let captured = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if captured.is_empty() {
-            None
-        } else {
-            Some(OsString::from(captured))
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        None
-    }
-}
+pub use pigcode_agents::support::fs::capture_login_shell_path;
 
 struct RuntimeAdminHandler {
     inner: HostAdminHandler,
