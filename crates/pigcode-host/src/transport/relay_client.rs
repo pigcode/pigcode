@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -57,19 +57,7 @@ pub const DEFAULT_RELAY_OUTBOUND_CAPACITY: usize = 128;
 /// Per-frame WS send timeout preventing a wedged TCP socket from hanging the writer task.
 const RELAY_WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
-static RUSTLS_RING_INIT: Once = Once::new();
-
-/// Explicitly installs `rustls`'s `ring` `CryptoProvider` as the process default (idempotent).
-pub fn ensure_rustls_ring_provider() {
-    RUSTLS_RING_INIT.call_once(|| {
-        if rustls::crypto::ring::default_provider()
-            .install_default()
-            .is_err()
-        {
-            debug!("rustls default CryptoProvider was already installed");
-        }
-    });
-}
+pub use pigcode_agents::support::ensure_rustls_ring_provider;
 
 /// Errors returned by [`probe_relay`] or [`RelayClient`].
 #[derive(Debug, Error)]

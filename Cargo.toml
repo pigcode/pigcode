@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/pigcode-protocol",
+    "crates/pigcode-agents",
     "crates/pigcode-host",
     "crates/pigcode-client",
     "crates/pigcode-terminal",
@@ -20,6 +21,7 @@ repository = "https://github.com/pigcode/pigcode"
 [workspace.dependencies]
 # Internal workspace crates
 pigcode-protocol = { path = "crates/pigcode-protocol" }
+pigcode-agents = { path = "crates/pigcode-agents" }
 pigcode-host = { path = "crates/pigcode-host" }
 pigcode-client = { path = "crates/pigcode-client" }
 pigcode-terminal = { path = "crates/pigcode-terminal" }

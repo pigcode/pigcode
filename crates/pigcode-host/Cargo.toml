@@ -24,6 +24,7 @@ hyper = { workspace = true }
 hyper-util = { workspace = true }
 if-addrs = { workspace = true }
 memchr = { workspace = true }
+pigcode-agents = { workspace = true }
 pigcode-browser-engine = { workspace = true }
 pigcode-computer-use = { workspace = true }
 pigcode-computer-use-native = { workspace = true }
@@ -60,6 +61,7 @@ zstd = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
+pigcode-agents = { workspace = true, features = ["test-isolated-model-limits"] }
 pigcode-client = { workspace = true }
 
 [lints]

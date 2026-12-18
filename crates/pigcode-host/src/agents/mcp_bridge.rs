@@ -31,11 +31,7 @@ use crate::storage::{StorageHandle, ThreadEventsQuery};
 /// Canonical MCP protocol version advertised by the local Streamable HTTP bridge.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
-/// Default server name reported during MCP `initialize`.
-pub const MCP_SERVER_NAME: &str = "pigcode-mcp-bridge";
-
-/// Built-in read-only MCP tool name automatically allowed by [`crate::agents::approval::ApprovalBridge`].
-pub const BUILTIN_TOOL_THREAD_READ: &str = "thread_read";
+pub use pigcode_agents::mcp::{BUILTIN_TOOL_THREAD_READ, MCP_SERVER_NAME, McpBridgeEndpoint};
 
 /// Maximum accepted HTTP request body size (`4 MiB`) on the local MCP bridge.
 pub const MAX_MCP_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -63,66 +59,6 @@ pub enum McpBridgeError {
     ToolExecution { message: String },
     #[error("invalid MCP tool parameters: {message}")]
     InvalidParams { message: String },
-}
-
-/// Public connection metadata for a running local Streamable HTTP MCP bridge.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct McpBridgeEndpoint {
-    /// Bound loopback socket address (`127.0.0.1:<ephemeral_port>`).
-    pub addr: SocketAddr,
-    /// Random UUID endpoint path (`/mcp/<uuid>`).
-    pub path: String,
-    /// Full Streamable HTTP endpoint URL (`http://127.0.0.1:<port>/mcp/<uuid>`).
-    pub url: String,
-}
-
-impl McpBridgeEndpoint {
-    /// Formats a `--mcp-config` JSON payload suitable for Claude Code CLI (`M1-10`).
-    #[must_use]
-    pub fn claude_mcp_config_json(&self, server_name: &str) -> Value {
-        json!({
-            "mcpServers": {
-                server_name: {
-                    "type": "http",
-                    "url": self.url,
-                }
-            }
-        })
-    }
-
-    /// Formats an HTTP MCP server entry suitable for ACP `session/new` (`M1-11`).
-    #[must_use]
-    pub fn acp_mcp_server_json(&self, server_name: &str) -> Value {
-        json!({
-            "type": "http",
-            "name": server_name,
-            "url": self.url,
-            "headers": [],
-        })
-    }
-
-    /// Derives a run-scoped session endpoint (`/mcp/<uuid>/s/<session_token>`).
-    #[must_use]
-    pub fn for_session_token(&self, session_token: &str) -> Self {
-        let suffix = format!("/{SESSION_SUBROUTE_SEGMENT}/{session_token}");
-        Self {
-            addr: self.addr,
-            path: format!("{}{suffix}", self.path),
-            url: format!("{}{suffix}", self.url),
-        }
-    }
-
-    /// Derives a pluggable sub-route endpoint (`/mcp/<uuid>/<prefix>`).
-    #[must_use]
-    pub fn for_subroute(&self, prefix: &str) -> Self {
-        let suffix = format!("/{prefix}");
-        Self {
-            addr: self.addr,
-            path: format!("{}{suffix}", self.path),
-            url: format!("{}{suffix}", self.url),
-        }
-    }
 }
 
 /// MCP tool schema advertised in `tools/list`.

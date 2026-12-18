@@ -16,7 +16,7 @@ pub mod db;
 pub mod delegation;
 pub mod events;
 pub mod items;
-pub mod model_limits;
+pub use pigcode_agents::support::model_limits;
 pub mod projects;
 pub mod receipts;
 pub mod recovery;

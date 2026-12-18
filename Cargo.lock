@@ -3350,6 +3350,40 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5be167a7af36ee22fe3115051bc51f6e6c7054c9348e28deb4f49bd6f705a315"
 
 [[package]]
+name = "pigcode-agents"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "chrono",
+ "flate2",
+ "futures-util",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "memchr",
+ "pigcode-protocol",
+ "rustix 1.1.6",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sysinfo",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tracing",
+ "url",
+ "uuid",
+ "webpki-roots 1.0.12",
+ "zeroize",
+]
+
+[[package]]
 name = "pigcode-browser-engine"
 version = "0.1.0"
 dependencies = [
@@ -3498,6 +3532,7 @@ dependencies = [
  "hyper-util",
  "if-addrs",
  "memchr",
+ "pigcode-agents",
  "pigcode-browser-engine",
  "pigcode-client",
  "pigcode-computer-use",

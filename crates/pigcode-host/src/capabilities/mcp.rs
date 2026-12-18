@@ -27,7 +27,7 @@ use pigcode_protocol::methods::{
     McpImportParams, McpImportResult, McpListResult, McpToggleParams, McpUpsertParams,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -320,6 +320,7 @@ impl McpManager {
                     .unwrap_or(builtin.default_enabled)
             })
             .map(|builtin| CompiledMcpServer {
+                wire_name: crate::computer_use::mcp_wire_name_override(&builtin.id),
                 id: builtin.id,
                 name: builtin.name,
                 transport: CompiledMcpTransport::Http {
@@ -861,6 +862,7 @@ impl McpManager {
             ranked.push((
                 0,
                 CompiledMcpServer {
+                    wire_name: crate::computer_use::mcp_wire_name_override(&builtin.id),
                     id: builtin.id,
                     name: builtin.name,
                     transport: CompiledMcpTransport::Http {
@@ -913,6 +915,7 @@ impl McpManager {
                 CompiledMcpServer {
                     id: rec.id,
                     name: rec.name,
+                    wire_name: None,
                     transport: rec.compiled_transport,
                 },
             ));
@@ -949,28 +952,7 @@ impl McpManager {
         bridge: Option<&McpBridgeEndpoint>,
         compiled: &[CompiledMcpServer],
     ) -> Value {
-        let mut servers_map = Map::new();
-        for server in compiled {
-            let wire_name = crate::computer_use::compiled_mcp_wire_name(server);
-            if server.name.eq_ignore_ascii_case(MCP_SERVER_NAME)
-                || wire_name.eq_ignore_ascii_case(MCP_SERVER_NAME)
-            {
-                continue;
-            }
-            servers_map
-                .entry(wire_name.to_owned())
-                .or_insert_with(|| server.to_claude_entry_json());
-        }
-        if let Some(endpoint) = bridge {
-            let bridge_json = endpoint.claude_mcp_config_json(MCP_SERVER_NAME);
-            if let Some(entry) = bridge_json
-                .get("mcpServers")
-                .and_then(|v| v.get(MCP_SERVER_NAME))
-            {
-                servers_map.insert(MCP_SERVER_NAME.to_owned(), entry.clone());
-            }
-        }
-        json!({ "mcpServers": servers_map })
+        pigcode_agents::mcp::build_claude_mcp_config_json(bridge, compiled)
     }
 
     fn resolve_unsealed_by_id(
@@ -985,6 +967,7 @@ impl McpManager {
             .find(|b| b.id == id)
         {
             return Ok(CompiledMcpServer {
+                wire_name: crate::computer_use::mcp_wire_name_override(&builtin.id),
                 id: builtin.id,
                 name: builtin.name,
                 transport: CompiledMcpTransport::Http {
@@ -1022,6 +1005,7 @@ impl McpManager {
         Ok(CompiledMcpServer {
             id: rec.id,
             name: rec.name,
+            wire_name: None,
             transport: rec.compiled_transport,
         })
     }
@@ -1068,6 +1052,7 @@ impl McpManager {
         Ok(CompiledMcpServer {
             id: stored.id.clone(),
             name: stored.name.clone(),
+            wire_name: None,
             transport,
         })
     }

@@ -627,6 +627,7 @@ impl BotToolRelay {
             rewritten.push(CompiledMcpServer {
                 id: srv.id.clone(),
                 name: srv.name.clone(),
+                wire_name: srv.wire_name.clone(),
                 transport: CompiledMcpTransport::Http {
                     url: proxy_url,
                     headers: BTreeMap::new(),
@@ -643,6 +644,7 @@ impl BotToolRelay {
             rewritten.push(CompiledMcpServer {
                 id: format!("builtin:{BOT_TOOL_CATALOG_SERVER_NAME}"),
                 name: BOT_TOOL_CATALOG_SERVER_NAME.to_owned(),
+                wire_name: None,
                 transport: CompiledMcpTransport::Http {
                     url: catalog_url,
                     headers: BTreeMap::new(),
@@ -1871,6 +1873,7 @@ mod tests {
             CompiledMcpServer {
                 id: "srv_gh".to_owned(),
                 name: "GitHub".to_owned(),
+                wire_name: None,
                 transport: CompiledMcpTransport::Http {
                     url: "https://api.github.example/mcp".to_owned(),
                     headers: BTreeMap::from([(
@@ -1882,6 +1885,7 @@ mod tests {
             CompiledMcpServer {
                 id: "srv_local".to_owned(),
                 name: "LocalDB".to_owned(),
+                wire_name: None,
                 transport: CompiledMcpTransport::Stdio {
                     command: "npx".to_owned(),
                     args: vec!["-y".to_owned(), "@example/db-mcp".to_owned()],
@@ -1895,6 +1899,7 @@ mod tests {
             CompiledMcpServer {
                 id: "srv_blocked".to_owned(),
                 name: "blocked-srv".to_owned(),
+                wire_name: None,
                 transport: CompiledMcpTransport::Http {
                     url: "https://blocked.example/mcp".to_owned(),
                     headers: BTreeMap::new(),

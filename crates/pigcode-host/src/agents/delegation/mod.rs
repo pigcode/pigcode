@@ -44,7 +44,7 @@ use crate::storage::{
     NewThreadEvent, NewWorktree, PendingRequestStatus, StorageHandle, delegated_task_status_to_str,
 };
 
-pub(crate) const ORCHESTRATOR_MCP_SERVER_ID: &str = "builtin:delegation";
+pub(crate) use pigcode_agents::mcp::ORCHESTRATOR_MCP_SERVER_ID;
 
 pub use instructions::{
     ALL_DELEGATION_TOOLS, CODEX_MAX_ADDITIONAL_CONTEXT_ENTRY_BYTES, DELEGATION_SUBROUTE_ALL,

@@ -2875,6 +2875,7 @@ async fn acp_session_dispatches_extensions_and_emits_skipped_mcp_transport_notic
         CompiledMcpServer {
             id: "mcp_http_skip".to_owned(),
             name: "remote-http-only".to_owned(),
+            wire_name: None,
             transport: CompiledMcpTransport::Http {
                 url: "https://example.com/mcp".to_owned(),
                 headers: BTreeMap::new(),
@@ -2883,6 +2884,7 @@ async fn acp_session_dispatches_extensions_and_emits_skipped_mcp_transport_notic
         CompiledMcpServer {
             id: "mcp_stdio_keep".to_owned(),
             name: "local-stdio-mcp".to_owned(),
+            wire_name: None,
             transport: CompiledMcpTransport::Stdio {
                 command: "echo".to_owned(),
                 args: vec!["hi".to_owned()],

@@ -12,34 +12,29 @@ pub mod skills;
 pub mod usage_sync;
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
-use hyper::header::{HeaderName, HeaderValue};
-use hyper::{Method, Request, StatusCode};
-use hyper_util::rt::TokioIo;
-use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
+use hyper::Method;
+use pigcode_agents::support::http::HttpError;
 use thiserror::Error;
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
 use tracing::warn;
 use url::Url;
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::config::{
     ConfigError, ensure_private_dir, tighten_private_file_permissions, write_private_file_atomic,
 };
 use crate::crypto::{CryptoError, MasterKey};
-use crate::transport::ensure_rustls_ring_provider;
+
+pub use pigcode_agents::mcp::{CompiledMcpServer, CompiledMcpTransport, compute_mcp_fingerprint};
+pub use pigcode_agents::support::fs::{
+    RUNTIME_DIR_NAME, RuntimeTempFile, cleanup_stale_runtime_files,
+};
+pub use pigcode_agents::support::http::SimpleHttpResponse;
 
 pub use acp_registry::{
     AcpRegistryError, AcpRegistryManager, InstalledRegistryAgent, InstalledRegistryInfo,
@@ -84,10 +79,6 @@ pub use usage_sync::{
     sync_external_usage_sources,
 };
 
-/// Subdirectory under `<profileDir>` holding `0o600` ephemeral per-session runtime files
-/// (e.g. Claude `--mcp-config` and `--settings` files).
-pub const RUNTIME_DIR_NAME: &str = "runtime";
-
 /// Maximum length of a capability secret slot identifier.
 const MAX_SLOT_ID_LEN: usize = 128;
 
@@ -115,6 +106,12 @@ pub enum CapabilityInfraError {
 
     #[error("HTTP request error: {0}")]
     Http(String),
+}
+
+impl From<HttpError> for CapabilityInfraError {
+    fn from(err: HttpError) -> Self {
+        Self::Http(err.0)
+    }
 }
 
 /// Validates a capability secret slot filename so it cannot traverse directories.
@@ -236,299 +233,6 @@ impl CapabilitySecretStore {
     }
 }
 
-/// RAII handle owning a `0o600` ephemeral JSON file under `<profileDir>/runtime/` that is
-/// automatically removed when dropped.
-#[derive(Debug)]
-pub struct RuntimeTempFile {
-    path: PathBuf,
-}
-
-impl RuntimeTempFile {
-    /// Atomically creates `<profile_dir>/runtime/<prefix>-<uuid>.json` with `0o600` permissions.
-    pub fn create_json(
-        profile_dir: &Path,
-        prefix: &str,
-        payload: &Value,
-    ) -> Result<Self, CapabilityInfraError> {
-        let runtime_dir = profile_dir.join(RUNTIME_DIR_NAME);
-        ensure_private_dir(profile_dir)?;
-        ensure_private_dir(&runtime_dir)?;
-        let file_name = format!("{prefix}-{}.json", Uuid::new_v4());
-        let path = runtime_dir.join(file_name);
-        let serialized = Zeroizing::new(serde_json::to_vec_pretty(payload)?);
-        write_private_file_atomic(&path, &serialized).map_err(|source| {
-            CapabilityInfraError::Io {
-                path: path.clone(),
-                source,
-            }
-        })?;
-        Ok(Self { path })
-    }
-
-    /// Returns the filesystem path of this ephemeral `0o600` runtime file.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for RuntimeTempFile {
-    fn drop(&mut self) {
-        if let Err(err) = fs::remove_file(&self.path)
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            warn!(
-                path = %self.path.display(),
-                error = %err,
-                "failed to remove ephemeral runtime capability file"
-            );
-        }
-    }
-}
-
-/// Sweeps any orphaned `mcp-*.json` or `claude-settings-*.json` files left under
-/// `<profile_dir>/runtime/` after an unclean shutdown. Returns the number of files removed.
-pub fn cleanup_stale_runtime_files(profile_dir: &Path) -> usize {
-    let runtime_dir = profile_dir.join(RUNTIME_DIR_NAME);
-    let Ok(entries) = fs::read_dir(&runtime_dir) else {
-        return 0;
-    };
-    let mut removed = 0usize;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let is_managed_temp = (name.starts_with("mcp-") || name.starts_with("claude-settings-"))
-            && name.ends_with(".json");
-        if is_managed_temp && fs::remove_file(&path).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
-}
-
-/// Unsealed, runtime-ready MCP transport compiled inside `pigcode-host` memory for Agent launch.
-/// Custom `Debug` redacts `env` and `headers` values so secrets never leak to tracing logs.
-#[derive(Clone, PartialEq, Eq)]
-pub enum CompiledMcpTransport {
-    Stdio {
-        command: String,
-        args: Vec<String>,
-        cwd: Option<String>,
-        env: BTreeMap<String, String>,
-    },
-    Http {
-        url: String,
-        headers: BTreeMap<String, String>,
-    },
-    Sse {
-        url: String,
-        headers: BTreeMap<String, String>,
-    },
-}
-
-impl fmt::Debug for CompiledMcpTransport {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Stdio {
-                command,
-                args,
-                cwd,
-                env,
-            } => f
-                .debug_struct("Stdio")
-                .field("command", command)
-                .field("args", args)
-                .field("cwd", cwd)
-                .field("env_keys", &env.keys().collect::<Vec<_>>())
-                .finish(),
-            Self::Http { url, headers } => f
-                .debug_struct("Http")
-                .field("url", url)
-                .field("header_keys", &headers.keys().collect::<Vec<_>>())
-                .finish(),
-            Self::Sse { url, headers } => f
-                .debug_struct("Sse")
-                .field("url", url)
-                .field("header_keys", &headers.keys().collect::<Vec<_>>())
-                .finish(),
-        }
-    }
-}
-
-/// One resolved, enabled MCP server compiled for an Agent session/turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompiledMcpServer {
-    pub id: String,
-    pub name: String,
-    pub transport: CompiledMcpTransport,
-}
-
-impl CompiledMcpServer {
-    /// Serializes this server into Claude Code's `--mcp-config` server entry object.
-    #[must_use]
-    pub fn to_claude_entry_json(&self) -> Value {
-        match &self.transport {
-            CompiledMcpTransport::Stdio {
-                command,
-                args,
-                cwd,
-                env,
-            } => {
-                let mut obj = Map::new();
-                obj.insert("type".to_owned(), json!("stdio"));
-                obj.insert("command".to_owned(), json!(command));
-                if !args.is_empty() {
-                    obj.insert("args".to_owned(), json!(args));
-                }
-                if let Some(dir) = cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    obj.insert("cwd".to_owned(), json!(dir));
-                }
-                if !env.is_empty() {
-                    obj.insert("env".to_owned(), json!(env));
-                }
-                Value::Object(obj)
-            }
-            CompiledMcpTransport::Http { url, headers } => {
-                let mut obj = Map::new();
-                obj.insert("type".to_owned(), json!("http"));
-                obj.insert("url".to_owned(), json!(url));
-                if !headers.is_empty() {
-                    obj.insert("headers".to_owned(), json!(headers));
-                }
-                Value::Object(obj)
-            }
-            CompiledMcpTransport::Sse { url, headers } => {
-                let mut obj = Map::new();
-                obj.insert("type".to_owned(), json!("sse"));
-                obj.insert("url".to_owned(), json!(url));
-                if !headers.is_empty() {
-                    obj.insert("headers".to_owned(), json!(headers));
-                }
-                Value::Object(obj)
-            }
-        }
-    }
-
-    /// Serializes this server into ACP's `session/new` `mcpServers[]` wire object using `wire_name`
-    /// as the ACP server `"name"`.
-    #[must_use]
-    pub fn to_acp_json_with_name(&self, wire_name: &str) -> Value {
-        match &self.transport {
-            CompiledMcpTransport::Stdio {
-                command, args, env, ..
-            } => {
-                let env_list: Vec<Value> = env
-                    .iter()
-                    .map(|(k, v)| json!({ "name": k, "value": v }))
-                    .collect();
-                json!({
-                    "name": wire_name,
-                    "command": command,
-                    "args": args,
-                    "env": env_list,
-                })
-            }
-            CompiledMcpTransport::Http { url, headers } => {
-                let header_list: Vec<Value> = headers
-                    .iter()
-                    .map(|(k, v)| json!({ "name": k, "value": v }))
-                    .collect();
-                json!({
-                    "type": "http",
-                    "name": wire_name,
-                    "url": url,
-                    "headers": header_list,
-                })
-            }
-            CompiledMcpTransport::Sse { url, headers } => {
-                let header_list: Vec<Value> = headers
-                    .iter()
-                    .map(|(k, v)| json!({ "name": k, "value": v }))
-                    .collect();
-                json!({
-                    "type": "sse",
-                    "name": wire_name,
-                    "url": url,
-                    "headers": header_list,
-                })
-            }
-        }
-    }
-
-    /// Serializes this server into ACP's `session/new` `mcpServers[]` wire object using its
-    /// canonical agent MCP wire name.
-    #[must_use]
-    pub fn to_acp_json(&self) -> Value {
-        self.to_acp_json_with_name(crate::computer_use::compiled_mcp_wire_name(self))
-    }
-}
-
-/// Computes a deterministic SHA-256 fingerprint across all compiled MCP servers (including unsealed
-/// env/header values) so live Agent subprocesses transparently restart on any capability edit.
-#[must_use]
-pub fn compute_mcp_fingerprint(servers: &[CompiledMcpServer]) -> String {
-    let mut hasher = Sha256::new();
-    let mut sorted: Vec<&CompiledMcpServer> = servers.iter().collect();
-    sorted.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-    for s in sorted {
-        hasher.update(s.name.as_bytes());
-        hasher.update(b"\0");
-        match &s.transport {
-            CompiledMcpTransport::Stdio {
-                command,
-                args,
-                cwd,
-                env,
-            } => {
-                hasher.update(b"stdio\0");
-                hasher.update(command.as_bytes());
-                hasher.update(b"\0");
-                for a in args {
-                    hasher.update(a.as_bytes());
-                    hasher.update(b"\x1f");
-                }
-                hasher.update(b"\0");
-                if let Some(dir) = cwd {
-                    hasher.update(dir.as_bytes());
-                }
-                hasher.update(b"\0");
-                for (k, v) in env {
-                    hasher.update(k.as_bytes());
-                    hasher.update(b"=");
-                    hasher.update(v.as_bytes());
-                    hasher.update(b"\x1f");
-                }
-            }
-            CompiledMcpTransport::Http { url, headers } => {
-                hasher.update(b"http\0");
-                hasher.update(url.as_bytes());
-                hasher.update(b"\0");
-                for (k, v) in headers {
-                    hasher.update(k.as_bytes());
-                    hasher.update(b"=");
-                    hasher.update(v.as_bytes());
-                    hasher.update(b"\x1f");
-                }
-            }
-            CompiledMcpTransport::Sse { url, headers } => {
-                hasher.update(b"sse\0");
-                hasher.update(url.as_bytes());
-                hasher.update(b"\0");
-                for (k, v) in headers {
-                    hasher.update(k.as_bytes());
-                    hasher.update(b"=");
-                    hasher.update(v.as_bytes());
-                    hasher.update(b"\x1f");
-                }
-            }
-        }
-        hasher.update(b"\n");
-    }
-    hex::encode(hasher.finalize())
-}
-
 /// Strips JSONC comments (`//`, `/* */`) and trailing commas before `}`/`]` while keeping string
 /// literals intact and rejecting unterminated `/*` block comments.
 pub fn strip_jsonc(raw: &str) -> Result<String, String> {
@@ -639,14 +343,6 @@ pub fn strip_jsonc(raw: &str) -> Result<String, String> {
     String::from_utf8(out).map_err(|err| format!("invalid UTF-8 after JSONC strip: {err}"))
 }
 
-/// Lightweight HTTP/1.1 response returned by [`send_http_request`].
-#[derive(Debug, Clone)]
-pub struct SimpleHttpResponse {
-    pub status: StatusCode,
-    pub headers: BTreeMap<String, String>,
-    pub body: Bytes,
-}
-
 /// Executes a single HTTP/1.1 or HTTPS (rustls + webpki-roots) request with strict timeout and
 /// maximum response size cap. Follows up to 5 HTTP redirects for `GET` requests while blocking
 /// HTTPS→HTTP downgrades / non-HTTP(S) schemes and stripping sensitive headers across origin hops.
@@ -658,93 +354,25 @@ pub async fn send_http_request(
     timeout: Duration,
     max_body_bytes: usize,
 ) -> Result<SimpleHttpResponse, CapabilityInfraError> {
-    let mut current_url = Url::parse(url_str)
-        .map_err(|err| CapabilityInfraError::Http(format!("invalid URL `{url_str}`: {err}")))?;
-    let mut current_headers = headers.clone();
-
-    tokio::time::timeout(timeout, async move {
-        let max_redirects = if method == Method::GET { 5 } else { 0 };
-        for hop in 0..=max_redirects {
-            let resp = send_http_once(
-                method.clone(),
-                &current_url,
-                &current_headers,
-                body.clone(),
-                max_body_bytes,
-            )
-            .await?;
-
-            if matches!(
-                resp.status,
-                StatusCode::MOVED_PERMANENTLY
-                    | StatusCode::FOUND
-                    | StatusCode::SEE_OTHER
-                    | StatusCode::TEMPORARY_REDIRECT
-                    | StatusCode::PERMANENT_REDIRECT
-            ) && hop < max_redirects
-                && let Some(loc) = resp.headers.get("location")
-            {
-                let next_url = resolve_redirect_target(&current_url, loc)?;
-                if !same_http_origin(&current_url, &next_url) {
-                    strip_headers_on_cross_origin_redirect(&mut current_headers);
-                }
-                current_url = next_url;
-                continue;
-            }
-
-            return Ok(resp);
-        }
-        Err(CapabilityInfraError::Http(
-            "too many HTTP redirects".to_owned(),
-        ))
-    })
+    pigcode_agents::support::http::send_http_request(
+        method,
+        url_str,
+        headers,
+        body,
+        timeout,
+        max_body_bytes,
+    )
     .await
-    .map_err(|_| {
-        CapabilityInfraError::Http(format!(
-            "HTTP request timed out after {}ms",
-            timeout.as_millis()
-        ))
-    })?
+    .map_err(Into::into)
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_redirect_target(
     current_url: &Url,
     location: &str,
 ) -> Result<Url, CapabilityInfraError> {
-    let next_url = current_url.join(location).map_err(|err| {
-        CapabilityInfraError::Http(format!("invalid redirect location `{location}`: {err}"))
-    })?;
-    let next_scheme = next_url.scheme();
-    if next_scheme != "http" && next_scheme != "https" {
-        return Err(CapabilityInfraError::Http(format!(
-            "refusing redirect to unsupported URL scheme `{next_scheme}`"
-        )));
-    }
-    if current_url.scheme() == "https" && next_scheme != "https" {
-        return Err(CapabilityInfraError::Http(format!(
-            "refusing insecure HTTPS-to-{next_scheme} redirect downgrade"
-        )));
-    }
-    Ok(next_url)
-}
-
-fn same_http_origin(a: &Url, b: &Url) -> bool {
-    a.scheme().eq_ignore_ascii_case(b.scheme())
-        && a.host_str()
-            .zip(b.host_str())
-            .is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
-        && a.port_or_known_default() == b.port_or_known_default()
-}
-
-fn strip_headers_on_cross_origin_redirect(headers: &mut BTreeMap<String, String>) {
-    // Drop authorization, proxy-authorization, cookies, API keys, and any other caller-supplied
-    // custom headers on cross-origin redirects; preserve only benign negotiation headers.
-    headers.retain(|name, _| {
-        matches!(
-            name.trim().to_ascii_lowercase().as_str(),
-            "accept" | "accept-encoding" | "accept-language" | "user-agent"
-        )
-    });
+    pigcode_agents::support::http::resolve_redirect_target(current_url, location)
+        .map_err(Into::into)
 }
 
 pub(crate) async fn send_http_once(
@@ -754,154 +382,20 @@ pub(crate) async fn send_http_once(
     body: Option<Bytes>,
     max_body_bytes: usize,
 ) -> Result<SimpleHttpResponse, CapabilityInfraError> {
-    let response = open_http_response(method, url, headers, body).await?;
-    let status = response.status();
-    let mut resp_headers = BTreeMap::new();
-    for (k, v) in response.headers() {
-        if let Ok(val) = v.to_str() {
-            resp_headers.insert(k.as_str().to_ascii_lowercase(), val.to_owned());
-        }
-    }
-
-    let mut body_stream = response.into_body();
-    let mut buf = Vec::new();
-    while let Some(frame_res) = body_stream.frame().await {
-        let frame = frame_res
-            .map_err(|err| CapabilityInfraError::Http(format!("read HTTP body: {err}")))?;
-        if let Some(chunk) = frame.data_ref() {
-            if buf.len().saturating_add(chunk.len()) > max_body_bytes {
-                return Err(CapabilityInfraError::Http(format!(
-                    "HTTP response exceeded maximum size of {max_body_bytes} bytes"
-                )));
-            }
-            buf.extend_from_slice(chunk);
-        }
-    }
-
-    Ok(SimpleHttpResponse {
-        status,
-        headers: resp_headers,
-        body: Bytes::from(buf),
-    })
-}
-
-/// Single request, no redirects. SSE users own the stream's lifetime and framing limits.
-pub(crate) async fn open_http_response(
-    method: Method,
-    url: &Url,
-    headers: &BTreeMap<String, String>,
-    body: Option<Bytes>,
-) -> Result<hyper::Response<Incoming>, CapabilityInfraError> {
-    let scheme = url.scheme();
-    if scheme != "http" && scheme != "https" {
-        return Err(CapabilityInfraError::Http(format!(
-            "unsupported URL scheme `{scheme}` (expected http or https)"
-        )));
-    }
-    let host = url
-        .host_str()
-        .ok_or_else(|| CapabilityInfraError::Http("URL missing host".to_owned()))?;
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| CapabilityInfraError::Http("URL missing port".to_owned()))?;
-
-    let mut path_and_query = url.path().to_owned();
-    if path_and_query.is_empty() {
-        path_and_query.push('/');
-    }
-    if let Some(q) = url.query() {
-        path_and_query.push('?');
-        path_and_query.push_str(q);
-    }
-
-    let host_header = if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
-        host.to_owned()
-    } else if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
-
-    let mut req_builder = Request::builder()
-        .method(method)
-        .uri(&path_and_query)
-        .header("host", &host_header)
-        .header(
-            "user-agent",
-            concat!("pigcode-host/", env!("CARGO_PKG_VERSION")),
-        );
-
-    for (k, v) in headers {
-        let name = HeaderName::from_bytes(k.trim().as_bytes()).map_err(|err| {
-            CapabilityInfraError::Http(format!("invalid header name `{k}`: {err}"))
-        })?;
-        let val = HeaderValue::from_str(v).map_err(|err| {
-            CapabilityInfraError::Http(format!("invalid header value for `{k}`: {err}"))
-        })?;
-        req_builder = req_builder.header(name, val);
-    }
-
-    let payload = body.unwrap_or_default();
-    if !payload.is_empty() {
-        req_builder = req_builder.header("content-length", payload.len().to_string());
-    }
-    let req = req_builder
-        .body(Full::new(payload))
-        .map_err(|err| CapabilityInfraError::Http(format!("build HTTP request: {err}")))?;
-
-    let addr = format!("{host}:{port}");
-    let tcp = TcpStream::connect(&addr)
+    pigcode_agents::support::http::send_http_once(method, url, headers, body, max_body_bytes)
         .await
-        .map_err(|err| CapabilityInfraError::Http(format!("connect {addr}: {err}")))?;
-
-    let response = if scheme == "https" {
-        ensure_rustls_ring_provider();
-        let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_cfg = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        let connector = TlsConnector::from(Arc::new(tls_cfg));
-        let server_name =
-            rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|err| {
-                CapabilityInfraError::Http(format!("invalid TLS host `{host}`: {err}"))
-            })?;
-        let tls_stream = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|err| CapabilityInfraError::Http(format!("TLS handshake {addr}: {err}")))?;
-        execute_hyper_h1(TokioIo::new(tls_stream), req).await?
-    } else {
-        execute_hyper_h1(TokioIo::new(tcp), req).await?
-    };
-
-    Ok(response)
-}
-
-async fn execute_hyper_h1<IO>(
-    io: IO,
-    req: Request<Full<Bytes>>,
-) -> Result<hyper::Response<Incoming>, CapabilityInfraError>
-where
-    IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
-{
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-        .await
-        .map_err(|err| CapabilityInfraError::Http(format!("HTTP/1.1 handshake: {err}")))?;
-    tokio::spawn(async move {
-        if let Err(err) = conn.await {
-            tracing::debug!(error = %err, "HTTP/1.1 client connection closed");
-        }
-    });
-    sender
-        .send_request(req)
-        .await
-        .map_err(|err| CapabilityInfraError::Http(format!("HTTP request failed: {err}")))
+        .map_err(Into::into)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::{Request, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use pigcode_agents::support::http::same_http_origin;
+    use serde_json::{Map, Value, json};
     use tempfile::TempDir;
 
     #[test]
