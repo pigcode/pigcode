@@ -2,11 +2,14 @@
 //! and process-env-safe `PATH` augmentation.
 
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use pigcode_agents::support::fs::{SupportFsError, normalize_dir_path_no_trailing_slash};
+use pigcode_agents::support::fs::SupportFsError;
+#[cfg(unix)]
+use pigcode_agents::support::fs::normalize_dir_path_no_trailing_slash;
 use pigcode_protocol::HostId;
 use pigcode_protocol::admin::UNIX_SOCK_MAX_PATH_BYTES;
 use sha2::{Digest, Sha256};
